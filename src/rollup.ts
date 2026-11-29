@@ -28,6 +28,9 @@ import {
   PERIODS_MAX_DAYS,
   PERIODS_MAX_MONTHS,
   PERIODS_MAX_WEEKS,
+  ROUTES,
+  compareText,
+  familyOf,
 } from "./core.ts";
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import { totalsOf } from "./analysis.ts";
@@ -73,13 +76,19 @@ export function systemLocale(): string {
 // The output shape
 // ---------------------------------------------------------------------------
 
-// `raw` is the five raw columns in the form of the periods of `subscriptions`
-// (the Codex cache write columns are null). `in` adds input and all cache
-// columns, `out` is the output.
+// `raw` has the same columns as the periods of `subscriptions`.
+// `in` adds input and all cache columns. `out` is the output.
 export interface TotalJson {
   readonly raw: TokenColumnsJson;
   readonly in: number;
   readonly out: number;
+}
+
+type InOut = readonly [input: number, output: number];
+
+export interface PeriodModelJson extends TotalJson {
+  readonly route: string;
+  readonly routes: Readonly<Record<string, InOut>>;
 }
 
 export interface PeriodRowJson {
@@ -92,8 +101,9 @@ export interface PeriodRowJson {
     readonly claude: TotalJson;
     readonly codex: TotalJson & { readonly account: number | null };
     readonly total: TotalJson;
+    readonly [route: string]: TotalJson | undefined;
   };
-  readonly models: Readonly<Record<string, TotalJson>>;
+  readonly models: Readonly<Record<string, PeriodModelJson>>;
 }
 
 export interface PeriodsJson {
@@ -109,16 +119,20 @@ export interface PeriodsJson {
 // Sums
 // ---------------------------------------------------------------------------
 
+type RouteSums = Map<string, number[]>;
+
+interface FamilySum {
+  readonly total: number[];
+  readonly routes: RouteSums;
+}
+
 interface Sum {
-  readonly claude: number[];
-  readonly codex: number[];
-  // By model name. Two providers with one model name add into one entry.
-  readonly models: Map<string, number[]>;
-  readonly claudeModels: Set<string>;
+  readonly routes: RouteSums;
+  readonly models: Map<string, FamilySum>;
 }
 
 function newSum(): Sum {
-  return { claude: zeroColumns(), codex: zeroColumns(), models: new Map(), claudeModels: new Set() };
+  return { routes: new Map(), models: new Map() };
 }
 
 function addInto(target: number[], columns: readonly number[]): void {
@@ -127,30 +141,78 @@ function addInto(target: number[], columns: readonly number[]): void {
   });
 }
 
+function addRoute(routes: RouteSums, route: string, columns: readonly number[]): void {
+  const into = routes.get(route) ?? zeroColumns();
+  addInto(into, columns);
+  routes.set(route, into);
+}
+
 function addDay(sum: Sum, day: DayTotals | undefined): void {
   if (day === undefined) return;
-  for (const route of ["claude", "codex"] as const) {
-    const columns = day.routes.get(route);
-    if (columns !== undefined) addInto(sum[route], columns);
-  }
+  for (const [route, columns] of day.routes) addRoute(sum.routes, route, columns);
   for (const [key, columns] of day.models) {
     const separator = key.indexOf("|");
     const route = key.slice(0, separator);
-    if (route !== "claude" && route !== "codex") continue;
-    const name = key.slice(separator + 1);
-    const into = sum.models.get(name) ?? zeroColumns();
-    addInto(into, columns);
-    sum.models.set(name, into);
-    if (route === "claude") sum.claudeModels.add(name);
+    const name = familyOf(route, key.slice(separator + 1));
+    const family = sum.models.get(name) ?? { total: zeroColumns(), routes: new Map() };
+    addInto(family.total, columns);
+    addRoute(family.routes, route, columns);
+    sum.models.set(name, family);
   }
 }
 
-function totalJson(columns: readonly number[], provider: "claude" | "codex"): TotalJson {
+function ioOf(columns: readonly number[]): InOut {
   const [input = 0, cacheWrite5m = 0, cacheWrite1h = 0, cacheRead = 0, output = 0] = columns;
+  return [input + cacheWrite5m + cacheWrite1h + cacheRead, output];
+}
+
+function totalJson(columns: readonly number[]): TotalJson {
+  const [input, output] = ioOf(columns);
+  return { raw: tokensJson(totalsOf(columns)), in: input, out: output };
+}
+
+const ROUTE_ORDER = new Map<string, number>(ROUTES.map((id, index) => [id, index]));
+
+function modelsOf(sum: Sum, limit: number): PeriodRowJson["models"] {
+  const candidates = [...sum.models].map(([name, family]) => [name, family.total] as const);
+  const models = new Map<string, PeriodModelJson>();
+  for (const [name, columns] of topModels(candidates, limit)) {
+    const family = sum.models.get(name);
+    if (family === undefined) continue;
+    const splits = new Map<string, InOut>();
+    let route = "";
+    let bestWeight = -1;
+    for (const [id, counts] of family.routes) {
+      splits.set(id, ioOf(counts));
+      const weight = totalsOf(counts).weighted;
+      const order = (ROUTE_ORDER.get(id) ?? ROUTES.length) - (ROUTE_ORDER.get(route) ?? ROUTES.length);
+      if (weight > bestWeight || (weight === bestWeight && (order || compareText(id, route)) < 0)) {
+        route = id;
+        bestWeight = weight;
+      }
+    }
+    models.set(name, { ...totalJson(columns), route, routes: Object.fromEntries(splits) });
+  }
+  return Object.fromEntries(models);
+}
+
+const NO_COLUMNS: readonly number[] = [];
+
+function subsOf(routes: RouteSums, account: number | null): PeriodRowJson["subs"] {
+  const total = zeroColumns();
+  const other = new Map<string, TotalJson>();
+  for (const [id, columns] of routes) {
+    addInto(total, columns);
+    if (id === "claude" || id === "codex" || columns.every((value) => value === 0)) continue;
+    // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
+    other.set(id === "total" ? "route:total" : id, totalJson(columns));
+  }
+  const codex = { ...totalJson(routes.get("codex") ?? NO_COLUMNS), account };
   return {
-    raw: tokensJson(totalsOf(columns), provider),
-    in: input + cacheWrite5m + cacheWrite1h + cacheRead,
-    out: output,
+    claude: totalJson(routes.get("claude") ?? NO_COLUMNS),
+    codex,
+    ...Object.fromEntries(other),
+    total: totalJson(total),
   };
 }
 
@@ -195,15 +257,7 @@ function startOf(clock: Clock, date: string): number {
 function rowOf(clock: Clock, start: string, next: string, sum: Sum, modelLimit: number): PeriodRowJson {
   const startMs = startOf(clock, start);
   const endMs = startOf(clock, next);
-  const claude = totalJson(sum.claude, "claude");
-  const codex = totalJson(sum.codex, "codex");
-  const both = zeroColumns();
-  addInto(both, sum.claude);
-  addInto(both, sum.codex);
-  const models = topModels(sum.models, modelLimit).map(([name, columns]): readonly [string, TotalJson] => [
-    name,
-    totalJson(columns, sum.claudeModels.has(name) ? "claude" : "codex"),
-  ]);
+  const account = clock.account === null ? null : accountSum(clock.account, start, next);
   const covered = start > clock.first && (clock.cutThrough === null || start > clock.cutThrough);
   return {
     start,
@@ -211,12 +265,8 @@ function rowOf(clock: Clock, start: string, next: string, sum: Sum, modelLimit: 
     end_ms: endMs,
     full: covered && endMs <= clock.coveredUntilMs,
     current: startMs <= clock.nowMs && clock.nowMs < endMs,
-    subs: {
-      claude,
-      codex: { ...codex, account: clock.account === null ? null : accountSum(clock.account, start, next) },
-      total: totalJson(both, "claude"),
-    },
-    models: Object.fromEntries(models),
+    subs: subsOf(sum.routes, account),
+    models: modelsOf(sum, modelLimit),
   };
 }
 

@@ -168,7 +168,8 @@ export const BACKFILL_MAX_KEYS = 500_000;
 export const PERIODS_MAX_DAYS = 410;
 export const PERIODS_MAX_WEEKS = 60;
 export const PERIODS_MAX_MONTHS = 15;
-export const PERIODS_LONG_ROW_MODELS = 20;
+// Sixteen leaves at least 5% of the status file cap after the long rows (TP-24).
+export const PERIODS_LONG_ROW_MODELS = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
 // caps its input at 1 MiB. The periods get what the other fields leave. The months
 // come first, then the weeks, then the days; a list drops its oldest rows first.

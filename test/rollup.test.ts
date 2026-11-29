@@ -7,16 +7,21 @@ import assert from "node:assert/strict";
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
+  MODEL_NAME_MAX,
   PERIODS_LONG_ROW_MODELS,
   PERIODS_MAX_MONTHS,
   PERIODS_MAX_WEEKS,
+  ROUTES,
   type Result,
+  SNAPSHOT_MAX_MODELS,
   STATUS_OUTPUT_MAX_BYTES,
 } from "../src/core.ts";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
 import { DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
+import { type ModelJson } from "../src/status.ts";
+import { FILE_CAPS } from "../src/store.ts";
 
 const HOUR_MS = 3_600_000;
 const KIB = 1024;
@@ -34,11 +39,11 @@ const UTC: Zone = { offsetMs: () => 0 };
 // so the week of Sunday Nov 1 has 169 hours.
 const NOW = Date.parse("2026-11-11T17:00:00Z");
 
-type Entry = readonly [date: string, provider: "claude" | "codex", model: string, columns: readonly number[]];
+type Entry = readonly [date: string, route: string, model: string, columns: readonly number[]];
 
 function rowsOf(entries: readonly Entry[], cutThrough: string | null = null): DayRows {
   const rows = new DayRows(true, cutThrough);
-  for (const [date, provider, model, columns] of entries) rows.add(date, provider, model, columns, 1);
+  for (const [date, route, model, columns] of entries) rows.add(date, route, model, columns, 1);
   return rows;
 }
 
@@ -198,39 +203,93 @@ test("in is input and every cache column, out is output, raw keeps the form of t
   assert.deepEqual(Object.keys(day.subs.total.raw), ["input", "cache_write", "cache_write_1h", "cache_read", "output", "weighted"]);
 });
 
-test("each model has its own totals, two providers with one model name add up, and the larger comes first", () => {
+test("TP-17 / TP-29: raw model variants share one family and keep the v1 totals in every period", () => {
+  const date = "2026-11-10";
   const entries: readonly Entry[] = [
-    ["2026-11-10", "claude", "shared", [1, 0, 0, 0, 1]],
-    ["2026-11-10", "codex", "shared", [2, 5, 0, 0, 0]],
-    ["2026-11-10", "codex", "only-codex", [0, 0, 0, 0, 100]],
-    ["2026-11-10", "claude", "small", [0, 0, 0, 0, 1]],
+    [date, "claude", "vendor/Shared-20261110", [1, 0, 0, 0, 1]],
+    [date, "codex", "shared", [2, 5, 0, 0, 0]],
+    [date, "proxy", "shared", [0, 0, 0, 0, 10]],
+    [date, "cursor", "shared-high", [1, 0, 0, 0, 1]],
+    [date, "codex", "only-codex", [0, 0, 0, 0, 100]],
+    [date, "proxy", "constructor", [0, 0, 0, 0, 1]],
   ];
-  const day = periods("sun", entries).days[0];
-  assert.deepEqual(Object.keys(day?.models ?? {}), ["only-codex", "shared", "small"]);
-  assert.equal(day?.models["shared"]?.in, 8);
-  assert.equal(day?.models["shared"]?.raw.cache_write, 5, "a name that Claude also has shows the cache write column");
-  assert.deepEqual(day?.models["only-codex"], {
-    raw: { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 100, weighted: 500 },
-    in: 0, out: 100,
-  });
+  const { days, weeks, months } = periods("sun", entries);
+  for (const row of [days[0], weeks[0], months[0]]) {
+    assert.deepEqual(Object.keys(row?.models ?? {}), ["only-codex", "shared", "constructor"]);
+    assert.deepEqual(row?.models["shared"], {
+      raw: { input: 4, cache_write: 5, cache_write_1h: 0, cache_read: 0, output: 12, weighted: 70.25 },
+      in: 9, out: 12, route: "proxy", routes: { claude: [1, 1], codex: [7, 0], proxy: [0, 10], cursor: [1, 1] },
+    });
+    assert.deepEqual(row?.models["only-codex"], {
+      raw: { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 100, weighted: 500 },
+      in: 0, out: 100, route: "codex", routes: { codex: [0, 100] },
+    });
+  }
 });
 
-test("a day row keeps the 40 models with the most tokens, a week and a month row 20, and the provider totals keep all of them", () => {
+test("TP-17: a family weight tie uses route registry order", () => {
+  const entries: readonly Entry[] = [
+    ["2026-11-10", "cursor", "shared", [2, 0, 0, 0, 0]],
+    ["2026-11-10", "proxy", "shared", [2, 0, 0, 0, 0]],
+  ];
+  assert.equal(periods("sun", entries).days[0]?.models["shared"]?.route, "proxy");
+});
+
+test("TP-18: route sums include all routes and do not count the Codex account overlay", () => {
+  const date = "2026-11-10";
+  const rows = rowsOf([
+    [date, "claude", "c", [1, 0, 0, 0, 2]],
+    [date, "codex", "x", [2, 4, 8, 0, 4]],
+    [date, "proxy", "p", [3, 0, 0, 0, 8]],
+    [date, "cursor", "r", [4, 0, 0, 0, 16]],
+    [date, "constructor", "future", [5, 0, 0, 0, 32]],
+    [date, "total", "future", [6, 0, 0, 0, 64]],
+  ]);
+  const { days, weeks, months } = periodsOf(inputOf(rows, { account: { at: NOW, rows: [[date, 999]] } }));
+  for (const row of [days[0], weeks[0], months[0]]) {
+    assert.ok(row !== undefined);
+    const { claude, codex, total, ...other } = row.subs;
+    assert.equal(codex.account, 999);
+    const routeIO = Object.fromEntries(Object.entries({ claude, codex, ...other }).map(([id, value]) => [id, [value?.in, value?.out]]));
+    assert.deepEqual(routeIO, { claude: [1, 2], codex: [14, 4], proxy: [3, 8], cursor: [4, 16], constructor: [5, 32], "route:total": [6, 64] });
+    assert.deepEqual(total, {
+      raw: { input: 21, cache_write: 4, cache_write_1h: 8, cache_read: 0, output: 126, weighted: 672 },
+      in: 33, out: 126,
+    });
+  }
+});
+
+test("TP-19: all routes start a new week at the configured local midnight", () => {
+  const entries: readonly Entry[] = ROUTES.flatMap((route): Entry[] => [
+    ["2026-11-01", route, "shared", [1, 0, 0, 0, 0]],
+    ["2026-11-02", route, "shared", [2, 0, 0, 0, 0]],
+    ["2026-11-11", route, "shared", [4, 0, 0, 0, 0]],
+  ]);
+  const { weeks } = periods("mon", entries);
+  assert.deepEqual(weeks.map((row) => row.start_ms), [
+    Date.parse("2026-10-26T04:00:00Z"), Date.parse("2026-11-02T05:00:00Z"), Date.parse("2026-11-09T05:00:00Z"),
+  ]);
+  for (const route of ROUTES) assert.deepEqual(weeks.map((row) => row.subs[route]?.in), [1, 2, 4]);
+});
+
+test("day, week and month rows cap their family lists but retain all route totals", () => {
   const entries: Entry[] = [];
   for (let index = 0; index < 45; index += 1) entries.push(["2026-11-10", "claude", `m${String(index).padStart(2, "0")}`, [0, 0, 0, 0, index + 1]]);
-  const { days, weeks, months } = periods("sun", entries);
+  const { days, weeks, months, cut } = periods("sun", entries);
   const day = days[0];
   assert.equal(Object.keys(day?.models ?? {}).length, DAYS_MAX_MODELS);
   assert.equal(day?.models["m04"], undefined);
   assert.equal(day?.models["m05"]?.out, 6);
   assert.equal(day?.models["m44"]?.out, 45);
   assert.equal(day?.subs.claude.out, (45 * 46) / 2);
+  const firstKept = 45 - PERIODS_LONG_ROW_MODELS;
   for (const row of [weeks[0], months[0]]) {
     assert.equal(Object.keys(row?.models ?? {}).length, PERIODS_LONG_ROW_MODELS);
-    assert.equal(row?.models["m24"], undefined);
-    assert.equal(row?.models["m25"]?.out, 26);
+    assert.equal(row?.models[`m${firstKept - 1}`], undefined);
+    assert.equal(row?.models[`m${firstKept}`]?.out, firstKept + 1);
     assert.equal(row?.subs.claude.out, (45 * 46) / 2);
   }
+  assert.deepEqual(cut, { days: 0, weeks: 0, months: 0 });
 });
 
 // ---------------------------------------------------------------------------
@@ -343,16 +402,33 @@ test("a day row past the day horizon, or days after today, is left out", () => {
   assert.equal(days.reduce((sum, day) => sum + day.subs.claude.out, 0), 2);
 });
 
-// The worst store: every day of the horizon, `modelsPerDay` models in both
-// providers, names of the longest length, and the largest counts that a day holds.
+// Every day of the horizon, with long names and large token counts.
 function fullHorizon(modelsPerDay: number): DayRows {
   const rows = new DayRows(true);
   const first = cutoffDateOf(NEW_YORK, NOW);
   for (let offset = 0; offset < DAYS_HORIZON_DAYS; offset += 1) {
     for (let model = 0; model < modelsPerDay; model += 1) {
-      const name = `model-number-${model}`.padEnd(64, "x");
+      const name = `model-number-${model}`.padEnd(MODEL_NAME_MAX, "x");
       rows.add(shiftDate(first, offset), "claude", name, [1_000_000 + model, 20_000, 3_000, 400_000_000, 5_000 + offset], 1);
       rows.add(shiftDate(first, offset), "codex", name, [2_000_000 + model, 0, 0, 300_000_000, 7_000 + offset], 1);
+    }
+  }
+  return rows;
+}
+
+// Each day has 40 route-model pairs. Alternate pairs so that every full week
+// and month has 20 families with a split of four routes each.
+function fourRouteHorizon(): DayRows {
+  const rows = new DayRows(true);
+  const first = cutoffDateOf(NEW_YORK, NOW);
+  const perModel = Math.floor(Number.MAX_SAFE_INTEGER / (DAYS_MAX_MODELS / ROUTES.length));
+  const columns = [perModel, perModel, perModel, perModel, perModel];
+  for (let offset = 0; offset < DAYS_HORIZON_DAYS; offset += 1) {
+    const date = shiftDate(first, offset);
+    for (let model = 0; model < DAYS_MAX_MODELS / 2; model += 1) {
+      const name = `model-number-${model}`.padEnd(MODEL_NAME_MAX, "x");
+      const pair = 2 * ((offset + model) % 2);
+      for (const route of ROUTES.slice(pair, pair + 2)) rows.add(date, route, name, columns, 1);
     }
   }
   return rows;
@@ -373,8 +449,8 @@ test("400 days give 400 day rows, and the weeks and the months stay under their 
   assert.equal(weeks[0]?.full, false);
 });
 
-test("the worst store and maximum account sums stay within the bytes left by other fields", () => {
-  const rows = fullHorizon(DAYS_MAX_MODELS);
+test("TP-24: the worst store and maximum account sums stay within the bytes left by other fields", (t) => {
+  const rows = fourRouteHorizon();
   const account: AccountUsage = {
     at: NOW,
     rows: Array.from({ length: ACCOUNT_KEEP_DAYS }, (_, index) => [
@@ -383,7 +459,42 @@ test("the worst store and maximum account sums stay within the bytes left by oth
   };
   const whole = periodsOf(inputOf(rows, { account, maxBytes: Number.MAX_SAFE_INTEGER }));
   assert.equal(whole.months.at(-2)?.subs.codex.account, 31 * ACCOUNT_DAY_TOKENS_MAX);
-  for (const maxBytes of [STATUS_OUTPUT_MAX_BYTES, STATUS_OUTPUT_MAX_BYTES - 100 * KIB, 400 * KIB, 100 * KIB, 100]) {
+  const largestMonth = whole.months.at(-2);
+  assert.ok(largestMonth !== undefined);
+  assert.equal(Object.keys(largestMonth.models).length, PERIODS_LONG_ROW_MODELS);
+  for (const model of Object.values(largestMonth.models)) assert.equal(Object.keys(model.routes ?? {}).length, ROUTES.length);
+
+  const columns = {
+    input: 999_999_996, cache_write: 999_999_996, cache_write_1h: 999_999_996,
+    cache_read: 999_999_996, output: 999_999_996, weighted: 9_349_999_962.6,
+  };
+  const routeRaw = { today: 1_249_999_995, week: 1_249_999_995, month: 1_249_999_995 };
+  const models: ModelJson[] = Array.from({ length: SNAPSHOT_MAX_MODELS }, (_, i) => ({
+    name: `family-${i}`.padEnd(MODEL_NAME_MAX, "x"), subscription: "claude", route: "claude",
+    today: columns, week: columns, month: columns,
+    routes: Object.fromEntries(ROUTES.map((id) => [id, routeRaw])),
+  }));
+  const snapshotBytes = jsonBytes({ models }) + 100 * KIB;
+  // The horizon cannot fill both list caps. Reserve the largest row of each
+  // kind for each slot that the horizon leaves empty, including its separator.
+  const extraRows = (list: readonly PeriodRowJson[], cap: number): number =>
+    (cap - list.length) * Math.max(...list.map((row) => jsonBytes(row) + 1));
+  const reserved = snapshotBytes + extraRows(whole.months, PERIODS_MAX_MONTHS) + extraRows(whole.weeks, PERIODS_MAX_WEEKS);
+  const fileFit = periodsOf(inputOf(rows, { account, maxBytes: FILE_CAPS.status - reserved }));
+  const withoutDays = reserved + jsonBytes({ ...whole, days: [] });
+  const withMargin = Math.floor(FILE_CAPS.status * 0.95);
+  t.diagnostic(`${PERIODS_LONG_ROW_MODELS} families per long row; ${SNAPSHOT_MAX_MODELS} snapshot families, ${PERIODS_MAX_MONTHS} months, ${PERIODS_MAX_WEEKS} weeks: ${fileFit.days.length} days fit`);
+  t.diagnostic(`without days: ${withoutDays} bytes; with days: ${reserved + jsonBytes(fileFit)} bytes`);
+  assert.ok(withoutDays <= withMargin, `${withoutDays} bytes for all months and weeks exceed ${withMargin} with margin`);
+  assert.equal(fileFit.cut.months, 0);
+  assert.equal(fileFit.cut.weeks, 0);
+  assert.ok(fileFit.days.length > 0);
+  assert.equal(fileFit.days.at(-1)?.start, whole.days.at(-1)?.start);
+  assert.ok(reserved + jsonBytes(fileFit) <= FILE_CAPS.status);
+
+  // The CLI has a smaller cap. Check its cut as well as tighter budgets.
+  const cliBudget = STATUS_OUTPUT_MAX_BYTES - reserved;
+  for (const maxBytes of [STATUS_OUTPUT_MAX_BYTES, STATUS_OUTPUT_MAX_BYTES - 100 * KIB, cliBudget, 400 * KIB, 100 * KIB, 100]) {
     const result = periodsOf(inputOf(rows, { account, maxBytes }));
     assert.ok(jsonBytes(result) <= maxBytes, `${jsonBytes(result)} bytes of periods exceed ${maxBytes}`);
     assert.deepEqual(result.cut, {

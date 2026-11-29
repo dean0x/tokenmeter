@@ -368,7 +368,7 @@ export interface StatusOutputData extends Omit<StatusData, "codex_raw"> {
 // Building the snapshot data
 // ---------------------------------------------------------------------------
 
-export function tokensJson(totals: TokenTotals, _provider?: Provider): TokenColumnsJson {
+export function tokensJson(totals: TokenTotals): TokenColumnsJson {
   return {
     input: totals.input,
     cache_write: totals.cacheWrite5m,
