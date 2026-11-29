@@ -4,7 +4,7 @@
 //   store.json                 { version }
 //   ledger.json                { version, files: { sha256(path): offset record } }
 //   flush-journal.json         { version, renames }, only while a flush is cut short
-//   dedupe-YYYY-MM-DD.json     { version, entries } Claude, by the day of the message
+//   dedupe-YYYY-MM-DD.json     { version, entries } Claude-format rows, by UTC message day
 //   codex-dedupe-YYYY-MM-DD.json  Codex, by the day of the first-seen event
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
@@ -46,6 +46,7 @@ import {
   TOKEN_BUCKETS,
   err,
   ok,
+  providerOfClaudeKey,
 } from "./core.ts";
 import { DAYS_FILE, DayRows, type DayTotals, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
@@ -203,8 +204,7 @@ export interface CodexSnapshot {
   readonly previous: string | null;
 }
 
-export interface LedgerEntry {
-  readonly provider: Provider;
+export type LedgerEntry = {
   readonly dev: number;
   readonly ino: number;
   readonly size: number;
@@ -212,8 +212,10 @@ export interface LedgerEntry {
   // The file time at the last read. Null in a ledger that was saved before the
   // time was kept. It lets a pass drop the entry of a file that left the horizon.
   readonly mtimeMs: number | null;
-  readonly codex: CodexSnapshot | null;
-}
+} & (
+  | { readonly provider: "claude"; readonly rev: number; readonly codex: null }
+  | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot }
+);
 
 export type StoreErrorCode = "store_corrupt" | "store_newer" | "store_too_large" | "internal_error";
 
@@ -407,12 +409,15 @@ function parseLedgerEntry(value: unknown): LedgerEntry | null {
   if (body === null) return null;
   const { provider, dev, ino, size, offset, codex } = body;
   const mtimeMs = body["mtimeMs"] ?? null;
+  const rev = body["rev"] ?? 0;
   if (provider !== "claude" && provider !== "codex") return null;
   if (!isIdNumber(dev) || !isIdNumber(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
-  if (provider === "claude") return codex === null ? { provider, dev, ino, size, offset, mtimeMs, codex: null } : null;
+  if (!isCount(rev)) return null;
+  const position = { dev, ino, size, offset, mtimeMs };
+  if (provider === "claude") return codex === null ? { provider, ...position, rev, codex: null } : null;
   const snapshot = parseSnapshot(codex);
-  return snapshot === null ? null : { provider, dev, ino, size, offset, mtimeMs, codex: snapshot };
+  return snapshot === null ? null : { provider, ...position, codex: snapshot };
 }
 
 function parseLedger(parsed: unknown): Result<Map<string, LedgerEntry>, StoreError> {
@@ -474,8 +479,8 @@ function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, Sto
   return ok({ inHorizon, expired });
 }
 
-// Doctor only: how many Claude keys sit in more than one day file. A restamped
-// fork across days is counted twice by collect; the real-data check expects 0.
+// Doctor only: how many native Claude keys sit in more than one day file. A
+// restamped fork across days counts twice; the real-data check expects 0.
 export function crossDayClaudeKeys(
   dataDir: string,
   nowMs: number,
@@ -490,6 +495,7 @@ export function crossDayClaudeKeys(
     const loaded = loadDedupeDay(dataDir, "claude", file.day, deps);
     if (!loaded.ok) return loaded;
     for (const key of loaded.value.keys()) {
+      if (providerOfClaudeKey(key) !== "claude") continue;
       if (seen.has(key)) {
         repeated.add(key);
       } else {
@@ -529,7 +535,7 @@ export interface BackfillStats {
 
 function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
-  if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs) return false;
+  if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs || a.rev !== b.rev) return false;
   if (a.codex === null || b.codex === null) return a.codex === b.codex;
   return (
     a.codex.metaSeen === b.codex.metaSeen &&
@@ -542,6 +548,16 @@ function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
 interface BucketMonth {
   readonly name: string;
   readonly rows: Map<string, number[]>;
+}
+
+// Where applyClaude finds a key: the dedupe day of the row (`own`), and the day
+// that holds the counted entry (`heldDay`, `held`). With no entry, both are the
+// own day.
+interface ClaudeLookup {
+  readonly own: Map<string, DedupeEntry>;
+  readonly heldDay: number;
+  readonly held: Map<string, DedupeEntry>;
+  readonly existing: DedupeEntry | undefined;
 }
 
 // What open needs besides the folder: the zone of the local days, the time of the
@@ -578,6 +594,8 @@ export class Store {
   // it is not read by collect.
   readonly #horizonMs: number;
   readonly #horizonMonth: string;
+  // The first dedupe day of the horizon. The days before it are pruned.
+  readonly #horizonDay: number;
   #guard: BackfillGuard | null = null;
   #backfillCut = false;
   // Codex events with no key that the backfill added at once.
@@ -607,6 +625,7 @@ export class Store {
     this.#keyLimit = setup.backfillKeys;
     this.#horizonMs = horizonStartMs(setup.nowMs);
     this.#horizonMonth = monthName(slotOf(this.#horizonMs));
+    this.#horizonDay = horizonDayOf(setup.nowMs);
   }
 
   // Completes a flush that a stop cut short, removes the temp files of killed
@@ -708,7 +727,10 @@ export class Store {
   // Claude, as applyClaude does for one UTC day: the largest output wins and the
   // earliest slot wins. Nothing here reaches the bucket rows or the dedupe days.
   backfillClaude(key: string, incoming: DedupeEntry): void {
-    if (this.#backfillDate(incoming[SLOT_INDEX]) === null) return;
+    const date = this.#backfillDate(incoming[SLOT_INDEX]);
+    if (date === null) return;
+    // Proxy replies cannot fill part of a date that already has bucket rows.
+    if (providerOfClaudeKey(key) === "codex" && this.#guard?.dates.has(date)) return;
     const mapKey = `${dayOfSlot(incoming[SLOT_INDEX])}|${key}`;
     const existing = this.#oldClaude.get(mapKey);
     if (existing === undefined) {
@@ -753,7 +775,7 @@ export class Store {
       this.#days.add(date, provider, entry[MODEL_INDEX], columnsOf(entry), 1);
       rows += 1;
     };
-    for (const entry of this.#oldClaude.values()) fold("claude", entry);
+    for (const [key, entry] of this.#oldClaude) fold(providerOfClaudeKey(key), entry);
     for (const [key, entry] of this.#oldCodex) {
       if (!this.#codex.has(key)) fold("codex", entry);
     }
@@ -805,18 +827,21 @@ export class Store {
 
   // --- dedupe and buckets ---
 
-  // Claude: one entry per key and day. The largest output wins; the earliest
-  // slot (with its folder key) wins. A key is looked up in the day file of the
-  // row itself only.
+  // Claude-format rows: one entry per key and UTC day. The largest output wins;
+  // the earliest slot (with its folder key) wins. The key sets the provider.
+  // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
+  // proxy key also matches its entry in the UTC day before or after: the reply
+  // counts once. An earlier slot on the row's own day takes the entry there.
   applyClaude(key: string, incoming: DedupeEntry): Result<Applied, StoreError> {
     const day = dayOfSlot(incoming[SLOT_INDEX]);
-    const dayMap = this.#claudeDay(day);
-    if (!dayMap.ok) return dayMap;
-    const existing = dayMap.value.get(key);
+    const provider = providerOfClaudeKey(key);
+    const found = this.#findClaude(key, day, provider === "codex");
+    if (!found.ok) return found;
+    const { own, heldDay, held, existing } = found.value;
     if (existing === undefined) {
-      const added = this.#addTokens("claude", incoming, 1);
+      const added = this.#addTokens(provider, incoming, 1);
       if (!added.ok) return added;
-      dayMap.value.set(key, incoming);
+      own.set(key, incoming);
       this.#claudeDirty.add(day);
       return ok("added");
     }
@@ -824,12 +849,39 @@ export class Store {
     const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
     if (!replace && !move) return ok("repeat");
     const merged = mergeEntries(existing, incoming, replace, move);
-    const swapped = this.#swapTokens("claude", existing, merged);
+    const swapped = this.#swapTokens(provider, existing, merged);
     if (!swapped.ok) return swapped;
-    dayMap.value.set(key, merged);
-    this.#claudeDirty.add(day);
+    // The merged slot is the slot of the incoming row or of the held entry.
+    const mergedDay = dayOfSlot(merged[SLOT_INDEX]);
+    if (mergedDay === heldDay) {
+      held.set(key, merged);
+    } else {
+      held.delete(key);
+      own.set(key, merged);
+      this.#claudeDirty.add(heldDay);
+    }
+    this.#claudeDirty.add(mergedDay);
     if (replace && move) return ok("replaced_moved");
     return ok(replace ? "replaced" : "moved");
+  }
+
+  // The entry of a Claude-format key for a row of UTC day `day`. A native key is
+  // looked up only in that day. With `nearDays`, the day before and the day
+  // after are looked up too, in that order, but only inside the horizon: a day
+  // before it is pruned and never read. With no entry, `held` is the own day.
+  #findClaude(key: string, day: number, nearDays: boolean): Result<ClaudeLookup, StoreError> {
+    const own = this.#claudeDay(day);
+    if (!own.ok) return own;
+    const existing = own.value.get(key);
+    if (existing !== undefined || !nearDays) return ok({ own: own.value, heldDay: day, held: own.value, existing });
+    for (const near of [day - 1, day + 1]) {
+      if (near < this.#horizonDay) continue;
+      const held = this.#claudeDay(near);
+      if (!held.ok) return held;
+      const entry = held.value.get(key);
+      if (entry !== undefined) return ok({ own: own.value, heldDay: near, held: held.value, existing: entry });
+    }
+    return ok({ own: own.value, heldDay: day, held: own.value, existing: undefined });
   }
 
   // Codex: a key is looked up in every day inside the horizon. An event with
