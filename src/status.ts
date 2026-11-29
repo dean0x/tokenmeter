@@ -19,6 +19,7 @@ import { join } from "node:path";
 import {
   CODEX_UTC_DAYS_MAX,
   type Result,
+  ROUTES,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
   STATUS_FINISHED_TASKS,
@@ -44,9 +45,13 @@ import {
   type TokenTotals,
   CALIBRATION_LABEL,
   NOT_READY_LABEL,
+  PERIOD_NAMES,
   RESET_TOLERANCE_MS,
+  addColumns,
   forecastFrom,
+  newColumns,
   periodSlots,
+  totalsOf,
 } from "./analysis.ts";
 import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import type { CollectReport, RootState } from "./collect.ts";
@@ -88,6 +93,9 @@ export const STATUS_FILE = "status.json";
 
 const LABELS: Readonly<Record<Provider, string>> = { claude: "Claude", codex: "Codex" };
 const PROVIDERS: readonly Provider[] = ["claude", "codex"];
+type StatusRoute = Exclude<(typeof ROUTES)[number], Provider>;
+const STATUS_ROUTES = ROUTES.filter((route): route is StatusRoute => !isSubscriptionRoute(route));
+const ROUTE_LABELS: Readonly<Record<StatusRoute, string>> = { proxy: "Proxy", cursor: "Cursor" };
 const COLLECT_STATES: readonly string[] = ["ok", "counting", "never", "stopped"];
 const ROOT_STATES: readonly string[] = ["scanned", "missing", "skipped", "unsafe"];
 const STOPPED_BY: readonly string[] = ["none", "bytes", "time"];
@@ -177,6 +185,13 @@ export interface AccountJson {
 export interface SubscriptionOutputJson extends SubscriptionJson {
   readonly tokens: Readonly<Record<PeriodName, PeriodTotalJson>>;
   readonly account: AccountJson | null;
+}
+
+export interface RouteJson {
+  readonly id: StatusRoute;
+  readonly label: string;
+  readonly root: RootName;
+  readonly tokens: PeriodTokensJson;
 }
 
 export interface ModelJson extends PeriodTokensJson {
@@ -340,6 +355,7 @@ export interface StatusData {
   // more than 500 open items. It is not part of the check of a snapshot: a bad
   // queue reads as null and never makes the snapshot corrupt.
   readonly queue: QueueJson | null;
+  readonly routes: readonly RouteJson[];
   // The output overlay checks this optional field, not the snapshot reader.
   readonly codex_raw?: CodexRawJson;
 }
@@ -920,6 +936,26 @@ function selfCheckJson(check: SelfCheck): SelfCheckJson {
   return { ...stageCheckJson(check), stages: checkMapJson(check.stages), projects: checkMapJson(check.projects) };
 }
 
+function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJson {
+  const columns = { today: newColumns(), week: newColumns(), month: newColumns() };
+  // Sum the uncapped families. The model list in the snapshot can omit some of them.
+  for (const model of analysis.models) {
+    const totals = model.routes.get(id);
+    if (totals === undefined) continue;
+    for (const period of PERIOD_NAMES) addColumns(columns[period], totals[period]);
+  }
+  return {
+    id,
+    label: ROUTE_LABELS[id],
+    root: rootName(root),
+    tokens: {
+      today: tokensJson(totalsOf(columns.today)),
+      week: tokensJson(totalsOf(columns.week)),
+      month: tokensJson(totalsOf(columns.month)),
+    },
+  };
+}
+
 export function buildStatus(input: BuildInput): BuiltStatus {
   const { analysis } = input;
   const calibrations = calibrationsOfAnalysis(analysis);
@@ -963,6 +999,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
+    // Proxy rows use the Claude root. This build has no Cursor reader.
+    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : "skipped")),
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs),
@@ -1183,6 +1221,9 @@ const COUNTER_FIELDS = [
   "codex_cache_invalid",
   "estimate_log_damaged",
   "estimate_log_at_cap",
+  "model_folds",
+  "other_models",
+  "bad_key",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1242,6 +1283,9 @@ export function countersOf({ report, quota, freeze, featuresRefused, estimateLog
     codex_cache_invalid: report.rows.codexCacheInvalid,
     estimate_log_damaged: estimateLog.damaged,
     estimate_log_at_cap: estimateLog.atCap,
+    model_folds: report.rows.model_folds,
+    other_models: report.rows.other_models,
+    bad_key: report.rows.bad_key,
   };
 }
 
@@ -1298,9 +1342,41 @@ function isTask(value: unknown): boolean {
   return Array.isArray(shares) && shares.every(isShare);
 }
 
+// A sum of valid buckets can exceed the safe integer limit of one bucket.
+function isTokenSum(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isRouteTokens(value: unknown): boolean {
+  const row = asRow(value);
+  if (row === null) return false;
+  const { input, cache_write, cache_write_1h, cache_read, output, weighted } = row;
+  return isTokenSum(input) && (cache_write === null || isTokenSum(cache_write)) &&
+    (cache_write_1h === null || isTokenSum(cache_write_1h)) && isTokenSum(cache_read) &&
+    isTokenSum(output) && isNumber(weighted) && weighted >= 0;
+}
+
+function isRoute(value: unknown): value is RouteJson {
+  const row = asRow(value);
+  if (row === null) return false;
+  const { id, label, root } = row;
+  const route = STATUS_ROUTES.find((candidate) => candidate === id);
+  if (route === undefined || label !== ROUTE_LABELS[route]) return false;
+  if (root !== "ok" && root !== "root_missing" && root !== "unsafe" && root !== "skipped") return false;
+  const tokens = asRow(row["tokens"]);
+  return tokens !== null && PERIOD_NAMES.every((period) => isRouteTokens(tokens[period]));
+}
+
+function isRoutes(value: unknown): value is readonly RouteJson[] {
+  return Array.isArray(value) && value.length <= STATUS_ROUTES.length && value.every(isRoute) &&
+    new Set(value.map(({ id }) => id)).size === value.length;
+}
+
+type SavedStatusData = Omit<StatusData, "routes"> & { readonly routes?: readonly RouteJson[] };
+
 // The parts that the overlay and the reads depend on are checked; the rest is
 // checked for its kind. The file is private to this user and written here.
-function isStatusData(value: unknown): value is StatusData {
+function isStatusData(value: unknown): value is SavedStatusData {
   const row = asRow(value);
   if (row === null || !isNumber(row["written_at"])) return false;
   const version = row["version"];
@@ -1311,8 +1387,9 @@ function isStatusData(value: unknown): value is StatusData {
   const subscriptions = row["subscriptions"];
   if (!Array.isArray(subscriptions) || subscriptions.length !== PROVIDERS.length) return false;
   if (!isSubscription(subscriptions[0], "claude") || !isSubscription(subscriptions[1], "codex")) return false;
-  const { models, tasks, estimates } = row;
+  const { models, tasks, estimates, routes } = row;
   return (
+    (routes === undefined || isRoutes(routes)) &&
     Array.isArray(models) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
@@ -1344,6 +1421,9 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "codex_cache_invalid",
   "estimate_log_damaged",
   "estimate_log_at_cap",
+  "model_folds",
+  "other_models",
+  "bad_key",
 ];
 
 function readCounters(value: unknown): Counters | null {
@@ -1372,7 +1452,8 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   }
   const counters = readCounters(report);
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
-  return ok({ stopped: null, data, report: counters });
+  const { routes = [], ...rest } = data;
+  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, routes }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {

@@ -16,6 +16,7 @@ import {
   hitRateBand,
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
+import { SLOT_MS, SNAPSHOT_MAX_MODELS } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
@@ -110,6 +111,7 @@ function data(subscriptions: readonly SubscriptionJson[], tasks: readonly TaskJs
     self_check: null,
     pool: { mode: "separate" },
     queue: null,
+    routes: [],
   };
 }
 
@@ -1206,7 +1208,31 @@ function buildUsage(rows: AnalysisInput["rows"], samples: AnalysisInput["samples
   return buildStatus({ ...input, analysis: analyze({ nowMs: NOW, zone: UTC, rows, samples, observations: [], collectState: "ok" }) }).data;
 }
 
-test("TP-17: a family week adds quota and rolling weeks, with raw totals by route", () => {
+test("TP-18: route totals include families below the snapshot model limit", () => {
+  const row = { model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]) };
+  const rows = [
+    ...Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({ ...row, provider: "proxy", model: `model-${i}` })),
+    { ...row, provider: "cursor" }, { ...row, provider: "claude" }, { ...row, provider: "codex" },
+  ];
+  const { subscriptions, estimates, routes } = buildUsage(rows);
+  const samePeriods = (count: number) => ({ today: columns(count), week: columns(count), month: columns(count) });
+  assert.deepEqual(routes, [
+    { id: "proxy", label: "Proxy", root: "ok", tokens: samePeriods((SNAPSHOT_MAX_MODELS + 1) * 2) },
+    { id: "cursor", label: "Cursor", root: "skipped", tokens: samePeriods(2) },
+  ]);
+  assert.deepEqual(subscriptions.map(({ id, tokens }) => [id, tokens]), [["claude", samePeriods(2)], ["codex", samePeriods(2)]]);
+  assert.deepEqual(estimates, []);
+});
+
+test("TP-19: proxy week counts the latest seven days of slots through now", () => {
+  const first = slotOf(NOW - WEEK_MS + SLOT_MS);
+  const slots = [[first - 1, 8], [first, 2], [slotOf(NOW), 4], [slotOf(NOW) + 1, 16]] as const;
+  const rows = slots.map(([slot, count]) => ({ provider: "proxy", model: "m", folderKey: "p", slot, tokens: totalsOf([count]) }));
+  const { routes } = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
+  assert.equal(routes?.find(({ id }) => id === "proxy")?.tokens.week.input, 6);
+});
+
+test("TP-17 / TP-29: a family week adds quota and rolling weeks, and the model keeps its v1 fields", () => {
   const model = "m";
   const folderKey = "p";
   const rows = [
@@ -1461,11 +1487,12 @@ test("TP-42: a count outside 0 to 500 or not a whole number, a bad sum, a broken
 test("TP-43: a snapshot from an older build has no queue key and reads queue null, with the other fields kept", () => {
   const older = data([], [task("A", [share("claude", 10)])]) as unknown as Record<string, unknown>;
   delete older["queue"];
+  delete older["routes"];
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
   assert.equal(read.queue, null);
   assert.deepEqual(Object.keys(read).slice(-2), ["pool", "queue"], "the queue comes after the pool");
   assert.equal(read.tasks.length, 1);
-  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-2), ["pool", "queue"]);
+  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-3), ["pool", "queue", "routes"]);
 });
 
 // Open items for a built status: the key only.
@@ -1475,7 +1502,7 @@ function openItems(count: number): BuildInput["openItems"] {
 
 test("TP-43: a built status has the queue right after the pool: count of the open items, and no sums while the week is not known", () => {
   const built = buildStatus({ ...buildInput([], history([100, 200, 300])), openItems: openItems(2) }).data;
-  assert.deepEqual(Object.keys(built).slice(-3), ["pool", "queue", "codex_raw"]);
+  assert.deepEqual(Object.keys(built).slice(-4), ["pool", "queue", "codex_raw", "routes"]);
   assert.deepEqual(built.queue, { count: 2, ...NO_SUMS });
   assert.deepEqual(Object.keys(built.queue ?? {}), QUEUE_KEYS);
 });
@@ -1497,6 +1524,7 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   const older = { ...data([], []), estimates: [ranged, none], self_check: { ...stage, stages: { plan: stage } } } as unknown as Record<string, unknown>;
   delete older["queue"];
   delete older["codex_raw"];
+  delete older["routes"];
 
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
 
