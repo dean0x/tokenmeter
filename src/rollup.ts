@@ -129,15 +129,19 @@ function addInto(target: number[], columns: readonly number[]): void {
 
 function addDay(sum: Sum, day: DayTotals | undefined): void {
   if (day === undefined) return;
-  addInto(sum.claude, day.claude);
-  addInto(sum.codex, day.codex);
+  for (const route of ["claude", "codex"] as const) {
+    const columns = day.routes.get(route);
+    if (columns !== undefined) addInto(sum[route], columns);
+  }
   for (const [key, columns] of day.models) {
     const separator = key.indexOf("|");
+    const route = key.slice(0, separator);
+    if (route !== "claude" && route !== "codex") continue;
     const name = key.slice(separator + 1);
     const into = sum.models.get(name) ?? zeroColumns();
     addInto(into, columns);
     sum.models.set(name, into);
-    if (key.slice(0, separator) === "claude") sum.claudeModels.add(name);
+    if (route === "claude") sum.claudeModels.add(name);
   }
 }
 

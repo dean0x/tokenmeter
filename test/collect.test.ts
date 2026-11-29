@@ -46,10 +46,12 @@ import {
 } from "../src/collect.ts";
 import {
   DAY_MS,
+  type DedupeEntry,
   FILE_CAPS,
   LEDGER_FILE,
   SLOTS_PER_DAY,
   STORE_FILE,
+  Store,
   bucketKey,
   bucketsFileName,
   crossDayClaudeKeys,
@@ -492,13 +494,45 @@ test("proxy usage keeps its model and counts only as Codex in buckets and days",
     [rowKey(at, "claude", PROXY_MODEL, PROJECT)]: [1, 0, 0, 0, 2],
   });
   assert.deepEqual(must(loadDayRows(w.data, DEPS)).get("2026-11-03"), {
-    codex: [100, 0, 0, 30, 10],
-    claude: [1, 0, 0, 0, 2],
+    routes: new Map([
+      ["codex", [100, 0, 0, 30, 10]],
+      ["claude", [1, 0, 0, 0, 2]],
+    ]),
     models: new Map([
       [`codex|${PROXY_MODEL}`, [100, 0, 0, 30, 10]],
       [`claude|${PROXY_MODEL}`, [1, 0, 0, 0, 2]],
     ]),
   });
+});
+
+test("TP-4, TP-9: an open proxy reply keeps the earliest slot and largest output on adjacent UTC days", (t) => {
+  const w = makeWorld(t);
+  const open = () => must(Store.open(w.data, { zone: HISTORY_ZONE, nowMs: NOW, backfillKeys: 10 }, DEPS));
+  const model = "a".repeat(64);
+  const key = "msg_test|proxy";
+  const entry = (time: string, out: number): DedupeEntry => [slotOf(Date.parse(time)), model, PROJECT, 1, 0, 0, 0, out];
+  const early = entry("2026-11-01T23:59:00Z", 10);
+  const late = entry("2026-11-02T00:01:00Z", 50);
+  const separate = entry("2026-11-03T00:01:00Z", 20);
+  const first = open();
+  assert.equal(must(first.applyClaude(key, late)), "added");
+  must(first.flush());
+
+  const next = open();
+  assert.equal(must(next.applyClaude(key, early)), "moved");
+  assert.equal(must(next.applyClaude(key, separate)), "added");
+  assert.equal(next.bucketUnderflow, 0);
+  must(next.flush());
+
+  const saved = must(loadDayRows(w.data, DEPS));
+  assert.deepEqual(totals(w), {
+    [bucketKey(early[0], "proxy", model, PROJECT)]: [1, 0, 0, 0, 50],
+    [bucketKey(separate[0], "proxy", model, PROJECT)]: [1, 0, 0, 0, 20],
+  });
+  assert.deepEqual(saved.dates(), ["2026-11-01", "2026-11-03"]);
+  const dedupe = readJson(join(w.data, "dedupe-2026-11-01.json")) as { entries: Record<string, unknown> };
+  assert.deepEqual(Object.keys(dedupe.entries), [key]);
+  assert.equal(must(crossDayClaudeKeys(w.data, NOW, DEPS)), 0);
 });
 
 test("a proxy reply across UTC midnight counts once with the largest output and earliest slot, without bucket underflow", (t) => {

@@ -49,10 +49,11 @@ import {
   SUBSCRIPTIONS,
   TOKEN_BUCKETS,
   err,
+  isProxyKey,
   ok,
-  providerOfClaudeKey,
+  routeOfClaudeKey,
 } from "./core.ts";
-import { DAYS_FILE, type DayMark, DayRows, type DayTotals, cutoffDateOf, isDateName, localDateOf, zeroColumns } from "./days.ts";
+import { DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
 
@@ -367,34 +368,23 @@ function parseDayRow(value: unknown, routeRows: boolean): DayTotals | null {
   const body = asObject(value);
   const models = asObject(body?.["models"]);
   if (body === null || models === null) return null;
-  const unreadRoutes = new Map<string, number[]>();
   const routes = routeRows ? asObject(body["routes"]) : { claude: body["claude"], codex: body["codex"] };
   if (routes === null) return null;
-  let claude = zeroColumns();
-  let codex = zeroColumns();
+  const totals = new Map<string, number[]>();
   for (const [route, columns] of Object.entries(routes)) {
     if (!ROUTE_NAME.test(route) || !isColumns(columns)) return null;
-    if (route === "claude") claude = columns;
-    else if (route === "codex") codex = columns;
-    else unreadRoutes.set(route, columns);
+    totals.set(route, columns);
   }
   const keys = Object.keys(models);
   if (keys.length > DAYS_MAX_MODELS) return null;
   const rows = new Map<string, number[]>();
-  const unreadModels = new Map<string, number[]>();
   for (const key of keys) {
     const route = DAY_MODEL_KEY.exec(key)?.[1];
     const columns = models[key];
-    if (route === undefined || !isColumns(columns)) return null;
-    if (isSubscriptionRoute(route)) rows.set(key, columns);
-    else if (routeRows) unreadModels.set(key, columns);
-    else return null;
+    if (route === undefined || (!routeRows && !isSubscriptionRoute(route)) || !isColumns(columns)) return null;
+    rows.set(key, columns);
   }
-  return {
-    claude, codex, models: rows,
-    ...(unreadRoutes.size > 0 ? { unreadRoutes } : {}),
-    ...(unreadModels.size > 0 ? { unreadModels } : {}),
-  };
+  return { routes: totals, models: rows };
 }
 
 function parseMarks(value: unknown): Map<string, DayMark> | null {
@@ -415,20 +405,23 @@ function parseDays(name: string, parsed: unknown): Result<DayRows, StoreError> {
   const body = openVersioned(name, parsed);
   if (!body.ok) return body;
   const routeRows = body.value["version"] === 2;
-  const marks = routeRows ? parseMarks(body.value["marks"]) : null;
-  if (routeRows && marks === null) return failure("store_corrupt", name);
-  const backfilled = marks === null ? body.value["backfilled"] : SUBSCRIPTIONS.every((route) => marks.has(route));
-  const cutThrough = marks === null ? body.value["cutThrough"]
-    : SUBSCRIPTIONS.map((route) => marks.get(route)?.cutThrough ?? "").sort().at(-1) || null;
-  const days = asObject(body.value["days"]);
-  if (typeof backfilled !== "boolean" || days === null) return failure("store_corrupt", name);
-  // A legacy cut belongs to a backfill that ran.
-  if (cutThrough !== null && (typeof cutThrough !== "string" || !isDateName(cutThrough) || (!routeRows && !backfilled))) {
-    return failure("store_corrupt", name);
+  let out: DayRows;
+  if (routeRows) {
+    const marks = parseMarks(body.value["marks"]);
+    if (marks === null) return failure("store_corrupt", name);
+    out = new DayRows(marks);
+  } else {
+    const { backfilled, cutThrough } = body.value;
+    if (typeof backfilled !== "boolean") return failure("store_corrupt", name);
+    if (cutThrough !== null && (typeof cutThrough !== "string" || !isDateName(cutThrough) || !backfilled)) {
+      return failure("store_corrupt", name);
+    }
+    out = new DayRows(backfilled, cutThrough);
   }
+  const days = asObject(body.value["days"]);
+  if (days === null) return failure("store_corrupt", name);
   const dates = Object.keys(days);
   if (dates.length > MAX_DAY_ROWS) return failure("store_corrupt", name);
-  const out = new DayRows(backfilled, cutThrough, marks ?? undefined);
   for (const date of dates) {
     const row = isDateName(date) ? parseDayRow(days[date], routeRows) : null;
     if (row === null) return failure("store_corrupt", name);
@@ -437,12 +430,16 @@ function parseDays(name: string, parsed: unknown): Result<DayRows, StoreError> {
   return ok(out);
 }
 
-// The day rows of the data folder. A folder with no days file has no rows and
-// no backfill done.
-export function loadDayRows(dataDir: string, deps: FsDeps = defaultDeps()): Result<DayRows, StoreError> {
+function readDayRows(dataDir: string, deps: FsDeps): Result<DayRows | null, StoreError> {
   const read = readJson(dataDir, DAYS_FILE, FILE_CAPS.days, deps);
   if (!read.ok) return read;
-  return read.value === undefined ? ok(new DayRows(false)) : parseDays(DAYS_FILE, read.value);
+  return read.value === undefined ? ok(null) : parseDays(DAYS_FILE, read.value);
+}
+
+// A folder with no days file has no rows or marks.
+export function loadDayRows(dataDir: string, deps: FsDeps = defaultDeps()): Result<DayRows, StoreError> {
+  const rows = readDayRows(dataDir, deps);
+  return rows.ok ? ok(rows.value ?? new DayRows()) : rows;
 }
 
 function parseSnapshot(value: unknown): CodexSnapshot | null {
@@ -551,7 +548,7 @@ export function crossDayClaudeKeys(
     const loaded = loadDedupeDay(dataDir, "claude", file.day, deps);
     if (!loaded.ok) return loaded;
     for (const key of loaded.value.keys()) {
-      if (providerOfClaudeKey(key) !== "claude") continue;
+      if (isProxyKey(key)) continue;
       if (seen.has(key)) {
         repeated.add(key);
       } else {
@@ -652,7 +649,7 @@ export class Store {
   readonly #horizonMonth: string;
   // The first dedupe day of the horizon. The days before it are pruned.
   readonly #horizonDay: number;
-  #guard: BackfillGuard | null = null;
+  readonly #guards = new Map<string, BackfillGuard>();
   #backfillCut = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -689,9 +686,8 @@ export class Store {
   // days and bucket months are read later, when a row needs them. The caller
   // holds the collect lock: no flush runs while the journal and the temp files
   // are handled. A newer or damaged store.json stops it before any change.
-  // The zone of `setup` sets the local days of the day rows. While the one-time
-  // backfill of the day rows is not done, open also sums every bucket month file
-  // into them.
+  // The zone of `setup` sets the local days. Open reads bucket months for the
+  // pending routes. It adds those buckets to the totals only if days.json is absent.
   static open(dataDir: string, setup: StoreSetup, deps: FsDeps = defaultDeps()): Result<Store, StoreError> {
     const { nowMs } = setup;
     const meta = needsStoreWrite(dataDir, deps);
@@ -708,11 +704,11 @@ export class Store {
     if (!ledger.ok) return ledger;
     const files = listDayFiles(dataDir, horizonDayOf(nowMs));
     if (!files.ok) return files;
-    const days = loadDayRows(dataDir, deps);
+    const days = readDayRows(dataDir, deps);
     if (!days.ok) return days;
-    const store = new Store(dataDir, deps, ledger.value, files.value, writeMeta.value, days.value, setup);
-    if (!days.value.backfilled) {
-      const folded = store.#foldBucketFiles();
+    const store = new Store(dataDir, deps, ledger.value, files.value, writeMeta.value, days.value ?? new DayRows(), setup);
+    if (store.needsBackfill) {
+      const folded = store.#foldBucketFiles(days.value === null);
       if (!folded.ok) return folded;
     }
     return ok(store);
@@ -725,20 +721,18 @@ export class Store {
   // --- the backfill of the day rows ---
 
   get needsBackfill(): boolean {
-    return !this.#days.backfilled;
+    return READ_ROUTES.some((route) => !this.#days.hasMark(route));
   }
 
-  // Sums every bucket month file of the folder into the day rows, old months
-  // included: the files stay on disk after the horizon passes them. The backfill
-  // then takes a log row only for a day that has no bucket row, or for a time
-  // before the first bucket row. A row that the buckets hold is not counted twice.
-  // Collect never reads a month before the horizon, so a bad file there does not
-  // stop the pass: it is skipped and the backfill is marked as cut.
-  #foldBucketFiles(): Result<null, StoreError> {
+  // Old bucket months stay on disk. The backfill checks each pending route
+  // against its own bucket rows. A bad file before the horizon cuts the backfill.
+  #foldBucketFiles(rebuild: boolean): Result<null, StoreError> {
     const listing = listDir(this.#dataDir, MAX_DATA_DIR_NAMES);
     if (!listing.ok) return failure("internal_error", ".");
     if (listing.value.capped) return failure("store_corrupt", ".");
-    const guard: BackfillGuard = { firstSlot: Number.POSITIVE_INFINITY, dates: new Set() };
+    for (const route of READ_ROUTES) {
+      if (!this.#days.hasMark(route)) this.#guards.set(route, { firstSlot: Number.POSITIVE_INFINITY, dates: new Set() });
+    }
     for (const file of [...listing.value.names].sort()) {
       if (!BUCKETS_NAME.test(file)) continue;
       const month = file.slice("buckets-".length, -".json".length);
@@ -750,25 +744,26 @@ export class Store {
       }
       for (const [key, columns] of loaded.value) {
         const parts = parseBucketKey(key);
-        if (parts === null || !isSubscriptionRoute(parts.route)) continue;
+        if (parts === null) continue;
+        const guard = this.#guards.get(parts.route);
+        if (guard === undefined) continue;
         const date = localDateOf(this.#zone, parts.slot * SLOT_MS);
-        this.#days.add(date, parts.route, parts.model, columns, 1);
+        if (rebuild) this.#days.add(date, parts.route, parts.model, columns, 1);
         guard.dates.add(date);
         guard.firstSlot = Math.min(guard.firstSlot, parts.slot);
       }
     }
-    this.#guard = guard;
     return ok(null);
   }
 
   // The day of a row before the horizon, or null when the backfill does not
   // take it: the day is past the day horizon, or the buckets hold it.
-  #backfillDate(slot: number): string | null {
-    const guard = this.#guard;
-    if (guard === null) return null;
+  #backfillDate(route: string, slot: number, wholeDay = false): string | null {
+    const guard = this.#guards.get(route);
+    if (guard === undefined) return null;
     const date = localDateOf(this.#zone, slot * SLOT_MS);
     if (date < this.#cutoffDate) return null;
-    return slot < guard.firstSlot || !guard.dates.has(date) ? date : null;
+    return !guard.dates.has(date) || (!wholeDay && slot < guard.firstSlot) ? date : null;
   }
 
   #hasKeyRoom(): boolean {
@@ -780,10 +775,9 @@ export class Store {
   // Claude, as applyClaude does for one UTC day: the largest output wins and the
   // earliest slot wins. Nothing here reaches the bucket rows or the dedupe days.
   backfillClaude(key: string, incoming: DedupeEntry): void {
-    const date = this.#backfillDate(incoming[SLOT_INDEX]);
-    if (date === null) return;
-    // Proxy replies cannot fill part of a date that already has bucket rows.
-    if (providerOfClaudeKey(key) === "codex" && this.#guard?.dates.has(date)) return;
+    const route = routeOfClaudeKey(key);
+    // Proxy replies cannot fill part of a date that already has rows for their route.
+    if (this.#backfillDate(route, incoming[SLOT_INDEX], isProxyKey(key)) === null) return;
     const mapKey = `${dayOfSlot(incoming[SLOT_INDEX])}|${key}`;
     const existing = this.#oldClaude.get(mapKey);
     if (existing === undefined) {
@@ -798,7 +792,7 @@ export class Store {
   // Codex, as applyCodex does: one count for each key, at its earliest slot. An
   // event with no key is only added.
   backfillCodex(key: string | null, incoming: DedupeEntry): void {
-    const date = this.#backfillDate(incoming[SLOT_INDEX]);
+    const date = this.#backfillDate("codex", incoming[SLOT_INDEX]);
     if (date === null) return;
     if (key === null) {
       this.#days.add(date, "codex", incoming[MODEL_INDEX], columnsOf(incoming), 1);
@@ -822,21 +816,21 @@ export class Store {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
     let rows = this.#keyless;
-    const fold = (provider: Provider, entry: DedupeEntry): void => {
-      const date = this.#backfillDate(entry[SLOT_INDEX]);
-      if (date === null) return;
-      this.#days.add(date, provider, entry[MODEL_INDEX], columnsOf(entry), 1);
+    const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
+      const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
+      this.#days.add(date, route, entry[MODEL_INDEX], columnsOf(entry), 1);
       rows += 1;
     };
-    for (const [key, entry] of this.#oldClaude) fold(providerOfClaudeKey(key), entry);
+    for (const [key, entry] of this.#oldClaude) fold(routeOfClaudeKey(key), entry);
     for (const [key, entry] of this.#oldCodex) {
       if (!this.#codex.has(key)) fold("codex", entry);
     }
     this.#oldClaude.clear();
     this.#oldCodex.clear();
-    this.#guard = null;
+    this.#guards.clear();
     const ended = cut || this.#backfillCut;
-    this.#days.markBackfilled(ended ? localDateOf(this.#zone, this.#horizonMs) : null);
+    const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
+    for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough);
     return ok({ rows, cut: ended });
   }
 
@@ -882,14 +876,14 @@ export class Store {
   // --- dedupe and buckets ---
 
   // Claude-format rows: one entry per key and UTC day. The largest output wins;
-  // the earliest slot (with its folder key) wins. The key sets the provider.
+  // the earliest slot (with its folder key) wins. The key sets the route.
   // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
   // proxy key also matches its entry in the UTC day before or after: the reply
   // counts once. An earlier slot on the row's own day takes the entry there.
   applyClaude(key: string, incoming: DedupeEntry): Result<Applied, StoreError> {
     const day = dayOfSlot(incoming[SLOT_INDEX]);
-    const provider = providerOfClaudeKey(key);
-    const found = this.#findClaude(key, day, provider === "codex");
+    const provider = routeOfClaudeKey(key);
+    const found = this.#findClaude(key, day, isProxyKey(key));
     if (!found.ok) return found;
     const { own, heldDay, held, existing } = found.value;
     if (existing === undefined) {
@@ -1003,7 +997,7 @@ export class Store {
 
   // Adds (+1) or removes (-1) the five buckets of an entry. A bucket that would
   // go below 0 stops at 0 and is counted: it means the files disagree.
-  #addTokens(provider: Provider, entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
+  #addTokens(provider: (typeof READ_ROUTES)[number], entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const key = bucketKey(entry[SLOT_INDEX], provider, entry[MODEL_INDEX], entry[FOLDER_INDEX]);
@@ -1031,7 +1025,7 @@ export class Store {
     return ok(null);
   }
 
-  #swapTokens(provider: Provider, from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
+  #swapTokens(provider: (typeof READ_ROUTES)[number], from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
     const removed = this.#addTokens(provider, from, -1);
     return removed.ok ? this.#addTokens(provider, to, 1) : removed;
   }
