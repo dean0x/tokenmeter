@@ -1,5 +1,5 @@
 // Tests for the pure estimator: one-signal and two-signal fits, the candidate
-// selector, the honest range from leave-one-out errors, the lines of the estimate
+// selector, the ranges from signed walk errors, the lines of the estimate
 // log and the self-check, and the queue sum. TP-8 to TP-16, TP-19, TP-23, TP-27,
 // TP-28, TP-32 to TP-40, TP-43, TP-47, TP-50 to TP-52, TP-63 to TP-66 and TP-68.
 //
@@ -308,6 +308,153 @@ for (const [name, values, count] of [
     assert.ok(errors.every(Number.isFinite));
   });
 }
+
+// ---------------------------------------------------------------------------
+// Estimates from walk-forward errors
+// ---------------------------------------------------------------------------
+
+function assertWalkRange(row: Ranged, prediction: number, errors: readonly number[]): void {
+  assert.ok(errors.length >= 20);
+  const sorted = [...errors].sort((a, b) => a - b);
+  const { low, high } = rangeShifts(sorted);
+  const shifts = [low, percentile(sorted, 0.5), percentile(sorted, 0.8), high];
+  ladderOf(row).forEach((value, i) => close(value, Math.exp(prediction + at(shifts, i)) / PER_PCT));
+}
+
+function groupWalkErrors(history: readonly EstimateTask[]): number[] {
+  const ys = history.map(logCost);
+  return ys.slice(3).map((y, i) => y - median(ys.slice(0, i + 3)));
+}
+
+function featureColumn(history: readonly EstimateTask[], name: string): number[] {
+  return history.map((entry) => Math.log1p(entry.features[name] ?? NaN));
+}
+
+function clampedZ(z: number, column: readonly number[]): number {
+  return Math.min(Math.max(z, Math.min(...column)), Math.max(...column));
+}
+
+function linePoint(history: readonly EstimateTask[], z: number): number {
+  const column = featureColumn(history, "size");
+  return lineOf(column, history.map(logCost))(clampedZ(z, column));
+}
+
+test("TP-1: a feature range adds its own signed walk errors to its fit prediction", () => {
+  const history = sizeTasks(40, 17).map(byTime);
+  const errors = history.slice(8).map((entry, i) => {
+    const z = Math.log1p(entry.features.size ?? NaN);
+    return logCost(entry) - linePoint(history.slice(0, i + 8), z);
+  });
+  const row = sizeEstimate(history, Math.expm1(5));
+  assert.equal(row.basisName, "size");
+  assertWalkRange(row, linePoint(history, 5), errors);
+});
+
+test("TP-1: a pair uses its own walk errors at the clamped fit prediction", () => {
+  const history = pairTasks(75, 9, 0.8, 1.1, 0.35).map(byTime);
+  const point = (prefix: readonly EstimateTask[], entry: Pick<EstimateTask, "features">): number => {
+    const f1 = featureColumn(prefix, "f1");
+    const f2 = featureColumn(prefix, "f2");
+    const fit = fitPlane(f1, f2, prefix.map(logCost));
+    assert.ok(fit);
+    return fit.intercept + fit.slopes[0] * clampedZ(Math.log1p(entry.features.f1 ?? NaN), f1)
+      + fit.slopes[1] * clampedZ(Math.log1p(entry.features.f2 ?? NaN), f2);
+  };
+  const entries = [item("next", null, { f1: 0, f2: Math.expm1(10) })];
+  const row = ranged(only(estimateFromSignals(entries, history, CAL)));
+  const errors = history.slice(40).map((entry, i) => logCost(entry) - point(history.slice(0, i + 40), entry));
+  assert.equal(row.basisName, "f1+f2");
+  assert.equal(row.rough, true);
+  assertWalkRange(row, point(history, at(entries, 0)), errors);
+});
+
+test("TP-2: all and type shift the median log cost by their own walk errors", () => {
+  const own = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(3 + i * 0.03), "own"), i * 2));
+  const other = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(9 + i * 0.05), "other"), i * 2 + 1));
+  const history = own.flatMap((entry, i) => [entry, at(other, i)]);
+  const rows = estimateFromSignals([item("all", null), item("own", "own")], history, CAL);
+  const all = ranged(at(rows, 0));
+  const type = ranged(at(rows, 1));
+  assert.equal(all.basisName, BASIS_ALL);
+  assert.equal(type.basisName, BASIS_TYPE);
+  assertWalkRange(all, median(history.map(logCost)), groupWalkErrors(history));
+  assertWalkRange(type, median(own.map(logCost)), groupWalkErrors(own));
+});
+
+test("TP-3: earlier log ranges do not change the range from the same history", () => {
+  const history = costSeries(25, 10).map(byTime);
+  const entries = [item("next", null)];
+  const prior = logged("next", 1, [1, 1e9], { basisName: "size" });
+  const rows = estimateFromSignals(entries, history, CAL);
+  assertWalkRange(ranged(only(rows)), median(history.map(logCost)), groupWalkErrors(history));
+  assert.deepEqual(newLogLines(entries, rows, [prior], 2), newLogLines(entries, rows, [], 2));
+});
+
+test("TP-8: 19 feature errors use all shifts and mark the row rough, but 20 use its own shifts", () => {
+  const feature = sizeTasks(28, 17);
+  const other = plainTasks(35, 91).map((entry, i) => byTime(entry, i + feature.length));
+  const history = [...feature.map(byTime), ...other];
+  const sparse = [...history.slice(0, 27), at(feature, 27), ...other];
+  const value = Math.expm1(5);
+  const own = sizeEstimate(history, value);
+  const pooled = sizeEstimate(sparse, value);
+  const model = { kind: "single", feature: "size" } as const;
+  assert.equal(errorsFor(sparse, model).length, 19);
+  assert.equal(errorsFor(history, model).length, 20);
+  assert.deepEqual([pooled.basisName, pooled.rough, pooled.label], ["size", true, "wide, low confidence"]);
+  assert.deepEqual([own.basisName, own.rough, own.label], ["size", false, "similar"]);
+  const prediction = linePoint(feature, 5);
+  assertWalkRange(pooled, prediction, errorsFor(sparse));
+  assertWalkRange(own, prediction, errorsFor(history, model));
+  const entries = [item("A", null, { size: value })];
+  assert.deepEqual(newLogLines(entries, [pooled], newLogLines(entries, [own], [], 1), 2), []);
+});
+
+test("TP-9: under 20 all errors, the cold range and rough flag are unchanged", () => {
+  const history = costSeries(23, 10);
+  const entries = [item("next", null)];
+  const cold = estimateFromSignals(entries, history, CAL);
+  const sparse = [...history.slice(0, 22).map(byTime), at(history, 22)];
+  assert.deepEqual(estimateFromSignals(entries, sparse, CAL), cold);
+  assert.notDeepEqual(estimateFromSignals(entries, history.map(byTime), CAL), cold);
+});
+
+test("TP-13: an overflowing own range uses all shifts, or the cold range if both overflow", () => {
+  const prefix = [10, 20, 40].map((cost) => timed(task(cost, "large"), WALK_START, WALK_START));
+  const start = WALK_START + HOUR;
+  const targets = Array.from({ length: 20 }, (_, i) => timed(task(1e300 * (1 + i / 20), "large"), start, start));
+  const other = costSeries(110, 12);
+  const own = [...prefix, ...targets];
+  const entries = [item("next", "large")];
+  const cold = estimateFromSignals(entries, own.map(({ start: _start, end: _end, ...entry }) => entry).concat(other), CAL);
+  const history = [...own, ...other.map((entry, i) => byTime(entry, i + 2))];
+  const pooled = ranged(only(estimateFromSignals(entries, history, CAL)));
+  const prediction = median(own.map(logCost));
+  assert.deepEqual([pooled.basisName, pooled.rough], [BASIS_TYPE, true]);
+  assertWalkRange(pooled, prediction, errorsFor(history));
+  const sparse = [...own, ...other];
+  assert.equal(errorsFor(sparse, { kind: "type", type: "large" }).length, 20);
+  assert.equal(errorsFor(sparse).length, 20);
+  assert.deepEqual(estimateFromSignals(entries, sparse, CAL), cold);
+});
+
+test("TP-25: the project, spent, and open fixtures stay the same with timed tasks", () => {
+  const history = projectFixture();
+  const entries = [ALPHA, item("spent", null, {}, 15), item("open", null, {}, 1000), item("shared", null)];
+  const cold = estimateFromSignals(entries, history, CAL);
+  const walk = estimateFromSignals(entries, history.map(byTime), CAL);
+  assert.equal(ownScope(at(walk, 0)), "alpha");
+  assert.equal(ranged(at(walk, 1)).basisName, BASIS_SPENT);
+  assert.equal(ranged(at(walk, 2)).open, true);
+  assert.deepEqual(walk.slice(0, 3), cold.slice(0, 3));
+  assert.notDeepEqual(at(walk, 3), at(cold, 3));
+
+  const smaller = costSeries(25, 120);
+  const opened = item("open-shared", null, {}, 200);
+  const open = scoped(opened, smaller.map(byTime), 1000);
+  assert.deepEqual([open.basisName, open.open, open.rough], [BASIS_ALL, true, true]);
+  assert.deepEqual(open, scoped(opened, smaller, 1000));
+});
 
 // ---------------------------------------------------------------------------
 // The 30-task fixture (cost in millions of weighted tokens, type, six features)

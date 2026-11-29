@@ -8,8 +8,8 @@
 // tokens of the finished tasks. A candidate is the history as a whole ("all"),
 // the tasks of one type, a line on one feature, or a plane on two features.
 // Each candidate is scored on its own tasks by its leave-one-out error divided by
-// the leave-one-out error of "all" on the same tasks. The lowest score wins. Its
-// range comes from its own leave-one-out errors.
+// the leave-one-out error of "all" on the same tasks. The lowest score wins.
+// Its range uses signed walk-forward errors when enough timed tasks give errors.
 //
 // The queue sum (`queueSum`) adds up the costs of all open items by draws from the
 // costs of the finished tasks.
@@ -174,6 +174,8 @@ interface ItemRange extends Span {
   // True when a feature value of the item lay outside the values of the tasks
   // that the fit learned from, and the range is that at the nearest value.
   readonly clamped: boolean;
+  // True when the prediction uses the errors of the shared all candidate.
+  readonly pooled: boolean;
 }
 
 export interface Candidate extends Scored {
@@ -184,6 +186,15 @@ export interface Candidate extends Scored {
   // The range of weighted tokens for an item, or null when the item lacks what
   // the model needs.
   readonly rangeFor: (item: EstimateItem) => ItemRange | null;
+}
+
+interface ItemPoint {
+  readonly prediction: number;
+  readonly clamped: boolean;
+}
+
+interface FitCandidate extends Candidate {
+  readonly pointFor: (item: EstimateItem) => ItemPoint | null;
 }
 
 // A switch over a model ends here, so a new kind fails to compile until each
@@ -373,8 +384,8 @@ export function fitPlane(z1s: readonly number[], z2s: readonly number[], ys: rea
   return { intercept, slopes: [slope1, slope2], errors };
 }
 
-// The two ends of the honest 80% range, as shifts of a log prediction, from the
-// leave-one-out errors sorted ascending. The 1-based indexes are
+// The two ends of the 80% range, as shifts of a log prediction, from errors
+// sorted ascending. The 1-based indexes are
 // floor(0.1 (n + 1)) and ceil(0.9 (n + 1)), worked out in whole numbers so that
 // no rounding error moves one. An index outside 1 to n moves that end outward by
 // half the extreme error.
@@ -420,7 +431,7 @@ interface Sample extends Observed {
 
 // The leave-one-out errors have the same order as the samples in the group.
 interface Fitted {
-  readonly candidate: Candidate;
+  readonly candidate: FitCandidate;
   readonly group: readonly Sample[];
   readonly errors: readonly number[];
 }
@@ -556,7 +567,7 @@ interface Shifts extends Span {
   readonly budget: number;
 }
 
-// The shifts from the leave-one-out errors of a fit. The errors are sorted once.
+// Sort the errors once for all four shifts.
 function shiftsOf(errors: readonly number[]): Shifts {
   const sorted = sortedAscending(errors);
   return { ...rangeShifts(sorted), typical: percentile(sorted, MEDIAN), budget: percentile(sorted, BUDGET_FRACTION) };
@@ -583,7 +594,7 @@ function rangeAt(prediction: number, shifts: Shifts, clamped: boolean): ItemRang
   const low = Math.exp(prediction + shifts.low);
   const high = Math.exp(prediction + shifts.high);
   if (!(low > 0) || !Number.isFinite(high)) return null;
-  return { low, high, typical: Math.exp(prediction + shifts.typical), budget: Math.exp(prediction + shifts.budget), clamped };
+  return { low, high, typical: Math.exp(prediction + shifts.typical), budget: Math.exp(prediction + shifts.budget), clamped, pooled: false };
 }
 
 // Type and all: the 10th, 50th, 80th and 90th percentile of the weighted tokens of the group.
@@ -599,12 +610,16 @@ function groupCandidate(model: RankedModel, group: readonly Sample[]): Fitted | 
     typical: percentile(costs, MEDIAN),
     budget: percentile(costs, BUDGET_FRACTION),
     clamped: false,
+    pooled: false,
   };
   const type = model.kind === "type" ? model.type : null;
-  const candidate: Candidate = {
+  const applies = (item: EstimateItem): boolean => type === null || typeOf(item.tags) === type;
+  const point = { prediction: medianOf(ysOf(group)), clamped: false };
+  const candidate: FitCandidate = {
     ...standing,
     model,
-    rangeFor: (item) => (type === null || typeOf(item.tags) === type ? range : null),
+    pointFor: (item) => applies(item) ? point : null,
+    rangeFor: (item) => applies(item) ? range : null,
   };
   return { candidate, group, errors };
 }
@@ -617,15 +632,20 @@ function singleCandidate(feature: string, samples: readonly Sample[]): Fitted | 
   if (standing === null) return null;
   const shifts = shiftsOf(fit.errors);
   const bounds = boundsOf(zs);
-  const candidate: Candidate = {
+  const pointFor = (item: EstimateItem): ItemPoint | null => {
+    const z = featureValue(item.features, feature);
+    if (z === null) return null;
+    // The fit does not predict outside the values that it learned from.
+    const inside = clampTo(z, bounds);
+    return { prediction: fit.intercept + fit.slope * inside, clamped: inside !== z };
+  };
+  const candidate: FitCandidate = {
     ...standing,
     model: { kind: "single", feature },
+    pointFor,
     rangeFor: (item) => {
-      const z = featureValue(item.features, feature);
-      if (z === null) return null;
-      // The fit does not predict outside the values that it learned from.
-      const inside = clampTo(z, bounds);
-      return rangeAt(fit.intercept + fit.slope * inside, shifts, inside !== z);
+      const point = pointFor(item);
+      return point === null ? null : rangeAt(point.prediction, shifts, point.clamped);
     },
   };
   return { candidate, group, errors: fit.errors };
@@ -651,16 +671,24 @@ function pairCandidate(names: readonly [string, string], samples: readonly Sampl
   const shifts = shiftsOf(fit.errors);
   const bounds1 = boundsOf(z1s);
   const bounds2 = boundsOf(z2s);
-  const candidate: Candidate = {
+  const pointFor = (item: EstimateItem): ItemPoint | null => {
+    const z1 = featureValue(item.features, first);
+    const z2 = featureValue(item.features, second);
+    if (z1 === null || z2 === null) return null;
+    const inside1 = clampTo(z1, bounds1);
+    const inside2 = clampTo(z2, bounds2);
+    return {
+      prediction: fit.intercept + fit.slopes[0] * inside1 + fit.slopes[1] * inside2,
+      clamped: inside1 !== z1 || inside2 !== z2,
+    };
+  };
+  const candidate: FitCandidate = {
     ...standing,
     model: { kind: "pair", features: names },
+    pointFor,
     rangeFor: (item) => {
-      const z1 = featureValue(item.features, first);
-      const z2 = featureValue(item.features, second);
-      if (z1 === null || z2 === null) return null;
-      const inside1 = clampTo(z1, bounds1);
-      const inside2 = clampTo(z2, bounds2);
-      return rangeAt(fit.intercept + fit.slopes[0] * inside1 + fit.slopes[1] * inside2, shifts, inside1 !== z1 || inside2 !== z2);
+      const point = pointFor(item);
+      return point === null ? null : rangeAt(point.prediction, shifts, point.clamped);
     },
   };
   return { candidate, group, errors: fit.errors };
@@ -889,6 +917,47 @@ export function walkForward(
   return walkForwardOf(observedOf(history, subscription), floor, fitted);
 }
 
+function honestRange(point: ItemPoint, shifts: Shifts | undefined, pooled: boolean): ItemRange | null {
+  if (shifts === undefined) return null;
+  const range = rangeAt(point.prediction, shifts, point.clamped);
+  if (range === null) return null;
+  const { low, typical, budget, high } = range;
+  if (!(Number.isFinite(low) && low <= typical && typical <= budget && budget <= high)) return null;
+  return pooled ? { ...range, pooled } : range;
+}
+
+function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: Shifts | undefined): FitCandidate {
+  if (own === undefined && all === undefined) return candidate;
+  return {
+    ...candidate,
+    rangeFor: (item) => {
+      const point = candidate.pointFor(item);
+      if (point === null) return null;
+      return honestRange(point, own, false)
+        ?? honestRange(point, all, true)
+        ?? candidate.rangeFor(item);
+    },
+  };
+}
+
+function honestPass(pass: FitPass, floor: number): FitPass {
+  const { pools } = walkForwardOf(pass.observed, floor, pass.fitted);
+  const shifts = new Map<Candidate, Shifts>();
+  let all: Shifts | undefined;
+  for (const [candidate, errors] of pools) {
+    if (errors.length < MIN_ERRORS) continue;
+    const value = shiftsOf(errors);
+    shifts.set(candidate, value);
+    if (candidate.model.kind === "all") all = value;
+  }
+  if (shifts.size === 0) return pass;
+  const fitted = pass.fitted.map((fit) => {
+    const own = shifts.get(fit.candidate);
+    return { ...fit, candidate: honestCandidate(fit.candidate, own, own === all ? undefined : all) };
+  });
+  return { ...pass, fitted };
+}
+
 // A project task gets the shared weight k plus the project weight N. When one
 // task is left out, both N and the project count exclude it.
 function weightedPoint(
@@ -1001,7 +1070,7 @@ function blendFit(
   if (middle === null || upper === null) return null;
   const typical = clampTo(middle, span);
   const budget = Math.max(typical, clampTo(upper, span));
-  const range = { ...span, typical, budget, clamped: false };
+  const range = { ...span, typical, budget, clamped: false, pooled: false };
   return {
     candidate: {
       model: { kind: "all" },
@@ -1189,7 +1258,7 @@ function estimateOne(
     low,
     high: Math.max(best.range.high, low),
     open,
-    rough: open || best.range.clamped,
+    rough: open || best.range.clamped || best.range.pooled,
     ...(basisProject === undefined ? {} : { basisProject }),
   });
 }
@@ -1247,13 +1316,14 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
   const costs = base.costs.slice(firstAtOrAbove(base.costs, spent));
   const open = costs.length < SPENT_MIN_TASKS;
   const range: ItemRange = open
-    ? { low: spent, high: spent, typical: spent, budget: spent, clamped: false }
+    ? { low: spent, high: spent, typical: spent, budget: spent, clamped: false, pooled: false }
     : {
         low: percentile(costs, RANGE_LOW),
         high: percentile(costs, RANGE_HIGH),
         typical: percentile(costs, MEDIAN),
         budget: percentile(costs, BUDGET_FRACTION),
         clamped: false,
+        pooled: false,
       };
   return {
     basis: "wide",
@@ -1268,13 +1338,13 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 }
 
 // One estimate for each open item, in the order given. Each item takes the
-// candidate with the lowest score among those it can use. The range of a fit is
-// its prediction shifted by its leave-one-out errors, at the feature values of
-// the item moved to the nearest value that the fit learned from. The range of
-// type and all is the 10th to 90th percentile of their costs. Each range has a
-// typical cost (the median) and a budget cost (the 80th percentile). The percent range and the raw
-// range have the same factors. With no ready calibration there is no basis. A
-// finished task under FIT_FLOOR_PCT of the week is left out of every fit. A project
+// candidate with the lowest score among those it can use. The fit prediction
+// uses the nearest feature values inside the fit bounds. Signed walk errors
+// shift that prediction. Use the candidate's pool first, then the all pool,
+// then the cold range. Each range has a typical cost (the median) and a budget
+// cost (the 80th percentile). The percent and raw ranges have the same factors.
+// With no ready calibration there is no basis. A finished task under
+// FIT_FLOOR_PCT of the week gives a walk error but stays out of the fit. A project
 // that wins the gate uses its rank range or a better shared feature fit. A running
 // item that has used SPENT_START_PCT of the week or more takes the spent basis.
 export function estimateFromSignals(
@@ -1285,7 +1355,8 @@ export function estimateFromSignals(
 ): readonly SignalEstimate[] {
   const perPct = perPctOf(calibrations[subscription]);
   if (perPct === null || items.length === 0) return items.map((item) => noBasis(item.key, subscription));
-  const pass = fitAll(history, subscription, perPct * FIT_FLOOR_PCT);
+  const floor = perPct * FIT_FLOOR_PCT;
+  const pass = honestPass(fitAll(history, subscription, floor), floor);
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
   const spentBase = spentBaseOf(pass.observed);
