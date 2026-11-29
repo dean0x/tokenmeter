@@ -17,6 +17,7 @@ import {
   BASIS_TYPE,
   MODEL_BASIS_NAMES,
   SYNC_MAX_OPEN_ITEMS,
+  TASK_FREEZE_DELAY_MS,
   isFeatureName,
   percentile,
   utcMonthOf,
@@ -56,6 +57,7 @@ import {
   scoreCandidates,
   scoreRatio,
   selfCheck,
+  walkForward,
 } from "../src/estimator.ts";
 
 test("TP-101: the own project tag takes precedence over the own repo tag", () => {
@@ -129,6 +131,25 @@ function task(weighted: number, type: string | null, features: Record<string, nu
   return taskFrom([weighted, 0, 0, 0, 0], type, features);
 }
 
+function timed(entry: EstimateTask, startMs: number, endMs: number): EstimateTask & { start: number; end: number } {
+  return { ...entry, start: startMs, end: endMs };
+}
+
+const WALK_START = Date.UTC(2026, 0, 1);
+const HOUR = TASK_FREEZE_DELAY_MS;
+
+function byTime(entry: EstimateTask, index: number) {
+  const start = WALK_START + index * 2 * HOUR;
+  return timed(entry, start, start + HOUR / 2);
+}
+
+function errorsFor(history: readonly EstimateTask[], model: Candidate["model"] = { kind: "all" }, floor = 0) {
+  const { fitted } = fitAll(history, "claude", floor);
+  const candidate = candidateOf(fitted.map((fit) => fit.candidate), model);
+  assert.ok(candidate, `no candidate for ${JSON.stringify(model)}`);
+  return walkForward(history, "claude", floor, fitted).pools.get(candidate) ?? [];
+}
+
 function item(key: string, type: string | null, features: Record<string, number> = {}, spent?: number): EstimateItem {
   return { key, tags: type === null ? {} : { type }, features, ...(spent === undefined ? {} : { spent }) };
 }
@@ -181,6 +202,110 @@ function pairTasks(count: number, seed: number, w1: number, w2: number, noise: n
     const z2 = 3 + 6 * rand();
     const y = 1 + w1 * z1 + w2 * z2 + noise * (rand() - 0.5);
     return task(Math.exp(y), `t${i % 3}`, { f1: Math.expm1(z1), f2: Math.expm1(z2) });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Walk-forward error pools
+// ---------------------------------------------------------------------------
+
+test("TP-4: the prefix includes only tasks past the freeze delay", () => {
+  const prefix = [10, 20, 40].map((cost) => timed(task(cost, null), WALK_START, WALK_START));
+  const start = WALK_START + HOUR;
+  const target = timed(task(80, null), start, start);
+  const near = timed(task(900, null), WALK_START, WALK_START + 1);
+  const future = timed(task(2000, null), start + 1, start + 1);
+  const errors = errorsFor([future, ...prefix, near, target]);
+  assert.equal(errors.length, 2);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  close(at(errors, 1), Math.log(2000) - (Math.log(20) + Math.log(40)) / 2);
+});
+
+test("TP-5: a cost below the fit floor is a target but not a prefix member", () => {
+  const history = [10, 20, 40, 2, 80].map((cost, i) => byTime(task(cost, null), i));
+  const errors = errorsFor(history, { kind: "all" }, 10);
+  assert.equal(errors.length, 2);
+  close(at(errors, 0), Math.log(2) - Math.log(20));
+  close(at(errors, 1), Math.log(80) - Math.log(20));
+});
+
+test("TP-6: walk errors keep the direction of the change in cost", () => {
+  for (const direction of [1, -1]) {
+    const history = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(direction * i / 4), null), i));
+    const errors = errorsFor(history);
+    assert.equal(errors.length, 22);
+    assert.ok(rangeShifts([...errors].sort((a, b) => a - b)).low * direction > 0);
+  }
+});
+
+test("TP-7: only the newest 100 targets by start, end, and input order give errors", () => {
+  const prefix = [10, 20, 40].map((cost, i) => byTime(task(cost, null), i));
+  const start = WALK_START + 8 * HOUR;
+  const targets = Array.from({ length: 4997 }, (_, i) => timed(task(100 + i, null), start, start + i % 2));
+  const errors = errorsFor([at(targets, 0), ...prefix, ...targets.slice(1)]);
+  assert.equal(errors.length, 100);
+  const expected = targets.filter((entry) => entry.end > start).slice(-100);
+  expected.forEach((entry, i) => close(at(errors, i), Math.log(entry.totals.claude.weighted) - Math.log(20)));
+});
+
+test("TP-10: incomplete, reversed, and non-finite times do not join the walk", () => {
+  const bare = task(1000, null);
+  const history = [10, 20, 40].map((cost, i) => byTime(task(cost, null), i));
+  const mixed = [
+    ...history, byTime(task(80, null), 5), { ...bare, start: WALK_START }, { ...bare, end: WALK_START },
+    timed(bare, WALK_START + 1, WALK_START), timed(bare, -Infinity, WALK_START), timed(bare, WALK_START, NaN),
+  ];
+  const errors = errorsFor(mixed);
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+});
+
+test("TP-12: zero and non-finite costs give no error or non-finite range", () => {
+  const history = [10, 0, 20, Infinity, NaN, 40, 80].map((cost, i) => byTime(task(cost, null), i));
+  const errors = errorsFor(history);
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  assert.ok(ladderOf(ranged(only(estimateFromSignals([item("next", null)], history, CAL)))).every(Number.isFinite));
+});
+
+test("TP-14: a type named __proto__ has its own pool, even in project constructor", () => {
+  const history = [10, 20, 40, 80, 500, 1000, 2000, 4000].map((cost, i) => {
+    const entry = byTime(tagged(task(cost, i < 4 ? "__proto__" : "other"), "constructor"), i);
+    if (i !== 7) return entry;
+    const tags: Record<string, string> = { project: "constructor" };
+    Object.setPrototypeOf(tags, { type: "__proto__" });
+    return { ...entry, tags };
+  });
+  const { projectGroups } = fitAll(history, "claude", 0);
+  assert.equal(projectGroups.fit.get("constructor")?.length, history.length);
+  const errors = errorsFor(history, { kind: "type", type: "__proto__" });
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  assert.equal(errorsFor(history).length, 5);
+});
+
+test("TP-64: a line needs unequal feature values in its prefix", () => {
+  const prefix = Array.from({ length: 8 }, (_, i) => byTime(task(20 + i, null, { size: 17 }), i));
+  const history = [...prefix, byTime(task(80, null, { size: 40 }), 8), byTime(task(160, null, { size: 80 }), 9), ...sizeTasks(25, 11)];
+  const errors = errorsFor(history, { kind: "single", feature: "size" });
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(2));
+});
+
+for (const [name, values, count] of [
+  ["TP-65: a pair cannot predict from a collinear prefix", (i: number) => [i / 10, i / 5] as const, 2],
+  ["TP-12: a pair cannot give a non-finite error from a tiny determinant", (i: number) => [i * 1e-90, (i % 5) * 1e-90] as const, 1],
+] as const) {
+  test(name, () => {
+    const prefix = Array.from({ length: 40 }, (_, i) => {
+      const [z1, z2] = values(i);
+      return timed(task(Math.exp(2 + z1 + z2), null, { f1: Math.expm1(z1), f2: Math.expm1(z2) }), WALK_START, WALK_START);
+    });
+    const anchors = pairTasks(60, 5, 1, 1, 0);
+    const history = [...prefix, ...anchors.slice(0, 3).map((entry, i) => byTime(entry, i + 1)), ...anchors.slice(3)];
+    const errors = errorsFor(history, { kind: "pair", features: ["f1", "f2"] });
+    assert.equal(errors.length, count);
+    assert.ok(errors.every(Number.isFinite));
   });
 }
 

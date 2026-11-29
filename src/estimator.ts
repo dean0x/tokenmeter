@@ -20,7 +20,7 @@
 // line that the log must keep (`keepTime`).
 
 import type { Calibration, TokenTotals } from "./analysis.ts";
-import { BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, compareText, percentile, rawTokens } from "./core.ts";
+import { BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, TASK_FREEZE_DELAY_MS, compareText, percentile, rawTokens } from "./core.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,6 +45,9 @@ export interface EstimateTask {
   readonly tags: Readonly<Record<string, string>>;
   readonly features: Readonly<Record<string, number>>;
   readonly totals: Readonly<Record<Subscription, TokenTotals>>;
+  // Epoch milliseconds. The walk uses a task only when both times are valid.
+  readonly start?: number;
+  readonly end?: number;
 }
 
 // An open item as the estimator reads it.
@@ -64,6 +67,8 @@ export interface EstimateItem {
 
 // An estimate needs this many finished tasks, of the same type or in all.
 const MIN_GROUP_TASKS = 3;
+export const WALK_TARGETS = 100;
+export const MIN_ERRORS = 20;
 // A finished task under this part of the week, in percent, is out of every fit:
 // its cost says little about the cost of a task that is worth a plan.
 const FIT_FLOOR_PCT = 0.1;
@@ -399,6 +404,9 @@ interface Observed {
   readonly ratio: number;
   readonly type: string | null;
   readonly project: string | null;
+  readonly start: number | null;
+  readonly end: number | null;
+  readonly index: number;
   // log(1 + value) of each feature that the task carries.
   readonly z: ReadonlyMap<string, number>;
 }
@@ -425,7 +433,7 @@ function isFeatureValue(value: unknown): value is number {
 // floor, at least the floor. A NaN floor leaves every task out.
 function observedOf(history: readonly EstimateTask[], subscription: Subscription, floor = 0): Observed[] {
   const observed: Observed[] = [];
-  for (const entry of history) {
+  for (const [index, entry] of history.entries()) {
     const totals = entry.totals[subscription];
     const weightedTokens = totals.weighted;
     if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens) || !(weightedTokens >= floor)) continue;
@@ -433,12 +441,17 @@ function observedOf(history: readonly EstimateTask[], subscription: Subscription
     for (const [name, value] of Object.entries(entry.features)) {
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
     }
+    const { start, end } = entry;
+    const timed = start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) && start <= end;
     observed.push({
       y: Math.log(weightedTokens),
       weighted: weightedTokens,
       ratio: rawTokens(totals) / weightedTokens,
       type: typeOf(entry.tags),
       project: projectOf(entry.tags),
+      start: timed ? start : null,
+      end: timed ? end : null,
+      index,
       z,
     });
   }
@@ -726,6 +739,154 @@ export function fitAll(history: readonly EstimateTask[], subscription: Subscript
   const singles = singleCandidates(samples);
   const fitted = [...allCandidates(samples), ...typeCandidates(samples), ...singles, ...pairCandidates(samples, singles)];
   return { samples, fitted, observed, projectGroups: { fit: groupByProject(samples), rank: groupByProject(observed) } };
+}
+
+// ---------------------------------------------------------------------------
+// Signal estimate: walk-forward errors
+// ---------------------------------------------------------------------------
+
+type TimedObserved = Observed & { readonly start: number; readonly end: number };
+type WalkPoint = Pick<TimedObserved, "start" | "y" | "z">;
+
+interface WalkPrefix {
+  readonly add: (point: WalkPoint) => void;
+  readonly predict: (point: WalkPoint) => number | null;
+}
+
+function appliesTo(model: RankedModel, task: Observed): boolean {
+  switch (model.kind) {
+    case "all": return true;
+    case "type": return model.type === task.type;
+    case "single": return task.z.has(model.feature);
+    case "pair": return task.z.has(model.features[0]) && task.z.has(model.features[1]);
+    default: return exhaustive(model);
+  }
+}
+
+function medianPrefix(): WalkPrefix {
+  const ys: number[] = [];
+  return {
+    add: ({ y }) => { ys.splice(firstAtOrAbove(ys, y), 0, y); },
+    predict: () => ys.length < MIN_GROUP_TASKS ? null : percentile(ys, MEDIAN),
+  };
+}
+
+function regressionPrefix(first: string, second?: string): WalkPrefix {
+  let count = 0;
+  let mean1 = 0;
+  let mean2 = 0;
+  let meanY = 0;
+  let s11 = 0;
+  let s22 = 0;
+  let s12 = 0;
+  let s1y = 0;
+  let s2y = 0;
+  const bounds1 = { low: Infinity, high: -Infinity };
+  const bounds2 = { low: Infinity, high: -Infinity };
+  return {
+    add: ({ y, z }) => {
+      const z1 = z.get(first);
+      const z2 = second === undefined ? 0 : z.get(second);
+      if (z1 === undefined || z2 === undefined) return;
+      count += 1;
+      // Welford updates keep the same centered sums as fitLine and fitPlane.
+      const d1 = z1 - mean1;
+      mean1 += d1 / count;
+      meanY += (y - meanY) / count;
+      s11 += d1 * (z1 - mean1);
+      s1y += d1 * (y - meanY);
+      bounds1.low = Math.min(bounds1.low, z1);
+      bounds1.high = Math.max(bounds1.high, z1);
+      if (second === undefined) return;
+      const d2 = z2 - mean2;
+      mean2 += d2 / count;
+      s22 += d2 * (z2 - mean2);
+      s12 += d1 * (z2 - mean2);
+      s2y += d2 * (y - meanY);
+      bounds2.low = Math.min(bounds2.low, z2);
+      bounds2.high = Math.max(bounds2.high, z2);
+    },
+    predict: ({ z }) => {
+      const z1 = z.get(first);
+      if (z1 === undefined || !(bounds1.low < bounds1.high) || !(s11 > 0)) return null;
+      const x1 = clampTo(z1, bounds1) - mean1;
+      if (second === undefined) return count < MIN_FEATURE_TASKS ? null : meanY + (s1y / s11) * x1;
+      const z2 = z.get(second);
+      if (count < MIN_PAIR_TASKS || z2 === undefined || !(s22 > 0)) return null;
+      const product = s11 * s22;
+      const determinant = product - s12 * s12;
+      if (!(determinant > 0) || !(determinant >= PAIR_DETERMINANT_FLOOR * product)) return null;
+      const slope1 = (s22 * s1y - s12 * s2y) / determinant;
+      const slope2 = (s11 * s2y - s12 * s1y) / determinant;
+      return meanY + slope1 * x1 + slope2 * (clampTo(z2, bounds2) - mean2);
+    },
+  };
+}
+
+function prefixOf(model: RankedModel): WalkPrefix {
+  switch (model.kind) {
+    case "all":
+    case "type": return medianPrefix();
+    case "single": return regressionPrefix(model.feature);
+    case "pair": return regressionPrefix(...model.features);
+    default: return exhaustive(model);
+  }
+}
+
+function walkCandidate(model: RankedModel, newest: readonly TimedObserved[], members: readonly TimedObserved[]) {
+  const targets: WalkPoint[] = [];
+  let visits = 0;
+  for (const task of newest) {
+    visits += 1;
+    if (!appliesTo(model, task)) continue;
+    targets.push({ start: task.start, y: task.y, z: task.z });
+    if (targets.length === WALK_TARGETS) break;
+  }
+  const errors: number[] = [];
+  if (targets.length === 0) return { errors, predictions: 0, visits };
+  const prefix = prefixOf(model);
+  let predictions = 0;
+  const record = (target: WalkPoint): void => {
+    predictions += 1;
+    const prediction = prefix.predict(target);
+    if (prediction === null) return;
+    const error = target.y - prediction;
+    if (Number.isFinite(error)) errors.push(error);
+  };
+  // Merge in time order. Each iteration removes one of at most WALK_TARGETS targets.
+  let target = targets.pop();
+  for (const member of members) {
+    visits += 1;
+    for (; target !== undefined && target.start - member.end < TASK_FREEZE_DELAY_MS; target = targets.pop()) record(target);
+    if (target === undefined) break;
+    if (appliesTo(model, member)) prefix.add(member);
+  }
+  for (; target !== undefined; target = targets.pop()) record(target);
+  return { errors, predictions, visits };
+}
+
+function walkForwardOf(observed: readonly Observed[], floor: number, fitted: readonly Fitted[]) {
+  const pools = new Map<Candidate, readonly number[]>();
+  let predictions = 0;
+  let visits = 0;
+  if (fitted.length === 0) return { pools, predictions, visits };
+  const timed = observed.filter((task): task is TimedObserved => task.start !== null && task.end !== null);
+  const members = timed.filter((task) => task.weighted >= floor).sort((a, b) => a.end - b.end);
+  const newest = timed.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
+  for (const { candidate } of fitted) {
+    const walk = walkCandidate(candidate.model, newest, members);
+    pools.set(candidate, walk.errors);
+    predictions += walk.predictions;
+    visits += walk.visits;
+  }
+  return { pools, predictions, visits };
+}
+
+// Signed errors from the timed history, keyed by the candidates of the same fit pass.
+export function walkForward(
+  history: readonly EstimateTask[], subscription: Subscription, floor: number, fitted: readonly Fitted[],
+): { pools: ReadonlyMap<Candidate, readonly number[]>; predictions: number; visits: number } {
+  return walkForwardOf(observedOf(history, subscription), floor, fitted);
 }
 
 // A project task gets the shared weight k plus the project weight N. When one
