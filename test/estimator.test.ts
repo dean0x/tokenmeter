@@ -402,13 +402,19 @@ test("TP-8: 19 feature errors use all shifts and mark the row rough, but 20 use 
   const own = sizeEstimate(history, value);
   const pooled = sizeEstimate(sparse, value);
   const model = { kind: "single", feature: "size" } as const;
-  assert.equal(errorsFor(sparse, model).length, 19);
-  assert.equal(errorsFor(history, model).length, 20);
+  const sparseErrors = errorsFor(sparse, model);
+  const ownErrors = errorsFor(history, model);
+  const fitTasks = feature.length;
+  assert.equal(sparseErrors.length, 19);
+  assert.equal(ownErrors.length, 20);
+  assert.notEqual(fitTasks, sparseErrors.length);
+  assert.notEqual(fitTasks, ownErrors.length);
   assert.deepEqual([pooled.basisName, pooled.rough, pooled.label], ["size", true, "wide, low confidence"]);
   assert.deepEqual([own.basisName, own.rough, own.label], ["size", false, "similar"]);
+  assert.deepEqual([pooled.count, own.count], [fitTasks, fitTasks], "both ranges count feature fit tasks");
   const prediction = linePoint(feature, 5);
   assertWalkRange(pooled, prediction, errorsFor(sparse));
-  assertWalkRange(own, prediction, errorsFor(history, model));
+  assertWalkRange(own, prediction, ownErrors);
   const entries = [item("A", null, { size: value })];
   assert.deepEqual(newLogLines(entries, [pooled], newLogLines(entries, [own], [], 1), 2), []);
 });
@@ -3024,12 +3030,17 @@ test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 fea
   });
   const { fitted } = fitAll(history, "claude", 0);
   assert.equal(fitted.filter(({ candidate }) => candidate.model.kind === "single").length, names.length);
+  const rare = candidateOf(fitted.map(({ candidate }) => candidate), { kind: "type", type: "rare" });
+  assert.ok(rare, "the rare type has a candidate");
   let predictions = 0;
   let visits = 0;
   let maxPredictions = 0;
   let maxVisits = 0;
   for (const fit of fitted) {
     const walk = walkForward(history, "claude", 0, [fit]);
+    if (fit.candidate === rare) {
+      assert.deepEqual(walk.pools.get(rare), groupWalkErrors(history.slice(0, 4)), "the rare type has one signed walk error");
+    }
     const counts = `${walk.predictions} predictions and ${walk.visits} visits for one candidate`;
     assert.ok(walk.predictions <= WALK_TARGETS, counts);
     assert.ok(walk.visits <= 2 * history.length, counts);
