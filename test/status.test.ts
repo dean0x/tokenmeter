@@ -1231,6 +1231,19 @@ test("TP-17: equal family weights choose the first route in the registry", () =>
   assert.equal(buildUsage(rows).models[0]?.subscription, "claude");
 });
 
+test("TP-21: Codex log totals include the cache writes shown in subscriptions and models", () => {
+  const rows = [{ provider: "codex", model: "m", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([7, 2, 3, 5, 11]) }];
+  const { subscriptions, models } = overlay(buildUsage(rows), null);
+  const tokens = subscriptions.find((sub) => sub.id === "codex")?.tokens;
+  const model = models[0];
+  for (const period of ["today", "week", "month"] as const) {
+    const expected = { ...RAW, weighted: 71 };
+    assert.deepEqual(model?.[period], expected);
+    assert.deepEqual(tokens?.[period], { ...expected, total: 28, source: "logs" });
+    assert.equal(model?.routes?.["codex"]?.[period], 28);
+  }
+});
+
 function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly TaskEntry[], damaged = false): SelfCheckJson {
   const check = buildStatus(buildInput(lines, entries, damaged)).data.self_check;
   assert.ok(check !== null, "the self_check is missing");

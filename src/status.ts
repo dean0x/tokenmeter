@@ -13,7 +13,7 @@
 // again from that reading. It never scans.
 //
 // All JSON field names here are the output format: snake_case. Times are epoch
-// milliseconds. The cache write columns of Codex are null.
+// milliseconds.
 
 import { join } from "node:path";
 import {
@@ -352,12 +352,11 @@ export interface StatusOutputData extends Omit<StatusData, "codex_raw"> {
 // Building the snapshot data
 // ---------------------------------------------------------------------------
 
-export function tokensJson(totals: TokenTotals, provider: Provider | null): TokenColumnsJson {
-  const codex = provider === "codex";
+export function tokensJson(totals: TokenTotals, _provider?: Provider): TokenColumnsJson {
   return {
     input: totals.input,
-    cache_write: codex ? null : totals.cacheWrite5m,
-    cache_write_1h: codex ? null : totals.cacheWrite1h,
+    cache_write: totals.cacheWrite5m,
+    cache_write_1h: totals.cacheWrite1h,
     cache_read: totals.cacheRead,
     output: totals.output,
     weighted: totals.weighted,
@@ -416,9 +415,9 @@ function subscriptionJson(usage: SubscriptionUsage, root: RootState): Subscripti
     quota: quotaFromSamples(usage.latest, id === "claude" ? "record" : "rollouts"),
     week: { start: usage.week.start, end: usage.week.end, kind: usage.week.kind },
     tokens: {
-      today: tokensJson(usage.tokens.today, id),
-      week: tokensJson(usage.tokens.week, id),
-      month: tokensJson(usage.tokens.month, id),
+      today: tokensJson(usage.tokens.today),
+      week: tokensJson(usage.tokens.week),
+      month: tokensJson(usage.tokens.month),
     },
     forecast: usage.forecast === null ? null : forecastJson(usage.forecast),
     calibration: calibrationJson(usage.calibration),
@@ -943,9 +942,9 @@ export function buildStatus(input: BuildInput): BuiltStatus {
         return {
           name,
           subscription,
-          today: tokensJson(tokens.today, subscription),
-          week: tokensJson(tokens.week, subscription),
-          month: tokensJson(tokens.month, subscription),
+          today: tokensJson(tokens.today),
+          week: tokensJson(tokens.week),
+          month: tokensJson(tokens.month),
           route,
           routes: Object.fromEntries([...routes].map(([id, totals]) => [id, {
             today: rawTokens(totals.today), week: rawTokens(totals.week), month: rawTokens(totals.month),

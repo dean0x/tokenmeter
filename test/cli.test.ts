@@ -747,9 +747,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
     { ...claude.tokens.today, weighted: Math.round(claude.tokens.today.weighted) },
     { input: 112, cache_write: 720, cache_write_1h: 600, cache_read: 350, output: 84, weighted: CLAUDE_FIXTURE_WEIGHTED, total: 1866, source: "logs" },
   );
-  // Codex has no cache write columns; its input and output are counted.
-  assert.equal(codex.tokens.week.cache_write, null);
-  assert.equal(codex.tokens.week.cache_write_1h, null);
+  // The Codex cache write columns are zero when the log has no cache writes.
+  assert.equal(codex.tokens.week.cache_write, 0);
+  assert.equal(codex.tokens.week.cache_write_1h, 0);
   assert.ok(codex.tokens.week.input > 0 && codex.tokens.week.output > 0);
   assert.deepEqual(
     data.models.map((m: { name: string; subscription: string }) => [m.subscription, m.name]).filter(([s]: string[]) => s === "claude"),
@@ -859,7 +859,9 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   });
   assert.deepEqual([before.tokens.today.total, before.tokens.week.total, before.tokens.month.total], [2630, 2855, 2855]);
   assert.equal(before.tokens.today.input, 1420);
-  assert.equal(before.tokens.today.cache_write, null);
+  const { input, cache_write, cache_write_1h, cache_read, output, total } = before.tokens.today;
+  assert.deepEqual([cache_write, cache_write_1h], [30, 0]);
+  assert.equal(total, input + (cache_write ?? 0) + (cache_write_1h ?? 0) + cache_read + output);
   assert.equal(before.tokens.today.source, "logs");
   const claude = at(logs.subscriptions, 0);
   assert.equal(claude.tokens.month.total, SONNET_ALPHA_RAW + OPUS_BETA_RAW);

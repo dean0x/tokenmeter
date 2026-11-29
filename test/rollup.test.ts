@@ -188,9 +188,8 @@ test("in is input and every cache column, out is output, raw keeps the form of t
   const day = periods("sun").days.find((row) => row.start === "2026-11-01");
   assert.ok(day !== undefined);
   assert.deepEqual(day.subs.claude, { raw: { input: 2, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 20, weighted: 102 }, in: 2, out: 20 });
-  // The Codex cache write columns are null in raw, and the 3 tokens of the column count in `in`.
   assert.deepEqual(day.subs.codex, {
-    raw: { input: 4, cache_write: null, cache_write_1h: null, cache_read: 2, output: 1, weighted: 12.95 },
+    raw: { input: 4, cache_write: 3, cache_write_1h: 0, cache_read: 2, output: 1, weighted: 12.95 },
     in: 9, out: 1, account: null,
   });
   assert.equal(day.subs.total.in, 11);
@@ -210,7 +209,10 @@ test("each model has its own totals, two providers with one model name add up, a
   assert.deepEqual(Object.keys(day?.models ?? {}), ["only-codex", "shared", "small"]);
   assert.equal(day?.models["shared"]?.in, 8);
   assert.equal(day?.models["shared"]?.raw.cache_write, 5, "a name that Claude also has shows the cache write column");
-  assert.equal(day?.models["only-codex"]?.raw.cache_write, null);
+  assert.deepEqual(day?.models["only-codex"], {
+    raw: { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 100, weighted: 500 },
+    in: 0, out: 100,
+  });
 });
 
 test("a day row keeps the 40 models with the most tokens, a week and a month row 20, and the provider totals keep all of them", () => {
