@@ -385,7 +385,7 @@ test("a 1 hour cache write counts with weight 2", () => {
 test("tokens split by model, with folders merged and the models sorted by the week", () => {
   const analysis = run({ rows: SPLIT_ROWS, samples: [sample("claude", utc("2026-11-05T09:00:00Z"), 40)] });
   assert.deepEqual(
-    analysis.models.map((m) => [m.provider, m.name]),
+    analysis.models.map((m) => [m.route, m.name]),
     [["claude", "opus"], ["codex", "gpt-5"], ["claude", "sonnet"]],
   );
   const [opus, gpt, sonnet] = analysis.models;
@@ -398,10 +398,23 @@ test("tokens split by model, with folders merged and the models sorted by the we
   assert.deepEqual(sonnet?.tokens.month, totals({ output: 3 }, 15));
 });
 
-test("the same model name under two subscriptions stays two models", () => {
-  const rows = [row(NOW - HOUR_MS, "claude", "shared", { input: 1 }), row(NOW - HOUR_MS, "codex", "shared", { input: 2 })];
-  const names = run({ rows }).models.map((m) => `${m.provider}/${m.name}/${m.tokens.today.input}`);
-  assert.deepEqual([...names].sort(), ["claude/shared/1", "codex/shared/2"]);
+test("TP-16: names that match object properties sum by their normalized family", () => {
+  const at = NOW - HOUR_MS;
+  const rows = [row(at, "claude", "constructor", { input: 1 }), row(at, "codex", "constructor-2026", { input: 2 }),
+    row(at, "claude", "toString", { input: 4 }), row(at, "codex", "vendor/toString", { input: 8 })];
+  assert.deepEqual(run({ rows }).models.map((m) => [m.name, m.tokens.today.input]), [["tostring", 12], ["constructor", 3]]);
+});
+
+test("TP-16: readAnalysis keeps open route rows without adding them to subscriptions", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const slot = slotOf(NOW);
+  writeData(dataDir, "buckets-2026-11.json", JSON.stringify({ version: 2, rows: {
+    [bucketKey(slot, "proxy", "vendor/k3.1-pro", "proj")]: [3, 0, 0, 0, 0],
+    [bucketKey(slot, "next", "kimi-k3.1-pro-2026", "proj")]: [5, 0, 0, 0, 0],
+  } }));
+  const analysis = analysisOf(dataDir, NOW, UTC);
+  assert.deepEqual(analysis.models.map((m) => [m.name, m.tokens.today.input]), [["kimi-k3.1-pro", 8]]);
+  assert.deepEqual(analysis.subscriptions.map((s) => [s.provider, s.tokens.today.input]), [["claude", 0], ["codex", 0]]);
 });
 
 test("a subscription with no rows has zero totals and the periods stay filled", () => {

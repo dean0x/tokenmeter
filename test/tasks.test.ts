@@ -639,7 +639,7 @@ function tokens(part: Partial<TokenRecord>): TokenRecord {
   return { ...ZERO, ...part };
 }
 
-function row(ms: number, folder: string, part: Partial<TokenRecord>, provider: Provider = "claude", model = "m"): BucketRow {
+function row(ms: number, folder: string, part: Partial<TokenRecord>, provider: BucketRow["provider"] = "claude", model = "m"): BucketRow {
   return { slot: slotOf(ms), provider, model, folderKey: folder, tokens: tokens(part) };
 }
 
@@ -667,6 +667,13 @@ test("folder match: equal, or the window key followed by '-'; a sibling that ext
   );
   assert.equal(usage.totals.claude.input, 116);
   assert.equal(usage.shared, false);
+});
+
+test("task attribution keeps subscription totals separate from other routes", () => {
+  const rows = [row(T8, "-a-b", { input: 5 }), row(T8, "-a-b", { input: 7 }, "codex"),
+    row(T8, "-a-b", { input: 99 }, "proxy")];
+  const { totals } = only(attribute([window()], rows));
+  assert.deepEqual([totals.claude.input, totals.codex.input], [5, 7]);
 });
 
 test("the folder rule uses the keys that folderKey makes from paths", () => {

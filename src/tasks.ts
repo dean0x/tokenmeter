@@ -80,6 +80,7 @@ import {
   failure,
   horizonStartMs,
   isCount,
+  isSubscriptionRoute,
   openVersioned,
   readJson,
 } from "./store.ts";
@@ -743,13 +744,15 @@ export function attribute(
     }
   }
   for (const row of rows) {
+    const { provider } = row;
+    if (!isSubscriptionRoute(provider)) continue;
     const matched = matchingWindows(byFolder, row);
     if (matched.length === 0) continue;
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
-    const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[row.provider][period]));
+    const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
     for (const acc of matched) {
-      addColumns(acc.columns[row.provider], tokens);
-      for (const period of inside) addColumns(acc.periodColumns[row.provider][period], tokens);
+      addColumns(acc.columns[provider], tokens);
+      for (const period of inside) addColumns(acc.periodColumns[provider][period], tokens);
       if (matched.length > 1) acc.shared = true;
     }
   }

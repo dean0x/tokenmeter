@@ -72,7 +72,7 @@ import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import type { PoolConfig } from "./pool.ts";
-import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, openVersioned, readJson } from "./store.ts";
+import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
   type FreezeReport,
   type OpenItem,
@@ -179,12 +179,12 @@ export interface SubscriptionOutputJson extends SubscriptionJson {
   readonly account: AccountJson | null;
 }
 
-export interface ModelJson {
+export interface ModelJson extends PeriodTokensJson {
   readonly name: string;
-  readonly subscription: Provider;
-  readonly today: TokenColumnsJson;
-  readonly week: TokenColumnsJson;
-  readonly month: TokenColumnsJson;
+  readonly subscription: Provider | null;
+  // Older snapshots have neither route field.
+  readonly route?: string;
+  readonly routes?: Readonly<Record<string, Readonly<Record<PeriodName, number>>>>;
 }
 
 export interface ShareJson {
@@ -352,7 +352,7 @@ export interface StatusOutputData extends Omit<StatusData, "codex_raw"> {
 // Building the snapshot data
 // ---------------------------------------------------------------------------
 
-export function tokensJson(totals: TokenTotals, provider: Provider): TokenColumnsJson {
+export function tokensJson(totals: TokenTotals, provider: Provider | null): TokenColumnsJson {
   const codex = provider === "codex";
   return {
     input: totals.input,
@@ -938,13 +938,20 @@ export function buildStatus(input: BuildInput): BuiltStatus {
     collect: { at: input.nowMs, state: input.collectState, progress_pct: input.progressPct },
     subscriptions,
     models: analysis.models.slice(0, SNAPSHOT_MAX_MODELS).map(
-      (model): ModelJson => ({
-        name: model.name,
-        subscription: model.provider,
-        today: tokensJson(model.tokens.today, model.provider),
-        week: tokensJson(model.tokens.week, model.provider),
-        month: tokensJson(model.tokens.month, model.provider),
-      }),
+      ({ name, route, tokens, routes }): ModelJson => {
+        const subscription = isSubscriptionRoute(route) ? route : null;
+        return {
+          name,
+          subscription,
+          today: tokensJson(tokens.today, subscription),
+          week: tokensJson(tokens.week, subscription),
+          month: tokensJson(tokens.month, subscription),
+          route,
+          routes: Object.fromEntries([...routes].map(([id, totals]) => [id, {
+            today: rawTokens(totals.today), week: rawTokens(totals.week), month: rawTokens(totals.month),
+          }])),
+        };
+      },
     ),
     tasks: tasksJson(input, calibrations),
     estimates: estimates.map(estimateJson),

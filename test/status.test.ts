@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, analyze, totalsOf } from "../src/analysis.ts";
+import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
   MAX_STAGES,
@@ -36,7 +36,7 @@ import {
   overlayCodexAccount,
   refreshShares,
 } from "../src/status.ts";
-import type { Provider } from "../src/store.ts";
+import { type Provider, slotOf } from "../src/store.ts";
 import type { TaskEntry } from "../src/tasks.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
@@ -1200,6 +1200,36 @@ function buildInput(lines: readonly EstimateLogLine[], entries: readonly TaskEnt
     estimateLog: { lines, damaged },
   };
 }
+
+function buildUsage(rows: AnalysisInput["rows"], samples: AnalysisInput["samples"] = []): StatusData {
+  const input = buildInput([], []);
+  return buildStatus({ ...input, analysis: analyze({ nowMs: NOW, zone: UTC, rows, samples, observations: [], collectState: "ok" }) }).data;
+}
+
+test("TP-17: a family week adds quota and rolling weeks, with raw totals by route", () => {
+  const model = "m";
+  const folderKey = "p";
+  const rows = [
+    { model, folderKey, provider: "claude", slot: slotOf(START - HOUR), tokens: totalsOf([11]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(START - HOUR), tokens: totalsOf([0, 0, 0, 0, 4]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(NOW - 7 * 24 * HOUR), tokens: totalsOf([90]) },
+    { model, folderKey, provider: "claude", slot: slotOf(NOW), tokens: totalsOf([7]) },
+  ];
+  const built = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
+  const read = refreshShares(JSON.parse(JSON.stringify(built)) as StatusData, SEPARATE, NOW);
+  assert.deepEqual(read.models, [{
+    name: "m", subscription: null, route: "proxy",
+    today: columns(7), week: { ...columns(7), output: 4, weighted: 27 }, month: columns(7),
+    routes: { claude: { today: 7, week: 7, month: 7 }, proxy: { today: 0, week: 4, month: 0 } },
+  }]);
+});
+
+test("TP-17: equal family weights choose the first route in the registry", () => {
+  const rows = ["proxy", "codex", "claude", "ahead"].map((provider) => ({
+    provider, model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]),
+  }));
+  assert.equal(buildUsage(rows).models[0]?.subscription, "claude");
+});
 
 function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly TaskEntry[], damaged = false): SelfCheckJson {
   const check = buildStatus(buildInput(lines, entries, damaged)).data.self_check;
