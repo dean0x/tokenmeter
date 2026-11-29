@@ -9,6 +9,7 @@
 // read-only. The accumulators inside `analyze` are private and mutated in place.
 
 import {
+  CODEX_UTC_DAYS_MAX,
   PERCENT_MAX,
   type Result,
   TOKEN_BUCKETS,
@@ -34,6 +35,7 @@ import {
 import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
+  DAY_MS,
   type Provider,
   type StoreError,
   dayName,
@@ -444,14 +446,25 @@ function perProvider<T>(make: (provider: Provider) => T): Record<Provider, T> {
   return { claude: make("claude"), codex: make("codex") };
 }
 
-function codexRawByUtcDate(rows: readonly BucketRow[]): ReadonlyMap<string, number> {
-  const days = new Map<string, number>();
+// The Codex raw sums by UTC date, for the snapshot. A damaged bucket file can hold
+// any date, so the writer keeps the reader contract: only the dates from the store
+// horizon through tomorrow, at most CODEX_UTC_DAYS_MAX of them, and no date whose
+// sum is not a safe integer.
+function codexRawByUtcDate(rows: readonly BucketRow[], nowMs: number): ReadonlyMap<string, number> {
+  const firstDay = Math.floor(horizonStartMs(nowMs) / DAY_MS);
+  const lastDay = Math.floor(nowMs / DAY_MS) + 1;
+  const sums = new Map<number, number>();
   for (const row of rows) {
     if (row.provider !== "codex") continue;
+    const day = dayOfSlot(row.slot);
+    if (day < firstDay || day > lastDay) continue;
     const raw = rawTokens(row.tokens);
     if (raw === 0) continue;
-    const date = dayName(dayOfSlot(row.slot));
-    days.set(date, (days.get(date) ?? 0) + raw);
+    sums.set(day, (sums.get(day) ?? 0) + raw);
+  }
+  const days = new Map<string, number>();
+  for (const [day, sum] of sums) {
+    if (Number.isSafeInteger(sum) && days.size < CODEX_UTC_DAYS_MAX) days.set(dayName(day), sum);
   }
   return days;
 }
@@ -506,7 +519,7 @@ export function analyze(input: AnalysisInput): Analysis {
   const models = [...byModel.values()]
     .map((m): ModelUsage => ({ provider: m.provider, name: m.name, tokens: periodTotals(m.acc) }))
     .sort(compareModels);
-  return { today, month, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows) };
+  return { today, month, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
 }
 
 // ---------------------------------------------------------------------------

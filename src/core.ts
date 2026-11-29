@@ -144,6 +144,10 @@ export const STATUS_FINISHED_TASKS = 8;
 export const STATUS_OPEN_TASKS = 20;
 // The snapshot keeps every model up to this many; `usage` shows them all.
 export const SNAPSHOT_MAX_MODELS = 200;
+// The snapshot keeps the Codex raw sums of at most this many UTC dates, and its
+// reader refuses more. The writer keeps the dates from the store horizon through
+// tomorrow: at most HORIZON_DAYS + 31 + 1 = 39.
+export const CODEX_UTC_DAYS_MAX = 64;
 
 // The per-day totals. The 15 minute rows keep their short horizon; a day row
 // lives this many local days, today included, then it is pruned.

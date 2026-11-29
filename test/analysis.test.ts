@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SLOT_MS, type Result, type TokenRecord } from "../src/core.ts";
+import { CODEX_UTC_DAYS_MAX, SLOT_MS, type Result, type TokenRecord } from "../src/core.ts";
 import {
   type Analysis,
   type AnalysisInput,
@@ -131,6 +131,31 @@ test("analysis sums all five Codex columns by UTC date across the store horizon"
   ];
   const analysis = run({ rows, zone: must(zoneNamed("Europe/Berlin")) });
   assert.deepEqual(analysis.codexUtcDays, new Map([["2026-10-25", 9], ["2026-11-04", 15], ["2026-11-05", 13]]));
+});
+
+test("analysis keeps only the Codex UTC dates from the store horizon through tomorrow", () => {
+  // The last day of a 31-day month: the horizon is 2026-11-24 and tomorrow is 2027-01-01.
+  const nowMs = utc("2026-12-31T12:00:00Z");
+  const first = utc("2026-11-20T12:00:00Z");
+  const rows = Array.from({ length: 47 }, (_, i) => row(first + i * DAY_MS, "codex", "m", { input: 1 }));
+  rows.push(
+    row(utc("2026-11-23T23:45:00Z"), "codex", "m", { input: 5 }),
+    row(utc("2027-01-02T00:00:00Z"), "codex", "m", { input: 5 }),
+  );
+  const days = run({ nowMs, rows }).codexUtcDays;
+  const start = utc("2026-11-24T00:00:00Z");
+  const kept = Array.from({ length: 39 }, (_, i) => [new Date(start + i * DAY_MS).toISOString().slice(0, 10), 1] as const);
+  assert.deepEqual(days, new Map(kept));
+  assert.ok(days.size <= CODEX_UTC_DAYS_MAX, "the snapshot reader would refuse the dates");
+});
+
+test("analysis leaves out a Codex UTC date whose sum is not a safe integer", () => {
+  const rows = [
+    row(utc("2026-11-04T10:00:00Z"), "codex", "m", { input: Number.MAX_SAFE_INTEGER }),
+    row(utc("2026-11-04T11:00:00Z"), "codex", "m", { output: 1 }),
+    row(utc("2026-11-05T10:00:00Z"), "codex", "m", { input: 3 }),
+  ];
+  assert.deepEqual(run({ rows }).codexUtcDays, new Map([["2026-11-05", 3]]));
 });
 
 // ---------------------------------------------------------------------------

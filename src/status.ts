@@ -17,6 +17,7 @@
 
 import { join } from "node:path";
 import {
+  CODEX_UTC_DAYS_MAX,
   type Result,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
@@ -1014,8 +1015,6 @@ export function overlayClaudeQuota(data: StatusData, latest: LatestQuota, pool: 
     nowMs,
   );
 }
-
-const CODEX_UTC_DAYS_MAX = 64;
 
 type CodexRaw = Omit<CodexRawJson, "utc_days"> & { readonly utc_days: ReadonlyMap<string, number> };
 
