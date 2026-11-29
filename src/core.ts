@@ -238,6 +238,18 @@ export function sanitizeModel(value: unknown): string {
   return typeof value === "string" && MODEL_PATTERN.test(value) ? value : "other";
 }
 
+const FAMILY_DATE_SUFFIX = /-\d{4}(?:\d{4})?$/;
+const CURSOR_EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-k3.1-pro"]]);
+
+/** D3: Normalize the view name without a change to the stored model name. */
+export function familyOf(route: string, model: string): string {
+  const lower = model.toLowerCase();
+  const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
+  const name = route === "cursor" ? undated.replace(CURSOR_EFFORT_SUFFIX, "") : undated;
+  return sanitizeModel(FAMILY_ALIASES.get(name) ?? name);
+}
+
 // Cut first: the output length is the same, and the work stays bounded.
 export function folderKey(path: string): string {
   return path.slice(0, FOLDER_KEY_MAX).replace(/[^A-Za-z0-9]/g, "-");

@@ -34,6 +34,7 @@ import {
   type Result,
   compareText,
   errorRecord,
+  familyOf,
   folderKey,
   isFeatureName,
   isLabel,
@@ -183,6 +184,37 @@ test("only a final reserved tag makes a Claude key a proxy key", () => {
 test("the Cursor marker and monthly route model cap match the route contract", () => {
   assert.equal(CURSOR_ROUTE_ID_PREFIX, "msg_cursor_");
   assert.equal(ROUTE_MAX_MODELS_PER_MONTH, 32);
+});
+
+test("TP-16: model families drop vendor prefixes and dates and share the Kimi alias", () => {
+  const cases = [
+    ["claude", "claude-opus-4-5-20251101", "claude-opus-4-5"],
+    ["codex", "gpt-5.2-codex", "gpt-5.2-codex"],
+    ["proxy", "k3.1-pro", "kimi-k3.1-pro"],
+    ["proxy", "together/moonshotai/Kimi-K3.1-Pro", "kimi-k3.1-pro"],
+    ["proxy", "deepseek-ai/DeepSeek-V3-0324", "deepseek-v3"],
+    ["cursor", "auto", "auto"],
+    ["cursor", "claude-sonnet-4.6-fast", "claude-sonnet-4.6-fast"],
+    ["cursor", "claude-opus-4.6-highspeed", "claude-opus-4.6-highspeed"],
+  ] as const;
+  for (const [route, model, family] of cases) assert.equal(familyOf(route, model), family, model);
+});
+
+test("TP-16: only the Cursor route drops a final effort token", () => {
+  for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.equal(familyOf("cursor", `gpt-5.2-${effort}`), "gpt-5.2");
+  }
+  assert.equal(familyOf("cursor", "gpt-5.2-high-20251211"), "gpt-5.2");
+  assert.equal(familyOf("codex", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");
+  assert.equal(familyOf("future2", "gpt-5.2-high"), "gpt-5.2-high");
+});
+
+test("TP-16: family names follow the model grammar and do not use object properties as aliases", () => {
+  for (const model of ["vendor/", "vendor/a|b", "a".repeat(65)]) {
+    assert.equal(familyOf("proxy", model), "other", model);
+  }
+  assert.equal(familyOf("proxy", "constructor"), "constructor");
+  assert.equal(familyOf("proxy", "toString"), "tostring");
 });
 
 test("folderKey maps non-alphanumerics and caps at 200", () => {
