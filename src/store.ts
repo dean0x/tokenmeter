@@ -756,7 +756,11 @@ export class Store {
   // --- the backfill of the day rows ---
 
   get needsBackfill(): boolean {
-    return READ_ROUTES.some((route) => !this.#days.hasMark(route));
+    return this.pendingBackfillRoutes.length > 0;
+  }
+
+  get pendingBackfillRoutes(): readonly (typeof READ_ROUTES)[number][] {
+    return READ_ROUTES.filter((route) => !this.#days.hasMark(route));
   }
 
   // Old bucket months stay on disk. The backfill checks each pending route
@@ -765,8 +769,8 @@ export class Store {
     const listing = listDir(this.#dataDir, MAX_DATA_DIR_NAMES);
     if (!listing.ok) return failure("internal_error", ".");
     if (listing.value.capped) return failure("store_corrupt", ".");
-    for (const route of READ_ROUTES) {
-      if (!this.#days.hasMark(route)) this.#guards.set(route, { firstSlot: Number.POSITIVE_INFINITY, dates: new Set() });
+    for (const route of this.pendingBackfillRoutes) {
+      this.#guards.set(route, { firstSlot: Number.POSITIVE_INFINITY, dates: new Set() });
     }
     for (const file of [...listing.value.names].sort()) {
       if (!BUCKETS_NAME.test(file)) continue;

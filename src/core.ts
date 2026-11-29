@@ -159,7 +159,8 @@ export const DAYS_MAX_MODELS = 40;
 // bytes, for at most this long, and keeps at most this many message keys in
 // memory. Past one of them the backfill ends and the older days stay as they are.
 export const BACKFILL_BUDGET_BYTES = 1024 * MIB;
-export const BACKFILL_BUDGET_MS = 120_000;
+// Leave 10 s for overhead and one-file overrun under usage-pass.py's 60 s COLLECT_TIMEOUT.
+export const BACKFILL_BUDGET_MS = 30_000;
 export const BACKFILL_MAX_KEYS = 500_000;
 
 // The periods of the status output: rows kept of each kind (the newest). A week

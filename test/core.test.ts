@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
+  BACKFILL_BUDGET_MS,
   BASIS_SPENT,
   CHUNK_BYTES,
   CURSOR_ROUTE_ID_PREFIX,
@@ -30,6 +31,7 @@ import {
   ROUTES,
   ROUTE_MAX_MODELS_PER_MONTH,
   ROUTE_TOKEN,
+  SCAN_BUDGET_MS,
   SUBSCRIPTIONS,
   type Result,
   compareText,
@@ -88,6 +90,11 @@ import {
 installSuiteGuard();
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
+
+test("TP-7: the default backfill and scan budgets leave 10 s of the board timeout", () => {
+  assert.equal(BACKFILL_BUDGET_MS, 30_000);
+  assert.ok(BACKFILL_BUDGET_MS + SCAN_BUDGET_MS <= 50_000);
+});
 
 // ---------------------------------------------------------------------------
 // Test helpers

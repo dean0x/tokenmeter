@@ -25,6 +25,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  BACKFILL_BUDGET_MS,
   FOLDER_KEY_MAX,
   LOCK_REFRESH_MS,
   LOCK_STALE_MS,
@@ -39,6 +40,7 @@ import {
 } from "../src/core.ts";
 import { loadBucketRows, readAnalysis } from "../src/analysis.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
+import { DAYS_FILE } from "../src/days.ts";
 import { type FsDeps, acquireLock, defaultDeps, listDir, lstatEntry, prepareDataDir, removeFile } from "../src/fsafe.ts";
 import {
   type CollectError,
@@ -515,6 +517,24 @@ test("proxy usage keeps its model and counts only as Codex in buckets and days",
   });
 });
 
+test("TP-1: collect keeps each open proxy model and counts its reply once", (t) => {
+  const w = makeWorld(t);
+  const fixture = fixtureText("claude-proxy-open.jsonl");
+  put(claudeFile(w, "open-proxy"), fixture + fixture);
+
+  const report = passOk(w);
+
+  const slot = slotOf(Date.parse("2026-11-03T08:00:00Z"));
+  assert.deepEqual(totals(w), {
+    [bucketKey(slot, "proxy", "k3.1-pro", PROJECT)]: [10, 0, 0, 0, 5],
+    [bucketKey(slot, "proxy", "moonshotai/Kimi-K3.1-Pro", PROJECT)]: [20, 0, 0, 0, 6],
+    [bucketKey(slot, "proxy", "gemini-3-pro-preview", PROJECT)]: [30, 0, 0, 0, 7],
+    [bucketKey(slot, "proxy", "constructor", PROJECT)]: [1, 0, 0, 0, 1],
+    [bucketKey(slot, "proxy", "toString", PROJECT)]: [1, 0, 0, 0, 1],
+  });
+  assert.deepEqual(report.rows.skipped, { cursor_route: 4 });
+});
+
 test("TP-4, TP-9: an open proxy reply keeps the earliest slot and largest output on adjacent UTC days", (t) => {
   const w = makeWorld(t);
   const open = () => must(Store.open(w.data, { zone: HISTORY_ZONE, nowMs: NOW, backfillKeys: 10 }, DEPS));
@@ -919,7 +939,11 @@ test("TP-11: a pass counts 5000 proxy models with the excess in other", (t) => {
   const excess = count - ROUTE_MAX_MODELS_PER_MONTH;
   put(claudeFile(w, "flood"), Array.from({ length: count }, (_, i) => proxyLine(`cap${i}`, at, 1, `model-${i}`)).join(""));
 
-  assert.equal(passOk(w).rows.counted, count);
+  const report = passOk(w);
+  assert.equal(report.rows.counted, count);
+  assert.equal(report.rows.model_folds, excess);
+  assert.equal(report.rows.other_models, excess);
+  assert.equal(report.rows.bad_key, 0);
   const rows = totals(w);
   assert.equal(Object.keys(rows).length, ROUTE_MAX_MODELS_PER_MONTH + 1);
   assert.deepEqual(rows[bucketKey(slot, "proxy", "other", PROJECT)], [100 * excess, 0, 0, 30 * excess, excess]);
@@ -928,7 +952,7 @@ test("TP-11: a pass counts 5000 proxy models with the excess in other", (t) => {
     if (existsSync(path)) assert.ok(statSync(path).size <= file.cap, file.name);
   }
 
-  // Check the store's counters on a replay. Step 6 exposes them in the collect report.
+  // A replay reports folds even when the saved rows do not change.
   const replay = openTestStore(w);
   for (let i = 0; i < count; i += 1) {
     assert.equal(must(replay.applyClaude(`resp_cap${i}|proxy`, [slot, `model-${i}`, PROJECT, 100, 0, 0, 30, 1])), "repeat");
@@ -2091,6 +2115,54 @@ function rewriteLedgerEntry(
   ledger.files[key] = update(entry);
   writeFileSync(ledgerPath, JSON.stringify(ledger), { mode: 0o600 });
 }
+
+test("TP-46: without a limit override collect cuts backfill at the default budget", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-09-10T08:01:00Z";
+  put(claudeFile(w, "old-a"), proxyLine("oldA", at, 1, "k3.1-pro"));
+  put(claudeFile(w, "old-b"), proxyLine("oldB", at, 2, "k3.1-pro"));
+  let reads = 0;
+  const clock = { ...DEPS, nowMs: () => reads++ === 0 ? NOW : NOW + BACKFILL_BUDGET_MS };
+
+  const report = passOk(w, {}, clock);
+
+  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: true });
+});
+
+test("TP-5, TP-8: an upgrade backfills old proxy rows and re-reads a v1 horizon file only once", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "v1");
+  const at = "2026-11-03T08:01:00Z";
+  put(path, claudeLines({ id: "A", at, output: 4 }) + proxyLine("codex1", at, 5));
+  passOk(w, { zone: HISTORY_ZONE });
+  const initialBuckets = totals(w);
+  const initialDay = must(loadDayRows(w.data, DEPS)).get("2026-11-03");
+  assert.ok(initialDay);
+  const claude = initialDay.routes.get("claude");
+  const codex = initialDay.routes.get("codex");
+  put(join(w.data, DAYS_FILE), JSON.stringify({ version: 1, backfilled: true, cutThrough: null, days: {
+    "2026-11-03": { claude, codex, models: {} },
+  } }));
+  append(path, proxyLine("old1", "2026-09-10T08:01:00Z", 3, "k3.1-pro") + proxyLine("new1", at, 2, "k3.1-pro"));
+  rewriteLedgerEntry(w, path, (entry) => ({ ...entry, rev: 1, size: statSync(path).size, offset: statSync(path).size }));
+
+  const first = passOk(w, { zone: HISTORY_ZONE });
+
+  assert.deepEqual(first.backfill, { ran: true, files: 1, rows: 1, cut: false });
+  assert.equal(first.rows.repeats, 2);
+  assert.equal(first.rows.counted, 1);
+  assert.deepEqual(totals(w), {
+    ...initialBuckets,
+    [bucketKey(slotOf(Date.parse(at)), "proxy", "k3.1-pro", PROJECT)]: [100, 0, 0, 30, 2],
+  });
+  const rows = must(loadDayRows(w.data, DEPS));
+  assert.deepEqual(rows.get("2026-09-10")?.routes, new Map([["proxy", [100, 0, 0, 30, 3]]]));
+  assert.deepEqual(rows.get("2026-11-03")?.routes, new Map([["claude", claude], ["codex", codex], ["proxy", [100, 0, 0, 30, 2]]]));
+  assert.equal(rows.hasMark("cursor"), false);
+  const next = passOk(w, { zone: HISTORY_ZONE });
+  assert.equal(next.backfill.ran, false);
+  assert.equal(next.bytesRead, 0);
+});
 
 test("a legacy offset at EOF resumes a budget-cut re-read and counts each proxy row once", (t) => {
   const w = makeWorld(t);

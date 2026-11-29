@@ -1028,6 +1028,31 @@ test("periods: collect tells the one-time backfill of the day rows in days_backf
   assert.deepEqual(second.data.days_backfill, { ran: false, files: 0, rows: 0, cut: false });
 });
 
+for (const [flag, files] of [["1000", 1], ["600000", 2]] as const) {
+  test(`TP-46: collect uses the requested ${flag} ms backfill limit`, async (t) => {
+    const w = makeWorld(t);
+    const at = "2026-09-10T10:00:00Z";
+    put(claudeFile(w, "older"), claudeLine({ id: "older", at, model: "claude-sonnet-5-5" }));
+    put(claudeFile(w, "old"), claudeLine({ id: "old", at, model: "claude-sonnet-5-5" }));
+    let reads = 0;
+    const deps = { ...DEPS, nowMs: () => reads++ === 0 ? NOW : NOW + 5000 };
+
+    const run = await cli(w, [...collectArgs(w), "--backfill-ms", flag], { io: { deps } });
+
+    assert.equal(run.code, 0, run.text);
+    assert.deepEqual(run.env.data.days_backfill, { ran: true, files, rows: files, cut: files === 1 });
+  });
+}
+
+test("TP-46: invalid backfill limits and use on another command give usage_error without a write", async (t) => {
+  const w = makeWorld(t);
+  for (const flag of ["999", "600001", "1000.5", "1e3", "0x3e8", " 1000"]) {
+    assert.equal(failureOf(await cli(w, [...collectArgs(w), "--backfill-ms", flag])), "usage_error", flag);
+  }
+  assert.equal(failureOf(await cli(w, ["doctor", "--backfill-ms", "1000"])), "usage_error");
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
 test("periods: the week starts on the flag, else on the first weekday of the locale", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);

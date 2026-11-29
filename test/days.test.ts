@@ -133,14 +133,14 @@ function claudeLine(spec: ClaudeSpec): string {
   })}\n`;
 }
 
-function proxyLine(id: string, at: string, output: number): string {
+function proxyLine(id: string, at: string, output: number, model = "gpt-9-test"): string {
   return `${JSON.stringify({
     type: "assistant",
     timestamp: at,
     cwd: "/work/alpha",
     message: {
       id: `resp_${id}`,
-      model: "gpt-9-test",
+      model,
       usage: { input_tokens: 100, cache_read_input_tokens: 30, output_tokens: output },
     },
   })}\n`;
@@ -441,14 +441,28 @@ test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new su
   const date = "2026-08-10";
   const row = { claude: [1000, 0, 0, 0, 100], codex: [100, 0, 0, 30, 7], models: {} };
   writeFileSync(file, JSON.stringify({ ...FILE, days: { [date]: row } }));
-  seedOldBuckets(w);
-  put(claudeFile(w, "v1"), claudeLine({ id: "native", at: `${date}T10:00:00Z`, output: 100 }) + proxyLine("codex", `${date}T11:00:00Z`, 7));
+  const slot = slotOf(Date.parse(`${date}T10:00:00Z`));
+  writeFileSync(join(w.data, bucketsFileName("2026-08")), JSON.stringify({ version: 1, rows: {
+    [bucketKey(slot, "claude", "claude-sonnet-5-5", PROJECT)]: row.claude,
+    [bucketKey(slot, "codex", "gpt-9-test", PROJECT)]: row.codex,
+  } }));
+  put(claudeFile(w, "v1"),
+    claudeLine({ id: "native", at: `${date}T10:00:00Z`, output: 100 }) +
+    proxyLine("codex", `${date}T11:00:00Z`, 7) +
+    proxyLine("open1", `${date}T12:00:00Z`, 3, "k3.1-pro"));
+  for (const name of ["old-a", "old-b"]) {
+    put(codexFile(w, name, "2026/08/10"), codexEvent(`${date}T12:00:00Z`, 1), Date.parse(`${date}T13:00:00Z`));
+  }
 
-  assert.deepEqual(passOk(w).backfill, { ran: true, files: 1, rows: 0, cut: false });
+  // The old Codex files would fill the discovery cap if proxy backfill visited that root.
+  assert.deepEqual(passOk(w, { maxFilesPerPass: 2 }).backfill, { ran: true, files: 1, rows: 1, cut: false });
   assert.equal(passOk(w).backfill.ran, false);
 
   const saved = JSON.parse(readFileSync(file, "utf8"));
-  assert.deepEqual(saved.days, { [date]: { routes: { claude: row.claude, codex: row.codex }, models: {} } });
+  assert.deepEqual(saved.days, { [date]: {
+    routes: { claude: row.claude, codex: row.codex, proxy: [100, 0, 0, 30, 3] },
+    models: { "proxy|k3.1-pro": [100, 0, 0, 30, 3] },
+  } });
   assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } });
 });
 
@@ -502,12 +516,12 @@ test("TP-6: a timed backfill marks the pending proxy route and does not run twic
   const w = makeWorld(t);
   const file = join(w.data, DAYS_FILE);
   writeFileSync(file, JSON.stringify({ ...FILE, days: {} }));
-  put(claudeFile(w, "old-a"), proxyLine("old-a", "2026-09-10T10:00:00Z", 1), NOW - 20 * DAY_MS);
-  put(claudeFile(w, "old-b"), proxyLine("old-b", "2026-09-09T10:00:00Z", 2), NOW - 21 * DAY_MS);
+  put(claudeFile(w, "old-a"), proxyLine("old-a", "2026-09-10T10:00:00Z", 1, "k3.1-pro"), NOW - 20 * DAY_MS);
+  put(claudeFile(w, "old-b"), proxyLine("old-b", "2026-09-09T10:00:00Z", 2, "k3.1-pro"), NOW - 21 * DAY_MS);
 
   const report = must(collect(inputOf(w, { maxBackfillMs: 1000 }), jumpDeps(NOW, NOW + 5000)));
 
-  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 0, cut: true });
+  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: true });
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.marks, {
     claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" },

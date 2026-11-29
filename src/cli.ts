@@ -22,6 +22,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  BACKFILL_BUDGET_MS,
   type ErrorCode,
   type ErrorRecord,
   type Result,
@@ -180,17 +181,17 @@ type CommandName =
   | "config"
   | "record"
   | "statusline";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--week-start";
+type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--week-start" | "--backfill-ms";
 
 const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--week-start"];
+const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--week-start", "--backfill-ms"];
 const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
 const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root"];
 // The periods of status and usage take the first day of the week.
 const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
 // Root flags are for the two commands that look at the sources.
 const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
-  collect: ROOT_FLAGS,
+  collect: [...ROOT_FLAGS, "--backfill-ms"],
   doctor: ROOT_FLAGS,
   status: PERIOD_FLAGS,
   usage: PERIOD_FLAGS,
@@ -308,11 +309,19 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 
 function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps, zone, budget } = ctx.io;
+  const flag = ctx.flags.get("--backfill-ms");
+  let maxBackfillMs = BACKFILL_BUDGET_MS;
+  if (flag !== undefined) {
+    if (!/^[0-9]{4,6}$/.test(flag)) return fail("usage_error");
+    maxBackfillMs = Number(flag);
+    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return fail("usage_error");
+  }
+
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
   const dataDir = dir.value;
 
-  const scanned = collect({ dataDir, roots: rootsOf(ctx), budget, zone }, deps);
+  const scanned = collect({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const report = scanned.value;
   const nowMs = deps.nowMs();
