@@ -7,8 +7,8 @@ import {
   type TokenRecord,
   TOKEN_BUCKETS,
   WEIGHTS,
-  providerOfClaudeKey,
   rawTokens,
+  routeOfClaudeKey,
   weighted,
 } from "../src/core.ts";
 import { type Row, type RowScan, readRows } from "../src/lines.ts";
@@ -192,7 +192,7 @@ test("claude fixture: each row gives its five buckets or a skip reason", () => {
   assert.deepEqual(outcomes.map(summarise), expected);
 });
 
-test("claude proxy fixture: only valid proxy rows keep their model, key and token counts", () => {
+test("TP-3: the Codex proxy fixture keeps its Codex keys, models and token counts", () => {
   const { outcomes } = runClaude("claude-proxy.jsonl");
   const actual = outcomes.map((outcome) => {
     if (!outcome.ok) return outcome.error;
@@ -204,9 +204,27 @@ test("claude proxy fixture: only valid proxy rows keep their model, key and toke
     ["resp_A|codex", "gpt-9-test", [100, 0, 0, 30, 20]],
     ["resp_A|codex", "gpt-9-test", [100, 0, 0, 30, 30]],
     ["resp_B|codex", "gpt-9-test", [50, 0, 0, 10, 5]],
+    ["resp_C|proxy", "other-test", [1, 0, 0, 0, 1]],
     "missing_id",
     "missing_id",
-    "missing_id",
+  ]);
+});
+
+test("TP-1, TP-2: open proxy rows keep their models but Cursor rows skip", () => {
+  const { outcomes } = runClaude("claude-proxy-open.jsonl");
+  const actual = outcomes.map((outcome) => {
+    if (!outcome.ok) return outcome.error;
+    const { key, model, tokens } = outcome.value;
+    return [key, routeOfClaudeKey(key), model, bucketsOf(tokens)];
+  });
+  assert.deepEqual(actual, [
+    ["chatcmpl-kimi1|proxy", "proxy", "k3.1-pro", [10, 0, 0, 0, 5]],
+    ["chatcmpl-together1|proxy", "proxy", "moonshotai/Kimi-K3.1-Pro", [20, 0, 0, 0, 6]],
+    ["msg_2f6a579a|proxy", "proxy", "gemini-3-pro-preview", [30, 0, 0, 0, 7]],
+    ["msg_X1|proxy", "proxy", "constructor", [1, 0, 0, 0, 1]],
+    ["msg_X2|proxy", "proxy", "toString", [1, 0, 0, 0, 1]],
+    "cursor_route",
+    "cursor_route",
   ]);
 });
 
@@ -217,12 +235,15 @@ test("claude proxy: the key preserves a 128-character message id", () => {
   assert.equal(outcome.ok ? outcome.value.key : outcome.error, `${id}|codex`);
 });
 
-test("claude keys: only the reserved suffix marks a row as Codex", () => {
-  const message = { id: "resp_X", model: "gpt-9-test" };
-  const proxy = must(parseClaudeRow(assistantRow(BASE_USAGE, message, { requestId: undefined }), NOW));
-  const native = must(parseClaudeRow(assistantRow(BASE_USAGE, message, { requestId: "codex_other" }), NOW));
-  assert.equal(providerOfClaudeKey(proxy.key), "codex");
-  assert.equal(providerOfClaudeKey(native.key), "claude");
+test("TP-3: a request id that contains a reserved tag stays on the Claude route", () => {
+  for (const model of ["gpt-9-test", "k3.1-pro"]) {
+    const row = assistantRow(BASE_USAGE, { id: "resp_X", model }, { requestId: "codex_other" });
+    const outcome = parseClaudeRow(row, NOW);
+    assert.deepEqual(
+      outcome.ok ? [outcome.value.key, routeOfClaudeKey(outcome.value.key), outcome.value.model] : outcome.error,
+      ["resp_X|codex_other", "claude", model],
+    );
+  }
 });
 
 test("claude fixture: the line reader counts the bad lines by reason", () => {
@@ -325,8 +346,8 @@ test("claude: bad or out of range times skip the row", () => {
   }
 });
 
-test("claude: an invalid or reserved request id skips even a proxy-shaped message", () => {
-  const ids = [null, 7, "", "req with space", "req|pipe", "r".repeat(129), "codex"];
+test("TP-3: an invalid or reserved request id skips even a proxy-shaped message", () => {
+  const ids = [null, 7, "", "req with space", "req|pipe", "r".repeat(129), "codex", "proxy"];
   for (const requestId of ids) {
     const row = assistantRow(
       { output_tokens: -1 },
@@ -337,17 +358,32 @@ test("claude: an invalid or reserved request id skips even a proxy-shaped messag
   }
 });
 
-test("claude: a missing request id requires a safe proxy message id and model", () => {
-  const cases: Row[] = [
-    assistantRow(BASE_USAGE, {}, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X", model: "other-test" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X", model: "gpt-unsafe model" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { model: "gpt-9-test" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X|other", model: "gpt-9-test" }, { requestId: undefined }),
-  ];
-  for (const row of cases) {
-    assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: "missing_id" });
+test("TP-2: a row without a request id skips with a closed reason", () => {
+  const cases = [
+    ["msg_codex", "k3.1-pro", "shared_id"],
+    ["msg_X", "claude-sonnet-5-5", "missing_id"],
+    ["msg_X", "gpt-9-test", "missing_id"],
+    ["msg_X", "k".repeat(65), "bad_model"],
+    ["msg_X", "other", "bad_model"],
+    ["resp_X", "gpt-unsafe model", "bad_model"],
+    ["resp_X|other", "gpt-9-test", "missing_id"],
+  ] as const;
+  for (const [id, model, reason] of cases) {
+    const row = assistantRow(BASE_USAGE, { id, model }, { requestId: undefined });
+    assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: reason }, id);
   }
+});
+
+test("TP-2: the Cursor reason takes priority over the reserved request id reason", () => {
+  const row = assistantRow(BASE_USAGE, { id: "msg_cursor_A" }, { requestId: "codex" });
+  assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: "cursor_route" });
+});
+
+test("TP-1: a proxy model of 64 characters stays out of the dedupe key", () => {
+  const model = "k".repeat(64);
+  const row = assistantRow(BASE_USAGE, { id: "resp_X", model }, { requestId: undefined });
+  const outcome = parseClaudeRow(row, NOW);
+  assert.deepEqual(outcome.ok ? [outcome.value.key, outcome.value.model] : outcome.error, ["resp_X|proxy", model]);
 });
 
 test("claude: a missing or unsafe message id skips the row", () => {
@@ -909,6 +945,7 @@ test("codex quota: a counted event carries its samples too", () => {
 const FIXTURE_NAMES = [
   "claude-basic.jsonl",
   "claude-proxy.jsonl",
+  "claude-proxy-open.jsonl",
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",

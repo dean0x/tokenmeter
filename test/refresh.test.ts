@@ -9,7 +9,7 @@ import {
   ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, USAGE_INTERVAL_MS, readAccountFile, writeAccountFile, type AccountFile,
 } from "../src/account-usage.ts";
 import { writeAppServerSetting } from "../src/config.ts";
-import { STORE_VERSION } from "../src/core.ts";
+import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { readRefreshState, REFRESH_INTERVAL_MS, writeRefreshState } from "../src/gate.ts";
 import { readCodexLatest } from "../src/quota.ts";
@@ -104,7 +104,7 @@ function assertQuiet(run: Awaited<ReturnType<typeof runBin>["done"]>): void {
 }
 
 function accountFile(binKey: string | null, attempt: AccountFile["attempt"] = "error", now = NOW): AccountFile {
-  return { version: STORE_VERSION, fetched_at: null, attempt_at: now, attempt, bin_key: binKey, rows: [] };
+  return { version: ACCOUNT_USAGE_VERSION, fetched_at: null, attempt_at: now, attempt, bin_key: binKey, rows: [] };
 }
 
 function assertLimits(box: Sandbox): void {

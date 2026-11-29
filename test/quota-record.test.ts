@@ -1218,7 +1218,7 @@ test("codex latest: the HUD reader ignores a newer version with valid windows", 
   assert.deepEqual(readCodexLatest(w.dir, NOW, BASE_DEPS), []);
 });
 
-test("codex latest: the Codex writer replaces a newer version with version 1", (t) => {
+test("TP-13: the Codex quota writer replaces a newer version with version 1", (t) => {
   const w = makeWorld(t);
   const path = writeLatest(w, { version: 2, claude: {}, codex: { week: storedPoint(40, WEEK_RESET_MS, NOW) } });
   const sample = { window: "week", at: NOW, usedPercent: 10, resetsAt: WEEK_RESET_MS } as const;
@@ -1236,7 +1236,7 @@ test("writer: the statusline writer replaces a newer latest file with version 1"
   assert.deepEqual(readLatestQuota(w.dir, NOW, BASE_DEPS).five_hour, { known: true, ...quota.five_hour, at: NOW });
 });
 
-test("codex latest: a version 1 reading without metadata defaults to rollouts and not reached", (t) => {
+test("TP-13: a version 1 Codex quota reading without metadata defaults to rollouts and not reached", (t) => {
   const w = makeWorld(t);
   const at = NOW - 8 * DAY_MS;
   const resetsAt = at + HOUR_MS;

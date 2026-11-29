@@ -11,10 +11,12 @@
 import {
   CODEX_UTC_DAYS_MAX,
   PERCENT_MAX,
+  ROUTES,
   type Result,
   TOKEN_BUCKETS,
   type TokenRecord,
   compareText,
+  familyOf,
   ok,
   percentile,
   rawTokens,
@@ -27,6 +29,7 @@ import {
   WEEK_MS,
   type WeekPeriod,
   type Zone,
+  currentWeek,
   monthPeriod,
   slotRange,
   todayPeriod,
@@ -41,6 +44,7 @@ import {
   dayName,
   dayOfSlot,
   horizonStartMs,
+  isSubscriptionRoute,
   loadBucketMonth,
   monthName,
   parseBucketKey,
@@ -60,13 +64,13 @@ export const NOT_READY_LABEL = "not ready";
 
 export interface BucketRow {
   readonly slot: number;
-  readonly provider: Provider;
+  readonly provider: string;
   readonly model: string;
   readonly folderKey: string;
   readonly tokens: TokenRecord;
 }
 
-// Five raw columns and their weighted value. Codex never has a 1 hour cache write.
+// Five raw columns and their weighted value.
 export interface TokenTotals extends TokenRecord {
   readonly weighted: number;
 }
@@ -78,9 +82,10 @@ export interface PeriodTotals {
 }
 
 export interface ModelUsage {
-  readonly provider: Provider;
+  readonly route: string;
   readonly name: string;
   readonly tokens: PeriodTotals;
+  readonly routes: ReadonlyMap<string, PeriodTotals>;
 }
 
 // Weighted tokens for 1 percent of the week. `intervals` is the number of valid
@@ -125,6 +130,7 @@ export interface SubscriptionUsage {
 export interface Analysis {
   readonly today: Period;
   readonly month: Period;
+  readonly rollingWeek: WeekPeriod;
   // Always claude, then codex.
   readonly subscriptions: readonly SubscriptionUsage[];
   // Every model with tokens in a period, the largest week first.
@@ -218,15 +224,14 @@ export type PeriodName = "today" | "week" | "month";
 
 export const PERIOD_NAMES: readonly PeriodName[] = ["today", "week", "month"];
 
-// The slots of the three periods of each subscription. Today and the month are
-// the same for both; the week is the week of the subscription.
-export type PeriodSlots = Readonly<Record<Provider, Readonly<Record<PeriodName, SlotRange>>>>;
+// Task routes share today and the month. Proxy uses a rolling week, not a quota week.
+export type PeriodSlots = Readonly<Record<Provider | "proxy", Readonly<Record<PeriodName, SlotRange>>>>;
 
 const NO_SLOTS: SlotRange = { from: 0, to: 0 };
 const NO_PERIODS = { today: NO_SLOTS, week: NO_SLOTS, month: NO_SLOTS };
 
 // Periods that hold no slot.
-export const NO_PERIOD_SLOTS: PeriodSlots = { claude: NO_PERIODS, codex: NO_PERIODS };
+export const NO_PERIOD_SLOTS: PeriodSlots = { claude: NO_PERIODS, codex: NO_PERIODS, proxy: NO_PERIODS };
 
 export function periodSlots(analysis: Analysis): PeriodSlots {
   const today = slotRange(analysis.today);
@@ -235,13 +240,38 @@ export function periodSlots(analysis: Analysis): PeriodSlots {
     const week = analysis.subscriptions.find((s) => s.provider === provider)?.week;
     return { today, week: week === undefined ? NO_SLOTS : slotRange(week), month };
   };
-  return { claude: of("claude"), codex: of("codex") };
+  return { claude: of("claude"), codex: of("codex"), proxy: { today, week: slotRange(analysis.rollingWeek), month } };
 }
 
 function compareModels(a: ModelUsage, b: ModelUsage): number {
-  const byWeek = b.tokens.week.weighted - a.tokens.week.weighted;
-  if (byWeek !== 0) return byWeek;
-  return compareText(`${a.provider}/${a.name}`, `${b.provider}/${b.name}`);
+  return b.tokens.week.weighted - a.tokens.week.weighted || compareText(a.name, b.name);
+}
+
+const ROUTE_ORDER = new Map<string, number>(ROUTES.map((route, index) => [route, index]));
+
+interface FamilyAcc {
+  readonly firstRoute: string;
+  readonly routes: Map<string, PeriodAcc>;
+}
+
+// The snapshot ranks families and their routes by weighted week use.
+function modelUsage(name: string, family: FamilyAcc): ModelUsage {
+  const sum = newAcc();
+  const routes = new Map<string, PeriodTotals>();
+  let route = family.firstRoute;
+  let bestWeight = -1;
+  for (const [id, acc] of family.routes) {
+    const totals = periodTotals(acc);
+    routes.set(id, totals);
+    for (const period of PERIOD_NAMES) addColumns(sum[period], totals[period]);
+    const weight = totals.week.weighted;
+    const order = (ROUTE_ORDER.get(id) ?? ROUTES.length) - (ROUTE_ORDER.get(route) ?? ROUTES.length);
+    if (weight > bestWeight || (weight === bestWeight && (order || compareText(id, route)) < 0)) {
+      route = id;
+      bestWeight = weight;
+    }
+  }
+  return { route, name, tokens: periodTotals(sum), routes };
 }
 
 // ---------------------------------------------------------------------------
@@ -477,18 +507,30 @@ export function analyze(input: AnalysisInput): Analysis {
   const todaySlots = slotRange(today);
   const monthSlots = slotRange(month);
   const weekSlots = perProvider((provider) => slotRange(weeks[provider]));
+  const rollingWeek = currentWeek(null, nowMs);
+  const rollingSlots = slotRange(rollingWeek);
 
   const bySubscription = perProvider(newAcc);
-  const byModel = new Map<string, { readonly provider: Provider; readonly name: string; readonly acc: PeriodAcc }>();
+  const byFamily = new Map<string, FamilyAcc>();
   for (const row of rows) {
+    const route = row.provider;
+    const subscription = isSubscriptionRoute(route) ? route : null;
     const inToday = within(row.slot, todaySlots);
-    const inWeek = within(row.slot, weekSlots[row.provider]);
+    const inWeek = within(row.slot, subscription === null ? rollingSlots : weekSlots[subscription]);
     const inMonth = within(row.slot, monthSlots);
     if (!inToday && !inWeek && !inMonth) continue;
-    const key = `${row.provider}|${row.model}`;
-    const model = byModel.get(key) ?? { provider: row.provider, name: row.model, acc: newAcc() };
-    byModel.set(key, model);
-    for (const acc of [bySubscription[row.provider], model.acc]) {
+    const name = familyOf(route, row.model);
+    let family = byFamily.get(name);
+    if (family === undefined) {
+      family = { firstRoute: route, routes: new Map() };
+      byFamily.set(name, family);
+    }
+    let routeAcc = family.routes.get(route);
+    if (routeAcc === undefined) {
+      routeAcc = newAcc();
+      family.routes.set(route, routeAcc);
+    }
+    for (const acc of subscription === null ? [routeAcc] : [routeAcc, bySubscription[subscription]]) {
       if (inToday) addColumns(acc.today, row.tokens);
       if (inWeek) addColumns(acc.week, row.tokens);
       if (inMonth) addColumns(acc.month, row.tokens);
@@ -516,10 +558,8 @@ export function analyze(input: AnalysisInput): Analysis {
     };
   });
 
-  const models = [...byModel.values()]
-    .map((m): ModelUsage => ({ provider: m.provider, name: m.name, tokens: periodTotals(m.acc) }))
-    .sort(compareModels);
-  return { today, month, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
+  const models = [...byFamily].map(([name, family]) => modelUsage(name, family)).sort(compareModels);
+  return { today, month, rollingWeek, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +587,10 @@ export function loadBucketRows(
       if (parts === null) continue;
       const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = columns;
       rows.push({
-        ...parts,
+        slot: parts.slot,
+        provider: parts.route,
+        model: parts.model,
+        folderKey: parts.folderKey,
         tokens: {
           input: input ?? 0,
           cacheWrite5m: cacheWrite5m ?? 0,

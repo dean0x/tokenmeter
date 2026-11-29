@@ -7,7 +7,8 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { USAGE_INTERVAL_MS, writeAccountFile } from "../src/account-usage.ts";
 import { writeAppServerSetting } from "../src/config.ts";
-import { SCHEMA_ID, STORE_VERSION, asRow, parseJson } from "../src/core.ts";
+import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
+import { SCHEMA_ID, asRow, parseJson } from "../src/core.ts";
 import { readRefreshState, writeRefreshState, type RefreshOutcome } from "../src/gate.ts";
 import { storeAppServerReading, storeCodexQuota } from "../src/quota.ts";
 import { resolveCodex } from "../src/spawn.ts";
@@ -214,7 +215,7 @@ for (const [age, starts] of [[MINUTE, 1], [0, 0]] as const) {
   test(`hud starts ${starts} refresh when usage is due and limits are ${age === 0 ? "fresh" : "due"}`, POSIX, (t) => {
     const { box, env } = setup(t);
     assert.ok(writeAccountFile(box.dataDir, {
-      version: STORE_VERSION, fetched_at: null, attempt_at: NOW - USAGE_INTERVAL_MS,
+      version: ACCOUNT_USAGE_VERSION, fetched_at: null, attempt_at: NOW - USAGE_INTERVAL_MS,
       attempt: "error", bin_key: null, rows: [],
     }).ok);
     assert.ok(storeAppServerReading(box.dataDir, [{

@@ -1,14 +1,14 @@
 // The per-day totals (days.json), kept next to the 15 minute rows.
 //
-//   days.json   { version, backfilled, cutThrough, days: { "YYYY-MM-DD": { claude, codex, models } } }
+//   days.json   { version, marks: { route: { cutThrough } }, days: { date: { routes, models } } }
 //
-// `backfilled` is true once the one-time backfill ran. `cutThrough` is null when
-// it read everything, else the last day that a limit may have left incomplete.
+// A mark ends the one-time backfill for a route. `cutThrough` is null when the
+// backfill read all rows, or the last day that a limit may have left incomplete.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
-// belongs to the day that holds the start of its slot. `claude` and `codex` hold
-// the five raw columns of the provider, `models` the same for each model, under
-// the key "provider|model". A day with no tokens has no row. A row lives
+// belongs to the day that holds the start of its slot. `routes` holds the five
+// raw columns per route. `models` holds the same columns per "route|model".
+// A day with no tokens has no row. A row lives
 // DAYS_HORIZON_DAYS days, then it is pruned.
 //
 // Inside the horizon of the 15 minute rows, a day row is the sum of its 15 minute
@@ -18,11 +18,11 @@
 // This module holds the data and its text form only. It imports nothing from the
 // store (the store imports it) and nothing at run time from periods.ts.
 
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, TOKEN_BUCKETS, compareText, weighted } from "./core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS, compareText, weighted } from "./core.ts";
 import type { Zone } from "./periods.ts";
-import type { Provider } from "./store.ts";
 
 export const DAYS_FILE = "days.json";
+export const READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
 
 const DAY_MS = 86_400_000;
 const DATE_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -106,48 +106,49 @@ export function topModels<T extends readonly number[]>(
 }
 
 export interface DayTotals {
-  readonly claude: number[];
-  readonly codex: number[];
-  // Key "provider|model".
+  readonly routes: Map<string, number[]>;
+  // Key "route|model".
   readonly models: Map<string, number[]>;
 }
 
-function modelKey(provider: Provider, model: string): string {
-  return `${provider}|${model}`;
+export interface DayMark extends Readonly<Record<string, unknown>> {
+  readonly cutThrough: string | null;
 }
 
 export class DayRows {
   readonly #days = new Map<string, DayTotals>();
-  #backfilled: boolean;
-  #cutThrough: string | null;
+  readonly #fromFile = new WeakSet<DayTotals>();
+  readonly #marks: Map<string, DayMark>;
   #dirty = false;
 
-  // `cutThrough` is the last day that a cut backfill may have left incomplete.
-  constructor(backfilled: boolean, cutThrough: string | null = null) {
-    this.#backfilled = backfilled;
-    this.#cutThrough = cutThrough;
+  // A v1 backfill mark covers both subscription routes.
+  constructor(marks: ReadonlyMap<string, DayMark> | boolean = false, cutThrough: string | null = null) {
+    this.#marks = new Map(typeof marks === "boolean" ? undefined : marks);
+    if (marks === true) {
+      for (const route of SUBSCRIPTIONS) this.#marks.set(route, { cutThrough });
+    }
   }
 
-  get backfilled(): boolean {
-    return this.#backfilled;
-  }
-
-  // The last day that the backfill may not have covered whole, or null when it
-  // read everything. A day after it comes from the normal scan only.
+  // The last date that any backfill may have left incomplete.
   get cutThrough(): string | null {
-    return this.#cutThrough;
+    let latest: string | null = null;
+    for (const { cutThrough } of this.#marks.values()) {
+      if (cutThrough !== null && (latest === null || cutThrough > latest)) latest = cutThrough;
+    }
+    return latest;
   }
 
   get dirty(): boolean {
     return this.#dirty;
   }
 
-  // Marks the one-time backfill as done, with the last day that it may have left
-  // incomplete when a limit cut it. It is the only change that a load makes.
-  markBackfilled(cutThrough: string | null): void {
-    if (this.#backfilled) return;
-    this.#backfilled = true;
-    this.#cutThrough = cutThrough;
+  hasMark(route: string): boolean {
+    return this.#marks.has(route);
+  }
+
+  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null): void {
+    if (this.hasMark(route)) return;
+    this.#marks.set(route, { cutThrough });
     this.#dirty = true;
   }
 
@@ -162,19 +163,30 @@ export class DayRows {
 
   // Puts a row read from the file. It does not mark the rows as changed.
   load(date: string, row: DayTotals): void {
+    this.#fromFile.add(row);
     this.#days.set(date, row);
   }
 
   // Adds (+1) or removes (-1) five columns of one model on one day.
-  add(date: string, provider: Provider, model: string, tokens: readonly number[], sign: 1 | -1): void {
+  add(date: string, route: string, model: string, tokens: readonly number[], sign: 1 | -1): void {
     let day = this.#days.get(date);
     if (day === undefined) {
       if (sign < 0) return;
-      day = { claude: zeroColumns(), codex: zeroColumns(), models: new Map() };
+      day = { routes: new Map(), models: new Map() };
       this.#days.set(date, day);
     }
-    addColumns(day[provider], tokens, sign);
-    const key = modelKey(provider, model);
+    const total = day.routes.get(route) ?? zeroColumns();
+    addColumns(total, tokens, sign);
+    if (isZeroColumns(total)) {
+      day.routes.delete(route);
+      for (const name of READ_ROUTES) {
+        const columns = day.routes.get(name);
+        if (columns !== undefined && isZeroColumns(columns)) day.routes.delete(name);
+      }
+    } else {
+      day.routes.set(route, total);
+    }
+    const key = `${route}|${model}`;
     let row = day.models.get(key);
     if (row === undefined && sign > 0) {
       row = zeroColumns();
@@ -184,7 +196,7 @@ export class DayRows {
       addColumns(row, tokens, sign);
       if (isZeroColumns(row)) day.models.delete(key);
     }
-    if (isZeroColumns(day.claude) && isZeroColumns(day.codex)) this.#days.delete(date);
+    if (day.routes.size === 0 && day.models.size === 0) this.#days.delete(date);
     this.#dirty = true;
   }
 
@@ -205,9 +217,18 @@ export class DayRows {
     for (const date of this.dates()) {
       const day = this.#days.get(date);
       if (day === undefined) continue;
-      const kept = topModels(day.models).sort((a, b) => compareText(a[0], b[0]));
-      days[date] = { claude: day.claude, codex: day.codex, models: Object.fromEntries(kept) };
+      const read: [string, number[]][] = [];
+      const unread: [string, number[]][] = [];
+      for (const entry of day.models) {
+        const route = entry[0].slice(0, entry[0].indexOf("|"));
+        // Keep unread names from a saved day. A rebuilt day ranks all its bucket names together.
+        if (this.#fromFile.has(day) && !READ_ROUTES.some((name) => name === route)) unread.push(entry);
+        else read.push(entry);
+      }
+      const kept = [...unread, ...topModels(read, DAYS_MAX_MODELS - unread.length)];
+      const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));
+      days[date] = { routes: Object.fromEntries(day.routes), models };
     }
-    return { version: STORE_VERSION, backfilled: this.#backfilled, cutThrough: this.#cutThrough, days };
+    return { version: STORE_VERSION, marks: Object.fromEntries(this.#marks), days };
   }
 }

@@ -35,7 +35,6 @@ import {
   FUTURE_SLACK_MS,
   type QuotaPoint,
   type Result,
-  STORE_VERSION,
   asRow,
   checkQuotaPoint,
   err,
@@ -62,6 +61,7 @@ import type { CodexQuotaSample, QuotaWindow } from "./sources.ts";
 
 const KIB = 1024;
 
+const QUOTA_VERSION = 1;
 export const QUOTA_LATEST_FILE = "quota-latest.json";
 const QUOTA_LATEST_LOCK = "quota-latest.lock";
 export const QUOTA_LATEST_REFRESH_MS = 60_000;
@@ -277,7 +277,7 @@ function loadStored(dataDir: string, deps: FsDeps): Result<StoredFile, UnknownRe
   if (!parsed.ok) return err("bad_shape");
   const root = asRow(parsed.value);
   const version = root?.["version"];
-  if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > STORE_VERSION) {
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > QUOTA_VERSION) {
     return err("bad_shape");
   }
   if (asRow(root?.["claude"]) === null) return err("bad_shape");
@@ -474,7 +474,7 @@ function withLatestLock<T>(
 // so a folder that only record writes keeps the file it always had.
 function writeLatest(dataDir: string, claude: LatestSection, codex: LatestSection, deps: FsDeps): Result<null, FsError> {
   const seen = QUOTA_WINDOWS.some((window) => codex[window] !== null);
-  const body = { version: STORE_VERSION, claude, ...(seen ? { codex } : {}) };
+  const body = { version: QUOTA_VERSION, claude, ...(seen ? { codex } : {}) };
   return writeAtomic(join(dataDir, QUOTA_LATEST_FILE), JSON.stringify(body), deps);
 }
 

@@ -13,12 +13,14 @@
 // again from that reading. It never scans.
 //
 // All JSON field names here are the output format: snake_case. Times are epoch
-// milliseconds. The cache write columns of Codex are null.
+// milliseconds.
 
 import { join } from "node:path";
 import {
   CODEX_UTC_DAYS_MAX,
   type Result,
+  ROUTES,
+  ROUTE_TOKEN,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
   STATUS_FINISHED_TASKS,
@@ -31,6 +33,7 @@ import {
   isLabel,
   ok,
   rawTokens,
+  sanitizeModel,
 } from "./core.ts";
 import {
   type Analysis,
@@ -44,9 +47,13 @@ import {
   type TokenTotals,
   CALIBRATION_LABEL,
   NOT_READY_LABEL,
+  PERIOD_NAMES,
   RESET_TOLERANCE_MS,
+  addColumns,
   forecastFrom,
+  newColumns,
   periodSlots,
+  totalsOf,
 } from "./analysis.ts";
 import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import type { CollectReport, RootState } from "./collect.ts";
@@ -72,7 +79,7 @@ import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import type { PoolConfig } from "./pool.ts";
-import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, openVersioned, readJson } from "./store.ts";
+import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
   type FreezeReport,
   type OpenItem,
@@ -88,6 +95,9 @@ export const STATUS_FILE = "status.json";
 
 const LABELS: Readonly<Record<Provider, string>> = { claude: "Claude", codex: "Codex" };
 const PROVIDERS: readonly Provider[] = ["claude", "codex"];
+type StatusRoute = Exclude<(typeof ROUTES)[number], Provider>;
+const STATUS_ROUTES = ROUTES.filter((route): route is StatusRoute => !isSubscriptionRoute(route));
+const ROUTE_LABELS: Readonly<Record<StatusRoute, string>> = { proxy: "Proxy", cursor: "Cursor" };
 const COLLECT_STATES: readonly string[] = ["ok", "counting", "never", "stopped"];
 const ROOT_STATES: readonly string[] = ["scanned", "missing", "skipped", "unsafe"];
 const STOPPED_BY: readonly string[] = ["none", "bytes", "time"];
@@ -179,12 +189,19 @@ export interface SubscriptionOutputJson extends SubscriptionJson {
   readonly account: AccountJson | null;
 }
 
-export interface ModelJson {
+export interface RouteJson {
+  readonly id: StatusRoute;
+  readonly label: string;
+  readonly root: RootName;
+  readonly tokens: PeriodTokensJson;
+}
+
+export interface ModelJson extends PeriodTokensJson {
   readonly name: string;
-  readonly subscription: Provider;
-  readonly today: TokenColumnsJson;
-  readonly week: TokenColumnsJson;
-  readonly month: TokenColumnsJson;
+  readonly subscription: Provider | null;
+  // Older snapshots have neither route field.
+  readonly route?: string;
+  readonly routes?: Readonly<Record<string, Readonly<Record<PeriodName, number>>>>;
 }
 
 export interface ShareJson {
@@ -206,6 +223,8 @@ export interface ShareJson {
   readonly week_pct: number | null;
 }
 
+type TaskRouteJson = Pick<ShareJson, "today_weighted" | "week_weighted" | "month_weighted">;
+
 export interface TaskJson {
   readonly label: string;
   readonly tags: Tags;
@@ -217,6 +236,8 @@ export interface TaskJson {
   // The pool part of the task: the weighted sum of its week percents. Null in the
   // separate mode, and when a week percent of the task is unknown.
   readonly pool_pct: number | null;
+  // Older snapshots omit routes. No route here has a quota share.
+  readonly routes?: { readonly proxy: TaskRouteJson };
 }
 
 export type PoolJson =
@@ -340,6 +361,7 @@ export interface StatusData {
   // more than 500 open items. It is not part of the check of a snapshot: a bad
   // queue reads as null and never makes the snapshot corrupt.
   readonly queue: QueueJson | null;
+  readonly routes: readonly RouteJson[];
   // The output overlay checks this optional field, not the snapshot reader.
   readonly codex_raw?: CodexRawJson;
 }
@@ -352,12 +374,11 @@ export interface StatusOutputData extends Omit<StatusData, "codex_raw"> {
 // Building the snapshot data
 // ---------------------------------------------------------------------------
 
-export function tokensJson(totals: TokenTotals, provider: Provider): TokenColumnsJson {
-  const codex = provider === "codex";
+export function tokensJson(totals: TokenTotals): TokenColumnsJson {
   return {
     input: totals.input,
-    cache_write: codex ? null : totals.cacheWrite5m,
-    cache_write_1h: codex ? null : totals.cacheWrite1h,
+    cache_write: totals.cacheWrite5m,
+    cache_write_1h: totals.cacheWrite1h,
     cache_read: totals.cacheRead,
     output: totals.output,
     weighted: totals.weighted,
@@ -416,9 +437,9 @@ function subscriptionJson(usage: SubscriptionUsage, root: RootState): Subscripti
     quota: quotaFromSamples(usage.latest, id === "claude" ? "record" : "rollouts"),
     week: { start: usage.week.start, end: usage.week.end, kind: usage.week.kind },
     tokens: {
-      today: tokensJson(usage.tokens.today, id),
-      week: tokensJson(usage.tokens.week, id),
-      month: tokensJson(usage.tokens.month, id),
+      today: tokensJson(usage.tokens.today),
+      week: tokensJson(usage.tokens.week),
+      month: tokensJson(usage.tokens.month),
     },
     forecast: usage.forecast === null ? null : forecastJson(usage.forecast),
     calibration: calibrationJson(usage.calibration),
@@ -426,17 +447,21 @@ function subscriptionJson(usage: SubscriptionUsage, root: RootState): Subscripti
 }
 
 // The weighted tokens of a task inside the periods. Null: not known.
-type KnownPeriods = Readonly<Record<Provider, Readonly<Record<PeriodName, number | null>>>>;
+type TaskPeriods = Readonly<Record<PeriodName, number | null>>;
+type KnownPeriods = Readonly<Record<Provider, TaskPeriods>>;
+
+const ZERO_TASK_PERIODS: TaskPeriods = { today: 0, week: 0, month: 0 };
+
+function taskRouteJson(periods: TaskPeriods): TaskRouteJson {
+  return { today_weighted: periods.today, week_weighted: periods.week, month_weighted: periods.month };
+}
 
 // The tokens of a finished task inside the periods when its window is gone. The
 // history keeps the totals only. A period that began when the task was already over
 // holds none of its tokens: 0. For any other period the tokens are not known.
-function periodsOfGoneWindow(end: number, slots: PeriodSlots): KnownPeriods {
-  const of = (provider: Provider): Readonly<Record<PeriodName, number | null>> => {
-    const known = (period: PeriodName): number | null => (end <= slots[provider][period].from * SLOT_MS ? 0 : null);
-    return { today: known("today"), week: known("week"), month: known("month") };
-  };
-  return { claude: of("claude"), codex: of("codex") };
+function periodsOfGoneWindow(end: number, slots: PeriodSlots[keyof PeriodSlots]): TaskPeriods {
+  const known = (period: PeriodName): number | null => (end <= slots[period].from * SLOT_MS ? 0 : null);
+  return { today: known("today"), week: known("week"), month: known("month") };
 }
 
 // The week percent of a share is worked out in refreshShares: it needs the
@@ -524,6 +549,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
       shared: usage.shared,
       shares: sharesJson(usage.totals, calibrations, usage.periods),
       pool_pct: null,
+      routes: { proxy: taskRouteJson(usage.routes.proxy.periods) },
     }));
   // The history keeps the totals only. The tokens of a finished task inside the
   // periods come from its window, while the window is still known. A sync drops the
@@ -534,20 +560,26 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
   const finished = [...input.history]
     .sort((a, b) => b.end - a.end)
     .slice(0, STATUS_FINISHED_TASKS)
-    .map((entry): TaskJson => ({
-      label: entry.label,
-      tags: entry.tags,
-      open: false,
-      start: entry.start,
-      end: entry.end,
-      shared: entry.shared,
-      shares: sharesJson(
-        entry.totals,
-        calibrations,
-        windows.get(windowId(entry.label, entry.start))?.periods ?? periodsOfGoneWindow(entry.end, slots),
-      ),
-      pool_pct: null,
-    }));
+    .map((entry): TaskJson => {
+      const usage = windows.get(windowId(entry.label, entry.start));
+      const periods = usage?.periods ?? {
+        claude: periodsOfGoneWindow(entry.end, slots.claude),
+        codex: periodsOfGoneWindow(entry.end, slots.codex),
+      };
+      const proxy = usage?.routes.proxy.periods ?? (entry.routes.proxy.weighted === 0
+        ? ZERO_TASK_PERIODS : periodsOfGoneWindow(entry.end, slots.proxy));
+      return {
+        label: entry.label,
+        tags: entry.tags,
+        open: false,
+        start: entry.start,
+        end: entry.end,
+        shared: entry.shared,
+        shares: sharesJson(entry.totals, calibrations, periods),
+        pool_pct: null,
+        routes: { proxy: taskRouteJson(proxy) },
+      };
+    });
   return [...open, ...finished];
 }
 
@@ -845,6 +877,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
         week_pct: weekPctOf(share, data.subscriptions, nowMs),
       }),
     );
+    const proxy = task.routes?.proxy;
     return {
       label: task.label,
       tags: task.tags,
@@ -854,6 +887,11 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
       shared: task.shared,
       shares,
       pool_pct: poolPctOf(shares, pool),
+      routes: { proxy: taskRouteJson({
+        today: proxy?.today_weighted ?? null,
+        week: proxy?.week_weighted ?? null,
+        month: proxy?.month_weighted ?? null,
+      }) },
     };
   });
   return {
@@ -921,6 +959,26 @@ function selfCheckJson(check: SelfCheck): SelfCheckJson {
   return { ...stageCheckJson(check), stages: checkMapJson(check.stages), projects: checkMapJson(check.projects) };
 }
 
+function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJson {
+  const columns = { today: newColumns(), week: newColumns(), month: newColumns() };
+  // Sum the uncapped families. The model list in the snapshot can omit some of them.
+  for (const model of analysis.models) {
+    const totals = model.routes.get(id);
+    if (totals === undefined) continue;
+    for (const period of PERIOD_NAMES) addColumns(columns[period], totals[period]);
+  }
+  return {
+    id,
+    label: ROUTE_LABELS[id],
+    root: rootName(root),
+    tokens: {
+      today: tokensJson(totalsOf(columns.today)),
+      week: tokensJson(totalsOf(columns.week)),
+      month: tokensJson(totalsOf(columns.month)),
+    },
+  };
+}
+
 export function buildStatus(input: BuildInput): BuiltStatus {
   const { analysis } = input;
   const calibrations = calibrationsOfAnalysis(analysis);
@@ -938,13 +996,20 @@ export function buildStatus(input: BuildInput): BuiltStatus {
     collect: { at: input.nowMs, state: input.collectState, progress_pct: input.progressPct },
     subscriptions,
     models: analysis.models.slice(0, SNAPSHOT_MAX_MODELS).map(
-      (model): ModelJson => ({
-        name: model.name,
-        subscription: model.provider,
-        today: tokensJson(model.tokens.today, model.provider),
-        week: tokensJson(model.tokens.week, model.provider),
-        month: tokensJson(model.tokens.month, model.provider),
-      }),
+      ({ name, route, tokens, routes }): ModelJson => {
+        const subscription = isSubscriptionRoute(route) ? route : null;
+        return {
+          name,
+          subscription,
+          today: tokensJson(tokens.today),
+          week: tokensJson(tokens.week),
+          month: tokensJson(tokens.month),
+          route,
+          routes: Object.fromEntries([...routes].map(([id, totals]) => [id, {
+            today: rawTokens(totals.today), week: rawTokens(totals.week), month: rawTokens(totals.month),
+          }])),
+        };
+      },
     ),
     tasks: tasksJson(input, calibrations),
     estimates: estimates.map(estimateJson),
@@ -957,6 +1022,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
+    // Proxy rows use the Claude root. This build has no Cursor reader.
+    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : "skipped")),
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs),
@@ -1177,6 +1244,9 @@ const COUNTER_FIELDS = [
   "codex_cache_invalid",
   "estimate_log_damaged",
   "estimate_log_at_cap",
+  "model_folds",
+  "other_models",
+  "bad_key",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1236,6 +1306,9 @@ export function countersOf({ report, quota, freeze, featuresRefused, estimateLog
     codex_cache_invalid: report.rows.codexCacheInvalid,
     estimate_log_damaged: estimateLog.damaged,
     estimate_log_at_cap: estimateLog.atCap,
+    model_folds: report.rows.model_folds,
+    other_models: report.rows.other_models,
+    bad_key: report.rows.bad_key,
   };
 }
 
@@ -1286,26 +1359,85 @@ function isShare(value: unknown): boolean {
   return row !== null && PROVIDERS.includes(row["subscription"] as Provider);
 }
 
+function isTaskRoutes(value: unknown): boolean {
+  const proxy = asRow(asRow(value)?.["proxy"]);
+  return proxy !== null && [proxy["today_weighted"], proxy["week_weighted"], proxy["month_weighted"]]
+    .every((count) => count === null || (isNumber(count) && count >= 0));
+}
+
 function isTask(value: unknown): boolean {
   const row = asRow(value);
-  const shares = row?.["shares"];
-  return Array.isArray(shares) && shares.every(isShare);
+  if (row === null) return false;
+  const { shares, routes } = row;
+  return Array.isArray(shares) && shares.every(isShare) && (routes === undefined || isTaskRoutes(routes));
 }
+
+// A sum of valid buckets can exceed the safe integer limit of one bucket.
+function isTokenSum(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isRouteTokens(value: unknown): boolean {
+  const row = asRow(value);
+  if (row === null) return false;
+  const { input, cache_write, cache_write_1h, cache_read, output, weighted } = row;
+  return isTokenSum(input) && (cache_write === null || isTokenSum(cache_write)) &&
+    (cache_write_1h === null || isTokenSum(cache_write_1h)) && isTokenSum(cache_read) &&
+    isTokenSum(output) && isNumber(weighted) && weighted >= 0;
+}
+
+const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
+
+function isModel(value: unknown): boolean {
+  const row = asRow(value);
+  if (row === null || !PERIOD_NAMES.every((period) => isRouteTokens(row[period]))) return false;
+  const { name, subscription, route, routes } = row;
+  if (typeof name !== "string" || sanitizeModel(name) !== name) return false;
+  if (route === undefined && routes === undefined) return subscription === "claude" || subscription === "codex";
+  if (typeof route !== "string" || !ROUTE_NAME.test(route) || subscription !== (isSubscriptionRoute(route) ? route : null)) return false;
+  const splits = asRow(routes);
+  if (splits === null || !Object.hasOwn(splits, route)) return false;
+  return Object.entries(splits).every(([id, value]) => {
+    const split = asRow(value);
+    return ROUTE_NAME.test(id) && split !== null && PERIOD_NAMES.every((period) => isTokenSum(split[period]));
+  });
+}
+
+function isRoute(value: unknown): value is RouteJson {
+  const row = asRow(value);
+  if (row === null) return false;
+  const { id, label, root } = row;
+  const route = STATUS_ROUTES.find((candidate) => candidate === id);
+  if (route === undefined || label !== ROUTE_LABELS[route]) return false;
+  if (root !== "ok" && root !== "root_missing" && root !== "unsafe" && root !== "skipped") return false;
+  const tokens = asRow(row["tokens"]);
+  return tokens !== null && PERIOD_NAMES.every((period) => isRouteTokens(tokens[period]));
+}
+
+function isRoutes(value: unknown): value is readonly RouteJson[] {
+  return Array.isArray(value) && value.length <= STATUS_ROUTES.length && value.every(isRoute) &&
+    new Set(value.map(({ id }) => id)).size === value.length;
+}
+
+type SavedStatusData = Omit<StatusData, "routes"> & { readonly routes?: readonly RouteJson[] };
 
 // The parts that the overlay and the reads depend on are checked; the rest is
 // checked for its kind. The file is private to this user and written here.
-function isStatusData(value: unknown): value is StatusData {
+function isStatusData(value: unknown): value is SavedStatusData {
   const row = asRow(value);
-  if (row === null || row["version"] !== STORE_VERSION || !isNumber(row["written_at"])) return false;
+  if (row === null || !isNumber(row["written_at"])) return false;
+  const version = row["version"];
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > STORE_VERSION) return false;
   const collect = asRow(row["collect"]);
   if (collect === null || !isNumber(collect["at"]) || !isNumber(collect["progress_pct"])) return false;
   if (!COLLECT_STATES.includes(String(collect["state"]))) return false;
   const subscriptions = row["subscriptions"];
   if (!Array.isArray(subscriptions) || subscriptions.length !== PROVIDERS.length) return false;
   if (!isSubscription(subscriptions[0], "claude") || !isSubscription(subscriptions[1], "codex")) return false;
-  const { models, tasks, estimates } = row;
+  const { models, tasks, estimates, routes } = row;
   return (
-    Array.isArray(models) &&
+    (routes === undefined || isRoutes(routes)) &&
+    Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
     Array.isArray(estimates) &&
@@ -1336,6 +1468,9 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "codex_cache_invalid",
   "estimate_log_damaged",
   "estimate_log_at_cap",
+  "model_folds",
+  "other_models",
+  "bad_key",
 ];
 
 function readCounters(value: unknown): Counters | null {
@@ -1364,7 +1499,8 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   }
   const counters = readCounters(report);
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
-  return ok({ stopped: null, data, report: counters });
+  const { routes = [], ...rest } = data;
+  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, routes }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {

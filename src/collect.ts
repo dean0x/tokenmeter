@@ -23,6 +23,7 @@ import {
   SCAN_BUDGET_MS,
   err,
   ok,
+  routeOfClaudeKey,
 } from "./core.ts";
 import { cutoffDateOf } from "./days.ts";
 import {
@@ -57,6 +58,7 @@ import {
   type Provider,
   Store,
   type StoreError,
+  type StoreRowCounters,
   fileKeyOf,
   horizonStartMs,
   slotOf,
@@ -108,7 +110,7 @@ export interface CollectError {
   readonly file: string | null;
 }
 
-export interface RowCounts {
+export interface RowCounts extends StoreRowCounters {
   // Messages and events counted for the first time.
   readonly counted: number;
   // Found again with nothing to change.
@@ -501,6 +503,7 @@ function noteApplied(tally: Tally, applied: Applied): void {
   else if (applied === "repeat") tally.repeats += 1;
   else if (applied === "replaced") tally.replaced += 1;
   else if (applied === "moved") tally.moved += 1;
+  else if (applied === "bad_key") noteSkip(tally, applied);
   else {
     tally.replaced += 1;
     tally.moved += 1;
@@ -599,10 +602,9 @@ interface Pass {
   readonly horizonMs: number;
   readonly tally: Tally;
   readonly quota: CodexQuotaSample[];
-  // True for the scan of the backfill: it keeps the rows before the horizon for
-  // the day rows and ignores the rest. The normal scan counts the rows from the
-  // horizon on.
-  readonly backfill: boolean;
+  // The backfill counts these routes before the horizon. Null means a normal
+  // scan, which counts all routes from the horizon on.
+  readonly backfill: Store["pendingBackfillRoutes"] | null;
   // The first store error. Once set, the rest of the rows are not counted.
   failure: StoreError | null;
 }
@@ -622,8 +624,10 @@ function scanClaude(pass: Pass, file: Candidate, start: number, maxBytes: number
       return;
     }
     const entry = parsed.value;
-    if (pass.backfill) {
-      if (entry.at < pass.horizonMs) pass.store.backfillClaude(entry.key, entryOf(entry.at, entry.model, entry.folderKey, entry.tokens));
+    if (pass.backfill !== null) {
+      if (entry.at < pass.horizonMs && pass.backfill.includes(routeOfClaudeKey(entry.key))) {
+        pass.store.backfillClaude(entry.key, entryOf(entry.at, entry.model, entry.folderKey, entry.tokens));
+      }
       return;
     }
     if (entry.at < pass.horizonMs) {
@@ -657,7 +661,7 @@ function scanCodex(
     for (const sample of step.quota) runs.add(sample);
     const entry = step.entry;
     if (entry === null) return;
-    if (pass.backfill) {
+    if (pass.backfill !== null) {
       if (entry.at < pass.horizonMs) pass.store.backfillCodex(entry.key, entryOf(entry.at, entry.model, entry.folderKey, entry.tokens));
       return;
     }
@@ -812,23 +816,28 @@ function runBackfill(
   const limitMs = input.maxBackfillMs ?? BACKFILL_BUDGET_MS;
   // A day of slack: a local day starts at most 14 hours from UTC midnight.
   const floorMs = Date.parse(`${cutoffDateOf(zone, startMs)}T00:00:00Z`) - DAY_MS;
-  const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs });
-  const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill: true, failure: null };
+  const backfill = store.pendingBackfillRoutes;
+  const sources = backfill.includes("codex") ? input : { ...input, roots: { ...input.roots, codex: null } };
+  const found = discover(sources, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs });
+  const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null };
   let cut = found.finder.incomplete.claude || found.finder.incomplete.codex;
-  let bytesLeft = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
+  const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
+  let bytesLeft = byteLimit;
   let files = 0;
   for (const file of backfillOrder(found.candidates, horizonMs)) {
     if (file.size === 0) continue;
-    if (files > 0) {
+    if (bytesLeft < byteLimit) {
       const nowMs = deps.nowMs();
+      const held = holdLock(hold, deps, nowMs, false);
+      if (!held.ok) return held;
       if (bytesLeft <= 0 || nowMs - startMs >= limitMs) {
         cut = true;
         break;
       }
-      const held = holdLock(hold, deps, nowMs, false);
-      if (!held.ok) return held;
     }
     const allowed = Math.min(file.size, bytesLeft, SCAN_BUDGET_BYTES);
+    // A failed read can already have consumed part of its allowance.
+    bytesLeft -= allowed;
     if (allowed < file.size) cut = true;
     const scanned =
       file.provider === "claude"
@@ -839,7 +848,6 @@ function runBackfill(
       continue;
     }
     files += 1;
-    bytesLeft -= allowed;
   }
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
@@ -869,7 +877,7 @@ function runPass(
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms });
-  const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: false, failure: null };
+  const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: null, failure: null };
   const seen: Record<Provider, Set<string>> = { claude: new Set(), codex: new Set() };
 
   let stoppedBy: CollectReport["stoppedBy"] = "none";
@@ -960,6 +968,7 @@ function runPass(
     totalBytes,
     backlogBytes,
     rows: {
+      ...store.rowCounters,
       counted: tally.counted,
       repeats: tally.repeats,
       replaced: tally.replaced,

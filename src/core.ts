@@ -110,7 +110,7 @@ export function rawTokens(tokens: TokenRecord): number {
 // ---------------------------------------------------------------------------
 
 export const SCHEMA_ID = "tokenmeter.v1";
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -159,7 +159,8 @@ export const DAYS_MAX_MODELS = 40;
 // bytes, for at most this long, and keeps at most this many message keys in
 // memory. Past one of them the backfill ends and the older days stay as they are.
 export const BACKFILL_BUDGET_BYTES = 1024 * MIB;
-export const BACKFILL_BUDGET_MS = 120_000;
+// Leave 10 s for overhead and one file read beyond the two scan budgets under a 60 s timeout.
+export const BACKFILL_BUDGET_MS = 30_000;
 export const BACKFILL_MAX_KEYS = 500_000;
 
 // The periods of the status output: rows kept of each kind (the newest). A week
@@ -167,7 +168,9 @@ export const BACKFILL_MAX_KEYS = 500_000;
 export const PERIODS_MAX_DAYS = 410;
 export const PERIODS_MAX_WEEKS = 60;
 export const PERIODS_MAX_MONTHS = 15;
-export const PERIODS_LONG_ROW_MODELS = 20;
+// Long rows keep up to 16 families. If weeks do not fit the output cap,
+// periods.cut.weeks counts the omitted weeks.
+export const PERIODS_LONG_ROW_MODELS = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
 // caps its input at 1 MiB. The periods get what the other fields leave. The months
 // come first, then the weeks, then the days; a list drops its oldest rows first.
@@ -194,11 +197,26 @@ export const TASK_HISTORY_MAX = 5000;
 export const SLOT_MS = 15 * MINUTE_MS;
 export const HORIZON_DAYS = 7;
 
+export const ROUTES = ["claude", "codex", "proxy", "cursor"] as const;
+export const SUBSCRIPTIONS = ["claude", "codex"] as const;
+/** D5: Store keys accept route names even when this build has no reader for them. */
+export const ROUTE_TOKEN = "[a-z][a-z0-9]{0,15}";
+export const ROUTE_MAX_MODELS_PER_MONTH = 32;
+
 export const CLAUDE_KEY_SEPARATOR = "|";
 export const CODEX_PROXY_KEY_TAG = "codex";
+export const RESERVED_KEY_TAGS = [CODEX_PROXY_KEY_TAG, "proxy"] as const;
+export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
 
-export function providerOfClaudeKey(key: string): "claude" | "codex" {
-  return key.endsWith(`${CLAUDE_KEY_SEPARATOR}${CODEX_PROXY_KEY_TAG}`) ? "codex" : "claude";
+export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {
+  for (const tag of RESERVED_KEY_TAGS) {
+    if (key.endsWith(`${CLAUDE_KEY_SEPARATOR}${tag}`)) return tag;
+  }
+  return "claude";
+}
+
+export function isProxyKey(key: string): boolean {
+  return routeOfClaudeKey(key) !== "claude";
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +225,9 @@ export function providerOfClaudeKey(key: string): "claude" | "codex" {
 
 export type RejectReason = "bad_token" | "bad_time";
 
-const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+export const MODEL_NAME_MAX = 64;
+export const MODEL_TOKEN = `[A-Za-z0-9][A-Za-z0-9._:@/-]{0,${MODEL_NAME_MAX - 1}}`;
+const MODEL_PATTERN = new RegExp(`^${MODEL_TOKEN}$`);
 const LABEL_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
 const ISO_TIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -215,6 +235,19 @@ const ISO_TIME_MAX_CHARS = 40;
 
 export function sanitizeModel(value: unknown): string {
   return typeof value === "string" && MODEL_PATTERN.test(value) ? value : "other";
+}
+
+const FAMILY_DATE_SUFFIX = /-\d{4}(?:\d{4})?$/;
+const CURSOR_EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
+const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-k3.1-pro"]]);
+
+/** D3: Normalize the view name without a change to the stored model name. */
+export function familyOf(route: string, model: string): string {
+  const lower = model.toLowerCase();
+  const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
+  const name =
+    route === "cursor" && !undated.endsWith("-codex-max") ? undated.replace(CURSOR_EFFORT_SUFFIX, "") : undated;
+  return sanitizeModel(FAMILY_ALIASES.get(name) ?? name);
 }
 
 // Cut first: the output length is the same, and the work stays bounded.

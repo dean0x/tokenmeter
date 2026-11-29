@@ -1,9 +1,10 @@
 import { join } from "node:path";
-import { FUTURE_SLACK_MS, STORE_VERSION, asRow, compareText, err, ok, parseJson, type Result } from "./core.ts";
+import { FUTURE_SLACK_MS, asRow, compareText, err, ok, parseJson, type Result } from "./core.ts";
 import { isDateName, shiftDate } from "./days.ts";
 import { defaultDeps, readOwnFile, writeOwnFile, type FsDeps, type FsError } from "./fsafe.ts";
 import { BIN_KEY } from "./gate.ts";
 
+export const ACCOUNT_USAGE_VERSION = 1;
 export const ACCOUNT_USAGE_FILE = "account-usage.json";
 export const ACCOUNT_READ_CAP_BYTES = 8 * 1024;
 export const ACCOUNT_WRITE_CAP_BYTES = 4 * 1024;
@@ -18,7 +19,7 @@ export type UsageError = "unsupported" | "shape" | "too_large" | "timeout" | "er
 export type AccountRow = readonly [string, number];
 
 export interface AccountFile {
-  readonly version: typeof STORE_VERSION;
+  readonly version: typeof ACCOUNT_USAGE_VERSION;
   readonly fetched_at: number | null;
   readonly attempt_at: number;
   readonly attempt: "ok" | UsageError;
@@ -104,7 +105,7 @@ export function readAccountFile(dataDir: string, nowMs: number, deps: FsDeps = d
   const row = parsed.ok ? asRow(parsed.value) : null;
   if (row === null || Object.hasOwn(row, "__proto__")) return null;
   const { version, fetched_at, attempt_at, attempt, bin_key, rows } = row;
-  if (version !== STORE_VERSION || !isTime(attempt_at, nowMs) || !isAttempt(attempt)
+  if (version !== ACCOUNT_USAGE_VERSION || !isTime(attempt_at, nowMs) || !isAttempt(attempt)
     || (fetched_at !== null && !isTime(fetched_at, nowMs))
     || (bin_key !== null && (typeof bin_key !== "string" || !BIN_KEY.test(bin_key)))) return null;
   if (fetched_at === null && (!Array.isArray(rows) || rows.length !== 0)) return null;

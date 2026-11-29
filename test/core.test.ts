@@ -17,21 +17,34 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
+  BACKFILL_BUDGET_MS,
   BASIS_SPENT,
   CHUNK_BYTES,
+  CURSOR_ROUTE_ID_PREFIX,
   ERROR_CODES,
   LINE_CAP_BYTES,
   LOCK_STALE_MS,
   MODEL_BASIS_NAMES,
+  MODEL_NAME_MAX,
+  MODEL_TOKEN,
+  RESERVED_KEY_TAGS,
+  ROUTES,
+  ROUTE_MAX_MODELS_PER_MONTH,
+  ROUTE_TOKEN,
+  SCAN_BUDGET_MS,
+  SUBSCRIPTIONS,
   type Result,
   compareText,
   errorRecord,
+  familyOf,
   folderKey,
   isFeatureName,
   isLabel,
+  isProxyKey,
   parseJson,
   percentile,
   rawTokens,
+  routeOfClaudeKey,
   sanitizeFeature,
   sanitizeModel,
   sanitizeTime,
@@ -77,6 +90,11 @@ import {
 installSuiteGuard();
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
+
+test("TP-7: the default backfill budget is 30 s and both budgets fit within 50 s", () => {
+  assert.equal(BACKFILL_BUDGET_MS, 30_000);
+  assert.ok(BACKFILL_BUDGET_MS + SCAN_BUDGET_MS <= 50_000);
+});
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -131,6 +149,84 @@ test("sanitizeModel keeps good names and maps the rest to other", () => {
   assert.equal(sanitizeModel(5), "other");
   assert.equal(sanitizeModel("ok\n"), "other");
   assert.equal(sanitizeModel("-leading"), "other");
+});
+
+test("route registry lists subscriptions separately from known routes", () => {
+  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor"]);
+  assert.deepEqual(SUBSCRIPTIONS, ["claude", "codex"]);
+});
+
+test("route token allows an unread route but refuses invalid names", () => {
+  const pattern = new RegExp(`^${ROUTE_TOKEN}$`);
+  for (const route of ["cursor", "future2", "a".repeat(16)]) assert.match(route, pattern);
+  for (const route of ["", "a".repeat(17), "1route", "Claude", "a_b", "a|b", "a\n"]) {
+    assert.doesNotMatch(route, pattern);
+  }
+});
+
+test("TP-9: shared model grammar accepts 64 chars and refuses separators and control chars", () => {
+  assert.equal(MODEL_NAME_MAX, 64);
+  const pattern = new RegExp(`^${MODEL_TOKEN}$`);
+  const longest = "vendor/model._:@-".padEnd(64, "a");
+  assert.match(longest, pattern);
+  assert.equal(sanitizeModel(longest), longest);
+  for (const name of [`${longest}a`, "a|b", "a b", "a\nb", "a\u0000b"]) {
+    assert.doesNotMatch(name, pattern);
+    assert.equal(sanitizeModel(name), "other");
+  }
+});
+
+test("only a final reserved tag makes a Claude key a proxy key", () => {
+  assert.deepEqual(RESERVED_KEY_TAGS, ["codex", "proxy"]);
+  for (const route of ["codex", "proxy"]) {
+    assert.equal(routeOfClaudeKey(`msg_A|${route}`), route);
+    assert.equal(isProxyKey(`msg_A|${route}`), true);
+  }
+  for (const key of ["msg_A|req_proxy", "msg_A|proxy-extra", "msg_A|cursor", "codex"]) {
+    assert.equal(routeOfClaudeKey(key), "claude");
+    assert.equal(isProxyKey(key), false);
+  }
+});
+
+test("the Cursor marker and monthly route model cap match the route contract", () => {
+  assert.equal(CURSOR_ROUTE_ID_PREFIX, "msg_cursor_");
+  assert.equal(ROUTE_MAX_MODELS_PER_MONTH, 32);
+});
+
+test("TP-16: model families drop vendor prefixes and dates and share the Kimi alias", () => {
+  const cases = [
+    ["claude", "claude-opus-4-5-20251101", "claude-opus-4-5"],
+    ["codex", "gpt-5.2-codex", "gpt-5.2-codex"],
+    ["proxy", "k3.1-pro", "kimi-k3.1-pro"],
+    ["proxy", "together/moonshotai/Kimi-K3.1-Pro", "kimi-k3.1-pro"],
+    ["proxy", "deepseek-ai/DeepSeek-V3-0324", "deepseek-v3"],
+    ["cursor", "auto", "auto"],
+    ["cursor", "claude-sonnet-4.6-fast", "claude-sonnet-4.6-fast"],
+    ["cursor", "claude-opus-4.6-highspeed", "claude-opus-4.6-highspeed"],
+  ] as const;
+  for (const [route, model, family] of cases) assert.equal(familyOf(route, model), family, model);
+});
+
+test("TP-16: only the Cursor route drops a final effort token", () => {
+  for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    assert.equal(familyOf("cursor", `gpt-5.2-${effort}`), "gpt-5.2");
+  }
+  assert.equal(familyOf("cursor", "gpt-5.2-high-20251211"), "gpt-5.2");
+  assert.equal(familyOf("codex", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");
+  assert.equal(familyOf("future2", "gpt-5.2-high"), "gpt-5.2-high");
+});
+
+test("TP-16: Cursor keeps Codex max as part of the family name", () => {
+  assert.equal(familyOf("cursor", "gpt-5.1-codex-max-high"), "gpt-5.1-codex-max");
+  assert.equal(familyOf("cursor", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");
+});
+
+test("TP-16: family names follow the model grammar and do not use object properties as aliases", () => {
+  for (const model of ["vendor/", "vendor/a|b", "a".repeat(65)]) {
+    assert.equal(familyOf("proxy", model), "other", model);
+  }
+  assert.equal(familyOf("proxy", "constructor"), "constructor");
+  assert.equal(familyOf("proxy", "toString"), "tostring");
 });
 
 test("folderKey maps non-alphanumerics and caps at 200", () => {
