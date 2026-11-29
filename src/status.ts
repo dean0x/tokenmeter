@@ -221,6 +221,8 @@ export interface ShareJson {
   readonly week_pct: number | null;
 }
 
+type TaskRouteJson = Pick<ShareJson, "today_weighted" | "week_weighted" | "month_weighted">;
+
 export interface TaskJson {
   readonly label: string;
   readonly tags: Tags;
@@ -232,6 +234,8 @@ export interface TaskJson {
   // The pool part of the task: the weighted sum of its week percents. Null in the
   // separate mode, and when a week percent of the task is unknown.
   readonly pool_pct: number | null;
+  // Older snapshots omit routes. No route here has a quota share.
+  readonly routes?: { readonly proxy: TaskRouteJson };
 }
 
 export type PoolJson =
@@ -441,17 +445,21 @@ function subscriptionJson(usage: SubscriptionUsage, root: RootState): Subscripti
 }
 
 // The weighted tokens of a task inside the periods. Null: not known.
-type KnownPeriods = Readonly<Record<Provider, Readonly<Record<PeriodName, number | null>>>>;
+type TaskPeriods = Readonly<Record<PeriodName, number | null>>;
+type KnownPeriods = Readonly<Record<Provider, TaskPeriods>>;
+
+const ZERO_TASK_PERIODS: TaskPeriods = { today: 0, week: 0, month: 0 };
+
+function taskRouteJson(periods: TaskPeriods): TaskRouteJson {
+  return { today_weighted: periods.today, week_weighted: periods.week, month_weighted: periods.month };
+}
 
 // The tokens of a finished task inside the periods when its window is gone. The
 // history keeps the totals only. A period that began when the task was already over
 // holds none of its tokens: 0. For any other period the tokens are not known.
-function periodsOfGoneWindow(end: number, slots: PeriodSlots): KnownPeriods {
-  const of = (provider: Provider): Readonly<Record<PeriodName, number | null>> => {
-    const known = (period: PeriodName): number | null => (end <= slots[provider][period].from * SLOT_MS ? 0 : null);
-    return { today: known("today"), week: known("week"), month: known("month") };
-  };
-  return { claude: of("claude"), codex: of("codex") };
+function periodsOfGoneWindow(end: number, slots: PeriodSlots[keyof PeriodSlots]): TaskPeriods {
+  const known = (period: PeriodName): number | null => (end <= slots[period].from * SLOT_MS ? 0 : null);
+  return { today: known("today"), week: known("week"), month: known("month") };
 }
 
 // The week percent of a share is worked out in refreshShares: it needs the
@@ -539,6 +547,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
       shared: usage.shared,
       shares: sharesJson(usage.totals, calibrations, usage.periods),
       pool_pct: null,
+      routes: { proxy: taskRouteJson(usage.routes.proxy.periods) },
     }));
   // The history keeps the totals only. The tokens of a finished task inside the
   // periods come from its window, while the window is still known. A sync drops the
@@ -549,20 +558,26 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
   const finished = [...input.history]
     .sort((a, b) => b.end - a.end)
     .slice(0, STATUS_FINISHED_TASKS)
-    .map((entry): TaskJson => ({
-      label: entry.label,
-      tags: entry.tags,
-      open: false,
-      start: entry.start,
-      end: entry.end,
-      shared: entry.shared,
-      shares: sharesJson(
-        entry.totals,
-        calibrations,
-        windows.get(windowId(entry.label, entry.start))?.periods ?? periodsOfGoneWindow(entry.end, slots),
-      ),
-      pool_pct: null,
-    }));
+    .map((entry): TaskJson => {
+      const usage = windows.get(windowId(entry.label, entry.start));
+      const periods = usage?.periods ?? {
+        claude: periodsOfGoneWindow(entry.end, slots.claude),
+        codex: periodsOfGoneWindow(entry.end, slots.codex),
+      };
+      const proxy = usage?.routes.proxy.periods ?? (entry.routes.proxy.weighted === 0
+        ? ZERO_TASK_PERIODS : periodsOfGoneWindow(entry.end, slots.proxy));
+      return {
+        label: entry.label,
+        tags: entry.tags,
+        open: false,
+        start: entry.start,
+        end: entry.end,
+        shared: entry.shared,
+        shares: sharesJson(entry.totals, calibrations, periods),
+        pool_pct: null,
+        routes: { proxy: taskRouteJson(proxy) },
+      };
+    });
   return [...open, ...finished];
 }
 
@@ -860,6 +875,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
         week_pct: weekPctOf(share, data.subscriptions, nowMs),
       }),
     );
+    const proxy = task.routes?.proxy;
     return {
       label: task.label,
       tags: task.tags,
@@ -869,6 +885,11 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
       shared: task.shared,
       shares,
       pool_pct: poolPctOf(shares, pool),
+      routes: { proxy: taskRouteJson({
+        today: proxy?.today_weighted ?? null,
+        week: proxy?.week_weighted ?? null,
+        month: proxy?.month_weighted ?? null,
+      }) },
     };
   });
   return {
@@ -1336,10 +1357,17 @@ function isShare(value: unknown): boolean {
   return row !== null && PROVIDERS.includes(row["subscription"] as Provider);
 }
 
+function isTaskRoutes(value: unknown): boolean {
+  const proxy = asRow(asRow(value)?.["proxy"]);
+  return proxy !== null && [proxy["today_weighted"], proxy["week_weighted"], proxy["month_weighted"]]
+    .every((count) => count === null || (isNumber(count) && count >= 0));
+}
+
 function isTask(value: unknown): boolean {
   const row = asRow(value);
-  const shares = row?.["shares"];
-  return Array.isArray(shares) && shares.every(isShare);
+  if (row === null) return false;
+  const { shares, routes } = row;
+  return Array.isArray(shares) && shares.every(isShare) && (routes === undefined || isTaskRoutes(routes));
 }
 
 // A sum of valid buckets can exceed the safe integer limit of one bucket.

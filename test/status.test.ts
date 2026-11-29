@@ -5,7 +5,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, totalsOf } from "../src/analysis.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
+import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
   MAX_STAGES,
@@ -22,6 +25,7 @@ import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
 import {
+  STATUS_FILE,
   type BuildInput,
   type EstimateJson,
   type QueueJson,
@@ -33,13 +37,16 @@ import {
   type TaskJson,
   type TokenColumnsJson,
   buildStatus,
+  countersOf,
   estimateJson,
   overlayCodexAccount,
+  readSnapshot,
   refreshShares,
+  writeSnapshot,
 } from "../src/status.ts";
 import { type Provider, slotOf } from "../src/store.ts";
-import type { TaskEntry } from "../src/tasks.ts";
-import { installSuiteGuard } from "./helpers.ts";
+import { type TaskEntry, attribute, freezeDue } from "../src/tasks.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -522,6 +529,7 @@ test("refreshShares changes nothing in its input and keeps the field order", () 
     "shared",
     "shares",
     "pool_pct",
+    "routes",
   ]);
 });
 
@@ -1177,7 +1185,8 @@ function history(costs: readonly number[]): TaskEntry[] {
     start: SEP_1 + (2 + i) * DAY,
     end: SEP_1 + (3 + i) * DAY,
     shared: false,
-    totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([]) },
+    routes: { proxy: totalsOf([]) },
     features: {},
   }));
 }
@@ -1230,6 +1239,80 @@ test("TP-19: proxy week counts the latest seven days of slots through now", () =
   const rows = slots.map(([slot, count]) => ({ provider: "proxy", model: "m", folderKey: "p", slot, tokens: totalsOf([count]) }));
   const { routes } = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
   assert.equal(routes?.find(({ id }) => id === "proxy")?.tokens.week.input, 6);
+});
+
+test("TP-20: task proxy periods use the rolling week without an effect on shares, calibration, pool or estimates", () => {
+  const taskRow = { model: "m", folderKey: "-work", slot: slotOf(START + SLOT_MS), tokens: totalsOf([100]) };
+  const native = [{ ...taskRow, provider: "claude" }, { ...taskRow, provider: "codex" }];
+  const proxy = ([[NOW - WEEK_MS, 1_000], [START - HOUR, 200], [START + SLOT_MS, 300]] as const).map(([at, count]) =>
+    ({ ...taskRow, slot: slotOf(at), tokens: totalsOf([count]), provider: "proxy" }));
+  const samples: AnalysisInput["samples"] = (["claude", "codex"] as const).map((provider) => ({
+    provider, window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 10,
+  }));
+  const windows = [{ label: "A", start: NOW - WEEK_MS, end: null, folderKeys: ["-work"], tags: {}, features: {} }];
+  const build = (rows: AnalysisInput["rows"]) => {
+    const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples, observations: [], collectState: "ok" });
+    const input = buildInput([], history([30, 40, 80, 100, 120]));
+    const usage = attribute(windows, rows, periodSlots(analysis));
+    const openItems = [{ key: "A", tags: {}, features: {} }];
+    return refreshShares(buildStatus({ ...input, analysis, usage, openItems }).data, COMBINED, NOW);
+  };
+  const before = build(native);
+  const after = build([...native, ...proxy]);
+
+  assert.partialDeepStrictEqual(after.tasks[0], { routes: { proxy: { today_weighted: 300, week_weighted: 500, month_weighted: 300 } } });
+  assert.equal(firstShare(before).week_pct, 10);
+  assert.equal(before.tasks[0]?.pool_pct, 15);
+  assert.equal(before.subscriptions[0]?.calibration?.per_pct_weighted, 10);
+  assert.ok(before.estimates.some(({ basis }) => basis !== "none"));
+  assert.deepEqual(after.tasks[0]?.shares, before.tasks[0]?.shares);
+  assert.deepEqual(after.tasks[0]?.pool_pct, before.tasks[0]?.pool_pct);
+  assert.deepEqual(after.subscriptions, before.subscriptions);
+  assert.deepEqual(after.pool, before.pool);
+  assert.deepEqual(after.estimates, before.estimates);
+  assert.deepEqual(after.queue, before.queue);
+});
+
+test("TP-20: a frozen proxy task has period counts while its window stays and unknown counts after it is dropped", () => {
+  const end = START - HOUR;
+  const windows = [{ label: "A", start: end - HOUR, end, folderKeys: ["-work"], tags: {}, features: {} }];
+  const rows = [{ model: "m", folderKey: "-work", slot: slotOf(end - SLOT_MS), tokens: totalsOf([42]), provider: "proxy" }];
+  const entries = freezeDue({ windows, history: [], rows, nowMs: NOW });
+  const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples: [], observations: [], collectState: "ok" });
+  const input = { ...buildInput([], entries), analysis };
+  const kept = buildStatus({ ...input, usage: attribute(windows, rows, periodSlots(analysis)) }).data.tasks[0];
+  const gone = buildStatus(input).data.tasks[0];
+  assert.partialDeepStrictEqual(kept, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: 42, month_weighted: 0 } } });
+  assert.partialDeepStrictEqual(gone, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 0 } } });
+});
+
+test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
+  assert.ok(collected.ok);
+  const report = countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
+    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+  const routes = { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 42 } };
+  const snapshot = { stopped: null, report, data: { ...buildUsage([]), tasks: [{ ...task("A", []), routes }] } };
+  assert.ok(writeSnapshot(dataDir, snapshot).ok);
+  const read = readSnapshot(dataDir);
+  assert.ok(read.ok);
+  assert.partialDeepStrictEqual(read.value?.data?.tasks[0], { routes });
+
+  const malformed = { ...snapshot, data: { ...snapshot.data, tasks: [{ ...task("A", []), routes: {
+    proxy: { ...routes.proxy, today_weighted: -1 },
+  } }] } };
+  writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, ...malformed }), { mode: 0o600 });
+  const refused = readSnapshot(dataDir);
+  assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
+test("TP-20: a task in an older snapshot has unknown proxy periods after share refresh", () => {
+  const old = task("A", [share("claude", 10)]);
+  const read = refreshShares(data([], [old]), SEPARATE, NOW);
+  assert.partialDeepStrictEqual(read.tasks[0], { routes: { proxy: { today_weighted: null, week_weighted: null, month_weighted: null } } });
+  assert.equal(read.tasks[0]?.label, "A");
 });
 
 test("TP-17 / TP-29: a family week adds quota and rolling weeks, and the model keeps its v1 fields", () => {

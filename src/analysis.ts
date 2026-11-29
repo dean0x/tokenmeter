@@ -130,6 +130,7 @@ export interface SubscriptionUsage {
 export interface Analysis {
   readonly today: Period;
   readonly month: Period;
+  readonly rollingWeek: WeekPeriod;
   // Always claude, then codex.
   readonly subscriptions: readonly SubscriptionUsage[];
   // Every model with tokens in a period, the largest week first.
@@ -223,15 +224,14 @@ export type PeriodName = "today" | "week" | "month";
 
 export const PERIOD_NAMES: readonly PeriodName[] = ["today", "week", "month"];
 
-// The slots of the three periods of each subscription. Today and the month are
-// the same for both; the week is the week of the subscription.
-export type PeriodSlots = Readonly<Record<Provider, Readonly<Record<PeriodName, SlotRange>>>>;
+// Task routes share today and the month. Proxy uses a rolling week, not a quota week.
+export type PeriodSlots = Readonly<Record<Provider | "proxy", Readonly<Record<PeriodName, SlotRange>>>>;
 
 const NO_SLOTS: SlotRange = { from: 0, to: 0 };
 const NO_PERIODS = { today: NO_SLOTS, week: NO_SLOTS, month: NO_SLOTS };
 
 // Periods that hold no slot.
-export const NO_PERIOD_SLOTS: PeriodSlots = { claude: NO_PERIODS, codex: NO_PERIODS };
+export const NO_PERIOD_SLOTS: PeriodSlots = { claude: NO_PERIODS, codex: NO_PERIODS, proxy: NO_PERIODS };
 
 export function periodSlots(analysis: Analysis): PeriodSlots {
   const today = slotRange(analysis.today);
@@ -240,7 +240,7 @@ export function periodSlots(analysis: Analysis): PeriodSlots {
     const week = analysis.subscriptions.find((s) => s.provider === provider)?.week;
     return { today, week: week === undefined ? NO_SLOTS : slotRange(week), month };
   };
-  return { claude: of("claude"), codex: of("codex") };
+  return { claude: of("claude"), codex: of("codex"), proxy: { today, week: slotRange(analysis.rollingWeek), month } };
 }
 
 function compareModels(a: ModelUsage, b: ModelUsage): number {
@@ -507,7 +507,8 @@ export function analyze(input: AnalysisInput): Analysis {
   const todaySlots = slotRange(today);
   const monthSlots = slotRange(month);
   const weekSlots = perProvider((provider) => slotRange(weeks[provider]));
-  const rollingSlots = slotRange(currentWeek(null, nowMs));
+  const rollingWeek = currentWeek(null, nowMs);
+  const rollingSlots = slotRange(rollingWeek);
 
   const bySubscription = perProvider(newAcc);
   const byFamily = new Map<string, FamilyAcc>();
@@ -558,7 +559,7 @@ export function analyze(input: AnalysisInput): Analysis {
   });
 
   const models = [...byFamily].map(([name, family]) => modelUsage(name, family)).sort(compareModels);
-  return { today, month, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
+  return { today, month, rollingWeek, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
 }
 
 // ---------------------------------------------------------------------------

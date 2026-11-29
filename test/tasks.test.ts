@@ -669,11 +669,21 @@ test("folder match: equal, or the window key followed by '-'; a sibling that ext
   assert.equal(usage.shared, false);
 });
 
-test("task attribution keeps subscription totals separate from other routes", () => {
+test("TP-20: task attribution keeps proxy tokens apart from subscriptions and ignores routes without task columns", () => {
   const rows = [row(T8, "-a-b", { input: 5 }), row(T8, "-a-b", { input: 7 }, "codex"),
-    row(T8, "-a-b", { input: 99 }, "proxy")];
-  const { totals } = only(attribute([window()], rows));
-  assert.deepEqual([totals.claude.input, totals.codex.input], [5, 7]);
+    row(T8, "-a-b", { input: 99 }, "proxy"), row(T8, "-a-b", { input: 400 }, "cursor"),
+    row(T8, "-a-b", { input: 800 }, "future")];
+  const usage = only(attribute([window()], rows));
+  assert.deepEqual([usage.totals.claude.input, usage.totals.codex.input], [5, 7]);
+  assert.partialDeepStrictEqual(usage, { routes: { proxy: { total: { input: 99 } } } });
+});
+
+test("TP-20: an unknown folder row never matches a window", () => {
+  const usage = only(attribute([window({ folderKeys: ["unknown"] })], [
+    row(T8, "unknown", { input: 8 }), row(T8, "unknown", { input: 16 }, "proxy"),
+  ]));
+  assert.equal(usage.totals.claude.input, 0);
+  assert.partialDeepStrictEqual(usage, { routes: { proxy: { total: { input: 0 } } } });
 });
 
 test("the folder rule uses the keys that folderKey makes from paths", () => {
@@ -863,7 +873,7 @@ function span(fromMs: number, toMs: number): SlotRange {
 // The slot ranges of the periods. A period that is not named is empty.
 function slotsOf(over: Partial<Record<Provider, Partial<Record<PeriodName, SlotRange>>>> = {}): PeriodSlots {
   const empty = { today: NO_SPAN, week: NO_SPAN, month: NO_SPAN };
-  return { claude: { ...empty, ...over.claude }, codex: { ...empty, ...over.codex } };
+  return { claude: { ...empty, ...over.claude }, codex: { ...empty, ...over.codex }, proxy: empty };
 }
 
 test("period tokens: a row counts in a period when its slot is inside the range, and each period counts on its own", () => {
@@ -964,11 +974,11 @@ test("a frozen entry counts the split with a window that is still open", () => {
   assert.equal(entry.shared, true);
 });
 
-function seed(dataDir: string, windowsText: string, rows: ReadonlyArray<readonly [number, Provider, string, readonly number[]]>): void {
+function seed(dataDir: string, windowsText: string, rows: ReadonlyArray<readonly [number, BucketRow["provider"], string, readonly number[]]>, version = 1): void {
   must(sync(dataDir, windowsText, NOW));
   const body: Record<string, readonly number[]> = {};
   for (const [ms, provider, folder, columns] of rows) body[bucketKey(slotOf(ms), provider, "m", folder)] = columns;
-  writeFileSync(join(dataDir, "buckets-2026-11.json"), JSON.stringify({ version: 1, rows: body }), { mode: 0o600 });
+  writeFileSync(join(dataDir, "buckets-2026-11.json"), JSON.stringify({ version, rows: body }), { mode: 0o600 });
 }
 
 const FREEZE_NOW = T8 + 2.5 * HOUR;
@@ -1003,6 +1013,40 @@ test("freezeTasks writes one history line per finished task; a second freeze add
   assert.equal(entry.shared, false);
   assert.equal(entry.totals.claude.weighted, 100 + 50);
   assert.equal(entry.totals.codex.weighted, 20);
+});
+
+test("TP-20: freeze and reload preserve the five proxy columns without a version bump", (t) => {
+  const dataDir = prepare(t);
+  const proxy = [1, 2, 3, 4, 5];
+  seed(dataDir, input([win()]), [[T8, "proxy", "-work-proj", proxy]], 2);
+
+  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 1 });
+  const saved: unknown = JSON.parse(readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8"));
+  assert.partialDeepStrictEqual(saved, { version: 2, proxy, claude: [0, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] });
+  assert.partialDeepStrictEqual(only(must(loadTaskHistory(dataDir)).entries), {
+    routes: { proxy: { input: 1, cacheWrite5m: 2, cacheWrite1h: 3, cacheRead: 4, output: 5 } },
+  });
+});
+
+test("TP-20: a v1 history line without proxy columns reads them as zero", (t) => {
+  const dataDir = prepare(t);
+  writeFileSync(join(dataDir, TASK_HISTORY_FILE), JSON.stringify({
+    version: 1, label: "B-1", tags: {}, start: T8, end: T8 + HOUR, shared: false,
+    claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0],
+  }) + "\n", { mode: 0o600 });
+  assert.partialDeepStrictEqual(only(must(loadTaskHistory(dataDir)).entries), { routes: { proxy: { ...ZERO, weighted: 0 } } });
+});
+
+test("TP-20: a task history line with malformed proxy columns stops freeze without a write", (t) => {
+  const dataDir = seeded(t);
+  const file = join(dataDir, TASK_HISTORY_FILE);
+  const text = JSON.stringify({
+    version: 2, label: "B-2", tags: {}, start: T8, end: T8 + HOUR, shared: false,
+    claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], proxy: [0, -1, 0, 0, 0],
+  }) + "\n";
+  writeFileSync(file, text, { mode: 0o600 });
+  assert.equal(code(freezeTasks(dataDir, NOW, true)), "store_corrupt");
+  assert.equal(readFileSync(file, "utf8"), text);
 });
 
 test("a task freezes only when the scan has no backlog", (t) => {
@@ -1046,7 +1090,7 @@ test("the history holds no session id and no path", (t) => {
     assert.ok(!text.toLowerCase().includes(needle), `the history holds "${needle}"`);
   }
   const line = JSON.parse(text.trim()) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(line).sort(), ["claude", "codex", "end", "features", "label", "shared", "start", "tags", "version"]);
+  assert.deepEqual(Object.keys(line).sort(), ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"]);
 });
 
 test("the history keeps the newest entries when it passes its limit", (t) => {
@@ -1332,6 +1376,7 @@ function worstLine(label: string, start: number): string {
     shared: WORST_SHARED,
     claude: WORST_COLUMNS,
     codex: WORST_COLUMNS,
+    proxy: WORST_COLUMNS,
     features: WORST_FEATURES,
   });
 }
@@ -1382,13 +1427,10 @@ test("TP-4: a worst-case history of 5000 lines with sixteen feature names stays 
   const lines: string[] = [];
   for (let i = 0; i < TASK_HISTORY_MAX - SYNC_MAX_WINDOWS; i += 1) lines.push(worstLine(worstLabel(i), OLD_START + i * 2000));
   writeFileSync(join(dataDir, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
-  const rows: Array<readonly [number, Provider, string, readonly number[]]> = Array.from({ length: SYNC_MAX_WINDOWS }, (_, i) => i).flatMap(
-    (i) => [
-      [T8 + 15 * 60_000, "claude", `-work-w${i}`, WORST_COLUMNS] as const,
-      [T8 + 15 * 60_000, "codex", `-work-w${i}`, WORST_COLUMNS] as const,
-    ],
+  const rows: Array<readonly [number, string, string, readonly number[]]> = Array.from({ length: SYNC_MAX_WINDOWS }, (_, i) => i).flatMap(
+    (i) => ["claude", "codex", "proxy"].map((route) => [T8 + 15 * 60_000, route, `-work-w${i}`, WORST_COLUMNS] as const),
   );
-  seed(dataDir, input(worstWindows()), rows);
+  seed(dataDir, input(worstWindows()), rows, 2);
 
   assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: SYNC_MAX_WINDOWS, total: TASK_HISTORY_MAX });
   const size = statSync(join(dataDir, TASK_HISTORY_FILE)).size;
@@ -1529,6 +1571,7 @@ function entry(label: string, type: string | null, claude: number, codex = 0, ov
     end: T8 + HOUR,
     shared: false,
     totals,
+    routes: { proxy: { ...ZERO, weighted: 0 } },
     features: {},
     ...over,
   };
