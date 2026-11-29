@@ -435,6 +435,28 @@ test("TP-5: when days.json is absent, open rebuilds the proxy day totals from bu
   assert.deepEqual(saved.days[date], { routes: { proxy: cols }, models: { "proxy|model": cols } });
 });
 
+test("day recovery counts saved buckets for unread routes without a backfill mark", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-09-10";
+  const slot = slotOf(Date.parse(`${date}T10:00:00Z`));
+  const rows = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS + 1 }, (_, i) => [
+    bucketKey(slot, i % 2 === 0 ? "cursor" : "future", `m${i}`, PROJECT), [1, 0, 0, 0, 0],
+  ]));
+  rows[bucketKey(slot, "proxy", "p", PROJECT)] = [10, 0, 0, 0, 0];
+  writeFileSync(join(w.data, bucketsFileName("2026-09")), JSON.stringify({ version: 2, rows }));
+
+  passOk(w);
+  const recovered = dayRows(w);
+  const day = recovered.get(date);
+  assert.deepEqual(day?.routes.get("cursor"), [21, 0, 0, 0, 0]);
+  assert.deepEqual(day?.routes.get("future"), [20, 0, 0, 0, 0]);
+  assert.equal(day?.models.size, DAYS_MAX_MODELS);
+  assert.ok(day?.models.has("proxy|p"));
+  assert.equal(recovered.hasMark("cursor"), false);
+  assert.equal(recovered.hasMark("future"), false);
+  assert.equal(passOk(w).backfill.ran, false);
+});
+
 test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new subscription history", (t) => {
   const w = makeWorld(t);
   const file = join(w.data, DAYS_FILE);

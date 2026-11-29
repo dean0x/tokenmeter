@@ -142,6 +142,7 @@ function plantSources(w: World, mtimeMs: number, date: string = FIXTURE_DATE): v
   const day = join(w.codex, ...date.split("-"));
   plant(join(w.claude, "-work-proj", "sess-a.jsonl"), fixtureText("claude-basic.jsonl", date), mtimeMs);
   plant(join(w.claude, "-work-proj", "sess-proxy.jsonl"), fixtureText("claude-proxy.jsonl", date), mtimeMs);
+  plant(join(w.claude, "-work-proj", "sess-open.jsonl"), fixtureText("claude-proxy-open.jsonl", date), mtimeMs);
   plant(join(w.claude, "-work-proj", "sess-corrupt.jsonl"), CLAUDE_CORRUPT, mtimeMs);
   plant(join(w.claude, "-work-proj", "sess-long.jsonl"), overLongLine("assistant"), mtimeMs);
   plant(join(day, "rollout-a-parent.jsonl"), fixtureText("codex-basic.jsonl", date), mtimeMs);
@@ -264,6 +265,7 @@ function countersOf(collectStdout: string): Record<string, unknown> {
 // corrupt lines and the over-long lines must have been read.
 function assertBadLinesWereRead(collectStdout: string): void {
   const counters = countersOf(collectStdout);
+  assert.equal(asRow(counters.skipped)?.cursor_route, 2, "the open proxy fixture was read");
   for (const key of ["counted", "bad_json", "not_object", "skipped_long"]) {
     const count = counters[key];
     assert.ok(typeof count === "number" && count > 0, `collect reports ${key} above zero`);

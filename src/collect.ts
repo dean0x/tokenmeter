@@ -821,11 +821,12 @@ function runBackfill(
   const found = discover(sources, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs });
   const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null };
   let cut = found.finder.incomplete.claude || found.finder.incomplete.codex;
-  let bytesLeft = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
+  const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
+  let bytesLeft = byteLimit;
   let files = 0;
   for (const file of backfillOrder(found.candidates, horizonMs)) {
     if (file.size === 0) continue;
-    if (files > 0) {
+    if (bytesLeft < byteLimit) {
       const nowMs = deps.nowMs();
       const held = holdLock(hold, deps, nowMs, false);
       if (!held.ok) return held;
@@ -835,6 +836,8 @@ function runBackfill(
       }
     }
     const allowed = Math.min(file.size, bytesLeft, SCAN_BUDGET_BYTES);
+    // A failed read can already have consumed part of its allowance.
+    bytesLeft -= allowed;
     if (allowed < file.size) cut = true;
     const scanned =
       file.provider === "claude"
@@ -845,7 +848,6 @@ function runBackfill(
       continue;
     }
     files += 1;
-    bytesLeft -= allowed;
   }
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));

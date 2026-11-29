@@ -20,6 +20,7 @@ import {
   CODEX_UTC_DAYS_MAX,
   type Result,
   ROUTES,
+  ROUTE_TOKEN,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
   STATUS_FINISHED_TASKS,
@@ -32,6 +33,7 @@ import {
   isLabel,
   ok,
   rawTokens,
+  sanitizeModel,
 } from "./core.ts";
 import {
   type Analysis,
@@ -1384,6 +1386,23 @@ function isRouteTokens(value: unknown): boolean {
     isTokenSum(output) && isNumber(weighted) && weighted >= 0;
 }
 
+const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
+
+function isModel(value: unknown): boolean {
+  const row = asRow(value);
+  if (row === null || !PERIOD_NAMES.every((period) => isRouteTokens(row[period]))) return false;
+  const { name, subscription, route, routes } = row;
+  if (typeof name !== "string" || sanitizeModel(name) !== name) return false;
+  if (route === undefined && routes === undefined) return subscription === "claude" || subscription === "codex";
+  if (typeof route !== "string" || !ROUTE_NAME.test(route) || subscription !== (isSubscriptionRoute(route) ? route : null)) return false;
+  const splits = asRow(routes);
+  if (splits === null || !Object.hasOwn(splits, route)) return false;
+  return Object.entries(splits).every(([id, value]) => {
+    const split = asRow(value);
+    return ROUTE_NAME.test(id) && split !== null && PERIOD_NAMES.every((period) => isTokenSum(split[period]));
+  });
+}
+
 function isRoute(value: unknown): value is RouteJson {
   const row = asRow(value);
   if (row === null) return false;
@@ -1418,7 +1437,7 @@ function isStatusData(value: unknown): value is SavedStatusData {
   const { models, tasks, estimates, routes } = row;
   return (
     (routes === undefined || isRoutes(routes)) &&
-    Array.isArray(models) &&
+    Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
     Array.isArray(estimates) &&

@@ -117,6 +117,7 @@ export interface DayMark extends Readonly<Record<string, unknown>> {
 
 export class DayRows {
   readonly #days = new Map<string, DayTotals>();
+  readonly #fromFile = new WeakSet<DayTotals>();
   readonly #marks: Map<string, DayMark>;
   #dirty = false;
 
@@ -162,6 +163,7 @@ export class DayRows {
 
   // Puts a row read from the file. It does not mark the rows as changed.
   load(date: string, row: DayTotals): void {
+    this.#fromFile.add(row);
     this.#days.set(date, row);
   }
 
@@ -219,8 +221,9 @@ export class DayRows {
       const unread: [string, number[]][] = [];
       for (const entry of day.models) {
         const route = entry[0].slice(0, entry[0].indexOf("|"));
-        if (READ_ROUTES.some((name) => name === route)) read.push(entry);
-        else unread.push(entry);
+        // Keep unread names from a saved day. A rebuilt day ranks all its bucket names together.
+        if (this.#fromFile.has(day) && !READ_ROUTES.some((name) => name === route)) unread.push(entry);
+        else read.push(entry);
       }
       const kept = [...unread, ...topModels(read, DAYS_MAX_MODELS - unread.length)];
       const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));

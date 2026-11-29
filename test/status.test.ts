@@ -1286,13 +1286,39 @@ test("TP-20: a frozen proxy task has period counts while its window stays and un
   assert.partialDeepStrictEqual(gone, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 0 } } });
 });
 
-test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
-  const { dataDir } = makeSandbox(t);
+function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   mkdirSync(dataDir, { mode: 0o700 });
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
   assert.ok(collected.ok);
-  const report = countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
+  return countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
     freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+}
+
+test("the snapshot reader accepts legacy models and rejects damaged family rows", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const save = (model: unknown, version = 2) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version, report, stopped: null, data: { ...data, version, models: [model] } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+  const legacyCounts = { ...columns(1), cache_write: null, cache_write_1h: null };
+  const legacy = { name: "legacy", subscription: "codex", today: legacyCounts, week: legacyCounts, month: legacyCounts };
+  assert.ok(save(legacy, 1).ok);
+  const split = { today: 1, week: 1, month: 1 };
+  const counts = columns(1);
+  const family = { ...legacy, today: counts, week: counts, month: counts, subscription: null, route: "future", routes: { future: split } };
+  assert.ok(save(family).ok);
+  for (const model of [null, { ...family, subscription: "codex" }, { ...family, routes: {} },
+    { ...family, routes: { future: split, "bad route": split } }, { ...family, routes: { future: { ...split, week: -1 } } }]) {
+    const read = save(model);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
+
+test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
   const routes = { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 42 } };
   const snapshot = { stopped: null, report, data: { ...buildUsage([]), tasks: [{ ...task("A", []), routes }] } };
   assert.ok(writeSnapshot(dataDir, snapshot).ok);

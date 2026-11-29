@@ -159,7 +159,7 @@ export const DAYS_MAX_MODELS = 40;
 // bytes, for at most this long, and keeps at most this many message keys in
 // memory. Past one of them the backfill ends and the older days stay as they are.
 export const BACKFILL_BUDGET_BYTES = 1024 * MIB;
-// Leave 10 s for overhead and one-file overrun under usage-pass.py's 60 s COLLECT_TIMEOUT.
+// Leave 10 s for overhead and one file read beyond the two scan budgets under a 60 s timeout.
 export const BACKFILL_BUDGET_MS = 30_000;
 export const BACKFILL_MAX_KEYS = 500_000;
 
@@ -216,10 +216,6 @@ export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_T
 
 export function isProxyKey(key: string): boolean {
   return routeOfClaudeKey(key) !== "claude";
-}
-
-export function providerOfClaudeKey(key: string): "claude" | "codex" {
-  return routeOfClaudeKey(key) === "codex" ? "codex" : "claude";
 }
 
 // ---------------------------------------------------------------------------

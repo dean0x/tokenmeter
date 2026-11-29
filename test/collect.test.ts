@@ -1018,7 +1018,8 @@ test("TP-15: an unread route keeps its bucket rows, ledger and dedupe through co
   assert.deepEqual((readJson(ledger) as { files: Record<string, unknown> }).files[fileKey], entry);
   assert.equal(readFileSync(current, "utf8"), dedupe);
   assert.equal(existsSync(expired), false);
-  assert.ok(must(loadBucketRows(w.data, NOW, DEPS)).every((row) => row.model !== "a".repeat(64)));
+  const kept = must(loadBucketRows(w.data, NOW, DEPS)).find((row) => row.provider === "cursor" && row.model === "a".repeat(64));
+  assert.deepEqual(kept?.tokens, { input: 1, cacheWrite5m: 2, cacheWrite1h: 3, cacheRead: 4, output: 5 });
 });
 
 for (const route of ["claude", "cursor"] as const) {
@@ -1893,6 +1894,18 @@ test("a root that is a file is unsafe, not scanned", (t) => {
   writeFileSync(notFolder, "x");
   const report = passOk(w, { roots: { claude: notFolder, codex: null } });
   assert.equal(report.roots.claude, "unsafe");
+});
+
+test("a failed first backfill read still enforces the deadline before the next file", (t) => {
+  const w = makeWorld(t);
+  const locked = claudeFile(w, "locked");
+  const at = "2026-09-10T08:01:00Z";
+  put(locked, proxyLine("locked", at, 10, "k3.1-pro"), NOW - 20 * DAY_MS);
+  put(claudeFile(w, "next"), proxyLine("next", at, 20, "k3.1-pro"), NOW - 21 * DAY_MS);
+  chmodSync(locked, 0o000);
+  let calls = 0;
+  const clock = { ...DEPS, nowMs: () => calls++ === 0 ? NOW : NOW + BACKFILL_BUDGET_MS };
+  assert.deepEqual(passOk(w, {}, clock).backfill, { ran: true, files: 0, rows: 0, cut: true });
 });
 
 test("an unreadable file is counted, left out of the backlog, and read again later", (t) => {

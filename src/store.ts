@@ -785,9 +785,10 @@ export class Store {
         const parts = parseBucketKey(key);
         if (parts === null) continue;
         const guard = this.#guards.get(parts.route);
-        if (guard === undefined) continue;
+        if (!rebuild && guard === undefined) continue;
         const date = localDateOf(this.#zone, parts.slot * SLOT_MS);
         if (rebuild) this.#days.add(date, parts.route, parts.model, columns, 1);
+        if (guard === undefined) continue;
         guard.dates.add(date);
         guard.firstSlot = Math.min(guard.firstSlot, parts.slot);
       }
