@@ -19,19 +19,29 @@ import { dirname, join, resolve } from "node:path";
 import {
   BASIS_SPENT,
   CHUNK_BYTES,
+  CURSOR_ROUTE_ID_PREFIX,
   ERROR_CODES,
   LINE_CAP_BYTES,
   LOCK_STALE_MS,
   MODEL_BASIS_NAMES,
+  MODEL_NAME_MAX,
+  MODEL_TOKEN,
+  RESERVED_KEY_TAGS,
+  ROUTES,
+  ROUTE_MAX_MODELS_PER_MONTH,
+  ROUTE_TOKEN,
+  SUBSCRIPTIONS,
   type Result,
   compareText,
   errorRecord,
   folderKey,
   isFeatureName,
   isLabel,
+  isProxyKey,
   parseJson,
   percentile,
   rawTokens,
+  routeOfClaudeKey,
   sanitizeFeature,
   sanitizeModel,
   sanitizeTime,
@@ -131,6 +141,48 @@ test("sanitizeModel keeps good names and maps the rest to other", () => {
   assert.equal(sanitizeModel(5), "other");
   assert.equal(sanitizeModel("ok\n"), "other");
   assert.equal(sanitizeModel("-leading"), "other");
+});
+
+test("route registry lists subscriptions separately from known routes", () => {
+  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor"]);
+  assert.deepEqual(SUBSCRIPTIONS, ["claude", "codex"]);
+});
+
+test("route token allows an unread route but refuses invalid names", () => {
+  const pattern = new RegExp(`^${ROUTE_TOKEN}$`);
+  for (const route of ["cursor", "future2", "a".repeat(16)]) assert.match(route, pattern);
+  for (const route of ["", "a".repeat(17), "1route", "Claude", "a_b", "a|b", "a\n"]) {
+    assert.doesNotMatch(route, pattern);
+  }
+});
+
+test("TP-9: shared model grammar accepts 64 chars and refuses separators and control chars", () => {
+  assert.equal(MODEL_NAME_MAX, 64);
+  const pattern = new RegExp(`^${MODEL_TOKEN}$`);
+  const longest = "vendor/model._:@-".padEnd(64, "a");
+  assert.match(longest, pattern);
+  assert.equal(sanitizeModel(longest), longest);
+  for (const name of [`${longest}a`, "a|b", "a b", "a\nb", "a\u0000b"]) {
+    assert.doesNotMatch(name, pattern);
+    assert.equal(sanitizeModel(name), "other");
+  }
+});
+
+test("only a final reserved tag makes a Claude key a proxy key", () => {
+  assert.deepEqual(RESERVED_KEY_TAGS, ["codex", "proxy"]);
+  for (const route of ["codex", "proxy"]) {
+    assert.equal(routeOfClaudeKey(`msg_A|${route}`), route);
+    assert.equal(isProxyKey(`msg_A|${route}`), true);
+  }
+  for (const key of ["msg_A|req_proxy", "msg_A|proxy-extra", "msg_A|cursor", "codex"]) {
+    assert.equal(routeOfClaudeKey(key), "claude");
+    assert.equal(isProxyKey(key), false);
+  }
+});
+
+test("the Cursor marker and monthly route model cap match the route contract", () => {
+  assert.equal(CURSOR_ROUTE_ID_PREFIX, "msg_cursor_");
+  assert.equal(ROUTE_MAX_MODELS_PER_MONTH, 32);
 });
 
 test("folderKey maps non-alphanumerics and caps at 200", () => {
