@@ -234,6 +234,8 @@ function appendOne(dataDir: string, line: EstimateLogLine, access: MonthAccess, 
   const text = logLineText(line);
   const back = parseLogLine(text, line.at);
   if (back === null || logLineText(back) !== text) return "failed";
+  // JSON writes a non-finite number as null. Keep null distinct from an invalid value.
+  if (back.estimator !== (line.estimator ?? null) || back.typical !== (line.typical ?? null)) return "failed";
   const result = appendLine(join(dataDir, file), text, deps, ESTIMATE_LOG_CAP_BYTES);
   if (result.ok) return "appended";
   return result.error.code === "too_large" ? "full" : "failed";

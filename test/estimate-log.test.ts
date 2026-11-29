@@ -429,6 +429,13 @@ test("a project line stays separate when the last record has no newline", (t) =>
   }
 });
 
+test("non-finite log fields fail the append and leave the month file absent", (t) => {
+  const { dir } = folder(t);
+  const lines = [logged("A", NOW, { estimator: NaN }), logged("B", NOW, { typical: Infinity })];
+  assert.deepEqual(appendEstimateLines(dir, lines, ALL_READ, DEPS), { appended: 0, full: 0, failed: 2 });
+  assert.deepEqual(names(dir), []);
+});
+
 test("TP-122: an invalid or noncanonical line counts as failed and leaves the file unchanged", (t) => {
   const { dir } = folder(t);
   const file = fileOf(NOW);
