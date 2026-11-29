@@ -39,6 +39,7 @@ import {
   QUEUE_DRAWS,
   QUEUE_SEED,
   SELF_CHECK_TASKS,
+  WALK_TARGETS,
   checkOf,
   estimateFromSignals,
   fitAll,
@@ -2902,7 +2903,7 @@ test("TP-16: five thousand rows and five hundred items finish in about two secon
   const history = Array.from({ length: 5000 }, (_, i) => {
     const own = features();
     const size = Object.values(own).reduce((a, b) => a + Math.log1p(b), 0);
-    return task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own);
+    return byTime(task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own), i);
   });
   const items = Array.from({ length: 500 }, (_, i) => item(`K${i}`, `type${i % 6}`, features()));
   const start = performance.now();
@@ -2924,7 +2925,7 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
       const own = features();
       const size = Object.values(own).reduce((sum, value) => sum + Math.log1p(value), 0);
       const cost = Math.exp(4 + 0.3 * size + random() + (projects === 2 ? 3 * (i % 2) : 0));
-      const entry = task(cost, `type${i % 5}`, own);
+      const entry = byTime(task(cost, `type${i % 5}`, own), i);
       return i < projects * Math.floor(5000 / projects) ? tagged(entry, `alpha-${i % projects}`) : entry;
     });
     const entries = Array.from({ length: 500 }, (_, i) => tagged(item(`K${i}`, `type${i % 6}`, features()), `alpha-${i % projects}`));
@@ -2938,6 +2939,23 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
   const maximum = Math.max(...times);
   t.diagnostic(`TP-131 maximum: ${maximum.toFixed(1)} ms`);
   assert.ok(maximum < 2000, `${maximum} ms`);
+});
+
+test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 features", (t) => {
+  const random = lcg(101);
+  const names = Array.from({ length: 16 }, (_, i) => `f${i}`);
+  const history = Array.from({ length: 5000 }, (_, i) => {
+    const values = names.map(() => Math.floor(10 ** (1 + 4 * random())));
+    const features = Object.fromEntries(names.map((name, j) => [name, at(values, j)]));
+    const cost = Math.exp(3 + 0.5 * Math.log1p(at(values, 0)) + 0.7 * Math.log1p(at(values, 1)) + random());
+    return byTime(task(cost, i < 4 ? "rare" : null, features), i);
+  });
+  const { fitted } = fitAll(history, "claude", 0);
+  const { predictions, visits } = walkForward(history, "claude", 0, fitted);
+  t.diagnostic(`${predictions} predictions and ${visits} visits for ${fitted.length} candidates`);
+  assert.equal(fitted.filter(({ candidate }) => candidate.model.kind === "single").length, names.length);
+  assert.ok(predictions > 0 && predictions <= WALK_TARGETS * fitted.length, `${predictions} predictions`);
+  assert.ok(visits >= predictions && visits <= 2 * history.length * fitted.length, `${visits} visits`);
 });
 
 // ---------------------------------------------------------------------------
