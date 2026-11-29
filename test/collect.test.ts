@@ -54,6 +54,7 @@ import {
   type DedupeEntry,
   FILE_CAPS,
   LEDGER_FILE,
+  type LedgerEntry,
   SLOTS_PER_DAY,
   STORE_FILE,
   Store,
@@ -1117,35 +1118,43 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
   assert.ok(openTestStore(w).needsBackfill);
 });
 
-test("TP-27: the dedupe and ledger counts fit their caps at full entry width", (t) => {
+function writeWideEntries(
+  path: string, field: "entries" | "files", count: number,
+  keyAt: (index: number) => string, row: DedupeEntry | Omit<LedgerEntry, "rev">,
+): void {
+  const body = JSON.stringify(row);
+  const entries = Array.from({ length: count }, (_, i) => `${JSON.stringify(keyAt(i))}:${body}`);
+  writeFileSync(path, `{"version":2,"${field}":{${entries.join(",")}}}`);
+}
+
+// These counts come from the store size table in the README, not the current byte caps.
+test("TP-27: the store reads every documented full-width dedupe entry", (t) => {
   const w = makeWorld(t);
+  const count = 107_374;
   const max = Number.MAX_SAFE_INTEGER;
-  const model = "m".repeat(MODEL_NAME_MAX);
-  const folder = "f".repeat(FOLDER_KEY_MAX);
-  const dedupe = [slotOf(NOW), model, folder, max, max, max, max, max];
-  const ledger = {
+  const slot = slotOf(NOW);
+  const row: DedupeEntry = [slot, "m".repeat(MODEL_NAME_MAX), "f".repeat(FOLDER_KEY_MAX), max, max, max, max, max];
+  const suffix = "r".repeat(128);
+  const keyAt = (i: number): string => `${i.toString(16).padStart(128, "0")}|${suffix}`;
+  writeWideEntries(join(w.data, dedupeFileName("claude", dayOfSlot(slot))), "entries", count, keyAt, row);
+
+  const store = openTestStore(w);
+  for (let i = 0; i < count; i += 1) assert.equal(must(store.applyClaude(keyAt(i), row)), "repeat", `dedupe entry ${i}`);
+});
+
+test("TP-27: the store reads every documented full-width ledger entry", (t) => {
+  const w = makeWorld(t);
+  const count = 58_457;
+  const max = Number.MAX_SAFE_INTEGER;
+  const row: Omit<LedgerEntry, "rev"> = {
     provider: "codex", dev: max, ino: max, size: max, offset: max, mtimeMs: max,
-    codex: { metaSeen: false, folderKey: folder, model, previous: "a".repeat(32) },
+    codex: { metaSeen: false, folderKey: "f".repeat(FOLDER_KEY_MAX), model: "m".repeat(MODEL_NAME_MAX), previous: "a".repeat(32) },
   };
-  for (const spec of [
-    { name: "dedupe-2026-11-03.json", field: "entries", keyWidth: 257, suffix: `|${"r".repeat(128)}`, row: dedupe, cap: FILE_CAPS.dedupe },
-    { name: LEDGER_FILE, field: "files", keyWidth: 64, suffix: "", row: ledger, cap: FILE_CAPS.ledger },
-  ]) {
-    const head = `{"version":2,"${spec.field}":{`;
-    const tail = "}}";
-    const row = JSON.stringify(spec.row);
-    const width = spec.keyWidth + 4 + Buffer.byteLength(row);
-    const count = Math.floor((spec.cap - head.length - tail.length + 1) / width);
-    const entries = Array.from({ length: count }, (_, i) => {
-      const key = i.toString(16).padStart(spec.keyWidth - spec.suffix.length, "a");
-      return `"${key}${spec.suffix}":${row}`;
-    });
-    const path = join(w.data, spec.name);
-    writeFileSync(path, `${head}${entries.join(",")}${tail}`);
-    const size = statSync(path).size;
-    assert.equal(size, head.length + tail.length + count * width - 1);
-    assert.ok(size <= spec.cap && size + width > spec.cap);
-  }
+  const keyAt = (i: number): string => i.toString(16).padStart(64, "0");
+  writeWideEntries(join(w.data, LEDGER_FILE), "files", count, keyAt, row);
+
+  const store = openTestStore(w);
+  for (let i = 0; i < count; i += 1) assert.equal(store.ledgerGet(keyAt(i))?.offset, row.offset, `ledger entry ${i}`);
 });
 
 test("store: an absent bucket month loads as empty", (t) => {
