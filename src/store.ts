@@ -38,17 +38,21 @@ import {
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
+  FOLDER_KEY_MAX,
   HORIZON_DAYS,
   LOCK_STALE_MS,
+  MODEL_TOKEN,
   type Result,
+  ROUTE_TOKEN,
   SLOT_MS,
   STORE_VERSION,
+  SUBSCRIPTIONS,
   TOKEN_BUCKETS,
   err,
   ok,
   providerOfClaudeKey,
 } from "./core.ts";
-import { DAYS_FILE, DayRows, type DayTotals, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
+import { DAYS_FILE, type DayMark, DayRows, type DayTotals, cutoffDateOf, isDateName, localDateOf, zeroColumns } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
 
@@ -56,7 +60,11 @@ import type { Zone } from "./periods.ts";
 // Names, caps and time
 // ---------------------------------------------------------------------------
 
-export type Provider = "claude" | "codex";
+export type Provider = (typeof SUBSCRIPTIONS)[number];
+
+export function isSubscriptionRoute(route: string): route is Provider {
+  return route === "claude" || route === "codex";
+}
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -89,17 +97,19 @@ const MODEL_INDEX = 1;
 const FOLDER_INDEX = 2;
 const OUTPUT_INDEX = 7;
 
-const DEDUPE_NAME = /^(codex-)?dedupe-(\d{4}-\d{2}-\d{2})\.json$/;
+const DEDUPE_NAME = new RegExp(`^(?:(${ROUTE_TOKEN})-)?dedupe-(\\d{4}-\\d{2}-\\d{2})\\.json$`);
 const BUCKETS_NAME = /^buckets-\d{4}-(?:0[1-9]|1[0-2])\.json$/;
 const DAY_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const LEDGER_KEY = /^[0-9a-f]{64}$/;
 const CODEX_KEY = /^[0-9a-f]{32}$/;
 const CLAUDE_KEY = /^[A-Za-z0-9_.:-]{1,128}\|[A-Za-z0-9_.:-]{1,128}$/;
-const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
-const FOLDER_NAME = /^[A-Za-z0-9-]{1,200}$/;
-const BUCKET_KEY = /^(\d{1,9})\|(claude|codex)\|([A-Za-z0-9][A-Za-z0-9._:@/-]{0,63})\|([A-Za-z0-9-]{1,200})$/;
-const DAY_MODEL_KEY = /^(?:claude|codex)\|[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
+const MODEL_NAME = new RegExp(`^${MODEL_TOKEN}$`);
+const FOLDER_TOKEN = `[A-Za-z0-9-]{1,${FOLDER_KEY_MAX}}`;
+const FOLDER_NAME = new RegExp(`^${FOLDER_TOKEN}$`);
+const BUCKET_KEY = new RegExp(`^(\\d{1,9})\\|(${ROUTE_TOKEN})\\|(${MODEL_TOKEN})\\|(${FOLDER_TOKEN})$`);
+const DAY_MODEL_KEY = new RegExp(`^(${ROUTE_TOKEN})\\|${MODEL_TOKEN}$`);
 // A days file holds the horizon, with room for a few days that a change of zone adds.
 const MAX_DAY_ROWS = 2 * DAYS_HORIZON_DAYS;
 
@@ -140,8 +150,8 @@ function dayFromName(name: string): number | null {
   return dayName(day) === name ? day : null;
 }
 
-export function dedupeFileName(provider: Provider, day: number): string {
-  return `${provider === "codex" ? "codex-" : ""}dedupe-${dayName(day)}.json`;
+export function dedupeFileName(route: string, day: number): string {
+  return `${route === "claude" ? "" : `${route}-`}dedupe-${dayName(day)}.json`;
 }
 
 export function bucketsFileName(month: string): string {
@@ -155,25 +165,23 @@ export function isStoreFileName(name: string): boolean {
   return match !== null && dayFromName(match[2] ?? "") !== null;
 }
 
-export function bucketKey(slot: number, provider: Provider, model: string, folderKey: string): string {
-  return `${slot}|${provider}|${model}|${folderKey}`;
+export function bucketKey(slot: number, route: string, model: string, folderKey: string): string {
+  return `${slot}|${route}|${model}|${folderKey}`;
 }
 
 export interface BucketKeyParts {
   readonly slot: number;
-  readonly provider: Provider;
+  readonly route: string;
   readonly model: string;
   readonly folderKey: string;
 }
 
-// The inverse of bucketKey. Null for a key that bucketKey cannot have made.
 export function parseBucketKey(key: string): BucketKeyParts | null {
   const match = BUCKET_KEY.exec(key);
   if (match === null) return null;
-  const [, slot, provider, model, folderKey] = match;
-  if (slot === undefined || model === undefined || folderKey === undefined) return null;
-  if (provider !== "claude" && provider !== "codex") return null;
-  return { slot: Number(slot), provider, model, folderKey };
+  const [, slot, route, model, folderKey] = match;
+  if (slot === undefined || route === undefined || model === undefined || folderKey === undefined) return null;
+  return { slot: Number(slot), route, model, folderKey };
 }
 
 // The ledger key of a source file: sha256 of its absolute path, in hex.
@@ -269,6 +277,14 @@ export function readJson(dataDir: string, name: string, cap: number, deps: FsDep
   }
 }
 
+function needsStoreWrite(dataDir: string, deps: FsDeps): Result<boolean, StoreError> {
+  const meta = readJson(dataDir, STORE_FILE, FILE_CAPS.store, deps);
+  if (!meta.ok) return meta;
+  if (meta.value === undefined) return ok(true);
+  const checked = openVersioned(STORE_FILE, meta.value);
+  return checked.ok ? ok(checked.value["version"] !== STORE_VERSION) : checked;
+}
+
 // The version comes first, so a newer file with a new shape is "newer", not "damaged".
 export function openVersioned(name: string, parsed: unknown): Result<Json, StoreError> {
   const body = asObject(parsed);
@@ -329,10 +345,8 @@ function parseBuckets(name: string, parsed: unknown): Result<Map<string, number[
   const out = new Map<string, number[]>();
   for (const key of Object.keys(rows)) {
     const row = rows[key];
-    if (!BUCKET_KEY.test(key) || !Array.isArray(row) || row.length !== BUCKET_COLUMNS || !row.every(isCount)) {
-      return failure("store_corrupt", name);
-    }
-    out.set(key, [...(row as number[])]);
+    if (!BUCKET_KEY.test(key) || !isColumns(row)) return failure("store_corrupt", name);
+    out.set(key, row);
   }
   return ok(out);
 }
@@ -349,38 +363,74 @@ function isColumns(value: unknown): value is number[] {
   return Array.isArray(value) && value.length === BUCKET_COLUMNS && value.every(isCount);
 }
 
-function parseDayRow(value: unknown): DayTotals | null {
+function parseDayRow(value: unknown, routeRows: boolean): DayTotals | null {
   const body = asObject(value);
   const models = asObject(body?.["models"]);
   if (body === null || models === null) return null;
-  const { claude, codex } = body;
-  const keys = Object.keys(models);
-  if (!isColumns(claude) || !isColumns(codex) || keys.length > DAYS_MAX_MODELS) return null;
-  const rows = new Map<string, number[]>();
-  for (const key of keys) {
-    const columns = models[key];
-    if (!DAY_MODEL_KEY.test(key) || !isColumns(columns)) return null;
-    rows.set(key, [...columns]);
+  const unreadRoutes = new Map<string, number[]>();
+  const routes = routeRows ? asObject(body["routes"]) : { claude: body["claude"], codex: body["codex"] };
+  if (routes === null) return null;
+  let claude = zeroColumns();
+  let codex = zeroColumns();
+  for (const [route, columns] of Object.entries(routes)) {
+    if (!ROUTE_NAME.test(route) || !isColumns(columns)) return null;
+    if (route === "claude") claude = columns;
+    else if (route === "codex") codex = columns;
+    else unreadRoutes.set(route, columns);
   }
-  return { claude: [...claude], codex: [...codex], models: rows };
+  const keys = Object.keys(models);
+  if (keys.length > DAYS_MAX_MODELS) return null;
+  const rows = new Map<string, number[]>();
+  const unreadModels = new Map<string, number[]>();
+  for (const key of keys) {
+    const route = DAY_MODEL_KEY.exec(key)?.[1];
+    const columns = models[key];
+    if (route === undefined || !isColumns(columns)) return null;
+    if (isSubscriptionRoute(route)) rows.set(key, columns);
+    else if (routeRows) unreadModels.set(key, columns);
+    else return null;
+  }
+  return {
+    claude, codex, models: rows,
+    ...(unreadRoutes.size > 0 ? { unreadRoutes } : {}),
+    ...(unreadModels.size > 0 ? { unreadModels } : {}),
+  };
+}
+
+function parseMarks(value: unknown): Map<string, DayMark> | null {
+  const body = asObject(value);
+  if (body === null) return null;
+  const marks = new Map<string, DayMark>();
+  for (const [route, value] of Object.entries(body)) {
+    const mark = asObject(value);
+    const cutThrough = mark?.["cutThrough"];
+    if (!ROUTE_NAME.test(route) || mark === null) return null;
+    if (cutThrough !== null && (typeof cutThrough !== "string" || !isDateName(cutThrough))) return null;
+    marks.set(route, { ...mark, cutThrough });
+  }
+  return marks;
 }
 
 function parseDays(name: string, parsed: unknown): Result<DayRows, StoreError> {
   const body = openVersioned(name, parsed);
   if (!body.ok) return body;
-  const backfilled = body.value["backfilled"];
-  const cutThrough = body.value["cutThrough"];
+  const routeRows = body.value["version"] === 2;
+  const marks = routeRows ? parseMarks(body.value["marks"]) : null;
+  if (routeRows && marks === null) return failure("store_corrupt", name);
+  const backfilled = marks === null ? body.value["backfilled"] : SUBSCRIPTIONS.every((route) => marks.has(route));
+  const cutThrough = marks === null ? body.value["cutThrough"]
+    : SUBSCRIPTIONS.map((route) => marks.get(route)?.cutThrough ?? "").sort().at(-1) || null;
   const days = asObject(body.value["days"]);
   if (typeof backfilled !== "boolean" || days === null) return failure("store_corrupt", name);
-  // A cut belongs to a backfill that ran: no cut mark without the done mark.
-  if (cutThrough !== null && (!backfilled || typeof cutThrough !== "string" || !isDateName(cutThrough))) {
+  // A legacy cut belongs to a backfill that ran.
+  if (cutThrough !== null && (typeof cutThrough !== "string" || !isDateName(cutThrough) || (!routeRows && !backfilled))) {
     return failure("store_corrupt", name);
   }
   const dates = Object.keys(days);
   if (dates.length > MAX_DAY_ROWS) return failure("store_corrupt", name);
-  const out = new DayRows(backfilled, cutThrough);
+  const out = new DayRows(backfilled, cutThrough, marks ?? undefined);
   for (const date of dates) {
-    const row = isDateName(date) ? parseDayRow(days[date]) : null;
+    const row = isDateName(date) ? parseDayRow(days[date], routeRows) : null;
     if (row === null) return failure("store_corrupt", name);
     out.load(date, row);
   }
@@ -404,28 +454,33 @@ function parseSnapshot(value: unknown): CodexSnapshot | null {
   return { metaSeen, folderKey, model, previous };
 }
 
-function parseLedgerEntry(value: unknown): LedgerEntry | null {
+type StoredLedgerEntry = LedgerEntry | { readonly unread: Json };
+
+function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   const body = asObject(value);
   if (body === null) return null;
   const { provider, dev, ino, size, offset, codex } = body;
   const mtimeMs = body["mtimeMs"] ?? null;
   const rev = body["rev"] ?? 0;
-  if (provider !== "claude" && provider !== "codex") return null;
-  if (!isIdNumber(dev) || !isIdNumber(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
+  if (!isText(provider, ROUTE_NAME)) return null;
+  if (!isCount(dev) || !isCount(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
+  if (!isSubscriptionRoute(provider)) {
+    return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
+  }
   const position = { dev, ino, size, offset, mtimeMs };
   if (provider === "claude") return codex === null ? { provider, ...position, rev, codex: null } : null;
   const snapshot = parseSnapshot(codex);
   return snapshot === null ? null : { provider, ...position, codex: snapshot };
 }
 
-function parseLedger(parsed: unknown): Result<Map<string, LedgerEntry>, StoreError> {
+function parseLedger(parsed: unknown): Result<Map<string, StoredLedgerEntry>, StoreError> {
   const body = openVersioned(LEDGER_FILE, parsed);
   if (!body.ok) return body;
   const files = asObject(body.value["files"]);
   if (files === null) return failure("store_corrupt", LEDGER_FILE);
-  const out = new Map<string, LedgerEntry>();
+  const out = new Map<string, StoredLedgerEntry>();
   for (const key of Object.keys(files)) {
     const entry = LEDGER_KEY.test(key) ? parseLedgerEntry(files[key]) : null;
     if (entry === null) return failure("store_corrupt", LEDGER_FILE);
@@ -473,7 +528,8 @@ function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, Sto
     if (day < horizonDay) {
       expired.push(name);
     } else {
-      inHorizon.push({ provider: match[1] === undefined ? "claude" : "codex", day });
+      const provider = match[1] ?? "claude";
+      if (isSubscriptionRoute(provider)) inHorizon.push({ provider, day });
     }
   }
   return ok({ inHorizon, expired });
@@ -571,7 +627,7 @@ export interface StoreSetup {
 export class Store {
   readonly #dataDir: string;
   readonly #deps: FsDeps;
-  readonly #ledger: Map<string, LedgerEntry>;
+  readonly #ledger: Map<string, StoredLedgerEntry>;
   readonly #codexDays: readonly number[];
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
@@ -607,7 +663,7 @@ export class Store {
   private constructor(
     dataDir: string,
     deps: FsDeps,
-    ledger: Map<string, LedgerEntry>,
+    ledger: Map<string, StoredLedgerEntry>,
     files: DayFiles,
     needsStoreFile: boolean,
     days: DayRows,
@@ -638,26 +694,23 @@ export class Store {
   // into them.
   static open(dataDir: string, setup: StoreSetup, deps: FsDeps = defaultDeps()): Result<Store, StoreError> {
     const { nowMs } = setup;
-    const meta = readJson(dataDir, STORE_FILE, FILE_CAPS.store, deps);
+    const meta = needsStoreWrite(dataDir, deps);
     if (!meta.ok) return meta;
-    if (meta.value !== undefined) {
-      const checked = openVersioned(STORE_FILE, meta.value);
-      if (!checked.ok) return checked;
-    }
     const committed = completeStoppedFlush(dataDir, deps);
     if (!committed.ok) return committed;
+    const writeMeta = committed.value.includes(STORE_FILE) ? needsStoreWrite(dataDir, deps) : meta;
+    if (!writeMeta.ok) return writeMeta;
     const swept = removeOldTemps(dataDir, nowMs, LOCK_STALE_MS, MAX_DATA_DIR_NAMES);
     if (!swept.ok) return failure("internal_error", ".");
     const saved = readJson(dataDir, LEDGER_FILE, FILE_CAPS.ledger, deps);
     if (!saved.ok) return saved;
-    const ledger = saved.value === undefined ? ok(new Map<string, LedgerEntry>()) : parseLedger(saved.value);
+    const ledger = saved.value === undefined ? ok(new Map<string, StoredLedgerEntry>()) : parseLedger(saved.value);
     if (!ledger.ok) return ledger;
     const files = listDayFiles(dataDir, horizonDayOf(nowMs));
     if (!files.ok) return files;
     const days = loadDayRows(dataDir, deps);
     if (!days.ok) return days;
-    const needsStoreFile = meta.value === undefined && !committed.value.includes(STORE_FILE);
-    const store = new Store(dataDir, deps, ledger.value, files.value, needsStoreFile, days.value, setup);
+    const store = new Store(dataDir, deps, ledger.value, files.value, writeMeta.value, days.value, setup);
     if (!days.value.backfilled) {
       const folded = store.#foldBucketFiles();
       if (!folded.ok) return folded;
@@ -697,9 +750,9 @@ export class Store {
       }
       for (const [key, columns] of loaded.value) {
         const parts = parseBucketKey(key);
-        if (parts === null) continue;
+        if (parts === null || !isSubscriptionRoute(parts.route)) continue;
         const date = localDateOf(this.#zone, parts.slot * SLOT_MS);
-        this.#days.add(date, parts.provider, parts.model, columns, 1);
+        this.#days.add(date, parts.route, parts.model, columns, 1);
         guard.dates.add(date);
         guard.firstSlot = Math.min(guard.firstSlot, parts.slot);
       }
@@ -790,12 +843,13 @@ export class Store {
   // --- ledger ---
 
   ledgerGet(fileKey: string): LedgerEntry | undefined {
-    return this.#ledger.get(fileKey);
+    const entry = this.#ledger.get(fileKey);
+    return entry !== undefined && !("unread" in entry) ? entry : undefined;
   }
 
   ledgerSet(fileKey: string, entry: LedgerEntry): void {
     const before = this.#ledger.get(fileKey);
-    if (before !== undefined && sameLedgerEntry(before, entry)) return;
+    if (before !== undefined && ("unread" in before || sameLedgerEntry(before, entry))) return;
     this.#ledger.set(fileKey, entry);
     this.#ledgerDirty = true;
   }
@@ -816,7 +870,7 @@ export class Store {
   #ledgerDrop(provider: Provider, keep: ReadonlySet<string>, doomed: (entry: LedgerEntry) => boolean): number {
     let dropped = 0;
     for (const [key, entry] of [...this.#ledger]) {
-      if (entry.provider === provider && !keep.has(key) && doomed(entry)) {
+      if (!("unread" in entry) && entry.provider === provider && !keep.has(key) && doomed(entry)) {
         this.#ledger.delete(key);
         dropped += 1;
       }
@@ -1021,7 +1075,8 @@ export class Store {
       if (!added.ok) return added;
     }
     if (this.#ledgerDirty) {
-      const added = add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files: Object.fromEntries(this.#ledger) });
+      const files = Object.fromEntries([...this.#ledger].map(([key, entry]) => [key, "unread" in entry ? entry.unread : entry]));
+      const added = add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files });
       if (!added.ok) return added;
     }
     if (this.#needsStoreFile) {

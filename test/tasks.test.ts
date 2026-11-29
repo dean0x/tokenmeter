@@ -456,7 +456,7 @@ test("sync writes windows.json with a version, 0600, folder keys and tags only, 
   const file = join(dataDir, TASK_WINDOWS_FILE);
   const text = readFileSync(file, "utf8");
   const body = JSON.parse(text) as Record<string, unknown>;
-  assert.equal(body["version"], 1);
+  assert.equal(body["version"], 2);
   assert.ok(!text.includes("/work"), "a path is in the file");
   assert.ok(text.includes("-work-proj"));
   assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -603,7 +603,7 @@ test("a damaged, newer or over-cap windows.json gives a store error and no write
     ["not json", "{nope", "store_corrupt"],
     ["not an object", "[]", "store_corrupt"],
     ["no version", JSON.stringify({ windows: [], open: [] }), "store_corrupt"],
-    ["newer version", JSON.stringify({ version: 2, windows: [], open: [] }), "store_newer"],
+    ["newer version", JSON.stringify({ version: 3, windows: [], open: [] }), "store_newer"],
     ["bad window", JSON.stringify({ version: 1, windows: [{ label: "has space" }], open: [] }), "store_corrupt"],
     [
       "bad folder key",
@@ -1077,7 +1077,7 @@ test("a damaged, newer or over-cap history gives a store error and no write", (t
     ["not json", "{nope\n", "store_corrupt"],
     ["not an object", "[1]\n", "store_corrupt"],
     ["no version", JSON.stringify({ label: "B-1" }) + "\n", "store_corrupt"],
-    ["newer version", `${line({ version: 2 })}\n`, "store_newer"],
+    ["newer version", `${line({ version: 3 })}\n`, "store_newer"],
     ["bad label", `${line({ label: "has space" })}\n`, "store_corrupt"],
     ["bad tags", `${line({ tags: { a: "b c" } })}\n`, "store_corrupt"],
     ["end before start", `${line({ end: T8 - 1 })}\n`, "store_corrupt"],

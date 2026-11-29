@@ -30,9 +30,9 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE } from "../src/account-usage.ts";
+import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, STORE_VERSION, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, errorRecord, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, errorRecord, weighted } from "../src/core.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -722,7 +722,7 @@ test("status: the top level fields, the subscriptions and the token columns", as
   assert.deepEqual(data.queue, ZERO_QUEUE, "no open item: a queue of count 0 and sums of 0");
   assert.equal(data.periods_error, null);
   assert.deepEqual(data.self_check, unscored(0), "no estimate log yet: nothing was scored, and no stage line");
-  assert.equal(data.version, 1);
+  assert.equal(data.version, 2);
   assert.equal(data.written_at, NOW);
   assert.deepEqual(data.collect, { at: NOW, state: "ok", progress_pct: 100 });
   assert.deepEqual(data.subscriptions.map((s: { id: string; label: string }) => [s.id, s.label]), [
@@ -786,7 +786,7 @@ test("status keeps the top 8 models by week, and usage lists all of them", async
 const ACCOUNT_ROWS: readonly AccountRow[] = [["2026-11-01", 7], ["2026-11-02", 11], ["2026-11-03", 13]];
 
 function accountText(rows: readonly AccountRow[] = ACCOUNT_ROWS, fetchedAt = NOW): string {
-  return JSON.stringify({ version: STORE_VERSION, fetched_at: fetchedAt, attempt_at: fetchedAt, attempt: "ok", bin_key: null, rows } satisfies AccountFile);
+  return JSON.stringify({ version: ACCOUNT_USAGE_VERSION, fetched_at: fetchedAt, attempt_at: fetchedAt, attempt: "ok", bin_key: null, rows } satisfies AccountFile);
 }
 
 function logColumns({ total, source, ...columns }: PeriodTotalJson) {
@@ -911,10 +911,9 @@ test("an optional Codex raw field does not change the version 1 snapshot check",
   writeFileSync(join(dataDir(w), ACCOUNT_USAGE_FILE), accountText(), { mode: 0o600 });
   const path = join(dataDir(w), "status.json");
   const { data: { codex_raw, ...snapshotData }, ...body } = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(body.version, 1);
 
   for (const raw of [undefined, { ...codex_raw, utc_days: [] }]) {
-    writeFileSync(path, JSON.stringify({ ...body, data: { ...snapshotData, codex_raw: raw } }));
+    writeFileSync(path, JSON.stringify({ ...body, version: 1, data: { ...snapshotData, version: 1, codex_raw: raw } }));
     const read = readSnapshot(dataDir(w), DEPS);
     assert.ok(read.ok && read.value?.data);
     const { subscriptions: [, codex], ...output } = await dataOf(w, "status");
@@ -951,7 +950,7 @@ for (const fault of ACCOUNT_FAULTS) {
     switch (fault) {
       case "missing": break;
       case "damaged": writeFileSync(path, "{", mode); break;
-      case "newer": writeFileSync(path, JSON.stringify({ ...JSON.parse(good), version: STORE_VERSION + 1 }), mode); break;
+      case "newer": writeFileSync(path, JSON.stringify({ ...JSON.parse(good), version: ACCOUNT_USAGE_VERSION + 1 }), mode); break;
       case "over cap": writeFileSync(path, good.padEnd(ACCOUNT_READ_CAP_BYTES + 1), mode); break;
       case "loose mode": writeFileSync(path, good); chmodSync(path, 0o644); break;
       case "stale": writeFileSync(path, accountText(ACCOUNT_ROWS, NOW - ACCOUNT_MAX_AGE_MS), mode); break;
@@ -1090,7 +1089,7 @@ function withoutPeriods(data: Record<string, unknown>): Record<string, unknown> 
 const DAYS_FAULTS: readonly (readonly [string, string, string])[] = [
   ["a damaged days file", "{not json", "store_corrupt"],
   ["a days file with a body of the wrong shape", JSON.stringify({ version: 1, backfilled: true, cutThrough: null, days: [] }), "store_corrupt"],
-  ["a days file of a newer version", JSON.stringify({ version: 2, backfilled: true, cutThrough: null, days: {} }), "store_newer"],
+  ["a days file of a newer version", JSON.stringify({ version: 3, backfilled: true, cutThrough: null, days: {} }), "store_newer"],
   // A read counts a file over its cap as damaged.
   ["a days file over its size cap", " ".repeat(FILE_CAPS.days + 1), "store_corrupt"],
 ];
@@ -1765,7 +1764,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const top = Object.keys(data);
   assert.deepEqual(top.filter((key) => key !== "queue"), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
-  assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [1, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
+  assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
 
   const checkKeys = Object.keys(data.self_check);
   assert.deepEqual(checkKeys.filter((key) => !NEW_SELF_CHECK_KEYS.includes(key)), OLD_SELF_CHECK_KEYS);
@@ -2873,7 +2872,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   const doctor = run.env.data;
   assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool"]);
   assert.deepEqual(doctor.pool, { mode: "separate", reason: null });
-  assert.deepEqual(doctor.store, { version: 1 });
+  assert.deepEqual(doctor.store, { version: 2 });
   assert.deepEqual(doctor.snapshot, { state: "ok", stopped: null, at: NOW });
   assert.equal(doctor.counters.stopped_by, "none");
   assert.equal(doctor.counters.files, 2);
@@ -2927,7 +2926,7 @@ test("a damaged store file stops collect with no store write, and status tells i
   const after = folderState(dataDir(w));
   sameExcept(before, after, "status.json");
   assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "status.json"), "utf8")), {
-    version: 1,
+    version: 2,
     stopped: "store_corrupt",
     data: null,
     report: null,
@@ -2956,11 +2955,47 @@ test("a damaged task window file stops collect the same way", async (t) => {
   assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
 });
 
-test("a store newer than the CLI is refused, with no write at all", async (t) => {
+function seedV1Store(w: World): string {
+  const dir = dataDir(w);
+  const snapshot = join(dir, "status.json");
+  const saved = JSON.parse(readFileSync(snapshot, "utf8"));
+  assert.equal(saved.version, 2);
+  const old = JSON.stringify({ ...saved, version: 1, data: { ...saved.data, version: 1 } });
+  writeFileSync(snapshot, old);
+  for (const name of readdirSync(dir)) {
+    if (!/^(?:buckets-|dedupe-|codex-dedupe-|store\.json$|ledger\.json$)/.test(name)) continue;
+    const path = join(dir, name);
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), version: 1 }));
+  }
+  const dayFile = join(dir, "days.json");
+  const { days } = JSON.parse(readFileSync(dayFile, "utf8")) as { days: Record<string, { routes: object; models: object }> };
+  const legacy = Object.fromEntries(Object.entries(days).map(([date, { routes, models }]) => [date, { ...routes, models }]));
+  writeFileSync(dayFile, JSON.stringify({ version: 1, backfilled: true, cutThrough: null, days: legacy }));
+  writeFileSync(join(dir, "windows.json"), '{"version":1,"windows":[],"open":[]}', { mode: 0o600 });
+  const start = NOW - 60_000;
+  const task = { version: 1, label: "A-1", tags: {}, start, end: NOW, shared: false, claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] };
+  writeFileSync(join(dir, "tasks.jsonl"), `${JSON.stringify(task)}\n`, { mode: 0o600 });
+  return old;
+}
+
+test("TP-12: status answers on a v1 store before its first v2 collect", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);
   await collectOk(w);
-  writeFileSync(join(dataDir(w), "store.json"), JSON.stringify({ version: 2 }), { mode: 0o600 });
+  const old = seedV1Store(w);
+  const run = await cli(w, ["status"]);
+  assert.equal(run.code, 0);
+  assert.equal(run.env.schema, "tokenmeter.v1");
+  assert.equal(readFileSync(join(dataDir(w), "status.json"), "utf8"), old);
+  await collectOk(w);
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "store.json"), "utf8")), { version: 2 });
+});
+
+test("TP-14: a store newer than the CLI is refused, with no write at all", async (t) => {
+  const w = makeWorld(t);
+  seedFixtures(w);
+  await collectOk(w);
+  writeFileSync(join(dataDir(w), "store.json"), JSON.stringify({ version: 3 }), { mode: 0o600 });
   const before = folderState(dataDir(w));
   const run = await cli(w, collectArgs(w));
   assert.equal(run.code, 1);
@@ -2973,7 +3008,7 @@ test("a snapshot that a newer tokenmeter wrote is refused by every read, and nev
   seedFixtures(w);
   await collectOk(w);
   const path = join(dataDir(w), "status.json");
-  writeFileSync(path, JSON.stringify({ version: 2, anything: true }), { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ version: 3, anything: true }), { mode: 0o600 });
   for (const command of ["status", "usage", "tasks", "doctor"]) {
     assert.equal(failureOf(await cli(w, [command])), "store_newer", command);
   }

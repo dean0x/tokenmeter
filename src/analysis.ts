@@ -41,6 +41,7 @@ import {
   dayName,
   dayOfSlot,
   horizonStartMs,
+  isSubscriptionRoute,
   loadBucketMonth,
   monthName,
   parseBucketKey,
@@ -544,10 +545,13 @@ export function loadBucketRows(
     if (!loaded.ok) return loaded;
     for (const [key, columns] of loaded.value) {
       const parts = parseBucketKey(key);
-      if (parts === null) continue;
+      if (parts === null || !isSubscriptionRoute(parts.route)) continue;
       const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = columns;
       rows.push({
-        ...parts,
+        slot: parts.slot,
+        provider: parts.route,
+        model: parts.model,
+        folderKey: parts.folderKey,
         tokens: {
           input: input ?? 0,
           cacheWrite5m: cacheWrite5m ?? 0,

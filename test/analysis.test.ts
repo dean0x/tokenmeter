@@ -788,8 +788,8 @@ test("Codex calibrates from its own samples and rows", () => {
 
 test("parseBucketKey reads back what bucketKey wrote and refuses anything else", () => {
   const key = bucketKey(123456, "codex", "gpt-5.1", "work-example-proj");
-  assert.deepEqual(parseBucketKey(key), { slot: 123456, provider: "codex", model: "gpt-5.1", folderKey: "work-example-proj" });
-  for (const bad of ["", "1|claude|m", "x|claude|m|f", "1|other|m|f", "1|claude|bad model|f", "1|claude|m|f|g", "1|claude|m|f/g"]) {
+  assert.deepEqual(parseBucketKey(key), { slot: 123456, route: "codex", model: "gpt-5.1", folderKey: "work-example-proj" });
+  for (const bad of ["", "1|claude|m", "x|claude|m|f", "1|bad-route|m|f", "1|claude|bad model|f", "1|claude|m|f|g", "1|claude|m|f/g"]) {
     assert.equal(parseBucketKey(bad), null, bad);
   }
 });

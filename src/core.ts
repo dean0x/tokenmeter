@@ -110,7 +110,7 @@ export function rawTokens(tokens: TokenRecord): number {
 // ---------------------------------------------------------------------------
 
 export const SCHEMA_ID = "tokenmeter.v1";
-export const STORE_VERSION = 1;
+export const STORE_VERSION = 2;
 
 const KIB = 1024;
 const MIB = 1024 * KIB;

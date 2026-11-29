@@ -1296,7 +1296,9 @@ function isTask(value: unknown): boolean {
 // checked for its kind. The file is private to this user and written here.
 function isStatusData(value: unknown): value is StatusData {
   const row = asRow(value);
-  if (row === null || row["version"] !== STORE_VERSION || !isNumber(row["written_at"])) return false;
+  if (row === null || !isNumber(row["written_at"])) return false;
+  const version = row["version"];
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > STORE_VERSION) return false;
   const collect = asRow(row["collect"]);
   if (collect === null || !isNumber(collect["at"]) || !isNumber(collect["progress_pct"])) return false;
   if (!COLLECT_STATES.includes(String(collect["state"]))) return false;

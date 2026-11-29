@@ -745,19 +745,19 @@ test("store files: names, version, format and mode after a pass", (t) => {
   for (const name of readdirSync(w.data)) {
     assert.equal(statSync(join(w.data, name)).mode & 0o777, 0o600, name);
   }
-  assert.deepEqual(readJson(join(w.data, STORE_FILE)), { version: 1 });
+  assert.deepEqual(readJson(join(w.data, STORE_FILE)), { version: 2 });
 
   const dedupe = readJson(join(w.data, "dedupe-2026-11-03.json")) as { version: number; entries: Record<string, unknown> };
-  assert.equal(dedupe.version, 1);
+  assert.equal(dedupe.version, 2);
   const eight = slotOf(Date.parse("2026-11-03T08:00:00Z"));
   assert.deepEqual(dedupe.entries["msg_A|req_A"], [eight, "claude-sonnet-5-5", "-work-alpha", 100, 200, 0, 300, 55]);
 
   const buckets = readJson(join(w.data, "buckets-2026-11.json")) as { version: number; rows: Record<string, unknown> };
-  assert.equal(buckets.version, 1);
+  assert.equal(buckets.version, 2);
   assert.deepEqual(buckets.rows[SONNET_ALPHA], [100, 200, 0, 300, 55]);
 
   const ledger = readJson(join(w.data, LEDGER_FILE)) as { version: number; files: Record<string, Record<string, unknown>> };
-  assert.equal(ledger.version, 1);
+  assert.equal(ledger.version, 2);
   const entry = ledger.files[fileKeyOf(path)];
   assert.ok(entry !== undefined, "the ledger is keyed by the sha256 of the path");
   assert.equal(entry["provider"], "claude");
@@ -817,6 +817,70 @@ test("TP-22: day rows survive deleted logs and a UTC month start", (t) => {
   const second = passOk(w, { zone: HISTORY_ZONE }, { ...DEPS, nowMs: () => december });
   assert.deepEqual(historyOf(w, second, december), before);
 });
+
+test("TP-9: maximum-length models round-trip without changing the dedupe keys", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  const claude = `claude-${"a".repeat(57)}`;
+  const codex = `gpt-${"b".repeat(60)}`;
+  put(claudeFile(w, "max"), claudeLines({ id: "max", at, model: claude }));
+  put(codexFile(w, "max"), codexMeta(at, "max", "/work/alpha") + codexTurn(at, codex) + codexEvent({ at, n: 5 }));
+  passOk(w);
+  assert.deepEqual(Object.keys(totals(w)).map((key) => key.split("|")[2]).sort(), [claude, codex]);
+  for (const [name, key] of [["dedupe-2026-11-03.json", /^msg_max\|req_max$/], ["codex-dedupe-2026-11-03.json", /^[0-9a-f]{32}$/]] as const) {
+    const body = readJson(join(w.data, name)) as { version: number; entries: Record<string, unknown> };
+    assert.equal(body.version, 2);
+    const keys = Object.keys(body.entries);
+    assert.equal(keys.length, 1);
+    assert.match(keys[0] ?? "", key);
+  }
+  assert.equal(passOk(w).rows.counted, 0);
+});
+
+test("TP-15: an unread route keeps its bucket rows, ledger and dedupe through collect", (t) => {
+  const w = populated(t);
+  const bucket = join(w.data, "buckets-2026-11.json");
+  const buckets = readJson(bucket) as { rows: Record<string, unknown> };
+  const key = `${slotOf(NOW)}|cursor|${"a".repeat(64)}|unknown-folder`;
+  const columns = [1, 2, 3, 4, 5];
+  writeFileSync(bucket, JSON.stringify({ version: 2, rows: { ...buckets.rows, [key]: columns } }));
+  const ledger = join(w.data, LEDGER_FILE);
+  const { files } = readJson(ledger) as { files: Record<string, unknown> };
+  const fileKey = "a".repeat(64);
+  const entry = { provider: "cursor", dev: 1, ino: 2, size: 4, offset: 3, mtimeMs: NOW, codex: null };
+  writeFileSync(ledger, JSON.stringify({ version: 2, files: { ...files, [fileKey]: entry } }));
+  const expired = join(w.data, "cursor-dedupe-2026-10-24.json");
+  const current = join(w.data, "cursor-dedupe-2026-11-03.json");
+  const dedupe = '{"version":2,"entries":{}}';
+  writeFileSync(expired, dedupe);
+  writeFileSync(current, dedupe);
+  addFreshLines(w);
+
+  passOk(w);
+
+  assert.deepEqual(totals(w)[key], columns);
+  assert.deepEqual((readJson(ledger) as { files: Record<string, unknown> }).files[fileKey], entry);
+  assert.equal(readFileSync(current, "utf8"), dedupe);
+  assert.equal(existsSync(expired), false);
+  assert.ok(must(loadBucketRows(w.data, NOW, DEPS)).every((row) => row.model !== "a".repeat(64)));
+});
+
+for (const route of ["claude", "cursor"] as const) {
+  test(`TP-48: a ${route} bucket row or ledger entry with bad counts stops collect`, (t) => {
+    const w = populated(t);
+    const ledger = join(w.data, LEDGER_FILE);
+    const original = readFileSync(ledger, "utf8");
+    const entry = { provider: route, dev: 1, ino: 2, size: 4, offset: 1.5, codex: null };
+    writeFileSync(ledger, JSON.stringify({ version: 1, files: { ["a".repeat(64)]: entry } }));
+    assertStopsWithNoWrite(w, { code: "store_corrupt", file: LEDGER_FILE });
+    writeFileSync(ledger, original);
+    const month = "buckets-2026-11.json";
+    const key = `${slotOf(NOW)}|${route}|model|folder`;
+    writeFileSync(join(w.data, month), JSON.stringify({ version: 1, rows: { [key]: [0, 0, 0, 0, -1] } }));
+    addFreshLines(w);
+    assertStopsWithNoWrite(w, { code: "store_corrupt", file: month });
+  });
+}
 
 test("store: an absent bucket month loads as empty", (t) => {
   const w = makeWorld(t);
@@ -1150,7 +1214,7 @@ for (const file of STORE_FILES) {
   test(`newer store: ${file.name} with a newer version gives store_newer and no write`, (t) => {
     const w = populated(t);
     addFreshLines(w);
-    setVersion(join(w.data, file.name), 2);
+    setVersion(join(w.data, file.name), 3);
     assertStopsWithNoWrite(w, { code: "store_newer", file: file.name });
   });
 }
@@ -1695,7 +1759,7 @@ test("a journal that is damaged, names a foreign file or has a newer version sto
     { text: JSON.stringify({ version: 1, renames: [{ temp: "../.ledger.json.1-aa.tmp", target: LEDGER_FILE }] }), code: "store_corrupt" },
     { text: JSON.stringify({ version: 1, renames: [{ temp: own, target: "../ledger.json" }] }), code: "store_corrupt" },
     { text: JSON.stringify({ version: 1, renames: [{ temp: own, target: LEDGER_FILE }, { temp: ".ledger.json.2-bb.tmp", target: LEDGER_FILE }] }), code: "store_corrupt" },
-    { text: JSON.stringify({ version: 2, renames: [] }), code: "store_newer" },
+    { text: JSON.stringify({ version: 3, renames: [] }), code: "store_newer" },
   ];
   for (const { text, code } of cases) {
     writeFileSync(join(w.data, JOURNAL_FILE), text, { mode: 0o600 });
@@ -1706,12 +1770,24 @@ test("a journal that is damaged, names a foreign file or has a newer version sto
   }
 });
 
+test("TP-12: store metadata upgrades after recovery from a v1 journal", (t) => {
+  const w = makeWorld(t);
+  const temp = ".store.json.1-aa.tmp";
+  writeFileSync(join(w.data, temp), '{"version":1}', { mode: 0o600 });
+  const journal = { version: 1, renames: [{ temp, target: STORE_FILE }] };
+  writeFileSync(join(w.data, JOURNAL_FILE), JSON.stringify(journal), { mode: 0o600 });
+
+  passOk(w);
+
+  assert.deepEqual(readJson(join(w.data, STORE_FILE)), { version: 2 });
+});
+
 test("a newer store.json is refused before a journal is completed", (t) => {
   const w = populated(t);
   const temp = ".ledger.json.1-aa.tmp";
   writeFileSync(join(w.data, temp), JSON.stringify({ version: 1, files: {} }), { mode: 0o600 });
   writeFileSync(join(w.data, JOURNAL_FILE), JSON.stringify({ version: 1, renames: [{ temp, target: LEDGER_FILE }] }), { mode: 0o600 });
-  writeFileSync(join(w.data, STORE_FILE), JSON.stringify({ version: 2 }), { mode: 0o600 });
+  writeFileSync(join(w.data, STORE_FILE), JSON.stringify({ version: 3 }), { mode: 0o600 });
   const before = snapshot(w.data);
   assert.equal(mustFail(pass(w)).code, "store_newer");
   assert.deepEqual(snapshot(w.data), before);
@@ -1886,7 +1962,7 @@ test("a legacy ledger rewrite accepts the extended store and adds no rows on re-
 
   // Version 1 checks only the known ledger fields. The old writer drops rev.
   const ledger = readJson(join(w.data, LEDGER_FILE)) as LedgerFile;
-  assert.equal(ledger.version, 1);
+  assert.equal(ledger.version, 2);
   rewriteLedgerEntry(w, path, ({ rev, ...legacy }) => {
     const { dev, ino, size, mtimeMs } = statSync(path);
     assert.deepEqual(legacy, { provider: "claude", dev, ino, size, offset: size, mtimeMs, codex: null });

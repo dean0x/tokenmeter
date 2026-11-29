@@ -18,7 +18,7 @@
 // This module holds the data and its text form only. It imports nothing from the
 // store (the store imports it) and nothing at run time from periods.ts.
 
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, TOKEN_BUCKETS, compareText, weighted } from "./core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS, compareText, weighted } from "./core.ts";
 import type { Zone } from "./periods.ts";
 import type { Provider } from "./store.ts";
 
@@ -108,12 +108,18 @@ export function topModels<T extends readonly number[]>(
 export interface DayTotals {
   readonly claude: number[];
   readonly codex: number[];
-  // Key "provider|model".
+  // Key "route|model".
   readonly models: Map<string, number[]>;
+  readonly unreadRoutes?: ReadonlyMap<string, number[]>;
+  readonly unreadModels?: ReadonlyMap<string, number[]>;
 }
 
-function modelKey(provider: Provider, model: string): string {
-  return `${provider}|${model}`;
+export interface DayMark extends Readonly<Record<string, unknown>> {
+  readonly cutThrough: string | null;
+}
+
+function modelKey(route: Provider, model: string): string {
+  return `${route}|${model}`;
 }
 
 export class DayRows {
@@ -121,11 +127,16 @@ export class DayRows {
   #backfilled: boolean;
   #cutThrough: string | null;
   #dirty = false;
+  readonly #marks: Map<string, DayMark>;
 
   // `cutThrough` is the last day that a cut backfill may have left incomplete.
-  constructor(backfilled: boolean, cutThrough: string | null = null) {
+  constructor(backfilled: boolean, cutThrough: string | null = null, marks?: ReadonlyMap<string, DayMark>) {
     this.#backfilled = backfilled;
     this.#cutThrough = cutThrough;
+    this.#marks = new Map(marks);
+    if (marks === undefined && backfilled) {
+      for (const route of SUBSCRIPTIONS) this.#marks.set(route, { cutThrough });
+    }
   }
 
   get backfilled(): boolean {
@@ -148,6 +159,9 @@ export class DayRows {
     if (this.#backfilled) return;
     this.#backfilled = true;
     this.#cutThrough = cutThrough;
+    for (const route of SUBSCRIPTIONS) {
+      if (!this.#marks.has(route)) this.#marks.set(route, { cutThrough });
+    }
     this.#dirty = true;
   }
 
@@ -184,7 +198,9 @@ export class DayRows {
       addColumns(row, tokens, sign);
       if (isZeroColumns(row)) day.models.delete(key);
     }
-    if (isZeroColumns(day.claude) && isZeroColumns(day.codex)) this.#days.delete(date);
+    if (isZeroColumns(day.claude) && isZeroColumns(day.codex) && !day.unreadRoutes && !day.unreadModels) {
+      this.#days.delete(date);
+    }
     this.#dirty = true;
   }
 
@@ -205,9 +221,12 @@ export class DayRows {
     for (const date of this.dates()) {
       const day = this.#days.get(date);
       if (day === undefined) continue;
-      const kept = topModels(day.models).sort((a, b) => compareText(a[0], b[0]));
-      days[date] = { claude: day.claude, codex: day.codex, models: Object.fromEntries(kept) };
+      const kept = topModels(day.models, DAYS_MAX_MODELS - (day.unreadModels?.size ?? 0));
+      if (day.unreadModels) kept.push(...day.unreadModels);
+      const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));
+      const routes = { claude: day.claude, codex: day.codex };
+      days[date] = { routes: { ...routes, ...Object.fromEntries(day.unreadRoutes ?? []) }, models };
     }
-    return { version: STORE_VERSION, backfilled: this.#backfilled, cutThrough: this.#cutThrough, days };
+    return { version: STORE_VERSION, marks: Object.fromEntries(this.#marks), days };
   }
 }

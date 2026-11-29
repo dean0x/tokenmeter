@@ -189,7 +189,7 @@ function daysFromBuckets(w: World, zone: Zone): Map<string, Map<string, number[]
       const date = localDateOf(zone, parts.slot * SLOT_MS);
       const day = out.get(date) ?? new Map<string, number[]>();
       out.set(date, day);
-      for (const name of [`${parts.provider}|*`, `${parts.provider}|${parts.model}`]) {
+      for (const name of [`${parts.route}|*`, `${parts.route}|${parts.model}`]) {
         const sum = day.get(name) ?? [0, 0, 0, 0, 0];
         day.set(name, sum.map((value, index) => value + (columns[index] ?? 0)));
       }
@@ -390,7 +390,7 @@ test("a folder with no source file gets an empty days file and the backfill is m
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 0, rows: 0, cut: false });
   const body = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8")) as unknown;
-  assert.deepEqual(body, { version: 1, backfilled: true, cutThrough: null, days: {} });
+  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null } }, days: {} });
   assert.equal(passOk(w).backfill.ran, false);
 });
 
@@ -662,13 +662,51 @@ test("a missing days file reads as no rows and no backfill done", (t) => {
 
 const GOOD_ROW = { claude: [0, 0, 0, 0, 1], codex: [0, 0, 0, 0, 0], models: {} };
 const FILE = { version: 1, backfilled: true, cutThrough: null };
+const V2_MARKS = { claude: { cutThrough: null }, codex: { cutThrough: null }, cursor: { cutThrough: null } };
+
+test("TP-15: an unread route keeps its day arrays, models and mark on a day file rewrite", (t) => {
+  const w = makeWorld(t);
+  const file = join(w.data, DAYS_FILE);
+  const cursor = [1, 2, 3, 4, 5];
+  const row = { routes: { claude: GOOD_ROW.claude, cursor }, models: { "cursor|model": cursor } };
+  const date = "2026-11-03";
+  writeFileSync(file, JSON.stringify({ version: 2, marks: V2_MARKS, days: { [date]: row, "2025-01-01": row } }));
+  put(claudeFile(w, "new-row"), `${claudeLine({ id: "new", at: "2026-11-03T10:00:00Z", output: 6 })}\n`);
+
+  passOk(w);
+
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(saved.marks.cursor, V2_MARKS.cursor);
+  assert.deepEqual(saved.days[date].routes.cursor, cursor);
+  assert.deepEqual(saved.days[date].models["cursor|model"], cursor);
+  assert.equal(saved.days["2025-01-01"], undefined);
+});
+
+for (const route of ["claude", "cursor"] as const) {
+  test(`TP-48: a v2 ${route} day rejects invalid counts in its routes and models`, (t) => {
+    const w = makeWorld(t);
+    const valid = [0, 0, 0, 0, 1];
+    const bad = [0, 0, 0, 0, -0.5];
+    const key = `${route}|model`;
+    const path = join(w.data, DAYS_FILE);
+    const save = (routes: Record<string, number[]>, models: Record<string, number[]>): void => {
+      writeFileSync(path, JSON.stringify({ version: 2, marks: V2_MARKS, days: { "2026-11-03": { routes, models } } }));
+    };
+    save({ [route]: valid }, { [key]: valid });
+    assert.deepEqual(dayRows(w).dates(), ["2026-11-03"]);
+    for (const [routes, models] of [[{ [route]: bad }, { [key]: valid }], [{ [route]: valid }, { [key]: bad }]] as const) {
+      save(routes, models);
+      assert.deepEqual(mustFail(loadDayRows(w.data, DEPS)), { code: "store_corrupt", file: DAYS_FILE });
+    }
+  });
+}
 const BAD_BODIES: readonly (readonly [string, unknown])[] = [
   ["a date that is not a day", { ...FILE, days: { "2026-02-30": GOOD_ROW } }],
   ["a date with extra text", { ...FILE, days: { "2026-02-03x": GOOD_ROW } }],
   ["a row with four columns", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, claude: [1, 2, 3, 4] } } }],
   ["a negative count", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, claude: [0, 0, 0, 0, -1] } } }],
   ["a count with a fraction", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, codex: [0, 0, 0, 0, 1.5] } } }],
-  ["a model key without a provider", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: { "other|m": [0, 0, 0, 0, 1] } } } }],
+  ["a model key without a route", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: { "m": [0, 0, 0, 0, 1] } } } }],
   ["a model key that is __proto__", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: JSON.parse('{"__proto__":[0,0,0,0,1]}') } } }],
   ["41 models in a day", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: Object.fromEntries(Array.from({ length: 41 }, (_, index) => [`claude|m${index}`, [0, 0, 0, 0, 1]])) } } }],
   ["a backfilled mark that is not a boolean", { ...FILE, backfilled: 1, days: {} }],
