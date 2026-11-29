@@ -536,8 +536,6 @@ With fewer than 30 finished tasks, it deletes nothing. It deletes nothing, too, 
 For a recent finished task, an open item and an ended window, the prune keeps the month of the latest line of each stage, not only the month of the latest line.
 So an old line of an early stage can keep an old month file.
 Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month files that `collect` reads.
-The first `collect` after the update writes one line for each open item that has a `stage` tag, because its stage changes from `null` to the label.
-This growth happens once.
 The self-check can use lines from different estimator versions for its 30 most recent tasks.
 
 `status` shows `self_check` in `data`:
