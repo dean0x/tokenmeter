@@ -2952,6 +2952,12 @@ test("TP-145: a project win keeps a shared feature only when it is better on its
   assert.equal(scoped(good, history).basisName, "files");
   assert.equal(scoped(worse, withoutProjects(history)).basisName, "commits");
   assert.equal(ownScope(scoped(worse, history)), "alpha");
+
+  const timedHistory = history.map(byTime);
+  const kept = scoped(good, timedHistory);
+  assert.equal(ownScope(scoped(ALPHA, timedHistory)), "alpha");
+  assert.deepEqual([kept.basisName, kept.rough], ["files", true]);
+  assert.deepEqual(kept, scoped(good, withoutProjects(timedHistory)));
 });
 
 // ---------------------------------------------------------------------------
