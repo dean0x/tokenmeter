@@ -734,13 +734,13 @@ test("README: it names every command, every error code and the limits of what it
   assert.ok(text.includes("tokenmeter collect"), "the schedule line");
 });
 
-test("README and Unreleased notes describe proxy counts, the re-read and the mixed source", () => {
+test("README and 0.4.0 notes describe proxy counts, the re-read and the mixed source", () => {
   const readme = readFileSync(join(REPO, "README.md"), "utf8");
   const changelog = readFileSync(join(REPO, "CHANGELOG.md"), "utf8");
-  const unreleased = changelog.split("\n## ").find((section) => section.startsWith("[Unreleased]\n"));
-  assert.ok(unreleased !== undefined, "the Unreleased section exists");
+  const notes = changelog.split("\n## ").find((section) => section.startsWith("0.4.0\n"));
+  assert.ok(notes !== undefined, "the 0.4.0 section exists");
   for (const term of ["proxy", "re-read", "`rev`", "`mixed`"]) {
     assert.ok(readme.includes(term), `README: ${term}`);
-    assert.ok(unreleased.includes(term), `Unreleased: ${term}`);
+    assert.ok(notes.includes(term), `0.4.0: ${term}`);
   }
 });
