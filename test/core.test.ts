@@ -91,7 +91,7 @@ installSuiteGuard();
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
 
-test("TP-7: the default backfill and scan budgets leave 10 s of the board timeout", () => {
+test("TP-7: the default backfill budget is 30 s and both budgets fit within 50 s", () => {
   assert.equal(BACKFILL_BUDGET_MS, 30_000);
   assert.ok(BACKFILL_BUDGET_MS + SCAN_BUDGET_MS <= 50_000);
 });
