@@ -31,8 +31,10 @@ import {
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
   SLOT_MS,
+  STATUS_OUTPUT_MAX_BYTES,
   weighted,
 } from "../src/core.ts";
+import { loadBucketRows, readAnalysis } from "../src/analysis.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
 import { type FsDeps, acquireLock, defaultDeps, listDir, lstatEntry, prepareDataDir, removeFile } from "../src/fsafe.ts";
 import {
@@ -61,8 +63,11 @@ import {
   slotOf,
 } from "../src/store.ts";
 import { zoneNamed } from "../src/periods.ts";
+import { SEPARATE_POOL } from "../src/pool.ts";
 import { quotaMonthFile, storeCodexQuota } from "../src/quota.ts";
+import { periodsOf } from "../src/rollup.ts";
 import { CLAUDE_PARSER_REV, CODEX_INITIAL_STATE, type CodexQuotaSample, stepCodexRow } from "../src/sources.ts";
+import { buildStatus } from "../src/status.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -766,6 +771,51 @@ test("store files: names, version, format and mode after a pass", (t) => {
   const codexDedupe = readJson(join(w.data, "codex-dedupe-2026-11-03.json")) as { entries: Record<string, unknown> };
   assert.equal(Object.keys(codexDedupe.entries).length, 3);
   for (const key of Object.keys(codexDedupe.entries)) assert.match(key, /^[0-9a-f]{32}$/);
+});
+
+const HISTORY_ZONE = { offsetMs: () => 0 };
+
+function historyOf(w: World, report: CollectReport, nowMs: number) {
+  const rows = must(loadDayRows(w.data, DEPS));
+  const buckets = must(loadBucketRows(w.data, nowMs, DEPS));
+  const analysis = readAnalysis(w.data, nowMs, HISTORY_ZONE, "ok", buckets, DEPS);
+  return {
+    days: rows.dates().map((date) => [date, rows.get(date)]),
+    periods: periodsOf({
+      rows, zone: HISTORY_ZONE, nowMs, weekStart: "mon",
+      collect: { at: nowMs, complete: report.backlogBytes === 0 },
+      account: null, maxBytes: STATUS_OUTPUT_MAX_BYTES,
+    }),
+    models: buildStatus({
+      nowMs, analysis, collectState: "ok", progressPct: 100, roots: report.roots,
+      usage: [], history: [], openItems: [], pool: SEPARATE_POOL,
+      estimateLog: { lines: [], damaged: false },
+    }).data.models,
+  };
+}
+
+test("TP-22: day rows survive deleted logs and a UTC month start", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "rotate");
+  const november = Date.parse("2026-11-30T23:59:50Z");
+  const december = Date.parse("2026-12-01T00:01:00Z");
+  put(path, claudeLines(
+    { id: "old", at: "2026-10-30T10:00:00Z", output: 7 },
+    { id: "nov", at: "2026-11-30T23:58:00Z", output: 11 },
+    { id: "dec", at: "2026-12-01T00:00:20Z", output: 13 },
+  ), november);
+  const first = passOk(w, { zone: HISTORY_ZONE }, { ...DEPS, nowMs: () => november });
+  // Use the same view time so a change in the period bounds cannot change the comparison.
+  const before = historyOf(w, first, december);
+  const octoberBuckets = join(w.data, bucketsFileName("2026-10"));
+  assert.ok(existsSync(octoberBuckets));
+  assert.deepEqual(before.periods.months.map((row) => row.subs.total.out), [7, 11, 13]);
+  assert.deepEqual(before.periods.weeks.filter((row) => row.current).map((row) => row.subs.total.out), [24]);
+  assert.deepEqual(before.models.map((model) => [model.today.output, model.week.output, model.month.output]), [[13, 24, 13]]);
+
+  unlinkSync(assertGuarded(path));
+  const second = passOk(w, { zone: HISTORY_ZONE }, { ...DEPS, nowMs: () => december });
+  assert.deepEqual(historyOf(w, second, december), before);
 });
 
 test("store: an absent bucket month loads as empty", (t) => {

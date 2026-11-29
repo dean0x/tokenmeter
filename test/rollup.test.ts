@@ -101,6 +101,20 @@ function assertSumsOfDays(days: readonly PeriodRowJson[], group: readonly Period
   }
 }
 
+test("TP-22: week and month totals keep day rows at a UTC month start", () => {
+  const entries: readonly Entry[] = [
+    ["2026-10-30", "claude", "m-a", [1, 0, 0, 0, 7]],
+    ["2026-11-30", "claude", "m-a", [1, 0, 0, 0, 11]],
+  ];
+  const before = periods("mon", entries, UTC, Date.parse("2026-11-30T23:59:50Z"));
+  const after = periods("mon", entries, UTC, Date.parse("2026-12-01T00:01:00Z"));
+  const sums = (rows: readonly PeriodRowJson[]) => rows.map(({ start, subs, models }) => ({ start, subs, models }));
+
+  assert.deepEqual(claudeOut(before.months), [7, 11]);
+  assert.deepEqual(sums(after.months.slice(0, -1)), sums(before.months));
+  assert.deepEqual(sums(after.weeks), sums(before.weeks));
+});
+
 test("account sums use date names for days, weeks and months, even across the DST change", () => {
   const account: AccountUsage = { at: NOW, rows: [["2026-11-01", 13], ["2026-11-08", 37]] };
   const input = inputOf(rowsOf(BASE));
