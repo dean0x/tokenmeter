@@ -212,7 +212,8 @@ It moves at most the input that the cache did not serve, so the raw total does n
 A missing value counts as 0.
 A value that is not a valid token count also counts as 0.
 Then `collect` counts the event in `codex_cache_invalid`, and the event stays.
-Codex has no 1-hour cache write, so that column is always 0.
+Codex rollout events have no 1-hour cache write. That column is 0 for these events.
+A Claude-format Codex reply can report a 1-hour cache write. These tokens count with weight 2.
 A Codex row that `collect` stored before this rule keeps its old split. tokenmeter does not count it again.
 
 ## Tasks and tags
@@ -650,7 +651,9 @@ Such an item has no estimate and writes no line to the log.
 Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
 
 - `weighted` and `raw`: the tokens since the start of the task.
-  `raw` adds the five columns with no weight. `weighted` adds them with the weights. Codex has no 1-hour cache write, so that column counts as 0.
+  `raw` adds the five columns with no weight. `weighted` adds them with the weights.
+  Codex rollout events have no 1-hour cache write. That column is 0 for these events.
+  A Claude-format Codex reply can report a 1-hour cache write. These tokens count with weight 2.
 - `today_weighted`, `week_weighted` and `month_weighted`: the weighted tokens inside today, the current week and the month.
   These are the periods of `subscriptions[].tokens`. Hours that two tasks share are split evenly.
   The history of a finished task keeps its totals, not its tokens inside the periods. If the window of a finished task is not in the last sync,
