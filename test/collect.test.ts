@@ -1023,6 +1023,14 @@ test("TP-15: an unread route keeps its bucket rows, ledger and dedupe through co
 });
 
 for (const route of ["claude", "cursor"] as const) {
+  test(`a v1 ${route} ledger entry accepts a large inode and a fractional device ID`, (t) => {
+    const w = makeWorld(t);
+    const entry = { provider: route, dev: 1.5, ino: 2 ** 60, size: 4, offset: 3, codex: null };
+    writeFileSync(join(w.data, LEDGER_FILE), JSON.stringify({ version: 1, files: { ["a".repeat(64)]: entry } }));
+
+    openTestStore(w);
+  });
+
   test(`TP-48: a ${route} bucket row or ledger entry with bad counts stops collect`, (t) => {
     const w = populated(t);
     const ledger = join(w.data, LEDGER_FILE);

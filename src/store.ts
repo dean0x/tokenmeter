@@ -482,7 +482,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   const mtimeMs = body["mtimeMs"] ?? null;
   const rev = body["rev"] ?? 0;
   if (!isText(provider, ROUTE_NAME)) return null;
-  if (!isCount(dev) || !isCount(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
+  if (!isIdNumber(dev) || !isIdNumber(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
   if (!isSubscriptionRoute(provider)) {
