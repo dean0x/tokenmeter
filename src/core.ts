@@ -244,7 +244,8 @@ const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-
 export function familyOf(route: string, model: string): string {
   const lower = model.toLowerCase();
   const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
-  const name = route === "cursor" ? undated.replace(CURSOR_EFFORT_SUFFIX, "") : undated;
+  const name =
+    route === "cursor" && !undated.endsWith("-codex-max") ? undated.replace(CURSOR_EFFORT_SUFFIX, "") : undated;
   return sanitizeModel(FAMILY_ALIASES.get(name) ?? name);
 }
 

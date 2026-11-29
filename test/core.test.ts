@@ -216,6 +216,11 @@ test("TP-16: only the Cursor route drops a final effort token", () => {
   assert.equal(familyOf("future2", "gpt-5.2-high"), "gpt-5.2-high");
 });
 
+test("TP-16: Cursor keeps Codex max as part of the family name", () => {
+  assert.equal(familyOf("cursor", "gpt-5.1-codex-max-high"), "gpt-5.1-codex-max");
+  assert.equal(familyOf("cursor", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");
+});
+
 test("TP-16: family names follow the model grammar and do not use object properties as aliases", () => {
   for (const model of ["vendor/", "vendor/a|b", "a".repeat(65)]) {
     assert.equal(familyOf("proxy", model), "other", model);
