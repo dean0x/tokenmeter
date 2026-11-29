@@ -1,12 +1,16 @@
 // Tests for the periods of the status output: the day rows added into days,
 // weeks and months. The zone is injected, so no test changes the TZ of the test
-// process. Everything here is in memory.
+// process.
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
+  FEATURE_NAME_MAX,
   MODEL_NAME_MAX,
   PERIODS_LONG_ROW_MODELS,
   PERIODS_MAX_MONTHS,
@@ -15,13 +19,21 @@ import {
   type Result,
   SNAPSHOT_MAX_MODELS,
   STATUS_OUTPUT_MAX_BYTES,
+  SYNC_MAX_OPEN_ITEMS,
+  asRow,
+  parseJson,
 } from "../src/core.ts";
-import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
-import { DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
+import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION, type AccountFile, type AccountUsage } from "../src/account-usage.ts";
+import { type CliIo, runCli } from "../src/cli.ts";
+import { DEFAULT_BUDGET } from "../src/collect.ts";
+import { DAYS_FILE, DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
-import { type ModelJson } from "../src/status.ts";
-import { FILE_CAPS } from "../src/store.ts";
+import { type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+
+installSuiteGuard();
 
 const HOUR_MS = 3_600_000;
 const KIB = 1024;
@@ -449,7 +461,7 @@ test("400 days give 400 day rows, and the weeks and the months stay under their 
   assert.equal(weeks[0]?.full, false);
 });
 
-test("TP-24: the worst store and maximum account sums stay within the bytes left by other fields", (t) => {
+test("TP-24: worst-case usage output fits its cap and counts omitted weeks", async (t) => {
   const rows = fourRouteHorizon();
   const account: AccountUsage = {
     at: NOW,
@@ -464,46 +476,73 @@ test("TP-24: the worst store and maximum account sums stay within the bytes left
   assert.equal(Object.keys(largestMonth.models).length, PERIODS_LONG_ROW_MODELS);
   for (const model of Object.values(largestMonth.models)) assert.equal(Object.keys(model.routes ?? {}).length, ROUTES.length);
 
-  const columns = {
-    input: 999_999_996, cache_write: 999_999_996, cache_write_1h: 999_999_996,
-    cache_read: 999_999_996, output: 999_999_996, weighted: 9_349_999_962.6,
+  const { dataDir, io, output } = await wideUsageSnapshot(t);
+  writeFileSync(join(dataDir, DAYS_FILE), JSON.stringify(rows.toJson()));
+  writeFileSync(join(dataDir, ACCOUNT_USAGE_FILE), JSON.stringify({
+    version: ACCOUNT_USAGE_VERSION, fetched_at: account.at, attempt_at: account.at,
+    attempt: "ok", bin_key: null, rows: account.rows,
+  } satisfies AccountFile), { mode: 0o600 });
+
+  assert.equal(await runCli(["usage", "--week-start", "sun"], io), 0, output.join("").slice(0, 200));
+  const text = output.join("");
+  const parsed = must(parseJson(text));
+  const data = asRow(asRow(parsed)?.["data"]);
+  const periods = asRow(data?.["periods"]);
+  const cut = asRow(periods?.["cut"]);
+  const weeks = periods?.["weeks"];
+  assert.ok(Array.isArray(weeks));
+  const bytes = Buffer.byteLength(text);
+  t.diagnostic(`usage: ${bytes} bytes; weeks kept: ${weeks.length}; cut: ${JSON.stringify(cut)}`);
+  assert.ok(bytes <= STATUS_OUTPUT_MAX_BYTES, `${bytes} bytes exceed the output cap`);
+  assert.ok(weeks.length > 0 && weeks.length < whole.weeks.length, "the budget must cut some weeks");
+  const omitted = whole.weeks.length - weeks.length;
+  assert.equal(cut?.["weeks"], omitted);
+  assert.deepEqual(weeks.map((row: unknown) => asRow(row)?.["start"]), starts(whole.weeks.slice(omitted)));
+});
+
+// Use the full model list and the full set of long project estimates together.
+async function wideUsageSnapshot(t: TestContext) {
+  const sb = makeSandbox(t);
+  const claude = sb.path("src-claude");
+  const codex = sb.path("src-codex");
+  mkdirSync(claude);
+  mkdirSync(codex);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const output: string[] = [];
+  const io: CliIo = {
+    stdin: Readable.from([]), stdout: { write: (text) => output.push(text) }, stderr: { write: assert.fail },
+    env: sb.env, platform: "linux", homeDir: sb.home, deps, zone: NEW_YORK, budget: DEFAULT_BUDGET,
   };
-  const routeRaw = { today: 1_249_999_995, week: 1_249_999_995, month: 1_249_999_995 };
+  const collected = await runCli(["collect", "--claude-root", claude, "--codex-root", codex], io);
+  assert.equal(collected, 0, output.join("").slice(0, 200));
+  output.length = 0;
+  const snapshot = must(readSnapshot(sb.dataDir, deps));
+  assert.ok(snapshot?.data);
+  must(writeSnapshot(sb.dataDir, { ...snapshot, data: { ...snapshot.data, ...wideUsageFields() } }, deps));
+  return { dataDir: sb.dataDir, io, output };
+}
+
+function wideUsageFields() {
+  const max = Number.MAX_SAFE_INTEGER;
+  const columns = {
+    input: max, cache_write: max, cache_write_1h: max, cache_read: max, output: max, weighted: 9_349_999_962.6,
+  };
+  const routeRaw = { today: max, week: max, month: max };
   const models: ModelJson[] = Array.from({ length: SNAPSHOT_MAX_MODELS }, (_, i) => ({
     name: `family-${i}`.padEnd(MODEL_NAME_MAX, "x"), subscription: "claude", route: "claude",
     today: columns, week: columns, month: columns,
     routes: Object.fromEntries(ROUTES.map((id) => [id, routeRaw])),
   }));
-  const snapshotBytes = jsonBytes({ models }) + 100 * KIB;
-  // The horizon cannot fill both list caps. Reserve the largest row of each
-  // kind for each slot that the horizon leaves empty, including its separator.
-  const extraRows = (list: readonly PeriodRowJson[], cap: number): number =>
-    (cap - list.length) * Math.max(...list.map((row) => jsonBytes(row) + 1));
-  const reserved = snapshotBytes + extraRows(whole.months, PERIODS_MAX_MONTHS) + extraRows(whole.weeks, PERIODS_MAX_WEEKS);
-  const fileFit = periodsOf(inputOf(rows, { account, maxBytes: FILE_CAPS.status - reserved }));
-  const withoutDays = reserved + jsonBytes({ ...whole, days: [] });
-  const withMargin = Math.floor(FILE_CAPS.status * 0.95);
-  t.diagnostic(`${PERIODS_LONG_ROW_MODELS} families per long row; ${SNAPSHOT_MAX_MODELS} snapshot families, ${PERIODS_MAX_MONTHS} months, ${PERIODS_MAX_WEEKS} weeks: ${fileFit.days.length} days fit`);
-  t.diagnostic(`without days: ${withoutDays} bytes; with days: ${reserved + jsonBytes(fileFit)} bytes`);
-  assert.ok(withoutDays <= withMargin, `${withoutDays} bytes for all months and weeks exceed ${withMargin} with margin`);
-  assert.equal(fileFit.cut.months, 0);
-  assert.equal(fileFit.cut.weeks, 0);
-  assert.ok(fileFit.days.length > 0);
-  assert.equal(fileFit.days.at(-1)?.start, whole.days.at(-1)?.start);
-  assert.ok(reserved + jsonBytes(fileFit) <= FILE_CAPS.status);
-
-  // The CLI has a smaller cap. Check its cut as well as tighter budgets.
-  const cliBudget = STATUS_OUTPUT_MAX_BYTES - reserved;
-  for (const maxBytes of [STATUS_OUTPUT_MAX_BYTES, STATUS_OUTPUT_MAX_BYTES - 100 * KIB, cliBudget, 400 * KIB, 100 * KIB, 100]) {
-    const result = periodsOf(inputOf(rows, { account, maxBytes }));
-    assert.ok(jsonBytes(result) <= maxBytes, `${jsonBytes(result)} bytes of periods exceed ${maxBytes}`);
-    assert.deepEqual(result.cut, {
-      days: whole.days.length - result.days.length,
-      weeks: whole.weeks.length - result.weeks.length,
-      months: whole.months.length - result.months.length,
-    });
-  }
-});
+  const estimates: EstimateJson[] = Array.from({ length: SYNC_MAX_OPEN_ITEMS }, (_, i) => ({
+    key: `estimate-${i}`.padEnd(64, "x"), subscription: "claude", basis: "similar",
+    basis_name: "feature".padEnd(FEATURE_NAME_MAX, "x"),
+    basis_project: "project".padEnd(64, "x"), count: 5,
+    low_pct: 0.123_456_789_012_345_67, typical_pct: 0.234_567_890_123_456_7,
+    budget_pct: 0.345_678_901_234_567_8, high_pct: 0.456_789_012_345_678_9,
+    raw_low: 123_456_789, raw_high: 456_789_012,
+  }));
+  return { models, estimates };
+}
 
 test("the lists drop their oldest rows when the budget is short, the days first, then the weeks, then the months", () => {
   const rows = fullHorizon(DAYS_MAX_MODELS);
