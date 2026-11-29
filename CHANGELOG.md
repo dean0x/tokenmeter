@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.4.0
+
 - The store now uses version 2. Before the first `collect` with the new build, make a copy of the data folder.
   An older build reports `store_newer` and leaves the status snapshot unchanged. To use it again, restore the copy from before the upgrade.
 - Count valid Claude log replies without `requestId` from other models, such as Kimi, under `proxy`.
