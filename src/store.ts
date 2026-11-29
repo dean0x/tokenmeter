@@ -550,6 +550,16 @@ interface BucketMonth {
   readonly rows: Map<string, number[]>;
 }
 
+// Where applyClaude finds a key: the dedupe day of the row (`own`), and the day
+// that holds the counted entry (`heldDay`, `held`). With no entry, both are the
+// own day.
+interface ClaudeLookup {
+  readonly own: Map<string, DedupeEntry>;
+  readonly heldDay: number;
+  readonly held: Map<string, DedupeEntry>;
+  readonly existing: DedupeEntry | undefined;
+}
+
 // What open needs besides the folder: the zone of the local days, the time of the
 // pass, and the most message keys that the backfill holds in memory.
 export interface StoreSetup {
@@ -584,6 +594,8 @@ export class Store {
   // it is not read by collect.
   readonly #horizonMs: number;
   readonly #horizonMonth: string;
+  // The first dedupe day of the horizon. The days before it are pruned.
+  readonly #horizonDay: number;
   #guard: BackfillGuard | null = null;
   #backfillCut = false;
   // Codex events with no key that the backfill added at once.
@@ -613,6 +625,7 @@ export class Store {
     this.#keyLimit = setup.backfillKeys;
     this.#horizonMs = horizonStartMs(setup.nowMs);
     this.#horizonMonth = monthName(slotOf(this.#horizonMs));
+    this.#horizonDay = horizonDayOf(setup.nowMs);
   }
 
   // Completes a flush that a stop cut short, removes the temp files of killed
@@ -816,16 +829,19 @@ export class Store {
 
   // Claude-format rows: one entry per key and UTC day. The largest output wins;
   // the earliest slot (with its folder key) wins. The key sets the provider.
+  // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
+  // proxy key also matches its entry in the UTC day before or after: the reply
+  // counts once. An earlier slot on the row's own day takes the entry there.
   applyClaude(key: string, incoming: DedupeEntry): Result<Applied, StoreError> {
     const day = dayOfSlot(incoming[SLOT_INDEX]);
-    const dayMap = this.#claudeDay(day);
-    if (!dayMap.ok) return dayMap;
-    const existing = dayMap.value.get(key);
     const provider = providerOfClaudeKey(key);
+    const found = this.#findClaude(key, day, provider === "codex");
+    if (!found.ok) return found;
+    const { own, heldDay, held, existing } = found.value;
     if (existing === undefined) {
       const added = this.#addTokens(provider, incoming, 1);
       if (!added.ok) return added;
-      dayMap.value.set(key, incoming);
+      own.set(key, incoming);
       this.#claudeDirty.add(day);
       return ok("added");
     }
@@ -835,10 +851,37 @@ export class Store {
     const merged = mergeEntries(existing, incoming, replace, move);
     const swapped = this.#swapTokens(provider, existing, merged);
     if (!swapped.ok) return swapped;
-    dayMap.value.set(key, merged);
-    this.#claudeDirty.add(day);
+    // The merged slot is the slot of the incoming row or of the held entry.
+    const mergedDay = dayOfSlot(merged[SLOT_INDEX]);
+    if (mergedDay === heldDay) {
+      held.set(key, merged);
+    } else {
+      held.delete(key);
+      own.set(key, merged);
+      this.#claudeDirty.add(heldDay);
+    }
+    this.#claudeDirty.add(mergedDay);
     if (replace && move) return ok("replaced_moved");
     return ok(replace ? "replaced" : "moved");
+  }
+
+  // The entry of a Claude-format key for a row of UTC day `day`. A native key is
+  // looked up only in that day. With `nearDays`, the day before and the day
+  // after are looked up too, in that order, but only inside the horizon: a day
+  // before it is pruned and never read. With no entry, `held` is the own day.
+  #findClaude(key: string, day: number, nearDays: boolean): Result<ClaudeLookup, StoreError> {
+    const own = this.#claudeDay(day);
+    if (!own.ok) return own;
+    const existing = own.value.get(key);
+    if (existing !== undefined || !nearDays) return ok({ own: own.value, heldDay: day, held: own.value, existing });
+    for (const near of [day - 1, day + 1]) {
+      if (near < this.#horizonDay) continue;
+      const held = this.#claudeDay(near);
+      if (!held.ok) return held;
+      const entry = held.value.get(key);
+      if (entry !== undefined) return ok({ own: own.value, heldDay: near, held: held.value, existing: entry });
+    }
+    return ok({ own: own.value, heldDay: day, held: own.value, existing: undefined });
   }
 
   // Codex: a key is looked up in every day inside the horizon. An event with

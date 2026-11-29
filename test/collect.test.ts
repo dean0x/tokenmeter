@@ -496,22 +496,74 @@ test("proxy usage keeps its model and counts only as Codex in buckets and days",
   });
 });
 
-test("proxy repeats keep the largest output and earliest slot per UTC day without bucket underflow", (t) => {
+test("a proxy reply across UTC midnight counts once with the largest output and earliest slot, without bucket underflow", (t) => {
   const w = makeWorld(t);
   const file = claudeFile(w, "proxy");
   const id = "x".repeat(123);
   const early = "2026-11-02T23:29:00Z";
-  const nextDay = "2026-11-03T00:01:00Z";
   put(file, proxyLine(id, "2026-11-02T23:59:00Z", 10));
   passOk(w);
-  append(file, proxyLine(id, early, 30) + proxyLine(id, "2026-11-02T23:59:05Z", 55) + proxyLine(id, nextDay, 10));
+  append(file, proxyLine(id, early, 30) + proxyLine(id, "2026-11-02T23:59:05Z", 55) + proxyLine(id, "2026-11-03T00:01:00Z", 10));
 
   const report = passOk(w);
 
   assert.equal(report.bucketUnderflow, 0);
+  assert.equal(report.rows.repeats, 1);
+  assert.deepEqual(totals(w), { [rowKey(early, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 55] });
+});
+
+test("a proxy row on the next UTC day with a larger output replaces the count and keeps the earlier slot", (t) => {
+  const w = makeWorld(t);
+  const file = claudeFile(w, "proxy");
+  const before = "2026-11-02T23:59:00Z";
+  put(file, proxyLine("R", before, 10));
+  passOk(w);
+  append(file, proxyLine("R", "2026-11-03T00:01:00Z", 70));
+
+  const report = passOk(w);
+
+  assert.equal(report.bucketUnderflow, 0);
+  assert.equal(report.rows.replaced, 1);
+  assert.equal(report.rows.counted, 0);
+  assert.deepEqual(totals(w), { [rowKey(before, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 70] });
+});
+
+test("a proxy row on the UTC day before moves the count to that day, and later rows find it there", (t) => {
+  const w = makeWorld(t);
+  const file = claudeFile(w, "proxy");
+  const before = "2026-11-02T23:59:00Z";
+  put(file, proxyLine("M", "2026-11-03T00:01:00Z", 10));
+  passOk(w);
+  append(file, proxyLine("M", before, 5));
+
+  const moved = passOk(w);
+
+  assert.equal(moved.bucketUnderflow, 0);
+  assert.equal(moved.rows.moved, 1);
+  assert.deepEqual(totals(w), { [rowKey(before, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10] });
+  const entriesOf = (day: string): Record<string, unknown> =>
+    (readJson(join(w.data, `dedupe-${day}.json`)) as { entries: Record<string, unknown> }).entries;
+  assert.deepEqual(Object.keys(entriesOf("2026-11-02")), ["resp_M|codex"]);
+  assert.deepEqual(Object.keys(entriesOf("2026-11-03")), []);
+
+  append(file, proxyLine("M", "2026-11-03T00:02:00Z", 10), DEFAULT_MTIME + 10 * MINUTE_MS);
+  const later = passOk(w);
+  assert.equal(later.rows.repeats, 1);
+  assert.deepEqual(totals(w), { [rowKey(before, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10] });
+});
+
+test("a proxy reply two UTC days after its counted row counts again", (t) => {
+  const w = makeWorld(t);
+  const first = "2026-11-01T08:01:00Z";
+  const twoDaysLater = "2026-11-03T08:01:00Z";
+  put(claudeFile(w, "proxy"), proxyLine("T", first, 10) + proxyLine("T", twoDaysLater, 10));
+
+  const report = passOk(w);
+
+  assert.equal(report.rows.counted, 2);
   assert.deepEqual(totals(w), {
-    [rowKey(early, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 55],
-    [rowKey(nextDay, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10],
+    [rowKey(first, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10],
+    [rowKey(twoDaysLater, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10],
   });
 });
 
@@ -1088,6 +1140,17 @@ test("pruning: dedupe days before the horizon are deleted and never read", (t) =
   assert.ok(!existsSync(join(w.data, "dedupe-2026-10-24.json")));
   assert.ok(!existsSync(join(w.data, "codex-dedupe-2026-09-01.json")));
   assert.ok(existsSync(join(w.data, "dedupe-2026-10-25.json")), "the first day of the horizon stays");
+});
+
+test("pruning: a proxy row on the first day of the horizon does not read the day before it", (t) => {
+  const w = makeWorld(t);
+  writeFileSync(join(w.data, "dedupe-2026-10-24.json"), "{ not json");
+  put(claudeFile(w, "proxy"), proxyLine("H", "2026-10-25T00:01:00Z", 10));
+
+  const report = passOk(w);
+
+  assert.equal(report.rows.counted, 1);
+  assert.equal(report.prunedFiles, 1);
 });
 
 test("a held lock gives lock_held with no write, and the other holder's file stays", (t) => {
@@ -1710,6 +1773,49 @@ test("a legacy offset at EOF resumes a budget-cut re-read and counts each proxy 
   const warm = passOk(w, { budget });
   assert.equal(warm.bytesRead, 0);
   assert.equal(warm.filesWritten, 0);
+});
+
+test("a re-read that a UTC month change cuts counts proxy rows once and keeps the native totals", (t) => {
+  const w = makeWorld(t);
+  let clock = Date.parse("2026-11-30T22:00:00Z");
+  const deps: FsDeps = { ...DEPS, nowMs: () => clock };
+  const path = claudeFile(w, "legacy");
+  // The December horizon starts on 2026-11-24, after the old day and before the new day.
+  const oldDay = "2026-11-20T08:01:00Z";
+  const newDay = "2026-11-26T08:01:00Z";
+  const native = [claudeLines({ id: "A", at: oldDay }), claudeLines({ id: "B", at: newDay })];
+  const proxy = [proxyLine("old", oldDay, 40), proxyLine("new", newDay, 10)];
+  put(path, native.join(""), clock - HOUR_MS);
+  assert.equal(passOk(w, {}, deps).rows.counted, 2);
+  const nativeTotals = totals(w);
+  append(path, proxy.join(""), clock - 30 * MINUTE_MS);
+  const { size, mtimeMs } = statSync(path);
+  rewriteLedgerEntry(w, path, ({ rev, ...legacy }) => ({ ...legacy, size, mtimeMs, offset: size }));
+  const lines = [...native, ...proxy];
+  const budget = { bytes: Math.max(...lines.map((line) => Buffer.byteLength(line))), ms: SCAN_BUDGET_MS };
+
+  const november = passOk(w, { budget }, deps);
+  assert.equal(november.stoppedBy, "bytes");
+  assert.equal(november.rows.repeats, 1, "the November pass reads only the first native row");
+  clock = Date.parse("2026-12-01T01:00:00Z");
+  const reports: CollectReport[] = [november];
+  for (let backlog = november.backlogBytes; reports.length <= lines.length && backlog > 0; ) {
+    const report = passOk(w, { budget }, deps);
+    reports.push(report);
+    backlog = report.backlogBytes;
+  }
+
+  assert.equal(reports.at(-1)?.backlogBytes, 0);
+  assert.ok(reports.length > 2, "the re-read ends in December");
+  assert.deepEqual(reports.map((report) => report.bucketUnderflow), reports.map(() => 0));
+  const sum = (pick: (report: CollectReport) => number): number => reports.reduce((n, report) => n + pick(report), 0);
+  assert.equal(sum((report) => report.rows.repeats), 2);
+  assert.equal(sum((report) => report.rows.beforeHorizon), 1);
+  assert.equal(sum((report) => report.rows.counted), 1);
+  assert.deepEqual(totals(w), {
+    ...nativeTotals,
+    [rowKey(newDay, "codex", PROXY_MODEL, PROJECT)]: [100, 0, 0, 30, 10],
+  });
 });
 
 test("a legacy ledger rewrite accepts the extended store and adds no rows on re-read", (t) => {

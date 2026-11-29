@@ -160,7 +160,8 @@ A message that appears twice in the logs counts once.
 
 A local proxy can send Claude Code requests to Codex and record the replies in a Claude log.
 An assistant row with no `requestId` key, an ID that starts with `resp_`, and a model name that starts with `gpt-` counts as Codex.
-The row keeps its model name. Rows of one reply count once per UTC date, with the largest output count.
+The row keeps its model name. Rows of one reply count once with the largest output on the UTC date of its earliest row and the dates next to it.
+A copy two or more UTC dates after the earliest row counts again.
 A `gpt-` row with a valid `requestId` counts as Claude. A row with no `requestId` and no match for the proxy rule does not count.
 If the proxy reports cache reads as input, those tokens get weight 1 instead of 0.1.
 This can make weighted counts too high and affect task `week_pct`, `pool_pct` and Codex calibration.

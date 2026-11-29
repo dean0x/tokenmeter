@@ -841,7 +841,9 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   put(codexFile(w, "a-parent"), fixtureText("codex-basic.jsonl")
     .replace(firstUsage, `${firstUsage},"cache_write_input_tokens":30`), NOW - 5 * MINUTE_MS);
   const proxy = fixtureText("claude-proxy.jsonl").replaceAll("/work/beta", "/work/proxy");
-  put(claudeFile(w, "proxy"), proxy + proxy.replaceAll("2026-11-03T", "2026-11-02T"));
+  // The rows of the day before are other replies: one reply on the next UTC day counts once.
+  const dayBefore = proxy.replaceAll("2026-11-03T", "2026-11-02T").replaceAll('"id":"resp_', '"id":"resp_prev');
+  put(claudeFile(w, "proxy"), proxy + dayBefore);
   recordPoints(w, 5, 10);
   const options = { io: withEnv(w, POOL_ENV) };
   const stdin = JSON.stringify({ windows: [{ label: "T-PROXY", start: "2026-11-03T07:00:00Z", match: { folders: ["/work/proxy"] }, tags: {} }], open: [] });
