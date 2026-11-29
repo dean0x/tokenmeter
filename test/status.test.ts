@@ -1316,6 +1316,29 @@ test("the snapshot reader accepts legacy models and rejects damaged family rows"
   }
 });
 
+test("the snapshot reader accepts exactly the model limit and refuses one more valid family", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const counts = columns(1);
+  const models = Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({
+    name: `model-${i}`, subscription: null, route: "proxy", routes: { proxy: { today: 1, week: 1, month: 1 } },
+    today: counts, week: counts, month: counts,
+  }));
+  const save = (rows: typeof models) => {
+    assert.ok(writeSnapshot(dataDir, { stopped: null, report, data: { ...data, models: rows } }).ok);
+    return readSnapshot(dataDir);
+  };
+
+  const atLimit = models.slice(0, SNAPSHOT_MAX_MODELS);
+  const accepted = save(atLimit);
+  assert.ok(accepted.ok);
+  assert.deepEqual(accepted.value?.data?.models, atLimit);
+
+  const refused = save(models);
+  assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
 test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);

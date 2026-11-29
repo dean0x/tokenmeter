@@ -812,21 +812,36 @@ export class Store {
     return false;
   }
 
-  // Claude, as applyClaude does for one UTC day: the largest output wins and the
-  // earliest slot wins. Nothing here reaches the bucket rows or the dedupe days.
+  // As in applyClaude, the largest output and earliest slot win. Only proxy
+  // keys can match an adjacent UTC day. Look only at rows eligible for backfill.
   backfillClaude(key: string, incoming: DedupeEntry): void {
     const route = routeOfClaudeKey(key);
+    const proxy = isProxyKey(key);
     // Proxy replies cannot fill part of a date that already has rows for their route.
-    if (this.#backfillDate(route, incoming[SLOT_INDEX], isProxyKey(key)) === null) return;
-    const mapKey = `${dayOfSlot(incoming[SLOT_INDEX])}|${key}`;
-    const existing = this.#oldClaude.get(mapKey);
+    if (this.#backfillDate(route, incoming[SLOT_INDEX], proxy) === null) return;
+    const day = dayOfSlot(incoming[SLOT_INDEX]);
+    const ownKey = `${day}|${key}`;
+    let heldKey = ownKey;
+    let existing = this.#oldClaude.get(ownKey);
+    if (existing === undefined && proxy) {
+      for (const near of [day - 1, day + 1]) {
+        const nearKey = `${near}|${key}`;
+        const entry = this.#oldClaude.get(nearKey);
+        if (entry === undefined) continue;
+        heldKey = nearKey;
+        existing = entry;
+        break;
+      }
+    }
     if (existing === undefined) {
-      if (this.#hasKeyRoom()) this.#oldClaude.set(mapKey, incoming);
+      if (this.#hasKeyRoom()) this.#oldClaude.set(ownKey, incoming);
       return;
     }
     const replace = incoming[OUTPUT_INDEX] > existing[OUTPUT_INDEX];
     const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
-    if (replace || move) this.#oldClaude.set(mapKey, mergeEntries(existing, incoming, replace, move));
+    if (!replace && !move) return;
+    if (move && heldKey !== ownKey) this.#oldClaude.delete(heldKey);
+    this.#oldClaude.set(move ? ownKey : heldKey, mergeEntries(existing, incoming, replace, move));
   }
 
   // Codex, as applyCodex does: one count for each key, at its earliest slot. An
