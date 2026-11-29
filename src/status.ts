@@ -1079,7 +1079,8 @@ function mergedSum(
 function weekMergedSum(
   account: AccountUsage, local: ReadonlyMap<string, number>, week: SubscriptionJson["week"], nowMs: number, tomorrow: string,
 ): MergedSum | null {
-  const { start, end } = currentWeek(week.kind === "reset" ? week : null, nowMs);
+  if (week.kind === "rolling") return mergedSum(account, local, shiftDate(tomorrow, -7), tomorrow);
+  const { start, end } = currentWeek(week, nowMs);
   const from = midpointDateAtOrAfter(start);
   const until = midpointDateAtOrAfter(end);
   return from === null || until === null ? null : mergedSum(account, local, from, until < tomorrow ? until : tomorrow);

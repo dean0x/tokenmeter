@@ -740,7 +740,7 @@ Codex reports account totals by UTC date. A period row matches those date names 
 The Codex subscription month uses the date names of the local month to select UTC dates.
 The Codex subscription week selects whole UTC dates for both sources. Noon must be at or after the week start and before the week end.
 After a reset, that sum uses the new week. The saved `week` and log columns stay the same until the next `collect`.
-Without a reset time, the sum uses the last seven days at the 15-minute boundary.
+The noon rule applies only if the week has a reset time. Without a reset time, the sum uses the current UTC date and the six UTC dates before it.
 The account-only sum for period rows uses the dates between the oldest and newest stored dates. A gap in that span counts as zero.
 A period that overlaps only part of that span can show a partial account sum. A period outside the span has no account sum.
 

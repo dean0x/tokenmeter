@@ -314,6 +314,41 @@ test("an old reset week rolls over multiple weeks, but a rolling week takes the 
   assert.deepEqual(totals, [128, 254]);
 });
 
+const ROLLING_CODEX: SubscriptionJson = {
+  ...subscription("codex", 225, null),
+  week: { start: START, end: WEEK_END, kind: "rolling" },
+};
+
+for (const [date, count, total, source] of [
+  ["2026-11-08", 500, 500, "account"],
+  ["2026-11-07", 40, 265, "mixed"],
+] as const) {
+  test(`a week without a reset uses ${source} before UTC noon with an account row for ${date}`, () => {
+    const at = Date.parse("2026-11-08T09:30:00Z");
+    const input = {
+      ...data([ROLLING_CODEX], []),
+      codex_raw: { today: 225, week: 225, month: 225, utc_days: { "2026-11-08": 225 } },
+    };
+    const [sub] = overlay(input, { at, rows: [[date, count]] }, UTC, at).subscriptions;
+    assert.deepEqual([sub?.tokens.week.total, sub?.tokens.week.source], [total, source]);
+  });
+}
+
+for (const time of ["09:30", "15:00"]) {
+  test(`a week without a reset uses exactly seven UTC dates at ${time} UTC`, () => {
+    const at = Date.parse(`2026-11-08T${time}:00Z`);
+    const input = {
+      ...data([ROLLING_CODEX], []),
+      codex_raw: { today: 0, week: 127, month: 127, utc_days: {
+        "2026-11-01": 64, "2026-11-02": 32, "2026-11-03": 16, "2026-11-04": 8,
+        "2026-11-05": 4, "2026-11-06": 2, "2026-11-07": 1, "2026-11-09": 128,
+      } },
+    };
+    const [sub] = overlay(input, { at, rows: [["2026-11-08", 256]] }, UTC, at).subscriptions;
+    assert.deepEqual([sub?.tokens.week.total, sub?.tokens.week.source], [319, "mixed"]);
+  });
+}
+
 test("a month with partial account coverage uses account data and a week outside coverage uses logs", () => {
   const nowMs = Date.parse("2026-11-25T00:00:00Z");
   const account: AccountUsage = { at: nowMs, rows: [["2026-11-04", 10], ["2026-11-16", 20]] };
