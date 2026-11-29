@@ -36,6 +36,7 @@ import {
   type SignalEstimate,
   type StageCheck,
   type WindowSpan,
+  ESTIMATOR_VERSION,
   QUEUE_DRAWS,
   QUEUE_SEED,
   SELF_CHECK_TASKS,
@@ -58,6 +59,7 @@ import {
   scoreCandidates,
   scoreRatio,
   selfCheck,
+  settledLines,
   walkForward,
 } from "../src/estimator.ts";
 
@@ -1481,12 +1483,14 @@ function day(n: number): number {
 
 // A log line with a wide range.
 function logged(key: string, atMs: number, range: readonly [number, number] = [100, 400], over: Partial<RangedLogLine> = {}): RangedLogLine {
-  return { at: atMs, key, basis: "wide", basisName: "all", features: [], stage: null, low: range[0], high: range[1], ...over };
+  return { at: atMs, key, basis: "wide", basisName: "all", features: [], stage: null,
+    low: range[0], high: range[1], estimator: ESTIMATOR_VERSION, typical: null, ...over };
 }
 
 // A log line with no basis.
 function loggedNone(key: string, atMs: number, stage: string | null = null): NoBasisLogLine {
-  return { at: atMs, key, basis: "none", basisName: "none", features: [], stage, low: null, high: null };
+  return { at: atMs, key, basis: "none", basisName: "none", features: [], stage,
+    low: null, high: null, estimator: ESTIMATOR_VERSION, typical: null };
 }
 
 // An open item that carries a stage tag.
@@ -1522,12 +1526,74 @@ function estimateOf(key: string, basisName: string, low = 100, high = 400): Sign
   };
 }
 
+test("TP-18: absent, null and explicit version 1 count as one basis until the version changes", () => {
+  const legacy: RangedLogLine = {
+    at: day(1), key: "A", basis: "wide", basisName: "all", features: [], stage: null, low: 100, high: 400,
+  };
+  const old = [legacy, { ...legacy, at: day(2), estimator: null }, { ...legacy, at: day(3), estimator: 1 }];
+  const fresh = newLogLines([item("A", null), item("A", null)], [estimateOf("A", "all"), estimateOf("A", "all")], old, LOG_NOW);
+  assert.deepEqual(fresh, [{ ...legacy, at: LOG_NOW, basisProject: null, estimator: 2, typical: null }]);
+  assert.deepEqual(settledLines([...old, ...fresh]), [legacy, ...fresh]);
+});
+
+test("TP-19: a second pass at the same estimator version and basis adds no line", () => {
+  const items = [item("A", null)];
+  const estimates = [estimateOf("A", "all")];
+  const first = newLogLines(items, estimates, [], LOG_NOW);
+  assert.deepEqual(first, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: null }]);
+  assert.deepEqual(newLogLines(items, estimates, first, LOG_NOW + DAY_MS), []);
+});
+
+test("TP-21: the log uses the weighted typical cost raised to the low end", () => {
+  const history = bandTasks();
+  const base = bandEstimate(history);
+  assert.ok(base.typicalPct !== null);
+  const spent = base.typicalPct * WEEK_PER_PCT + 1;
+  assert.ok(spent < base.weightedHigh);
+  const running = item("A", "t0", { size: BAND_SIZE }, spent);
+  const [line] = newLogLines([running], [bandEstimate(history, spent)], [], LOG_NOW);
+  assert.deepEqual(line, {
+    ...logged("A", LOG_NOW, [spent, base.weightedHigh]),
+    basis: "similar", basisName: "size", features: ["size"], basisProject: null, estimator: 2, typical: spent,
+  });
+});
+
+test("TP-21: a change to the typical cost alone adds no line", () => {
+  const items = [item("A", null)];
+  const estimate = ranged(estimateOf("A", "all"));
+  const first = { ...estimate, weightedTypical: 200 };
+  const moved = { ...estimate, weightedTypical: 300 };
+  const initial = newLogLines(items, [first], [], LOG_NOW);
+  assert.deepEqual(initial, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: 200 }]);
+  assert.deepEqual(newLogLines(items, [moved], initial, LOG_NOW + DAY_MS), []);
+});
+
+test("TP-23: open estimates and estimates with no basis log a null typical cost", () => {
+  const open = { ...ranged(estimateOf("A", "all", 400, 400)), open: true, weightedTypical: 400 };
+  const none = estimateOf("B", "none");
+  assert.deepEqual(newLogLines([item("A", null), item("B", null)], [open, none], [], LOG_NOW), [
+    { ...logged("A", LOG_NOW, [400, 400]), basisProject: null, estimator: 2, typical: null },
+    { ...loggedNone("B", LOG_NOW), basisProject: null, estimator: 2, typical: null },
+  ]);
+});
+
+test("TP-66: an invalid typical cost is null on a new basis line", () => {
+  const items = [item("A", null)];
+  const estimate = ranged(estimateOf("A", "all"));
+  const old = [logged("A", day(1), [100, 400], { basisName: "type" })];
+  for (const weightedTypical of [99, 401, Infinity, NaN]) {
+    const invalid = { ...estimate, weightedTypical };
+    const lines = newLogLines(items, [invalid], old, LOG_NOW);
+    assert.deepEqual(lines, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: null }]);
+  }
+});
+
 test("TP-23: a line is written only when the key, the basis or the feature names change", () => {
   const items = [item("A", null, { size: 5 }), item("B", null)];
   const first = newLogLines(items, [estimateOf("A", "size", 100, 400), estimateOf("B", "all", 10, 20)], [], LOG_NOW);
   assert.deepEqual(first, [
-    { at: LOG_NOW, key: "A", basis: "similar", basisName: "size", features: ["size"], stage: null, basisProject: null, low: 100, high: 400 },
-    { at: LOG_NOW, key: "B", basis: "wide", basisName: "all", features: [], stage: null, basisProject: null, low: 10, high: 20 },
+    { ...logged("A", LOG_NOW), basis: "similar", basisName: "size", features: ["size"], basisProject: null },
+    { ...logged("B", LOG_NOW, [10, 20]), basisProject: null },
   ]);
 
   const same = [estimateOf("A", "size", 50, 900), estimateOf("B", "all", 10, 20)];
@@ -1537,7 +1603,7 @@ test("TP-23: a line is written only when the key, the basis or the feature names
   const renamed = newLogLines(items, [estimateOf("A", "type"), estimateOf("B", "all")], first, LOG_NOW + DAY_MS);
   assert.deepEqual(renamed.map((l) => [l.key, l.basis, l.basisName]), [["A", "wide", "type"]]);
   const lost = newLogLines(items, [estimateOf("A", "none"), estimateOf("B", "all")], first, LOG_NOW + DAY_MS);
-  assert.deepEqual(lost, [{ at: LOG_NOW + DAY_MS, key: "A", basis: "none", basisName: "none", features: ["size"], stage: null, basisProject: null, low: null, high: null }]);
+  assert.deepEqual(lost, [{ ...loggedNone("A", LOG_NOW + DAY_MS), features: ["size"], basisProject: null }]);
   const moreNames = newLogLines([item("A", null, { size: 5, churn: 3 }), item("B", null)], same, first, LOG_NOW + DAY_MS);
   assert.deepEqual(moreNames.map((l) => [l.key, l.features]), [["A", ["churn", "size"]]]);
   const newKey = newLogLines([...items, item("C", null)], [...same, estimateOf("C", "all")], first, LOG_NOW + DAY_MS);

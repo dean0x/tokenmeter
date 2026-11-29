@@ -1134,6 +1134,7 @@ export type SignalEstimate =
       // The same range in weighted tokens, the unit of the fit and of the estimate log.
       readonly weightedLow: number;
       readonly weightedHigh: number;
+      readonly weightedTypical?: number | null;
       readonly count: number;
       // True when a running item has used more than the high end of the range of
       // its basis. The range is then open from the cost so far: it has no high
@@ -1263,16 +1264,23 @@ function estimateOne(
   });
 }
 
-// The typical and budget costs in percent of the week, raised to the low end and
-// to the typical cost. Both are null for an open range, and when one of them is
-// not a finite number above 0.
-function costsOf(range: ItemRange, low: number, open: boolean, perPct: number): { typicalPct: number | null; budgetPct: number | null } {
-  if (open) return { typicalPct: null, budgetPct: null };
+// The typical cost is at least the low end. The budget is at least the typical
+// cost. Both percentages are null if either is not finite and above 0.
+// An open range has neither cost.
+function costsOf(range: ItemRange, low: number, open: boolean, perPct: number): {
+  weightedTypical: number | null;
+  typicalPct: number | null;
+  budgetPct: number | null;
+} {
+  if (open) return { weightedTypical: null, typicalPct: null, budgetPct: null };
   const typical = Math.max(range.typical, low);
   const budget = Math.max(range.budget, typical);
+  const weightedTypical = isLogTypical(typical, low, range.high) ? typical : null;
   const typicalPct = finitePositive(typical / perPct);
   const budgetPct = finitePositive(budget / perPct);
-  return typicalPct === null || budgetPct === null ? { typicalPct: null, budgetPct: null } : { typicalPct, budgetPct };
+  return typicalPct === null || budgetPct === null
+    ? { weightedTypical, typicalPct: null, budgetPct: null }
+    : { weightedTypical, typicalPct, budgetPct };
 }
 
 // The weighted tokens of the finished tasks, smallest first.
@@ -1549,6 +1557,8 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
+export const ESTIMATOR_VERSION = 2;
+
 interface EstimateLogLineBase {
   // Epoch milliseconds.
   readonly at: number;
@@ -1560,6 +1570,8 @@ interface EstimateLogLineBase {
   readonly stage: string | null;
   // The project of the basis, if any. An absent scope has the same meaning as null.
   readonly basisProject?: string | null;
+  // An absent version or null means version 1.
+  readonly estimator?: number | null;
 }
 
 // A line of an estimate with a basis, and the range that it showed in weighted tokens.
@@ -1567,6 +1579,7 @@ export interface RangedLogLine extends EstimateLogLineBase {
   readonly basis: "similar" | "wide";
   readonly low: number;
   readonly high: number;
+  readonly typical?: number | null;
 }
 
 // A line of an estimate with no basis: it showed no range.
@@ -1575,42 +1588,50 @@ export interface NoBasisLogLine extends EstimateLogLineBase {
   readonly basisProject?: null;
   readonly low: null;
   readonly high: null;
+  readonly typical?: null;
 }
 
 // One line of the estimate log: what the estimate of an item rested on when the
 // line was written.
 export type EstimateLogLine = RangedLogLine | NoBasisLogLine;
 
+// A numeric typical cost must sit inside the logged range.
+export function isLogTypical(value: unknown, low: number, high: number): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= low && value <= high;
+}
+
 function logLineOf(item: EstimateItem, estimate: SignalEstimate, at: number): EstimateLogLine {
   const features = Object.keys(item.features).sort(compareText);
   const stage = stageOf(item.tags);
+  const head = { at, key: item.key, features, estimator: ESTIMATOR_VERSION };
   if (estimate.basis === "none") {
-    return { at, key: item.key, basis: "none", basisName: BASIS_NONE, features, stage, basisProject: null, low: null, high: null };
+    return { ...head, basis: "none", basisName: BASIS_NONE, stage, basisProject: null, low: null, high: null, typical: null };
   }
+  const { weightedLow: low, weightedHigh: high, weightedTypical, open } = estimate;
   return {
-    at,
-    key: item.key,
+    ...head,
     basis: estimate.basis,
     basisName: estimate.basisName,
-    features,
     // A spent line has a fixed stage, so the stage tag of the item cannot start a new line.
     stage: estimate.basisName === BASIS_SPENT ? SPENT_STAGE : stage,
     basisProject: estimate.basisProject ?? null,
-    low: estimate.weightedLow,
+    low,
     // An open range logs its low end as its high end. The item has already used
     // more than the range of its basis, so the self-check scores the line a miss
     // unless the item stops at its cost so far.
-    high: estimate.weightedHigh,
+    high,
+    typical: !open && isLogTypical(weightedTypical, low, high) ? weightedTypical : null,
   };
 }
 
-// The same basis, basis name, project scope, feature names and stage. The
-// range is not part of it: a range moves with every new finished task.
+// The same basis, basis name, project scope, feature names, stage and estimator
+// version. The range is not part of it: it moves with every new finished task.
 function sameBasis(a: EstimateLogLine, b: EstimateLogLine): boolean {
   return (
     a.basis === b.basis &&
     a.basisName === b.basisName &&
     (a.basisProject ?? null) === (b.basisProject ?? null) &&
+    (a.estimator ?? 1) === (b.estimator ?? 1) &&
     a.stage === b.stage &&
     a.features.length === b.features.length &&
     a.features.every((name, index) => name === b.features[index])
@@ -1643,7 +1664,8 @@ function latestByKey(lines: readonly EstimateLogLine[]): Map<string, EstimateLog
 
 // The lines to write for the estimates of a pass: one for each key that has no
 // line yet, and one for each key whose basis, basis name, project scope, feature
-// names or stage differ from its latest line. `estimates` is in the order of `items`.
+// names, stage or estimator version differ from its latest line. `estimates` is
+// in the order of `items`.
 export function newLogLines(
   items: readonly EstimateItem[],
   estimates: readonly SignalEstimate[],

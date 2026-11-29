@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { totalsOf } from "../src/analysis.ts";
+import { FEATURE_NAME_MAX, MAX_FEATURES, SYNC_MAX_OPEN_ITEMS } from "../src/core.ts";
 import {
   ESTIMATE_LOG_CAP_BYTES,
   type MonthAccess,
@@ -58,11 +59,13 @@ function put(dir: string, name: string, text: string): void {
 }
 
 function logged(key: string, at: number, over: Partial<RangedLogLine> = {}): RangedLogLine {
-  return { at, key, basis: "wide", basisName: "all", features: [], stage: null, basisProject: null, low: 100, high: 400, ...over };
+  return { at, key, basis: "wide", basisName: "all", features: [], stage: null, basisProject: null,
+    low: 100, high: 400, estimator: null, typical: null, ...over };
 }
 
 function loggedNone(key: string, at: number, stage: string | null = null): NoBasisLogLine {
-  return { at, key, basis: "none", basisName: "none", features: [], stage, basisProject: null, low: null, high: null };
+  return { at, key, basis: "none", basisName: "none", features: [], stage, basisProject: null,
+    low: null, high: null, estimator: null, typical: null };
 }
 
 // The month file of a valid time.
@@ -168,14 +171,14 @@ test("a line with sixteen feature names reads back as it was written", () => {
 test("TP-119: a line writes stage and project scope in order, with null scope for a shared basis or no basis", () => {
   const lines = [
     logged("A", NOW),
-    logged("B", NOW, { stage: "issue", basisProject: "alpha" }),
+    { ...logged("B", NOW, { stage: "issue", basisProject: "alpha" }), estimator: 2, typical: 250 },
     loggedNone("C", NOW),
     loggedNone("D", NOW, "plan"),
   ];
   for (const line of lines) {
     const text = logLineText(line);
     const written = JSON.parse(text) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(written), ["at", "key", "basis", "basis_name", "features", "stage", "basis_project", "low", "high"]);
+    assert.deepEqual(Object.keys(written), ["at", "key", "basis", "basis_name", "features", "stage", "basis_project", "low", "high", "estimator", "typical"]);
     assert.equal(written["stage"], line.stage);
     assert.equal(written["basis_project"], line.basisProject);
     assert.deepEqual(parseLogLine(text, NOW), line);
@@ -285,9 +288,69 @@ test("a line that is not valid reads as null", () => {
   assert.equal(parseLogLine(infinite, NOW), null, "a high end that is not finite");
 });
 
+test("TP-18: the log keeps one new line for an old key at the new estimator version", (t) => {
+  const { dir } = folder(t);
+  const oldAt = NOW - 60_000;
+  const old = `{"at":${oldAt},"key":"A","basis":"wide","basis_name":"all","features":[],"low":100,"high":400}`;
+  put(dir, fileOf(NOW), `${old}\n`);
+  const read = readEstimateLog(dir, NOW, DEPS);
+  assert.deepEqual(read.lines, [{ ...logged("A", oldAt), estimator: null, typical: null }]);
+  const fresh = newLogLines([item("A", {})], [estimateOf("A", "all")], read.lines, NOW);
+  assert.deepEqual(fresh, [{ ...logged("A", NOW), estimator: 2, typical: null }]);
+  assert.deepEqual(appendEstimateLines(dir, fresh, read, DEPS), { appended: 1, full: 0, failed: 0 });
+  assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [...read.lines, ...fresh]);
+});
+
+test("TP-20: the estimator must be null or a positive safe integer", () => {
+  const good = JSON.parse(logLineText(logged("A", NOW))) as Record<string, unknown>;
+  for (const estimator of [0, -1, 1.5, "2", true, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseLogLine(JSON.stringify({ ...good, estimator }), NOW), null, String(estimator));
+  }
+  assert.deepEqual(parseLogLine(JSON.stringify({ ...good, estimator: Number.MAX_SAFE_INTEGER }), NOW), {
+    ...logged("A", NOW), estimator: Number.MAX_SAFE_INTEGER, typical: null,
+  });
+});
+
+test("TP-22: the parser refuses invalid typical costs", () => {
+  const ranged = `{"at":${NOW},"key":"A","basis":"wide","basis_name":"all","features":[],"low":100,"high":400`;
+  for (const typical of ["99", "401", "1e999", '"250"']) {
+    assert.equal(parseLogLine(`${ranged},"typical":${typical}}`, NOW), null, typical);
+  }
+  const none = `{"at":${NOW},"key":"A","basis":"none","basis_name":"none","features":[],"low":null,"high":null,"typical":250}`;
+  assert.equal(parseLogLine(none, NOW), null);
+  for (const typical of [100, 400]) {
+    assert.deepEqual(parseLogLine(`${ranged},"typical":${typical}}`, NOW), { ...logged("A", NOW), estimator: null, typical });
+  }
+});
+
+test("TP-24: 500 lines with the longest labels, feature names and both fields fit well under the cap", () => {
+  assert.equal(SYNC_MAX_OPEN_ITEMS, 500);
+  const features = featureNames(MAX_FEATURES).map((name) => name.padEnd(FEATURE_NAME_MAX, "x"));
+  const line = {
+    ...logged("k".repeat(64), NOW, {
+      basis: "similar", basisName: features.slice(0, 2).join("+"), features,
+      stage: "s".repeat(64), basisProject: "p".repeat(64), low: 1.2345678901234567e-300, high: 1.2345678901234567e-100,
+    }),
+    estimator: Number.MAX_SAFE_INTEGER,
+    typical: 1.2345678901234567e-200,
+  };
+  const text = logLineText(line);
+  assert.equal(/[\r\n]/.test(text), false);
+  assert.deepEqual(parseLogLine(text, NOW), line);
+  assert.ok((Buffer.byteLength(text) + 1) * SYNC_MAX_OPEN_ITEMS < ESTIMATE_LOG_CAP_BYTES / 2);
+});
+
 // ---------------------------------------------------------------------------
 // Append
 // ---------------------------------------------------------------------------
+
+test("TP-66: an invalid typical cost does not stop a line from reaching the file", (t) => {
+  const { dir } = folder(t);
+  const estimate = { ...estimateOf("A", "all"), weightedTypical: 401 };
+  const fresh = newLogLines([item("A", {})], [estimate], [], NOW);
+  assert.deepEqual(appendEstimateLines(dir, fresh, ALL_READ, DEPS), { appended: 1, full: 0, failed: 0 });
+  assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [{ ...logged("A", NOW), estimator: 2, typical: null }]);
+});
 
 test("TP-23: a pass writes a line only when the key, the basis or the feature names change", (t) => {
   const { dir } = folder(t);

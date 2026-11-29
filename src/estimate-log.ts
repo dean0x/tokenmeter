@@ -3,11 +3,13 @@
 //   estimates-YYYY-MM.jsonl   one line for each change of the basis of an
 //                             estimate, in the UTC month of the line time
 //
-// A line is {"at","key","basis","basis_name","features","stage","basis_project","low","high"}:
+// A line is {"at","key","basis","basis_name","features","stage","basis_project","low","high","estimator","typical"}:
 // the time in epoch milliseconds, the item key, the basis word, the basis name,
-// the feature names, the stage label, the project of the basis, and the range
-// in weighted tokens. The range is null with no basis. A missing stage or
-// project scope reads as null. A shared basis or no basis has null scope.
+// the feature names, the stage label, the project of the basis, the range in
+// weighted tokens, the estimator version, and the typical cost in weighted tokens.
+// A missing stage, scope, version or typical cost reads as null. A null version
+// means version 1. A shared basis or no basis has null scope. Without a basis,
+// the range is null. An open range or no basis has a null typical cost.
 //
 // A month file takes no line once it holds the cap. The reader looks at the
 // newest 24 month files. A damaged file (a link, a foreign owner, open to the
@@ -33,7 +35,7 @@ import {
   parseJson,
   utcMonthOf,
 } from "./core.ts";
-import { type EstimateLogLine, settledLines } from "./estimator.ts";
+import { type EstimateLogLine, isLogTypical, settledLines } from "./estimator.ts";
 import { type FsDeps, appendLine, defaultDeps, listDir, lstatEntry, readOwnFile, removeFile } from "./fsafe.ts";
 
 const KIB = 1024;
@@ -82,6 +84,8 @@ export function logLineText(line: EstimateLogLine): string {
     basis_project: line.basisProject ?? null,
     low: line.low,
     high: line.high,
+    estimator: line.estimator ?? null,
+    typical: line.typical ?? null,
   });
 }
 
@@ -120,18 +124,18 @@ function labelOfRow(row: Readonly<Record<string, unknown>>, key: "stage" | "basi
   return value === null || isLabel(value) ? value : undefined;
 }
 
-type LineHead = Required<Pick<EstimateLogLine, "at" | "key" | "basisName" | "features" | "stage" | "basisProject">>;
+type LineHead = Required<Pick<EstimateLogLine, "at" | "key" | "basisName" | "features" | "stage" | "basisProject" | "estimator">>;
 
-// A line with no basis has the name none, no range and no project scope.
-function lineWithBasis(head: LineHead, basis: unknown, low: unknown, high: unknown): EstimateLogLine | null {
+// A line with no basis has the name none, no costs and no project scope.
+function lineWithBasis(head: LineHead, basis: unknown, low: unknown, high: unknown, typical: unknown): EstimateLogLine | null {
   if (basis === "none") {
-    if (head.basisName !== BASIS_NONE || head.basisProject !== null || low !== null || high !== null) return null;
-    return { ...head, basis, basisProject: null, low, high };
+    if (head.basisName !== BASIS_NONE || head.basisProject !== null || low !== null || high !== null || typical !== null) return null;
+    return { ...head, basis, basisProject: null, low, high, typical };
   }
   const range = rangeOf(low, high);
-  return (basis === "similar" || basis === "wide") && range !== null && head.basisName !== BASIS_NONE
-    ? { ...head, basis, ...range }
-    : null;
+  if ((basis !== "similar" && basis !== "wide") || range === null || head.basisName === BASIS_NONE) return null;
+  if (typical !== null && !isLogTypical(typical, range.low, range.high)) return null;
+  return { ...head, basis, ...range, typical };
 }
 
 // A trust boundary: the file is private to this user, but a line is checked as
@@ -147,7 +151,10 @@ export function parseLogLine(text: string, nowMs: number): EstimateLogLine | nul
   const stage = labelOfRow(row, "stage");
   const basisProject = labelOfRow(row, "basis_project");
   if (features === null || stage === undefined || basisProject === undefined) return null;
-  return lineWithBasis({ at, key, basisName, features, stage, basisProject }, basis, low, high);
+  const estimator = Object.hasOwn(row, "estimator") ? row["estimator"] : null;
+  if (estimator !== null && !(typeof estimator === "number" && Number.isSafeInteger(estimator) && estimator >= 1)) return null;
+  const typical = Object.hasOwn(row, "typical") ? row["typical"] : null;
+  return lineWithBasis({ at, key, basisName, features, stage, basisProject, estimator }, basis, low, high, typical);
 }
 
 // ---------------------------------------------------------------------------
