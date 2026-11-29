@@ -281,8 +281,17 @@ function assertNoCanaryStored(step: string, dataDir: string): void {
 // TP-10
 // ---------------------------------------------------------------------------
 
+const FIXTURE_NAMES = [
+  "claude-basic.jsonl",
+  "claude-proxy.jsonl",
+  "claude-proxy-open.jsonl",
+  "codex-basic.jsonl",
+  "codex-child.jsonl",
+  "codex-child-own-meta.jsonl",
+] as const;
+
 test("TP-10: the fixtures carry the canary in their text fields", () => {
-  for (const name of ["claude-basic.jsonl", "claude-proxy.jsonl", "codex-basic.jsonl", "codex-child.jsonl", "codex-child-own-meta.jsonl"]) {
+  for (const name of FIXTURE_NAMES) {
     const lines = fixtureText(name).split("\n").filter((line) => line !== "");
     assert.ok(lines.some((line) => line.includes(CANARY)), name);
   }
@@ -313,31 +322,32 @@ test("proxy collection and parser re-read keep reply text out of output and the 
     const run = await runHere(w, step);
     assert.equal(run.code, 0, phase);
     assert.equal(run.stdout.includes(CANARY), false, phase);
-    assert.doesNotMatch(run.stdout, /resp_|\|codex/, phase);
+    assert.doesNotMatch(run.stdout, /resp_|\|(?:codex|proxy)/, phase);
     assert.equal(run.stderr, "", phase);
     assertNoCanaryStored(phase, dataDir);
     const snapshot = readFileSync(join(dataDir, "status.json"), "utf8");
-    assert.doesNotMatch(snapshot, /resp_|\|codex/, phase);
+    assert.doesNotMatch(snapshot, /resp_|\|(?:codex|proxy)/, phase);
     assert.deepEqual(asRow(jsonObject(snapshot).data)?.codex_raw, {
       today: 225, week: 225, month: 225, utc_days: { [FIXTURE_DATE]: 225 },
     });
     return countersOf(run.stdout);
   }
 
-  assert.equal((await collectWithoutText("first collect")).counted, 2);
+  assert.equal((await collectWithoutText("first collect")).counted, 3);
   const path = join(dataDir, LEDGER_FILE);
   const ledger = jsonObject(readFileSync(path, "utf8"));
   const files = asRow(ledger.files);
   assert.ok(files !== null);
   const [[key, value] = []] = Object.entries(files);
   const entry = asRow(value);
-  assert.ok(key !== undefined && entry !== null && typeof entry.rev === "number");
-  const { rev, ...legacy } = entry;
-  writeFileSync(path, JSON.stringify({ ...ledger, files: { [key]: legacy } }));
+  assert.ok(key !== undefined && entry !== null);
+  assert.equal(entry.rev, 2);
+  writeFileSync(path, JSON.stringify({ ...ledger, files: { [key]: { ...entry, rev: 1 } } }));
 
   const replay = await collectWithoutText("re-read");
   assert.equal(replay.counted, 0);
   assert.ok(typeof replay.repeats === "number" && replay.repeats > 0, "the proxy file was read again");
+  assert.equal((await collectWithoutText("next collect")).repeats, 0);
 });
 
 test("TP-10: in child processes, no command prints a canary to stdout or stderr or stores one, record and statusline included", async (t) => {

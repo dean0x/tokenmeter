@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import {
   CLAUDE_KEY_SEPARATOR,
   CODEX_PROXY_KEY_TAG,
+  CURSOR_ROUTE_ID_PREFIX,
+  RESERVED_KEY_TAGS,
   type Result,
   type TokenRecord,
   asRow,
@@ -32,7 +34,10 @@ export const SKIP_REASONS = [
   "api_error",
   "synthetic",
   "no_usage",
+  "cursor_route",
   "missing_id",
+  "bad_model",
+  "shared_id",
   "bad_token",
   "bad_time",
   "ignored_type",
@@ -81,7 +86,22 @@ export interface ClaudeEntry {
 }
 
 // Bump this when the Claude parser rule changes. Each bump re-reads all discovered Claude data once.
-export const CLAUDE_PARSER_REV = 1;
+export const CLAUDE_PARSER_REV = 2;
+
+const SHARED_PROXY_ID = /^msg_[a-z]+$/;
+
+function claudeKeySuffix(messageId: string, rawRequestId: unknown, model: string): Result<string, SkipReason> {
+  if (rawRequestId !== undefined) {
+    const requestId = readId(rawRequestId);
+    if (requestId === null || RESERVED_KEY_TAGS.some((tag) => tag === requestId)) return err("missing_id");
+    return ok(requestId);
+  }
+  if (messageId.startsWith("resp_") && model.startsWith("gpt-")) return ok(CODEX_PROXY_KEY_TAG);
+  if (model === "other") return err("bad_model");
+  if (model.startsWith("claude-") || model.startsWith("gpt-")) return err("missing_id");
+  if (SHARED_PROXY_ID.test(messageId)) return err("shared_id");
+  return ok("proxy");
+}
 
 function readOneHourWrite(creation: unknown): Result<number, "bad_token"> {
   if (creation === undefined || creation === null) return ok(0);
@@ -120,20 +140,20 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
   const usage = asRow(message["usage"]);
   if (usage === null) return err("no_usage");
 
-  const messageId = readId(message["id"]);
-  const requestId = readId(row["requestId"]);
-  if (messageId === null || requestId === CODEX_PROXY_KEY_TAG) return err("missing_id");
+  const rawId = message["id"];
+  if (typeof rawId === "string" && rawId.startsWith(CURSOR_ROUTE_ID_PREFIX)) return err("cursor_route");
+  const messageId = readId(rawId);
+  if (messageId === null) return err("missing_id");
   const model = sanitizeModel(message["model"]);
-  const proxy = row["requestId"] === undefined && messageId.startsWith("resp_") && model.startsWith("gpt-");
-  const suffix = proxy ? CODEX_PROXY_KEY_TAG : requestId;
-  if (suffix === null) return err("missing_id");
+  const suffix = claudeKeySuffix(messageId, row["requestId"], model);
+  if (!suffix.ok) return suffix;
   const at = sanitizeTime(row["timestamp"], nowMs);
   if (!at.ok) return at;
   const tokens = readClaudeTokens(usage);
   if (!tokens.ok) return tokens;
 
   return ok({
-    key: `${messageId}${CLAUDE_KEY_SEPARATOR}${suffix}`,
+    key: `${messageId}${CLAUDE_KEY_SEPARATOR}${suffix.value}`,
     at: at.value,
     model,
     folderKey: folderOf(row["cwd"]),
