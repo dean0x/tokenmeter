@@ -3023,9 +3023,23 @@ test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 fea
     return byTime(task(cost, i < 4 ? "rare" : null, features), i);
   });
   const { fitted } = fitAll(history, "claude", 0);
-  const { predictions, visits } = walkForward(history, "claude", 0, fitted);
-  t.diagnostic(`${predictions} predictions and ${visits} visits for ${fitted.length} candidates`);
   assert.equal(fitted.filter(({ candidate }) => candidate.model.kind === "single").length, names.length);
+  let predictions = 0;
+  let visits = 0;
+  let maxPredictions = 0;
+  let maxVisits = 0;
+  for (const fit of fitted) {
+    const walk = walkForward(history, "claude", 0, [fit]);
+    const counts = `${walk.predictions} predictions and ${walk.visits} visits for one candidate`;
+    assert.ok(walk.predictions <= WALK_TARGETS, counts);
+    assert.ok(walk.visits <= 2 * history.length, counts);
+    predictions += walk.predictions;
+    visits += walk.visits;
+    maxPredictions = Math.max(maxPredictions, walk.predictions);
+    maxVisits = Math.max(maxVisits, walk.visits);
+  }
+  t.diagnostic(`${predictions} predictions and ${visits} visits for ${fitted.length} candidates`);
+  t.diagnostic(`Per-candidate maxima: ${maxPredictions} predictions and ${maxVisits} visits`);
   assert.ok(predictions > 0 && predictions <= WALK_TARGETS * fitted.length, `${predictions} predictions`);
   assert.ok(visits >= predictions && visits <= 2 * history.length * fitted.length, `${visits} visits`);
 });
