@@ -1,6 +1,6 @@
 # tokenmeter
 
-tokenmeter counts your Claude Code and Codex tokens on your own machine.
+tokenmeter counts your Claude Code, Codex and local proxy tokens on your own machine.
 It shows how much of your weekly limit you have used and where you are heading.
 Its token counts come from local logs and, when available, from your Codex account. It has no runtime dependencies.
 
@@ -8,7 +8,7 @@ Use it to:
 
 - Show the Claude week percent on the Claude Code status line, with a forecast.
 - Read Codex quota for a HUD.
-- Count tokens for today, the week and the month, for each model.
+- Count tokens for today, the week and the month, for each model family.
 - Show how much of the week each finished task used.
 - Estimate how much of the week a new task will use.
 
@@ -60,7 +60,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
 | `tokenmeter status` | Prints the last result of `collect`, the latest Claude quota, available Codex account totals, and `periods` (days, weeks and months). It never reads the logs. |
-| `tokenmeter usage` | The same as `status`, with every model. `status` keeps the 8 busiest. |
+| `tokenmeter usage` | The same as `status`, with up to 200 model families. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints an estimate for each. |
@@ -111,6 +111,39 @@ It also holds an executable key for the retry schedule, but no account ID.
 A reply can have at most 100 rows. The file keeps 62 days through today and can also hold a row for tomorrow.
 The folder holds no log file path, session ID or text from a session.
 
+## Store size
+
+| File or output | Limit | Size basis |
+|---|---:|---|
+| `store.json` | 4 KiB | One version value and its JSON object. |
+| `ledger.json` | 32 MiB | JSON wrapper plus the file entries. At 574 bytes per entry, 58,457 entries fit. |
+| `buckets-YYYY-MM.json` | 40 MiB per month | JSON wrapper plus up to 2,976 slots (31 × 96) and the rows in each slot. |
+| Dedupe files | 64 MiB per file | JSON wrapper plus the reply or event entries. At 625 bytes per entry, 107,374 entries fit. |
+| `windows.json` | 4 MiB | JSON wrapper plus up to 500 windows and 500 open items. |
+| `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
+| `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families and no period lists. |
+| `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
+| `status` and `usage` output | 900 KiB | Status fields plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+
+For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
+The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
+Subtract the JSON wrapper size from the cap, add one byte for the absent final comma, and divide by the entry width.
+Round down for the entry count. Shorter entries can fit in greater numbers.
+
+For a bucket month, multiply the slot count by the row count per slot and the average row size.
+For each route and slot, count one row per model and folder-key pair. Add the JSON wrapper and omit the final comma.
+Each route and month can add 32 model names. Extra names count under `other`.
+The size test uses 33 names with `other`, one route and one 200-character folder key in every slot.
+With maximum-length model names and maximum sums, it uses 36,063,190 bytes, about 367 bytes per row.
+
+Bucket files stay in the data folder. A typical month adds about 1 MB.
+Extra routes or folder keys can put a month over 40 MiB.
+If a bucket file in the store horizon exceeds this cap, `collect` stops with `store_too_large` and does not update the store.
+The normal scan can resume when that month leaves the horizon. It cannot recover rows from logs that no longer exist.
+
+The store checks at most 1,000 names in the data folder.
+The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 other names, for 252 names.
+
 ## Error and empty states
 
 | State | JSON code | What it means |
@@ -158,13 +191,20 @@ A token count has five columns: input, cache write (5 minutes), cache write (1 h
 A weighted count adds them with the weights 1, 1.25, 2, 0.1 and 5.
 A message that appears twice in the logs counts once.
 
-A local proxy can send Claude Code requests to Codex and record the replies in a Claude log.
-An assistant row with no `requestId` key, an ID that starts with `resp_`, and a model name that starts with `gpt-` counts as Codex.
-The row keeps its model name. Rows of one reply count once with the largest output on the UTC date of its earliest row and the dates next to it.
-A copy two or more UTC dates after the earliest row counts again.
-A `gpt-` row with a valid `requestId` counts as Claude. A row with no `requestId` and no match for the proxy rule does not count.
-If the proxy reports cache reads as input, those tokens get weight 1 instead of 0.1.
-This can make weighted counts too high and affect task `week_pct`, `pool_pct` and Codex calibration.
+A local proxy can record replies from other models, such as Kimi, Together or Gemini, in a Claude log.
+An assistant row with a valid `requestId` counts as Claude, even if its model starts with `gpt-`.
+Without `requestId`, an ID that starts with `resp_` and a model that starts with `gpt-` count as Codex.
+Other rows without `requestId` can count as `proxy` if the ID and model name are valid.
+The model name must not start with `claude-` or `gpt-`, and must not be `other`.
+For these proxy rows, `collect` skips shared IDs such as `msg_codex` as `shared_id`.
+It skips names of more than 64 characters as `bad_model`. A native row with a long model name counts under `other`.
+It skips IDs that start with `msg_cursor_` as `cursor_route`. This version does not count Cursor runs.
+Cursor IDE use and direct Cursor CLI use do not leave local usage records that tokenmeter can read.
+
+Within the store horizon, a proxy reply counts once across adjacent UTC dates. The earliest slot and the largest output apply.
+A copy two or more UTC dates after the earliest row can count again.
+All routes use the same token weights. If a proxy reports cache reads as input, those tokens get weight 1 instead of 0.1.
+For proxy replies that count as Codex, this can affect task shares and Codex calibration.
 
 A Codex event can state a cache write in `cache_write_input_tokens`.
 tokenmeter moves that amount from the input column to the cache write (5 minutes) column.
@@ -579,10 +619,14 @@ So is a `width` under 1, a `useful_rate` outside 0 to 1, and a `useful_rate` abo
 When `n` is `null`, `projects` reads as `null` without a change to the other fields.
 `tokenmeter estimate` does not read or write the log.
 
-### Going back to an older tokenmeter
+### How to use an older tokenmeter
 
-Release tokenmeter first, before any tool that sends more than 6 features or a `stage` tag.
-If you go back to an older tokenmeter:
+The store now uses version 2. The current build can read version 1.
+Before the first `collect` with the new build, make a copy of the data folder.
+An older build reports `store_newer` when it sees version 2. It leaves the status snapshot unchanged.
+To use an older build again, restore the data-folder copy from before the upgrade.
+
+If you use a version 1 copy with an older build, these limits still apply:
 
 - It skips a log line with more than 6 feature names.
 - It keeps 6 features for each task in the task history. Its freeze writes the history again, so the features 7 to 16 of a task are lost.
@@ -595,9 +639,8 @@ If you go back to an older tokenmeter:
 - A build before 0.2.0 drops `basis_project` from estimate rows and `projects` from `self_check`. It ignores `basis_project` in the log.
 - It does not know `queue`. It passes `queue` through unchecked, as it finds it in the snapshot, until its next `collect` writes a snapshot without it.
 - A build before 0.3.0 ignores `account-usage.json`. It shows the label `Codex` and uses only the log totals.
-- Build 0.3.0 accepts the proxy keys and new fields without `store_corrupt`. It skips new proxy replies in the Claude logs.
-  Its `doctor` can count stored proxy keys in `cross_day_claude_keys`. Its `status` can show `codex_raw` from a newer snapshot.
-  When it writes the ledger, it drops `rev`. The current build then reads the Claude files it finds again within the normal scan budget.
+- Build 0.3.0 skips proxy replies in Claude logs. Its `doctor` can include stored proxy keys in `cross_day_claude_keys`.
+  When it writes a version 1 ledger, it drops `rev`. The current build then reads the Claude files again within the normal scan budget.
 
 `tokenmeter tasks sync` refuses a window or an open item with a `stage` tag that is not a label, and counts it.
 Such an item has no estimate and writes no line to the log.
@@ -617,6 +660,12 @@ Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
   - the percent is unknown, or its week has ended (a Codex percent that was read before the reset time);
   - the percent is of another week than the tokens. For example, a Claude reading of the next week came after the last `collect`. The next `collect` fixes this;
   - the week has no tokens, or `week_weighted` is `null`.
+
+`tasks[].routes.proxy` has `today_weighted`, `week_weighted` and `month_weighted` for proxy use.
+These fields use the local day and month and the last seven days. Tasks split time that they share in the same way.
+If a finished task used the proxy but has no window, a period that can overlap the task has `null`.
+A period that starts after the task ends has 0. Older snapshots can have `null` until the next `collect`.
+Proxy route totals do not affect quota, `week_pct`, calibration, the pool, estimates or the queue.
 
 By default the two subscriptions are separate.
 Then `pool` is `{"mode":"separate"}`, and `pool_pct` of each task is `null`.
@@ -643,39 +692,37 @@ A day is a calendar day in the time zone of the `collect` process. A 15 minute r
 A day of 23 or 25 hours (a clock change) is one day. A day with no tokens has no row in the file.
 The file keeps the last 400 days, today included. `collect` deletes the older days. The 15 minute rows keep their shorter horizon.
 
-A day row holds the five raw columns of each subscription and of each model, with at most 40 models for each day.
-The models with the most weighted tokens stay. The columns of the subscriptions keep every model.
+A day row holds the five raw columns for each route and up to 40 route and model pairs.
+The pairs with the most weighted tokens stay. The route totals include all models.
 Inside the horizon of the 15 minute rows, a day row is the sum of its 15 minute rows. `collect` changes both together.
-A day that is older than that horizon is final. A later `collect` does not change it.
+The normal scan does not change a day older than that horizon. A route's first backfill can add older totals.
 If you change the time zone, the days already stored keep their dates. New rows use the new zone.
 Damage to `days.json` gives `store_corrupt` in `collect`, a newer version gives `store_newer`, as for every other store file.
 If only `days.json` is damaged, delete that one file. The next `collect` builds it again with the backfill. The other store files stay as they are.
 
 ### The backfill
 
-The first `collect` that finds no `days.json` runs a backfill once. It marks the file with `"backfilled": true` and does not run again.
-The mark `"cutThrough"` is `null` when the backfill read everything. Otherwise it holds the last day that the backfill may not have covered whole.
-The backfill fills the days from all the data that tokenmeter still has:
+`collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
+A completed version 1 backfill supplies the marks for Claude and Codex. The new `proxy` route gets its own backfill.
+A new route can get history only from transcripts that still exist. The normal scan handles rows inside the store horizon.
 
-- Every `buckets-YYYY-MM.json` file in the data folder, also the files of months that are past the horizon of the 15 minute rows.
-  The backfill skips a damaged file of a month before the horizon, because `collect` never reads it. It marks the backfill as cut.
-  A damaged file inside the horizon stops the `collect` with `store_corrupt`.
-- The lines of the logs that are older than that horizon. These are the logs that `collect` reads. The backfill adds no other source.
-  It reads each file from the start, for the last 400 days. It counts a line only when its day has no row in the bucket files, or when the line is before the first bucket row.
-  So a line that the bucket files hold is not counted twice. A Claude message that appears twice counts once, with its largest output, for each UTC day.
-  Proxy replies count as Codex. The backfill does not add a proxy reply on a date that already has bucket rows.
-  A Codex event counts once for each key. It does not count again when the dedupe days of the 15 minute horizon already hold its key.
+- If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
+  For a month before the horizon, an unreadable bucket file cuts the backfill. Inside the horizon, it stops `collect`.
+- The backfill adds older log rows from the last 400 days. It reads Claude logs, and Codex logs only if Codex has no mark.
+  It uses each route's saved bucket rows to avoid double counts. It skips proxy replies on a date with bucket rows for that route.
+  It counts a native Claude message once per UTC day. It skips a Codex key that the recent dedupe files already hold.
 
-The backfill reads the files that hold only old lines first (a file time before the horizon). Then it reads the files with a newer file time.
-It does not read a Codex file in a folder more than one day after the first day of the horizon: that file has no old line.
-It keeps its rows in memory and changes no 15 minute row.
-It reads at most 1 GiB (at most 200 MiB from one file), for at most 120 seconds, and it keeps at most 500000 message keys.
-It checks the bytes and the time between two files. So it can pass the time limit by the read of one file.
-If one of these limits ends it, the result of `collect` has `days_backfill.cut: true`. The days that it did not reach stay missing.
-A line that a tool already deleted from its log cannot be counted.
+The backfill reads files with only old lines first. It updates day totals, not the 15-minute bucket rows.
+It reads at most 1 GiB, with at most 200 MiB from one file, and keeps at most 500,000 message keys.
+The default time budget is 30 seconds. The time check between files lets one file read go past the budget.
+To set the budget for one run, use `tokenmeter collect --backfill-ms <n>` with a decimal integer from 1000 to 600000.
+This flag does not change the normal scan budget.
+
+A cut backfill still sets a route mark and does not resume. Days it did not reach stay as they are.
+Each mark has `cutThrough`: `null` after a complete backfill, or the last date that can have incomplete data.
+Periods use the latest non-null date from any route. A period that starts on or before that date has `full: false`.
 The result of `collect` has `days_backfill`: `{"ran":true,"files":12,"rows":3400,"cut":false}`.
-These are: if it ran, the files it read, the entries it added to the days, and if a limit ended it. It is not in the snapshot.
-An entry is a Claude message, a Codex key, or a Codex event with no key.
+It reports whether the backfill ran, how many files it read and rows it added, and whether it ended early.
 
 ### The periods of status and usage
 
@@ -700,13 +747,14 @@ A row has these fields:
     So the week and the month of that day are not full.
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
 - `current`: `true` when now is inside the row. A current row is never full. Its totals are the totals so far.
-- `subs`: `claude`, `codex` and `total` (the sum of the two). Each is a total.
-- `models`: the total of each model, by the name that `status` shows, the largest first.
-  A day row has at most 40 models. A week row and a month row have at most 20.
-  Two subscriptions with one model name add into one entry. The totals of `subs` keep every model.
+- `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
+  If a route name is `total`, its own entry uses `route:total`.
+- `models`: the totals by family name, largest first. A family can combine models from more than one route.
+  A day row has at most 40 families. A week or month row has at most 16. `subs` totals include all models.
+  Each family has `route`, the route with the most weighted tokens in the row, and `routes`, the `[in, out]` pairs by route.
 
-Each log total has three fields: `raw`, `in` and `out`.
-`raw` has the five token columns and `weighted`. The Codex cache write columns are `null`.
+Each log total has `raw`, `in` and `out`.
+`raw` has the five token columns and `weighted`. Both Codex cache write columns show numbers.
 `in` is the sum of the input and cache columns without weights. `out` is the output. Both are whole numbers.
 
 Each day, week and month row also has `subs.codex.account`. It is the raw account sum alone, or `null`.
@@ -725,10 +773,8 @@ The other fields of the output take their bytes first. The periods get the bytes
 The months take them first, then the weeks, then the days. A list that does not fit leaves out its oldest rows.
 `periods.cut` gives the number of rows that the byte budget left out of each list: `days`, `weeks` and `months`.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
-With the most models and the longest names in the 400 days, the weeks and the months together take about 375 KB.
-A store with 5 models in each day takes about 720 KB for all three lists.
-So the oldest day rows drop first when the other fields are large.
-Use the weeks and the months for the whole horizon, and the days for the recent time.
+In the largest cases, the 900 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
+A week or month row omits extra family names after the first 16. `periods.cut` does not count those names.
 
 ## Time
 
@@ -835,11 +881,23 @@ Treat any `source` other than `logs` as a total that includes account data.
 When account dates are available, `subscriptions[].account` gives the fetch time (`at`) and the newest date (`through`).
 Otherwise it is `null`.
 If `codex_raw` is absent or damaged, the Codex week and month use `logs`, but `account` can still have a value.
-Until the next `collect`, the log total uses the visible columns, which omit Codex cache writes.
+Codex log totals equal the sum of the five visible columns. Older snapshots can show `null` for cache writes until the next `collect`.
 
-`weighted` still applies the weights to the five local log columns. It does not use `total`.
-Models, shares, calibration and forecasts do not use the account total.
+`weighted` applies the weights to the five local log columns. It does not use the account total.
+Model families, shares, calibration and forecasts do not use the account total.
 The account total and the raw log sum can count different tokens.
+
+`models` has one row per family. Family names use lowercase and omit vendor prefixes and date suffixes.
+Each row has `route`, the route with the most weighted tokens for the week.
+Its `routes` map gives the raw token sum for today, the week and the month for each route.
+`models[].subscription` can now be `claude`, `codex` or `null`. It is `null` if the row's `route` has no subscription.
+The schema stays `tokenmeter.v1`.
+
+The top-level `routes` list has totals for `proxy` and `cursor`, separate from `subscriptions`.
+It includes all families, not only those in `models`. Proxy uses the Claude log root. Cursor shows `root: skipped` in this version.
+An older snapshot can have an empty `routes` list until the next `collect`.
+The status family week adds each route's own week. Proxy uses the last seven days, while Claude and Codex use their quota weeks.
+The `periods` lists use the same local calendar week for all routes.
 
 ### Codex quota for a HUD
 
