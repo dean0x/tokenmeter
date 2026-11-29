@@ -900,7 +900,11 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
     assert.equal(month.subs.codex.account, 18);
     assert.notEqual(month.subs.codex.account, after.tokens.month.total);
     assert.deepEqual(month.subs.total, localMonth.subs.total);
-    assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855);
+    // The period total includes all routes. Each of the two proxy rows has one input and one output.
+    const proxyRaw = 2 * (1 + 1);
+    assert.equal(month.subs.proxy?.raw.input, 2);
+    assert.equal(month.subs.proxy?.raw.output, 2);
+    assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855 + proxyRaw);
   }
   const tasks: { tasks: StatusData["tasks"] } = await dataOf(w, "tasks", options);
   assert.deepEqual(tasks, { tasks: logs.tasks });
@@ -1207,7 +1211,7 @@ function longKey(index: number): string {
 // A raise to either ceiling needs a reason in its PR.
 // Codex account fields (total, source, account) add about 300 bytes to the worst-case fixed part.
 const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
-// Two route rows, each with three periods of six numeric columns.
+// The top-level route rows, model route splits, and task route periods share this budget.
 const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
 const MIN_PERIOD_ROOM_BYTES = 60 * 1024;
 const LONG_PROJECTS = Array.from({ length: 8 }, (_, i) => `alpha${i}`.padEnd(64, "a"));
@@ -1248,13 +1252,19 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     const { periods, estimates, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const { routes, ...rest }: StatusOutputData = run.env.data;
-    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: { ...rest, routes, periods: null, periods_error: null } })) + 1;
-    const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: { ...rest, periods: null, periods_error: null } })) + 1;
+    const fixedData = { ...run.env.data, periods: null, periods_error: null };
+    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
+    // The route fields extend the output at the top level and in each model and task.
+    const { routes, models, tasks, ...rest }: StatusOutputData = fixedData;
+    const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
+      ...rest,
+      models: models.map(({ route, routes, ...model }) => model),
+      tasks: tasks.map(({ routes, ...task }) => task),
+    } })) + 1;
     assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes: ${earlier} bytes`);
-    assert.ok(fixed - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `routes: ${fixed - earlier} bytes`);
+    assert.ok(fixed - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${fixed - earlier} bytes`);
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    t.diagnostic(`${command}: fixed=${fixed}, before routes=${earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.deepEqual(periods.cut, { days: DAYS_HORIZON_DAYS - periods.days.length, weeks: 0, months: 0 });
