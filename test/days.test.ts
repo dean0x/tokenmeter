@@ -9,12 +9,12 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DAYS_MAX_MODELS, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, localDateOf } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
-import { type DedupeEntry, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
+import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { assertGuarded, installSuiteGuard, makeSandbox, type Sandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -739,6 +739,30 @@ test("the days file reads back as it was written", (t) => {
     ["claude|claude-sonnet-5-5", [1, 2, 3, 4, 5]],
     ["codex|gpt-5-codex", [6, 0, 0, 7, 8]],
   ]);
+});
+
+test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) => {
+  const w = makeWorld(t);
+  const rows = new DayRows(true);
+  const dayCount = 2 * DAYS_HORIZON_DAYS;
+  const routes = ["claude", "codex", "proxy", "cursor"] as const;
+  const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
+  const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) => [
+    `${routes[i % routes.length]}|${String(i).padStart(MODEL_NAME_MAX, "m")}`, columns,
+  ]));
+  const day = { routes: Object.fromEntries(routes.map((route) => [route, columns])), models };
+  const days = Object.fromEntries(Array.from({ length: dayCount }, (_, i) => [
+    new Date(NOW - i * DAY_MS).toISOString().slice(0, 10), day,
+  ]));
+  const body = JSON.stringify({ ...rows.toJson() as object, days });
+
+  assert.equal(FILE_CAPS.days, 8 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(body) <= FILE_CAPS.days);
+  writeFileSync(join(w.data, DAYS_FILE), body, { mode: 0o600 });
+  const reopened = dayRows(w);
+  assert.equal(reopened.dates().length, dayCount);
+  assert.equal(reopened.get("2026-11-03")?.models.size, DAYS_MAX_MODELS);
+  assert.equal(reopened.get("2026-11-03")?.routes.size, routes.length);
 });
 
 test("a legacy zero total does not keep a day after its last tokens move", (t) => {

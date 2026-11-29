@@ -25,9 +25,12 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  FOLDER_KEY_MAX,
   LOCK_REFRESH_MS,
   LOCK_STALE_MS,
+  MODEL_NAME_MAX,
   type Result,
+  ROUTE_MAX_MODELS_PER_MONTH,
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
   SLOT_MS,
@@ -238,14 +241,14 @@ function claudeLines(...specs: readonly ClaudeSpec[]): string {
 
 const PROXY_MODEL = "gpt-9-test";
 
-function proxyLine(id: string, at: string, output: number): string {
+function proxyLine(id: string, at: string, output: number, model = PROXY_MODEL): string {
   return `${JSON.stringify({
     type: "assistant",
     timestamp: at,
     cwd: "/work/alpha",
     message: {
       id: `resp_${id}`,
-      model: PROXY_MODEL,
+      model,
       usage: { input_tokens: 100, cache_read_input_tokens: 30, output_tokens: output },
     },
   })}\n`;
@@ -369,6 +372,13 @@ test("file names: claude and codex dedupe days, bucket months, bucket keys", () 
   assert.equal(dedupeFileName("codex", day), "codex-dedupe-2026-11-03.json");
   assert.equal(bucketsFileName("2026-11"), "buckets-2026-11.json");
   assert.equal(bucketKey(7, "claude", "claude-sonnet-5-5", "-work-alpha"), "7|claude|claude-sonnet-5-5|-work-alpha");
+  for (const [slot, route, model, folder] of [
+    [-1, "claude", "model", "folder"],
+    [1_000_000_000, "claude", "model", "folder"],
+    [7, "bad-route", "model", "folder"],
+    [7, "claude", "bad|model", "folder"],
+    [7, "claude", "model", "bad|folder"],
+  ] as const) assert.equal(bucketKey(slot, route, model, folder), "");
 });
 
 test("default budget is 200 MiB and 20 s", () => {
@@ -871,6 +881,94 @@ test("TP-9: maximum-length models round-trip without changing the dedupe keys", 
   assert.equal(passOk(w).rows.counted, 0);
 });
 
+function openTestStore(w: World, nowMs = NOW): Store {
+  return must(Store.open(w.data, { zone: HISTORY_ZONE, nowMs, backfillKeys: 10 }, { ...DEPS, nowMs: () => nowMs }));
+}
+
+test("TP-10: a refused bucket key skips the whole row before dedupe", (t) => {
+  const w = makeWorld(t);
+  const store = openTestStore(w);
+  const row: DedupeEntry = [slotOf(NOW), "model", PROJECT, 1, 0, 0, 0, 5];
+  const bad: DedupeEntry = [row[0], row[1], "invalid|folder", 1, 0, 0, 0, 99];
+  const claude = "msg_10|req_10";
+  const codex = "1".repeat(32);
+
+  assert.equal(must(store.applyClaude(claude, bad)), "bad_key");
+  assert.equal(must(store.applyCodex(codex, bad)), "bad_key");
+  assert.equal(must(store.applyCodex(null, bad)), "bad_key");
+  assert.equal(store.rowCounters.bad_key, 3);
+  must(store.finishBackfill(false));
+  must(store.flush());
+  assert.equal(existsSync(join(w.data, "dedupe-2026-11-03.json")), false);
+  assert.equal(existsSync(join(w.data, "codex-dedupe-2026-11-03.json")), false);
+
+  const reopened = openTestStore(w);
+  assert.equal(must(reopened.applyClaude(claude, row)), "added");
+  assert.equal(must(reopened.applyCodex(codex, row)), "added");
+  assert.equal(reopened.bucketUnderflow, 0);
+  must(reopened.flush());
+  assert.equal(passOk(w).rows.counted, 0);
+  assert.deepEqual(Object.values(totals(w)), [[1, 0, 0, 0, 5], [1, 0, 0, 0, 5]]);
+});
+
+test("TP-11: a pass counts 5000 proxy models with the excess in other", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  const slot = slotOf(Date.parse(at));
+  const count = 5000;
+  const excess = count - ROUTE_MAX_MODELS_PER_MONTH;
+  put(claudeFile(w, "flood"), Array.from({ length: count }, (_, i) => proxyLine(`cap${i}`, at, 1, `model-${i}`)).join(""));
+
+  assert.equal(passOk(w).rows.counted, count);
+  const rows = totals(w);
+  assert.equal(Object.keys(rows).length, ROUTE_MAX_MODELS_PER_MONTH + 1);
+  assert.deepEqual(rows[bucketKey(slot, "proxy", "other", PROJECT)], [100 * excess, 0, 0, 30 * excess, excess]);
+  for (const file of STORE_FILES) {
+    const path = join(w.data, file.name);
+    if (existsSync(path)) assert.ok(statSync(path).size <= file.cap, file.name);
+  }
+
+  // Check the store's counters on a replay. Step 6 exposes them in the collect report.
+  const replay = openTestStore(w);
+  for (let i = 0; i < count; i += 1) {
+    assert.equal(must(replay.applyClaude(`resp_cap${i}|proxy`, [slot, `model-${i}`, PROJECT, 100, 0, 0, 30, 1])), "repeat");
+  }
+  assert.deepEqual(replay.rowCounters, { bad_key: 0, model_folds: excess, other_models: excess });
+  assert.equal(passOk(w).rows.counted, 0);
+});
+
+test("TP-11: model counts use the saved month and keep each route and month separate", (t) => {
+  const w = makeWorld(t);
+  const store = openTestStore(w);
+  const october = slotOf(Date.parse("2026-10-31T23:59:00Z"));
+  const november = slotOf(Date.parse("2026-11-01T00:00:30Z"));
+  const row = (slot: number, model: string, output = 5): DedupeEntry => [slot, model, PROJECT, 1, 0, 0, 0, output];
+  const name = (i: number) => `model-${i}`;
+  for (let i = 0; i < ROUTE_MAX_MODELS_PER_MONTH; i += 1) {
+    must(store.applyClaude(`msg_oct${i}|proxy`, row(october, name(i))));
+    must(store.applyCodex(null, row(october, name(i))));
+  }
+  must(store.finishBackfill(false));
+  must(store.flush());
+
+  const next = openTestStore(w);
+  must(next.applyClaude("msg_extra|proxy", row(october, "extra")));
+  must(next.applyClaude("msg_other|req_other", row(october, "other")));
+  must(next.applyClaude("msg_extra|req_extra", row(october, "extra")));
+  must(next.applyCodex(null, row(october, "extra")));
+  must(next.applyClaude("msg_edge|proxy", row(november, "extra")));
+  assert.equal(must(next.applyClaude("msg_edge|proxy", row(october, "extra", 4))), "moved");
+  assert.equal(next.bucketUnderflow, 0);
+  must(next.flush());
+
+  assert.deepEqual(next.rowCounters, { bad_key: 0, model_folds: 3, other_models: 4 });
+  const rows = totals(w);
+  assert.deepEqual(rows[bucketKey(october, "proxy", "other", PROJECT)], [2, 0, 0, 0, 10]);
+  assert.deepEqual(rows[bucketKey(october, "codex", "other", PROJECT)], [1, 0, 0, 0, 5]);
+  assert.deepEqual(rows[bucketKey(october, "claude", "extra", PROJECT)], [1, 0, 0, 0, 5]);
+  assert.equal(rows[bucketKey(november, "proxy", "extra", PROJECT)], undefined);
+});
+
 test("TP-15: an unread route keeps its bucket rows, ledger and dedupe through collect", (t) => {
   const w = populated(t);
   const bucket = join(w.data, "buckets-2026-11.json");
@@ -915,6 +1013,107 @@ for (const route of ["claude", "cursor"] as const) {
     assertStopsWithNoWrite(w, { code: "store_corrupt", file: month });
   });
 }
+
+test("TP-25: a full month of maximum-width rows for one route and folder fits the bucket cap", (t) => {
+  const w = makeWorld(t);
+  const month = "2026-10";
+  const slots = 31 * SLOTS_PER_DAY;
+  const first = slotOf(Date.parse(`${month}-01T00:00:00Z`));
+  const folder = "f".repeat(FOLDER_KEY_MAX);
+  const models = Array.from({ length: ROUTE_MAX_MODELS_PER_MONTH }, (_, i) => String(i).padStart(MODEL_NAME_MAX, "m"));
+  models.push("other");
+  const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
+  const rows: Record<string, readonly number[]> = {};
+  for (let slot = first; slot < first + slots; slot += 1) {
+    for (const model of models) rows[`${slot}|proxy|${model}|${folder}`] = columns;
+  }
+
+  const body = JSON.stringify({ version: 2, rows });
+  // Bound = slots x sum of the entry widths for one folder, plus the file wrapper.
+  const lastSlot = first + slots - 1;
+  const widths = models.map((model) => JSON.stringify({ [`${lastSlot}|proxy|${model}|${folder}`]: columns }).length - 1);
+  const bound = slots * widths.reduce((sum, width) => sum + width, 0) + '{"version":2,"rows":{}}'.length - 1;
+  const bytes = Buffer.byteLength(body);
+  assert.equal(bytes, bound);
+  assert.ok(bytes <= FILE_CAPS.buckets, `${bytes} bytes exceed the ${FILE_CAPS.buckets}-byte bucket cap`);
+  assert.equal(FILE_CAPS.buckets, 40 * MIB);
+  writeFileSync(join(w.data, bucketsFileName(month)), body);
+  assert.equal(must(loadBucketMonth(w.data, month, DEPS)).size, slots * models.length);
+});
+
+test("TP-25: a bucket month over its cap stops collect with store_too_large and no write", (t) => {
+  const w = populated(t);
+  const month = bucketsFileName("2026-11");
+  addFreshLines(w);
+  truncateSync(join(w.data, month), FILE_CAPS.buckets + 1);
+  assertStopsWithNoWrite(w, { code: "store_too_large", file: month });
+});
+
+test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
+  const w = makeWorld(t);
+  const fixed = {
+    [STORE_FILE]: '{"version":2}',
+    [LEDGER_FILE]: '{"version":2,"files":{}}',
+    "days.json": '{"version":2,"marks":{},"days":{}}',
+    "account-usage.json": "{}",
+    "config.json": "{}",
+    "quota-latest.json": "{}",
+    "refresh-state.json": "{}",
+    "status.json": "{}",
+    "tasks.jsonl": "",
+    "windows.json": "{}",
+    "collect.lock": "",
+    "quota-latest.lock": "",
+    "refresh.lock": "",
+    "estimates-2026-11.jsonl": "",
+    "quota-2026-11.jsonl": "",
+  };
+  for (const [name, body] of Object.entries(fixed)) writeFileSync(join(w.data, name), body);
+  const start = dayOfSlot(slotOf(Date.UTC(2026, 9, 25)));
+  for (let i = 0; i < 39; i += 1) {
+    for (const route of ["claude", "codex", "cursor"]) {
+      writeFileSync(join(w.data, dedupeFileName(route, start + i)), '{"version":2,"entries":{}}');
+    }
+  }
+  for (let i = 0; i < 120; i += 1) {
+    const month = new Date(Date.UTC(2026, 10 - i, 1)).toISOString().slice(0, 7);
+    writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
+  }
+
+  assert.equal(readdirSync(w.data).length, 252);
+  assert.ok(openTestStore(w).needsBackfill);
+});
+
+test("TP-27: the dedupe and ledger counts fit their caps at full entry width", (t) => {
+  const w = makeWorld(t);
+  const max = Number.MAX_SAFE_INTEGER;
+  const model = "m".repeat(MODEL_NAME_MAX);
+  const folder = "f".repeat(FOLDER_KEY_MAX);
+  const dedupe = [slotOf(NOW), model, folder, max, max, max, max, max];
+  const ledger = {
+    provider: "codex", dev: max, ino: max, size: max, offset: max, mtimeMs: max,
+    codex: { metaSeen: false, folderKey: folder, model, previous: "a".repeat(32) },
+  };
+  for (const spec of [
+    { name: "dedupe-2026-11-03.json", field: "entries", keyWidth: 257, suffix: `|${"r".repeat(128)}`, row: dedupe, cap: FILE_CAPS.dedupe },
+    { name: LEDGER_FILE, field: "files", keyWidth: 64, suffix: "", row: ledger, cap: FILE_CAPS.ledger },
+  ]) {
+    const head = `{"version":2,"${spec.field}":{`;
+    const tail = "}}";
+    const row = JSON.stringify(spec.row);
+    const width = spec.keyWidth + 4 + Buffer.byteLength(row);
+    const count = Math.floor((spec.cap - head.length - tail.length + 1) / width);
+    const entries = Array.from({ length: count }, (_, i) => {
+      const key = i.toString(16).padStart(spec.keyWidth - spec.suffix.length, "a");
+      return `"${key}${spec.suffix}":${row}`;
+    });
+    const path = join(w.data, spec.name);
+    writeFileSync(path, `${head}${entries.join(",")}${tail}`);
+    const size = statSync(path).size;
+    assert.equal(size, head.length + tail.length + count * width - 1);
+    assert.ok(size <= spec.cap && size + width > spec.cap);
+  }
+});
 
 test("store: an absent bucket month loads as empty", (t) => {
   const w = makeWorld(t);
@@ -1238,12 +1437,14 @@ for (const file of STORE_FILES) {
     assertStopsWithNoWrite(w, { code: "store_corrupt", file: file.name });
   });
 
-  test(`damaged store: ${file.name} over its cap gives store_corrupt and no write`, (t) => {
-    const w = populated(t);
-    addFreshLines(w);
-    truncateSync(join(w.data, file.name), file.cap + 1);
-    assertStopsWithNoWrite(w, { code: "store_corrupt", file: file.name });
-  });
+  if (file.name !== bucketsFileName("2026-11")) {
+    test(`damaged store: ${file.name} over its cap gives store_corrupt and no write`, (t) => {
+      const w = populated(t);
+      addFreshLines(w);
+      truncateSync(join(w.data, file.name), file.cap + 1);
+      assertStopsWithNoWrite(w, { code: "store_corrupt", file: file.name });
+    });
+  }
 
   test(`newer store: ${file.name} with a newer version gives store_newer and no write`, (t) => {
     const w = populated(t);

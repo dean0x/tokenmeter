@@ -501,6 +501,7 @@ function noteApplied(tally: Tally, applied: Applied): void {
   else if (applied === "repeat") tally.repeats += 1;
   else if (applied === "replaced") tally.replaced += 1;
   else if (applied === "moved") tally.moved += 1;
+  else if (applied === "bad_key") noteSkip(tally, applied);
   else {
     tally.replaced += 1;
     tally.moved += 1;
