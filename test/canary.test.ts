@@ -290,6 +290,7 @@ const FIXTURE_NAMES = [
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  "cursor-same-run.jsonl",
   "cursor-usage.jsonl",
 ] as const;
 

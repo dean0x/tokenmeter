@@ -958,9 +958,9 @@ const CURSOR_ROW = {
   outcome: "end_turn",
 } as const;
 
-function cursorRows(): readonly Row[] {
+function cursorRows(name = CURSOR_FIXTURE): readonly Row[] {
   const rows: Row[] = [];
-  must(readRows(fixture(CURSOR_FIXTURE), { offset: 0 }, (row) => rows.push(row)));
+  must(readRows(fixture(name), { offset: 0 }, (row) => rows.push(row)));
   return rows;
 }
 
@@ -1041,6 +1041,8 @@ test("TP-41: Cursor supplies no run id when the field is absent or fails the id 
 // Canary (TP-10 part)
 // ---------------------------------------------------------------------------
 
+const SAME_RUN_FIXTURE = "cursor-same-run.jsonl";
+
 const FIXTURE_NAMES = [
   "claude-basic.jsonl",
   "claude-proxy.jsonl",
@@ -1048,6 +1050,7 @@ const FIXTURE_NAMES = [
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  SAME_RUN_FIXTURE,
   CURSOR_FIXTURE,
 ] as const;
 
@@ -1101,13 +1104,13 @@ test("canary fixtures: every text field of every fixture holds the canary", () =
 
 test("canary: no parser output holds the canary", () => {
   for (const name of FIXTURE_NAMES) {
-    if (name === CURSOR_FIXTURE) {
-      const outcomes = cursorRows().map(parseCursor);
+    if (name === CURSOR_FIXTURE || name === SAME_RUN_FIXTURE) {
+      const outcomes = cursorRows(name).map(parseCursor);
       assert.ok(outcomes.some((outcome) => outcome.ok));
       assert.ok(!JSON.stringify(outcomes).includes(CANARY), `${name}: output holds the canary`);
-      continue;
+      if (name === CURSOR_FIXTURE) continue;
     }
-    const run = name.startsWith("claude") ? runClaude(name) : runCodex(name);
+    const run = name.startsWith("claude") || name === SAME_RUN_FIXTURE ? runClaude(name) : runCodex(name);
     const rows = "outcomes" in run ? run.outcomes : run.steps;
     assert.ok(rows.length > 0);
     assert.ok(!JSON.stringify(run).includes(CANARY), `${name}: output holds the canary`);

@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs, { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { analyze, loadBucketRows, periodSlots } from "../src/analysis.ts";
 import { collect, DEFAULT_BUDGET, type CollectInput } from "../src/collect.ts";
-import { CHUNK_BYTES, MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, TOKEN_MAX, type Result } from "../src/core.ts";
+import { CHUNK_BYTES, MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, TOKEN_MAX, rawTokens, type Result } from "../src/core.ts";
 import { DAYS_FILE } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { readLines, readRows } from "../src/lines.ts";
 import { zoneNamed } from "../src/periods.ts";
 import { UNKNOWN_FOLDER, type CursorEntry } from "../src/sources.ts";
 import { DAY_MS, FILE_CAPS, LEDGER_FILE, SLOTS_PER_DAY, Store, bucketKey, bucketsFileName, dedupeFileName, fileKeyOf, horizonStartMs, loadBucketMonth, loadDayRows, slotOf } from "../src/store.ts";
+import { attribute } from "../src/tasks.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -90,6 +93,29 @@ test("TP-36: collect sums measured and estimated usage from two ports by model a
   assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11"))], [[bucketKey(slotOf(LIVE), "cursor", MODEL, UNKNOWN_FOLDER), total]]);
   assert.deepEqual(must(loadDayRows(w.dataDir)).get("2026-10-31")?.routes.get("cursor"), total);
   assert.deepEqual([report.rows.counted, report.rows.cursorEstimates, report.rows.skipped.cursor_error, report.rows.badJson], [3, 1, 2, 0]);
+});
+
+test("TP-37: the same run counts once in totals and the family view, and in no task", (t) => {
+  const w = cursorRun(t);
+  const [transcript, usage] = readFileSync(join(import.meta.dirname, "fixtures", "cursor-same-run.jsonl"), "utf8").split("\n");
+  assert.ok(transcript && usage);
+  const claude = w.path("claude");
+  mkdirSync(join(claude, "-work-quartz"), { recursive: true });
+  const file = put(join(claude, "-work-quartz", "session.jsonl"), `${transcript}\n`);
+  utimesSync(file, NOW / 1000, NOW / 1000);
+  w.log("1234", `${usage}\n`);
+
+  const report = w.pass({ roots: { claude, codex: null, cursor: w.cursor } });
+  const rows = must(loadBucketRows(w.dataDir, NOW));
+  const analysis = analyze({ nowMs: NOW, zone: ZONE, rows, samples: [], observations: [], collectState: "ok" });
+  const windows = [{ label: "Quartz", start: LIVE, end: null, folderKeys: ["-work-quartz"], tags: {}, features: {} }];
+  const slots = periodSlots(analysis);
+
+  assert.deepEqual([report.rows.counted, report.rows.skipped.cursor_route], [1, 1]);
+  assert.deepEqual([...must(loadDayRows(w.dataDir)).get("2026-11-03")?.routes ?? []], [["cursor", COLUMNS]]);
+  assert.deepEqual(analysis.models.map(({ name, route, tokens }) => [name, route, rawTokens(tokens.month)]), [["quartz-test", "cursor", 26]]);
+  assert.deepEqual(attribute(windows, rows, slots), attribute(windows, [], slots));
+  assert.equal(JSON.stringify({ report, rows }).includes("CANARY-7f3e"), false);
 });
 
 test("TP-38: collect skips unsafe ports and files, invalid ports, and an oversize line", (t) => {
@@ -451,8 +477,12 @@ test("TP-45: a full Cursor month at the model cap fits the bucket size formula",
     return slots * widths.reduce((sum, width) => sum + width, 0) + '{"version":2,"rows":{}}'.length - 1;
   };
   assert.equal(statSync(w.path("data", bucketsFileName("2026-10"))).size, bytesAt(TOKEN_MAX));
-  // Even if every bucket had the maximum sum of a whole UTC day, the month fits.
-  assert.ok(bytesAt(DAY_CAP * TOKEN_MAX) < FILE_CAPS.buckets);
+  // The README formula uses the longest slot and column widths for the month.
+  const daySum = DAY_CAP * TOKEN_MAX;
+  const rowBase = String(first + slots - 1).length + 27 + 4 * String(daySum).length;
+  const monthBound = slots * (ROUTE_MAX_MODELS_PER_MONTH * (rowBase + MODEL_NAME_MAX) + rowBase + "other".length) + 22;
+  assert.equal(bytesAt(daySum), monthBound);
+  assert.ok(monthBound < 15 * 1024 * 1024 && monthBound < FILE_CAPS.buckets);
   assert.equal(must(loadBucketMonth(w.dataDir, "2026-10")).size, slots * models.length);
   assert.equal(w.open(nowMs).needsBackfill, false);
 });
