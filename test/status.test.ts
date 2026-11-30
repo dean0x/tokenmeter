@@ -1310,7 +1310,7 @@ function pickCursorCounters(report: Record<string, unknown> | null | undefined) 
   return Object.fromEntries(Object.keys(CURSOR_COUNTERS).map((key) => [key, report?.[key]]));
 }
 
-test("TP-36 and TP-44: collect reports estimate rows and both Cursor caps", (t) => {
+test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters", (t) => {
   const { dataDir } = makeSandbox(t);
   mkdirSync(dataDir, { mode: 0o700 });
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });

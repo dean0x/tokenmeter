@@ -4,8 +4,8 @@ import fs, { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFil
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { analyze, loadBucketRows, periodSlots } from "../src/analysis.ts";
-import { collect, DEFAULT_BUDGET, type CollectInput } from "../src/collect.ts";
+import { analyze, loadBucketRows, NO_PERIOD_SLOTS } from "../src/analysis.ts";
+import { collect, cursorRootStateOf, DEFAULT_BUDGET, type CollectInput } from "../src/collect.ts";
 import { CHUNK_BYTES, MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, TOKEN_MAX, rawTokens, type Result } from "../src/core.ts";
 import { DAYS_FILE } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
@@ -95,7 +95,7 @@ test("TP-36: collect sums measured and estimated usage from two ports by model a
   assert.deepEqual([report.rows.counted, report.rows.cursorEstimates, report.rows.skipped.cursor_error, report.rows.badJson], [3, 1, 2, 0]);
 });
 
-test("TP-37: the same run counts once in totals and the family view, and in no task", (t) => {
+test("TP-37: the same run counts once in totals and the family view", (t) => {
   const w = cursorRun(t);
   const [transcript, usage] = readFileSync(join(import.meta.dirname, "fixtures", "cursor-same-run.jsonl"), "utf8").split("\n");
   assert.ok(transcript && usage);
@@ -108,14 +108,23 @@ test("TP-37: the same run counts once in totals and the family view, and in no t
   const report = w.pass({ roots: { claude, codex: null, cursor: w.cursor } });
   const rows = must(loadBucketRows(w.dataDir, NOW));
   const analysis = analyze({ nowMs: NOW, zone: ZONE, rows, samples: [], observations: [], collectState: "ok" });
-  const windows = [{ label: "Quartz", start: LIVE, end: null, folderKeys: ["-work-quartz"], tags: {}, features: {} }];
-  const slots = periodSlots(analysis);
 
   assert.deepEqual([report.rows.counted, report.rows.skipped.cursor_route], [1, 1]);
   assert.deepEqual([...must(loadDayRows(w.dataDir)).get("2026-11-03")?.routes ?? []], [["cursor", COLUMNS]]);
   assert.deepEqual(analysis.models.map(({ name, route, tokens }) => [name, route, rawTokens(tokens.month)]), [["quartz-test", "cursor", 26]]);
-  assert.deepEqual(attribute(windows, rows, slots), attribute(windows, [], slots));
   assert.equal(JSON.stringify({ report, rows }).includes("CANARY-7f3e"), false);
+});
+
+test("TP-37: Cursor tokens do not affect tasks even when the folder and slot match", () => {
+  const folderKey = "-work-quartz";
+  const windows = ["Quartz", "Quartz review"].map((label) => ({
+    label, start: LIVE, end: null, folderKeys: [folderKey], tags: {}, features: {},
+  }));
+  const row = { provider: "cursor", folderKey, slot: slotOf(LIVE), model: MODEL, tokens: ENTRY.tokens };
+  // The overlapping windows expose a wrongly accepted row through the shared flag.
+  const slots = { ...NO_PERIOD_SLOTS, cursor: NO_PERIOD_SLOTS.proxy };
+
+  assert.deepEqual(attribute(windows, [row], slots), attribute(windows, [], slots));
 });
 
 test("TP-38: collect skips unsafe ports and files, invalid ports, and an oversize line", (t) => {
@@ -152,6 +161,15 @@ test("TP-39: collect treats a missing Cursor root as quiet and refuses an unsafe
   assert.equal(w.pass().roots.cursor, "unsafe");
 });
 
+test("TP-39: a safe Cursor root requires the folder owner's uid", (t) => {
+  const w = cursorRun(t);
+  mkdirSync(w.cursor, { mode: 0o700 });
+  const { uid } = statSync(w.cursor);
+
+  assert.equal(cursorRootStateOf(w.cursor, uid), "scanned");
+  assert.equal(cursorRootStateOf(w.cursor, uid + 1), "unsafe");
+});
+
 test("TP-40: collect follows all eight inodes across rotation and dedupes after ledger loss", (t) => {
   const w = cursorRun(t);
   const name = (i: number) => i === 0 ? "cursor-usage.jsonl" : `cursor-usage.${i}.jsonl`;
@@ -170,6 +188,24 @@ test("TP-40: collect follows all eight inodes across rotation and dedupes after 
   const replayed = w.pass().rows;
   assert.deepEqual([replayed.counted, replayed.repeats], [0, 9]);
   assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).values()], [COLUMNS.map((n) => 10 * n)]);
+});
+
+test("TP-40: a newer mtime resumes a Cursor append when birth time is known", (t) => {
+  const w = cursorRun(t);
+  const file = w.log("1234", usageLine(1));
+  const { birthtimeMs } = statSync(file);
+  const mtime = Math.max(NOW, Math.ceil(birthtimeMs) + 1000) / 1000;
+  utimesSync(file, mtime, mtime);
+  assert.equal(w.pass().rows.counted, 1);
+
+  appendFileSync(file, usageLine(2));
+  utimesSync(file, mtime + 60, mtime + 60);
+  assert.equal(statSync(file).birthtimeMs, birthtimeMs);
+  const { counted, repeats } = w.pass().rows;
+
+  assert.equal(counted, 1);
+  // Without a birth time, the pass reads the old line again and dedupes it.
+  assert.equal(repeats, birthtimeMs === 0 ? 1 : 0);
 });
 
 test("TP-40: a new Cursor file with a recycled inode starts at byte zero", (t) => {
@@ -476,12 +512,16 @@ test("TP-43: a version 2 store with PR 1 marks needs only one Cursor backfill", 
   assert.equal(must(loadDayRows(w.dataDir)).hasMark("cursor"), true);
 });
 
-test("TP-44: a full UTC day counts and skips new keys, keeps earlier keys, and expires", (t) => {
-  const w = world(t);
-  const store = w.open();
+function fillCursorDay(store: Store): void {
   for (let i = 0; i < DAY_CAP; i += 1) {
     assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, runId: `run-${i}` }), ADDED);
   }
+}
+
+test("TP-44: a full UTC day counts and skips new keys, keeps earlier keys, and expires", (t) => {
+  const w = world(t);
+  const store = w.open();
+  fillCursorDay(store);
   assert.deepEqual(store.applyCursor(1234, RAW, ENTRY), { ok: true, value: "day_full" });
   assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, runId: "run-0" }), REPEAT);
   assert.equal(store.cursorDayFull, 1);
@@ -494,6 +534,45 @@ test("TP-44: a full UTC day counts and skips new keys, keeps earlier keys, and e
   const later = w.open(Date.parse("2027-01-30T12:00:00Z"));
   assert.equal(must(later.flush()).pruned, 1);
   assert.equal(existsSync(path), false);
+});
+
+test("TP-44: collect reports a full Cursor day without adding its new row", (t) => {
+  const w = cursorRun(t);
+  const store = w.open();
+  fillCursorDay(store);
+  must(store.finishBackfill(false));
+  must(store.flush());
+  const before = must(loadBucketMonth(w.dataDir, "2026-11"));
+  w.log("1234", usageLine(1));
+
+  const { rows } = w.pass();
+
+  assert.equal(rows.cursorDayFull, 1);
+  assert.equal(rows.counted, 0);
+  assert.deepEqual(must(loadBucketMonth(w.dataDir, "2026-11")), before);
+});
+
+test("TP-44: a saved Cursor day with one key past the cap is corrupt", (t) => {
+  const w = world(t);
+  const store = w.open();
+  fillCursorDay(store);
+  must(store.finishBackfill(false));
+  must(store.flush());
+  const name = dedupeName(LIVE);
+  const path = w.path("data", name);
+  const saved: unknown = JSON.parse(readFileSync(path, "utf8"));
+  assert.ok(saved !== null && typeof saved === "object" && "entries" in saved);
+  const { entries } = saved;
+  assert.ok(entries !== null && typeof entries === "object" && !Array.isArray(entries));
+  assert.equal(Object.keys(entries).length, DAY_CAP);
+  const extraKey = "0".repeat(64);
+  assert.equal(Object.hasOwn(entries, extraKey), false);
+  put(path, JSON.stringify({
+    ...saved, entries: { ...entries, [extraKey]: [slotOf(LIVE), MODEL, UNKNOWN_FOLDER, ...COLUMNS] },
+  }));
+  assert.ok(statSync(path).size < FILE_CAPS.dedupe);
+
+  assert.deepEqual(w.open().applyCursor(1234, RAW, ENTRY), { ok: false, error: { code: "store_corrupt", file: name } });
 });
 
 test("TP-44: a historical day at its cap keeps its tokens and marks the backfill incomplete", (t) => {
