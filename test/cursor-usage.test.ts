@@ -1,0 +1,292 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import { CHUNK_BYTES, MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, TOKEN_MAX, type Result } from "../src/core.ts";
+import { DAYS_FILE } from "../src/days.ts";
+import { defaultDeps } from "../src/fsafe.ts";
+import { readLines, readRows } from "../src/lines.ts";
+import { zoneNamed } from "../src/periods.ts";
+import { UNKNOWN_FOLDER, type CursorEntry } from "../src/sources.ts";
+import { DAY_MS, FILE_CAPS, LEDGER_FILE, SLOTS_PER_DAY, Store, bucketKey, bucketsFileName, dedupeFileName, fileKeyOf, horizonStartMs, loadBucketMonth, loadDayRows, slotOf } from "../src/store.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+
+installSuiteGuard();
+
+const NOW = Date.parse("2026-11-30T12:00:00Z");
+const LIVE = Date.parse("2026-11-01T00:01:00Z");
+const MODEL = "cursor-test";
+const COLUMNS = [11, 3, 0, 5, 7];
+const ENTRY: CursorEntry = {
+  at: LIVE,
+  model: MODEL,
+  runId: "00000000-0000-4000-8000-000000000001",
+  basis: "result",
+  outcome: "end_turn",
+  tokens: { input: 11, cacheWrite5m: 3, cacheWrite1h: 0, cacheRead: 5, output: 7 },
+};
+const RAW = Buffer.from('{"outcome":"end_turn"}');
+const STRICT = { offset: 0, strict: true, lineCap: 4 * 1024 };
+const DAY_CAP = 100_000;
+
+function must<T>(result: Result<T, unknown>): T {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
+
+const ZONE = must(zoneNamed("America/New_York"));
+
+function world(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  mkdirSync(sandbox.dataDir, { mode: 0o700 });
+  return {
+    ...sandbox,
+    open: (nowMs = NOW, backfillKeys = 500_000) => must(Store.open(sandbox.dataDir, { zone: ZONE, nowMs, backfillKeys, readCursor: true })),
+  };
+}
+
+function put(path: string, body: string, mode = 0o600): string {
+  writeFileSync(path, body, { mode });
+  return path;
+}
+
+function readCode(path: string): string {
+  const result = readLines(path, STRICT, () => assert.fail("refused file delivered a line"));
+  return result.ok ? "ok" : result.error.code;
+}
+
+function dedupeName(at: number): string {
+  return dedupeFileName("cursor", Math.floor(at / DAY_MS));
+}
+
+test("TP-38: strict reads refuse hard links, group access, symlinks, and nonregular files", (t) => {
+  const w = world(t);
+  const hard = w.path("hard");
+  linkSync(put(w.path("original"), "ok\n"), hard);
+  const group = put(w.path("group"), "ok\n");
+  chmodSync(group, 0o640);
+  symlinkSync(group, w.path("link"));
+
+  assert.deepEqual([hard, group, w.path("link"), w.root].map(readCode), Array(4).fill("unsafe_file"));
+  for (const path of [hard, group]) assert.equal(must(readLines(path, { offset: 0 }, () => undefined)).delivered, 1);
+  const privateFile = put(w.path("private"), "ok\n");
+  const deps = defaultDeps();
+  const otherOwner = readLines(privateFile, STRICT, () => assert.fail("wrong owner"), { ...deps, uid: deps.uid + 1 });
+  assert.deepEqual(otherOwner, { ok: false, error: { code: "unsafe_file", sys: null } });
+});
+
+test("TP-38: strict reads refuse files over 4 MiB, even with a smaller scan budget", (t) => {
+  const w = world(t);
+  const path = put(w.path("large"), "ok\n");
+  truncateSync(path, 4 * 1024 * 1024);
+  assert.equal(must(readLines(path, { ...STRICT, maxBytes: 3 }, () => undefined)).offset, 3);
+
+  truncateSync(path, 4 * 1024 * 1024 + 1);
+  const result = readLines(path, { ...STRICT, maxBytes: 3 }, () => assert.fail("file exceeds the cap"));
+  assert.deepEqual(result, { ok: false, error: { code: "too_large", sys: null } });
+});
+
+test("TP-38: the line cap counts across chunks and leaves a partial line for later", (t) => {
+  const w = world(t);
+  const first = "\n".repeat(CHUNK_BYTES - 2);
+  const complete = first + "a".repeat(4 * 1024) + "\n" + "b".repeat(5 * 1024) + "\nend\n";
+  const path = put(w.path("lines"), complete + "c".repeat(5 * 1024));
+  const seen: string[] = [];
+
+  const pass = must(readLines(path, STRICT, (line) => seen.push(line)));
+  assert.deepEqual([pass.offset, pass.skippedLong, ...seen.map((line) => line.length)], [complete.length, 1, 4096, 3]);
+  appendFileSync(path, "\n");
+  const next = must(readLines(path, { ...STRICT, offset: pass.offset }, () => assert.fail("oversize line")));
+  assert.deepEqual([next.offset, next.skippedLong], [statSync(path).size, 1]);
+});
+
+test("TP-41: the row callback receives the original bytes, without the newline", (t) => {
+  const w = world(t);
+  const path = w.path("rows");
+  const raw = Buffer.concat([Buffer.from('{"model":"'), Buffer.from([0xff]), Buffer.from('"}\r')]);
+  writeFileSync(path, Buffer.concat([raw, Buffer.from("\n")]), { mode: 0o600 });
+  const seen: Uint8Array[] = [];
+
+  must(readRows(path, STRICT, (_row, bytes) => seen.push(Buffer.from(bytes))));
+
+  assert.deepEqual(seen, [raw]);
+});
+
+const ADDED = { ok: true, value: "added" };
+const REPEAT = { ok: true, value: "repeat" };
+
+test("TP-41: a run ID is the sole dedupe key within the UTC day", (t) => {
+  const w = world(t);
+  const store = w.open();
+  assert.deepEqual(store.applyCursor(1234, RAW, ENTRY), ADDED);
+  assert.deepEqual(store.applyCursor(4321, Buffer.from("copy"), { ...ENTRY, model: "renamed" }), REPEAT);
+  assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, at: LIVE + DAY_MS }), ADDED);
+  must(store.flush());
+
+  const id = ENTRY.runId ?? assert.fail("test requires a run ID");
+  const key = createHash("sha256").update(id).digest("hex");
+  const saved = JSON.parse(readFileSync(w.path("data", dedupeName(LIVE)), "utf8")) as { entries: Record<string, unknown> };
+  assert.deepEqual(Object.keys(saved.entries), [key]);
+  assert.deepEqual(w.open().applyCursor(1234, RAW, ENTRY), REPEAT);
+});
+
+test("TP-41: fallback keys distinguish port and raw bytes", (t) => {
+  const w = world(t);
+  const store = w.open();
+  const entry = { ...ENTRY, runId: null };
+  const raw = Buffer.from([0xff]);
+
+  assert.deepEqual(store.applyCursor(1234, raw, entry), ADDED);
+  assert.deepEqual(store.applyCursor(1234, raw, entry), REPEAT);
+  assert.deepEqual(store.applyCursor(4321, raw, entry), ADDED);
+  assert.deepEqual(store.applyCursor(1234, Buffer.from([0xfe]), entry), ADDED);
+});
+
+test("TP-40: ledger lookup follows eight inodes through rotation and ignores other providers", (t) => {
+  const w = world(t);
+  const store = w.open();
+  const name = (i: number) => w.path(i === 0 ? "cursor-usage.jsonl" : `cursor-usage.${i}.jsonl`);
+  for (let i = 0; i < 8; i += 1) {
+    const { dev, ino, size, mtimeMs } = statSync(put(name(i), "x".repeat(i + 1)));
+    store.ledgerSet(fileKeyOf(name(i)), { provider: "cursor", dev, ino, size, mtimeMs, offset: size, codex: null });
+  }
+  const { dev, ino } = statSync(name(7));
+  store.ledgerSet(fileKeyOf(w.path("claude")), { provider: "claude", dev, ino, size: 8, offset: 0, mtimeMs: NOW, rev: 0, codex: null });
+  must(store.flush());
+  renameSync(name(7), w.path("rotated"));
+  for (let i = 6; i >= 0; i -= 1) renameSync(name(i), name(i + 1));
+  renameSync(w.path("rotated"), name(0));
+
+  const reopened = w.open();
+  const offsets = Array.from({ length: 8 }, (_, i) => {
+    const { dev, ino, size, mtimeMs } = statSync(name(i));
+    const position = reopened.ledgerGetCursor(dev, ino);
+    reopened.ledgerSet(fileKeyOf(name(i)), { provider: "cursor", dev, ino, size, mtimeMs, offset: 0, codex: null });
+    return position?.offset;
+  });
+  assert.deepEqual(offsets, [8, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(reopened.ledgerGetCursor(dev + 1, ino), undefined);
+});
+
+test("TP-40: loss of the ledger does not add usage a second time", (t) => {
+  const w = world(t);
+  const store = w.open();
+  store.ledgerSet(fileKeyOf(w.path("active")), { provider: "cursor", dev: 1, ino: 2, size: 3, offset: 3, mtimeMs: NOW, codex: null });
+  assert.deepEqual(store.applyCursor(1234, RAW, ENTRY), ADDED);
+  must(store.finishBackfill(false));
+  must(store.flush());
+  unlinkSync(w.path("data", LEDGER_FILE));
+
+  const replay = w.open();
+  assert.equal(replay.ledgerGetCursor(1, 2), undefined);
+  assert.deepEqual(replay.applyCursor(1234, RAW, ENTRY), REPEAT);
+  must(replay.flush());
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11"))], [[bucketKey(slotOf(LIVE), "cursor", MODEL, UNKNOWN_FOLDER), COLUMNS]]);
+});
+
+test("TP-42: old rows add once to local days and live rows also add to buckets", (t) => {
+  const w = world(t);
+  const store = w.open();
+  const old = { ...ENTRY, at: horizonStartMs(NOW) - DAY_MS };
+  store.backfillCursor(1234, RAW, old);
+  store.backfillCursor(4321, RAW, old);
+  store.backfillCursor(1234, RAW, ENTRY);
+  assert.deepEqual(must(store.finishBackfill(false)), { rows: 1, cut: false });
+  assert.deepEqual(store.applyCursor(1234, RAW, ENTRY), ADDED);
+  must(store.flush());
+
+  const days = must(loadDayRows(w.dataDir));
+  assert.deepEqual(days.dates(), ["2026-10-23", "2026-10-31"]);
+  for (const date of days.dates()) assert.deepEqual(days.get(date)?.routes.get("cursor"), COLUMNS);
+  assert.equal(must(loadBucketMonth(w.dataDir, "2026-10")).size, 0);
+  assert.equal(must(loadBucketMonth(w.dataDir, "2026-11")).size, 1);
+});
+
+test("TP-43: a version 2 store with PR 1 marks needs only one Cursor backfill", (t) => {
+  const w = world(t);
+  const marks = { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } };
+  put(w.path("data", DAYS_FILE), JSON.stringify({ version: 2, marks, days: {} }));
+
+  const store = w.open();
+  assert.deepEqual(store.pendingBackfillRoutes, ["cursor"]);
+  assert.deepEqual(must(store.finishBackfill(false)), { rows: 0, cut: false });
+  must(store.flush());
+  assert.equal(w.open().needsBackfill, false);
+  assert.equal(must(loadDayRows(w.dataDir)).hasMark("cursor"), true);
+});
+
+test("TP-44: a full UTC day counts and skips new keys, keeps earlier keys, and expires", (t) => {
+  const w = world(t);
+  const store = w.open();
+  for (let i = 0; i < DAY_CAP; i += 1) {
+    assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, runId: `run-${i}` }), ADDED);
+  }
+  assert.deepEqual(store.applyCursor(1234, RAW, ENTRY), { ok: true, value: "day_full" });
+  assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, runId: "run-0" }), REPEAT);
+  assert.equal(store.cursorDayFull, 1);
+  must(store.finishBackfill(false));
+  must(store.flush());
+
+  const path = w.path("data", dedupeName(LIVE));
+  assert.ok(statSync(path).size < FILE_CAPS.dedupe);
+  assert.deepEqual(w.open().applyCursor(1234, RAW, ENTRY), { ok: true, value: "day_full" });
+  const later = w.open(Date.parse("2027-01-30T12:00:00Z"));
+  assert.equal(must(later.flush()).pruned, 1);
+  assert.equal(existsSync(path), false);
+});
+
+test("TP-44: backfill shares the pass key budget", (t) => {
+  const w = world(t);
+  const store = w.open(NOW, 1);
+  const entry = { ...ENTRY, at: horizonStartMs(NOW) - DAY_MS };
+  store.backfillCursor(1234, RAW, entry);
+  store.backfillCursor(1234, RAW, { ...entry, runId: null });
+
+  assert.deepEqual(must(store.finishBackfill(false)), { rows: 1, cut: true });
+});
+
+test("TP-45: Cursor folds excess model names into other and skips bad bucket keys", (t) => {
+  const w = world(t);
+  const store = w.open();
+  for (let i = 0; i <= ROUTE_MAX_MODELS_PER_MONTH; i += 1) {
+    assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, runId: `run-${i}`, model: `model-${i}` }), ADDED);
+  }
+  assert.deepEqual(store.applyCursor(1234, RAW, { ...ENTRY, model: "bad|model" }), { ok: true, value: "bad_key" });
+  must(store.flush());
+
+  const rows = must(loadBucketMonth(w.dataDir, "2026-11"));
+  assert.equal(rows.size, ROUTE_MAX_MODELS_PER_MONTH + 1);
+  assert.deepEqual(rows.get(bucketKey(slotOf(LIVE), "cursor", "other", UNKNOWN_FOLDER)), COLUMNS);
+  assert.deepEqual(store.rowCounters, { bad_key: 1, model_folds: 1, other_models: 1 });
+});
+
+test("TP-45: a full Cursor month at the model cap fits the bucket size formula", (t) => {
+  const w = world(t);
+  const nowMs = Date.parse("2026-10-31T23:59:59Z");
+  const store = w.open(nowMs);
+  const first = slotOf(Date.parse("2026-10-01T00:00:00Z"));
+  const slots = 31 * SLOTS_PER_DAY;
+  const models = Array.from({ length: ROUTE_MAX_MODELS_PER_MONTH }, (_, i) => String(i).padStart(MODEL_NAME_MAX, "m"));
+  models.push("other");
+  const tokens = { input: TOKEN_MAX, cacheWrite5m: TOKEN_MAX, cacheWrite1h: 0, cacheRead: TOKEN_MAX, output: TOKEN_MAX };
+  for (let slot = first; slot < first + slots; slot += 1) {
+    for (const model of models) {
+      const entry = { ...ENTRY, at: slot * DAY_MS / SLOTS_PER_DAY, model, runId: `${slot}-${model}`, tokens };
+      assert.deepEqual(store.applyCursor(1234, RAW, entry), ADDED);
+    }
+  }
+  must(store.finishBackfill(false));
+  must(store.flush());
+
+  const bytesAt = (sum: number) => {
+    const widths = models.map((model) => JSON.stringify({
+      [bucketKey(first + slots - 1, "cursor", model, UNKNOWN_FOLDER)]: [sum, sum, 0, sum, sum],
+    }).length - 1);
+    return slots * widths.reduce((sum, width) => sum + width, 0) + '{"version":2,"rows":{}}'.length - 1;
+  };
+  assert.equal(statSync(w.path("data", bucketsFileName("2026-10"))).size, bytesAt(TOKEN_MAX));
+  // Even if every bucket had the maximum sum of a whole UTC day, the month fits.
+  assert.ok(bytesAt(DAY_CAP * TOKEN_MAX) < FILE_CAPS.buckets);
+  assert.equal(must(loadBucketMonth(w.dataDir, "2026-10")).size, slots * models.length);
+  assert.equal(w.open(nowMs).needsBackfill, false);
+});

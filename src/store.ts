@@ -6,6 +6,7 @@
 //   flush-journal.json         { version, renames }, only while a flush is cut short
 //   dedupe-YYYY-MM-DD.json     { version, entries } Claude-format rows, by UTC message day
 //   codex-dedupe-YYYY-MM-DD.json  Codex, by the day of the first-seen event
+//   cursor-dedupe-YYYY-MM-DD.json  Cursor, by the UTC day of the run
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
 //
@@ -54,9 +55,10 @@ import {
   ok,
   routeOfClaudeKey,
 } from "./core.ts";
-import { DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
+import { DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES, TRANSCRIPT_READ_ROUTES, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
+import { type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and time
@@ -75,6 +77,7 @@ export const DAY_MS = 86_400_000;
 export const SLOTS_PER_DAY = DAY_MS / SLOT_MS;
 export const STORE_FILE = "store.json";
 export const LEDGER_FILE = "ledger.json";
+export const CURSOR_DAY_MAX_KEYS = 100_000;
 
 // A file over its cap is refused, not cut.
 export const FILE_CAPS = {
@@ -82,6 +85,8 @@ export const FILE_CAPS = {
   ledger: 32 * MIB,
   // A full 31-day month for one route and one 200-character folder key is
   // 36,063,190 bytes at the model cap (about 367 bytes per row in TP-25).
+  // Cursor has one fixed folder. Its rows alone take less than 15 MiB even
+  // with each column at its day-wide maximum (TP-45).
   buckets: 40 * MIB,
   dedupe: 64 * MIB,
   windows: 4 * MIB,
@@ -224,7 +229,7 @@ export interface CodexSnapshot {
   readonly previous: string | null;
 }
 
-export type LedgerEntry = {
+interface LedgerPosition {
   readonly dev: number;
   readonly ino: number;
   readonly size: number;
@@ -232,10 +237,18 @@ export type LedgerEntry = {
   // The file time at the last read. Null in a ledger that was saved before the
   // time was kept. It lets a pass drop the entry of a file that left the horizon.
   readonly mtimeMs: number | null;
-} & (
+}
+
+export type CursorLedgerEntry = LedgerPosition & {
+  readonly provider: "cursor";
+  readonly codex: null;
+  readonly rev?: never;
+};
+
+export type LedgerEntry = CursorLedgerEntry | (LedgerPosition & (
   | { readonly provider: "claude"; readonly rev: number; readonly codex: null }
   | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot }
-);
+));
 
 export type StoreErrorCode = "store_corrupt" | "store_newer" | "store_too_large" | "internal_error";
 
@@ -330,7 +343,7 @@ function parseEntry(value: unknown, day: number): DedupeEntry | null {
 
 function parseDedupeDay(
   name: string,
-  provider: Provider,
+  provider: Provider | "cursor",
   day: number,
   parsed: unknown,
 ): Result<Map<string, DedupeEntry>, StoreError> {
@@ -338,9 +351,11 @@ function parseDedupeDay(
   if (!body.ok) return body;
   const entries = asObject(body.value["entries"]);
   if (entries === null) return failure("store_corrupt", name);
-  const keyPattern = provider === "codex" ? CODEX_KEY : CLAUDE_KEY;
+  const keyPattern = { claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY }[provider];
+  const keys = Object.keys(entries);
+  if (provider === "cursor" && keys.length > CURSOR_DAY_MAX_KEYS) return failure("store_corrupt", name);
   const out = new Map<string, DedupeEntry>();
-  for (const key of Object.keys(entries)) {
+  for (const key of keys) {
     const entry = keyPattern.test(key) ? parseEntry(entries[key], day) : null;
     if (entry === null) return failure("store_corrupt", name);
     out.set(key, entry);
@@ -350,7 +365,7 @@ function parseDedupeDay(
 
 function loadDedupeDay(
   dataDir: string,
-  provider: Provider,
+  provider: Provider | "cursor",
   day: number,
   deps: FsDeps,
 ): Result<Map<string, DedupeEntry>, StoreError> {
@@ -485,10 +500,11 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (!isIdNumber(dev) || !isIdNumber(ino) || !isCount(size) || !isCount(offset) || offset > size) return null;
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
+  const position = { dev, ino, size, offset, mtimeMs };
+  if (provider === "cursor") return codex === null ? { provider, ...position, codex: null } : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
-  const position = { dev, ino, size, offset, mtimeMs };
   if (provider === "claude") return codex === null ? { provider, ...position, rev, codex: null } : null;
   const snapshot = parseSnapshot(codex);
   return snapshot === null ? null : { provider, ...position, codex: snapshot };
@@ -608,6 +624,21 @@ export interface BackfillStats {
   readonly cut: boolean;
 }
 
+function cursorIdentity(dev: number, ino: number): string {
+  return `${dev}:${ino}`;
+}
+
+function cursorKey(port: number, raw: Uint8Array, runId: string | null): string {
+  const hash = createHash("sha256");
+  if (runId === null) return hash.update(`${port}|`).update(raw).digest("hex");
+  return hash.update(runId).digest("hex");
+}
+
+function cursorEntry(entry: CursorEntry): DedupeEntry {
+  const { input, cacheWrite5m, cacheWrite1h, cacheRead, output } = entry.tokens;
+  return [slotOf(entry.at), entry.model, UNKNOWN_FOLDER, input, cacheWrite5m, cacheWrite1h, cacheRead, output];
+}
+
 function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
   if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs || a.rev !== b.rev) return false;
@@ -649,12 +680,16 @@ export interface StoreSetup {
   readonly zone: Zone;
   readonly nowMs: number;
   readonly backfillKeys: number;
+  // Enable only for a caller that scans Cursor files during backfill.
+  readonly readCursor?: boolean;
 }
 
 export class Store {
   readonly #dataDir: string;
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
+  readonly #savedCursor = new Map<string, CursorLedgerEntry>();
+  readonly #readRoutes: readonly (typeof READ_ROUTES)[number][];
   readonly #codexDays: readonly number[];
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
@@ -662,6 +697,9 @@ export class Store {
   readonly #claudeDirty = new Set<number>();
   readonly #codex = new Map<string, DedupeEntry>();
   readonly #codexDirty = new Set<number>();
+  readonly #cursor = new Map<number, Map<string, DedupeEntry>>();
+  readonly #cursorDirty = new Set<number>();
+  #cursorDayFull = 0;
   readonly #months = new Map<string, BucketMonth>();
   readonly #rowCounters = { bad_key: 0, model_folds: 0, other_models: 0 };
   readonly #monthOfDay = new Map<number, string>();
@@ -673,6 +711,8 @@ export class Store {
   // adds them to the day rows. Claude by "UTC day|key", Codex by key.
   readonly #oldClaude = new Map<string, DedupeEntry>();
   readonly #oldCodex = new Map<string, DedupeEntry>();
+  readonly #oldCursor = new Map<number, Set<string>>();
+  #oldCursorCount = 0;
   readonly #keyLimit: number;
   // The first instant and the month of the 15 minute rows. A bucket month before
   // it is not read by collect.
@@ -700,6 +740,14 @@ export class Store {
     this.#dataDir = dataDir;
     this.#deps = deps;
     this.#ledger = ledger;
+    // Keep the positions from open. A new scan can reuse a rotated file's old path.
+    for (const entry of ledger.values()) {
+      if ("unread" in entry || entry.provider !== "cursor") continue;
+      const key = cursorIdentity(entry.dev, entry.ino);
+      const saved = this.#savedCursor.get(key);
+      if (saved === undefined || entry.offset < saved.offset) this.#savedCursor.set(key, entry);
+    }
+    this.#readRoutes = setup.readCursor === true ? READ_ROUTES : TRANSCRIPT_READ_ROUTES;
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
@@ -753,6 +801,10 @@ export class Store {
     return { ...this.#rowCounters };
   }
 
+  get cursorDayFull(): number {
+    return this.#cursorDayFull;
+  }
+
   // --- the backfill of the day rows ---
 
   get needsBackfill(): boolean {
@@ -760,7 +812,7 @@ export class Store {
   }
 
   get pendingBackfillRoutes(): readonly (typeof READ_ROUTES)[number][] {
-    return READ_ROUTES.filter((route) => !this.#days.hasMark(route));
+    return this.#readRoutes.filter((route) => !this.#days.hasMark(route));
   }
 
   // Old bucket months stay on disk. The backfill checks each pending route
@@ -807,7 +859,7 @@ export class Store {
   }
 
   #hasKeyRoom(): boolean {
-    if (this.#oldClaude.size + this.#oldCodex.size < this.#keyLimit) return true;
+    if (this.#oldClaude.size + this.#oldCodex.size + this.#oldCursorCount < this.#keyLimit) return true;
     this.#backfillCut = true;
     return false;
   }
@@ -862,6 +914,24 @@ export class Store {
     if (incoming[SLOT_INDEX] < existing[SLOT_INDEX]) this.#oldCodex.set(key, mergeEntries(existing, incoming, false, true));
   }
 
+  // Historical Cursor rows go to day totals only; the UTC day bounds dedupe.
+  backfillCursor(port: number, raw: Uint8Array, entry: CursorEntry): void {
+    const incoming = cursorEntry(entry);
+    const slot = incoming[SLOT_INDEX];
+    const day = dayOfSlot(slot);
+    if (day >= this.#horizonDay) return;
+    const date = this.#backfillDate("cursor", slot);
+    if (date === null || !this.#validBucket("cursor", incoming)) return;
+    const key = cursorKey(port, raw, entry.runId);
+    const keys = this.#oldCursor.get(day);
+    if (keys?.has(key)) return;
+    if (this.#cursorDayIsFull(keys?.size ?? 0) || !this.#hasKeyRoom()) return;
+    if (keys === undefined) this.#oldCursor.set(day, new Set([key]));
+    else keys.add(key);
+    this.#oldCursorCount += 1;
+    this.#days.add(date, "cursor", incoming[MODEL_INDEX], columnsOf(incoming), 1);
+  }
+
   // Adds the collected rows to the day rows and marks the backfill as done. It
   // runs once: the next open finds the mark. `cut` says that the scan ended
   // before it had read everything; the mark then keeps the last day that the
@@ -870,7 +940,7 @@ export class Store {
   finishBackfill(cut: boolean): Result<BackfillStats, StoreError> {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
-    let rows = this.#keyless;
+    let rows = this.#keyless + this.#oldCursorCount;
     const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
       const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
       this.#days.add(date, route, entry[MODEL_INDEX], columnsOf(entry), 1);
@@ -882,10 +952,12 @@ export class Store {
     }
     this.#oldClaude.clear();
     this.#oldCodex.clear();
+    this.#oldCursor.clear();
+    this.#oldCursorCount = 0;
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
-    for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough);
+    for (const route of this.#readRoutes) this.#days.markBackfilled(route, cutThrough);
     return ok({ rows, cut: ended });
   }
 
@@ -894,6 +966,10 @@ export class Store {
   ledgerGet(fileKey: string): LedgerEntry | undefined {
     const entry = this.#ledger.get(fileKey);
     return entry !== undefined && !("unread" in entry) ? entry : undefined;
+  }
+
+  ledgerGetCursor(dev: number, ino: number): CursorLedgerEntry | undefined {
+    return this.#savedCursor.get(cursorIdentity(dev, ino));
   }
 
   ledgerSet(fileKey: string, entry: LedgerEntry): void {
@@ -905,18 +981,18 @@ export class Store {
 
   // Drops the entries of one provider that are not in `keep`. Returns how many.
   // Call it only when `keep` holds every file that the scan could have listed.
-  ledgerRetain(provider: Provider, keep: ReadonlySet<string>): number {
+  ledgerRetain(provider: LedgerEntry["provider"], keep: ReadonlySet<string>): number {
     return this.#ledgerDrop(provider, keep, () => true);
   }
 
   // Drops the entries of one provider that are not in `keep` and whose file had
   // a file time before `horizonMs` at its last read: such a file is outside the
   // scan, whatever the listing missed. An entry with no saved time stays.
-  ledgerDropOlder(provider: Provider, keep: ReadonlySet<string>, horizonMs: number): number {
+  ledgerDropOlder(provider: LedgerEntry["provider"], keep: ReadonlySet<string>, horizonMs: number): number {
     return this.#ledgerDrop(provider, keep, (entry) => entry.mtimeMs !== null && entry.mtimeMs < horizonMs);
   }
 
-  #ledgerDrop(provider: Provider, keep: ReadonlySet<string>, doomed: (entry: LedgerEntry) => boolean): number {
+  #ledgerDrop(provider: LedgerEntry["provider"], keep: ReadonlySet<string>, doomed: (entry: LedgerEntry) => boolean): number {
     let dropped = 0;
     for (const [key, entry] of [...this.#ledger]) {
       if (!("unread" in entry) && entry.provider === provider && !keep.has(key) && doomed(entry)) {
@@ -929,6 +1005,31 @@ export class Store {
   }
 
   // --- dedupe and buckets ---
+
+  // A run is immutable. Keep only its first record on the UTC day.
+  applyCursor(port: number, raw: Uint8Array, entry: CursorEntry): Result<Applied | "day_full", StoreError> {
+    const incoming = cursorEntry(entry);
+    if (!this.#validBucket("cursor", incoming)) return ok("bad_key");
+    const day = dayOfSlot(incoming[SLOT_INDEX]);
+    const entries = this.#dedupeDay("cursor", day);
+    if (!entries.ok) return entries;
+    const key = cursorKey(port, raw, entry.runId);
+    if (entries.value.has(key)) return ok("repeat");
+    if (this.#cursorDayIsFull(entries.value.size)) return ok("day_full");
+    const fitted = this.#foldEntry("cursor", incoming);
+    if (!fitted.ok) return fitted;
+    const added = this.#addTokens("cursor", fitted.value, 1);
+    if (!added.ok) return added;
+    entries.value.set(key, fitted.value);
+    this.#cursorDirty.add(day);
+    return this.#applied("added", incoming, fitted.value);
+  }
+
+  #cursorDayIsFull(count: number): boolean {
+    if (count < CURSOR_DAY_MAX_KEYS) return false;
+    this.#cursorDayFull += 1;
+    return true;
+  }
 
   // Claude-format rows: one entry per key and UTC day. The largest output wins;
   // the earliest slot (with its folder key) wins. The key sets the route.
@@ -978,13 +1079,13 @@ export class Store {
   // after are looked up too, in that order, but only inside the horizon: a day
   // before it is pruned and never read. With no entry, `held` is the own day.
   #findClaude(key: string, day: number, nearDays: boolean): Result<ClaudeLookup, StoreError> {
-    const own = this.#claudeDay(day);
+    const own = this.#dedupeDay("claude", day);
     if (!own.ok) return own;
     const existing = own.value.get(key);
     if (existing !== undefined || !nearDays) return ok({ own: own.value, heldDay: day, held: own.value, existing });
     for (const near of [day - 1, day + 1]) {
       if (near < this.#horizonDay) continue;
-      const held = this.#claudeDay(near);
+      const held = this.#dedupeDay("claude", near);
       if (!held.ok) return held;
       const entry = held.value.get(key);
       if (entry !== undefined) return ok({ own: own.value, heldDay: near, held: held.value, existing: entry });
@@ -1025,11 +1126,14 @@ export class Store {
     return this.#applied("moved", merged, fitted.value);
   }
 
+  #validBucket(route: string, entry: DedupeEntry): boolean {
+    if (bucketKey(entry[SLOT_INDEX], route, entry[MODEL_INDEX], entry[FOLDER_INDEX]) !== "") return true;
+    this.#rowCounters.bad_key += 1;
+    return false;
+  }
+
   #prepareEntry(route: string, entry: DedupeEntry): Result<DedupeEntry | null, StoreError> {
-    if (bucketKey(entry[SLOT_INDEX], route, entry[MODEL_INDEX], entry[FOLDER_INDEX]) === "") {
-      this.#rowCounters.bad_key += 1;
-      return ok(null);
-    }
+    if (!this.#validBucket(route, entry)) return ok(null);
     return this.#foldEntry(route, entry);
   }
 
@@ -1052,12 +1156,13 @@ export class Store {
     return ok(applied);
   }
 
-  #claudeDay(day: number): Result<Map<string, DedupeEntry>, StoreError> {
-    const cached = this.#claude.get(day);
+  #dedupeDay(route: "claude" | "cursor", day: number): Result<Map<string, DedupeEntry>, StoreError> {
+    const days = route === "claude" ? this.#claude : this.#cursor;
+    const cached = days.get(day);
     if (cached !== undefined) return ok(cached);
-    const loaded = loadDedupeDay(this.#dataDir, "claude", day, this.#deps);
+    const loaded = loadDedupeDay(this.#dataDir, route, day, this.#deps);
     if (!loaded.ok) return loaded;
-    this.#claude.set(day, loaded.value);
+    days.set(day, loaded.value);
     return loaded;
   }
 
@@ -1147,14 +1252,10 @@ export class Store {
       return ok(null);
     };
 
-    for (const day of [...this.#claudeDirty].sort((a, b) => a - b)) {
-      const entries = this.#claude.get(day) ?? new Map<string, DedupeEntry>();
-      const added = add(dedupeFileName("claude", day), FILE_CAPS.dedupe, {
-        version: STORE_VERSION,
-        entries: Object.fromEntries(entries),
-      });
-      if (!added.ok) return added;
-    }
+    const addedClaude = this.#flushDedupeDays(add, "claude", this.#claudeDirty, this.#claude);
+    if (!addedClaude.ok) return addedClaude;
+    const addedCursor = this.#flushDedupeDays(add, "cursor", this.#cursorDirty, this.#cursor);
+    if (!addedCursor.ok) return addedCursor;
     const addedCodex = this.#flushCodex(add);
     if (!addedCodex.ok) return addedCodex;
     for (const name of [...this.#monthsDirty].sort()) {
@@ -1165,7 +1266,7 @@ export class Store {
     }
     this.#days.prune(this.#cutoffDate);
     if (this.#days.dirty) {
-      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson());
+      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(this.#readRoutes));
       if (!added.ok) return added;
     }
     if (this.#ledgerDirty) {
@@ -1186,20 +1287,29 @@ export class Store {
     return ok({ written: pending.length, pruned: this.#expired.length });
   }
 
+  #flushDedupeDays(
+    add: AddPending,
+    route: Provider | "cursor",
+    dirty: ReadonlySet<number>,
+    days: ReadonlyMap<number, ReadonlyMap<string, DedupeEntry>>,
+  ): Result<null, StoreError> {
+    for (const day of [...dirty].sort((a, b) => a - b)) {
+      const entries = days.get(day);
+      const added = add(dedupeFileName(route, day), FILE_CAPS.dedupe, {
+        version: STORE_VERSION,
+        entries: entries === undefined ? {} : Object.fromEntries(entries),
+      });
+      if (!added.ok) return added;
+    }
+    return ok(null);
+  }
+
   #flushCodex(add: AddPending): Result<null, StoreError> {
     if (this.#codexDirty.size === 0) return ok(null);
     const groups = new Map<number, Map<string, DedupeEntry>>();
     for (const day of this.#codexDirty) groups.set(day, new Map());
     for (const [key, entry] of this.#codex) groups.get(dayOfSlot(entry[SLOT_INDEX]))?.set(key, entry);
-    for (const day of [...groups.keys()].sort((a, b) => a - b)) {
-      const entries = groups.get(day) ?? new Map<string, DedupeEntry>();
-      const added = add(dedupeFileName("codex", day), FILE_CAPS.dedupe, {
-        version: STORE_VERSION,
-        entries: Object.fromEntries(entries),
-      });
-      if (!added.ok) return added;
-    }
-    return ok(null);
+    return this.#flushDedupeDays(add, "codex", this.#codexDirty, groups);
   }
 }
 
