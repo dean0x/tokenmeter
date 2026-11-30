@@ -288,6 +288,10 @@ function openCursorRoot(root: string | null, uid: number): OpenedRoot {
   return { state: "scanned", real: realRoot.value };
 }
 
+export function cursorRootStateOf(root: string | null, uid: number): RootState {
+  return openCursorRoot(root, uid).state;
+}
+
 function isInside(realRoot: string, path: string): boolean {
   const resolved = attemptFs(() => realpathSync.native(path));
   return resolved.ok && (resolved.value === realRoot || resolved.value.startsWith(`${realRoot}${sep}`));

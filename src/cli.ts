@@ -42,6 +42,7 @@ import {
   type CollectRoots,
   DEFAULT_BUDGET,
   collect,
+  cursorRootStateOf,
   rootStateOf,
 } from "./collect.ts";
 import {
@@ -632,7 +633,11 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       at: snap?.data?.written_at ?? null,
     },
     counters: snap?.report ?? null,
-    roots: { claude: rootStateOf(roots.claude), codex: rootStateOf(roots.codex) },
+    roots: {
+      claude: rootStateOf(roots.claude),
+      codex: rootStateOf(roots.codex),
+      cursor: cursorRootStateOf(roots.cursor ?? null, deps.uid),
+    },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },
     cross_day_claude_keys: crossDay.value,

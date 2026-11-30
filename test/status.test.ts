@@ -1233,6 +1233,16 @@ test("TP-18: route totals include families below the snapshot model limit", () =
   assert.deepEqual(estimates, []);
 });
 
+test("TP-39: status maps the last collect's Cursor root state to the route", () => {
+  const input = buildInput([], []);
+  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"]] as const;
+  for (const [cursor, expected] of states) {
+    const roots = { ...input.roots, cursor };
+    const { routes } = buildStatus({ ...input, roots }).data;
+    assert.equal(routes?.find(({ id }) => id === "cursor")?.root, expected);
+  }
+});
+
 test("TP-19: proxy week counts the latest seven days of slots through now", () => {
   const first = slotOf(NOW - WEEK_MS + SLOT_MS);
   const slots = [[first - 1, 8], [first, 2], [slotOf(NOW), 4], [slotOf(NOW) + 1, 16]] as const;
@@ -1293,6 +1303,56 @@ function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   return countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
     freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
 }
+
+const CURSOR_COUNTERS = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
+
+function pickCursorCounters(report: Record<string, unknown> | null | undefined) {
+  return Object.fromEntries(Object.keys(CURSOR_COUNTERS).map((key) => [key, report?.[key]]));
+}
+
+test("TP-36 and TP-44: collect reports estimate rows and both Cursor caps", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
+  assert.ok(collected.ok);
+  const report = { ...collected.value, cursorPortsCapped: 4, rows: { ...collected.value.rows, cursorEstimates: 2, cursorDayFull: 3 } };
+  const counters = countersOf({ report, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
+    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+  assert.deepEqual(pickCursorCounters(counters), CURSOR_COUNTERS);
+});
+
+test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence and refuses bad values", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const save = (saved: Record<string, unknown>) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  const roots = { ...report.roots, cursor: "unsafe" };
+  const current = save({ ...report, ...CURSOR_COUNTERS, roots });
+  assert.ok(current.ok);
+  assert.deepEqual(current.value?.report?.roots, roots);
+  assert.deepEqual(pickCursorCounters(current.value?.report), CURSOR_COUNTERS);
+
+  const old = Object.fromEntries(Object.entries(report).filter(([key]) => !Object.hasOwn(CURSOR_COUNTERS, key)));
+  const legacy = save(old);
+  assert.ok(legacy.ok);
+  assert.deepEqual(legacy.value?.report?.roots, { claude: "skipped", codex: "skipped" });
+  assert.deepEqual(pickCursorCounters(legacy.value?.report), { cursor_estimates: 0, cursor_day_full: 0, cursor_ports_capped: 0 });
+
+  for (const saved of [
+    { ...report, roots: { ...roots, cursor: "unknown" } },
+    { ...report, roots: { ...roots, cursor: ["scanned"] } },
+    { ...report, ...CURSOR_COUNTERS, cursor_estimates: -1 },
+    { ...report, ...CURSOR_COUNTERS, cursor_day_full: "3" },
+    { ...report, ...CURSOR_COUNTERS, cursor_ports_capped: 0.5 },
+  ]) {
+    const read = save(saved);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
 
 test("the snapshot reader accepts legacy models and rejects damaged family rows", (t) => {
   const { dataDir } = makeSandbox(t);

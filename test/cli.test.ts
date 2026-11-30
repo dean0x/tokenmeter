@@ -2946,7 +2946,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -2956,6 +2956,27 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.codex_quota_appended, 7);
   assert.equal(doctor.counters.codex_quota_skipped, 1);
   assert.equal(doctor.counters.codex_quota_full, 0);
+});
+
+test("TP-39: doctor checks the current Cursor root and its parent, not the last scan", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const root = w.sb.path("cache", "cursor-usage");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const args = ["doctor", "--cursor-root", root];
+  const safe = await cli(w, args);
+  assert.equal(safe.code, 0, safe.text);
+  assert.equal(safe.env.data.roots.cursor, "scanned");
+  assert.equal(safe.env.data.counters.roots.cursor, "missing");
+
+  for (const folder of [root, dirname(root)]) {
+    chmodSync(folder, 0o770);
+    const unsafe = await cli(w, args);
+    assert.equal(unsafe.code, 0, unsafe.text);
+    assert.equal(unsafe.env.data.roots.cursor, "unsafe");
+    assert.equal(unsafe.text.includes(root), false);
+    chmodSync(folder, 0o700);
+  }
 });
 
 test("doctor: a quota month file at its cap shows in codex_quota_full, apart from the repeats", async (t) => {
