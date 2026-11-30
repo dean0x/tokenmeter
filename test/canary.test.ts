@@ -290,7 +290,24 @@ const FIXTURE_NAMES = [
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  "cursor-usage.jsonl",
 ] as const;
+
+test("TP-35: the Cursor fixture probes the model, source and outcome fields", () => {
+  const rows = fixtureText("cursor-usage.jsonl").trimEnd().split("\n").map((line) => {
+    const parsed = parseJson(line);
+    assert.ok(parsed.ok);
+    const row = asRow(parsed.value);
+    assert.ok(row !== null);
+    return row;
+  });
+  for (const field of ["model", "source", "outcome"]) {
+    assert.ok(rows.some((row) => {
+      const value = row[field];
+      return typeof value === "string" && value.includes(CANARY);
+    }), field);
+  }
+});
 
 test("TP-10: the fixtures carry the canary in their text fields", () => {
   for (const name of FIXTURE_NAMES) {
