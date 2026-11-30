@@ -172,6 +172,21 @@ test("TP-40: collect follows all eight inodes across rotation and dedupes after 
   assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).values()], [COLUMNS.map((n) => 10 * n)]);
 });
 
+test("TP-40: a new Cursor file with a recycled inode starts at byte zero", (t) => {
+  const w = cursorRun(t);
+  const file = w.log("1234", usageLine(1));
+  const { size, dev, ino, birthtimeMs } = statSync(file);
+  // A previous generation of this inode had the same length and a complete offset.
+  const store = w.open();
+  store.ledgerSet(fileKeyOf(file), { provider: "cursor", dev, ino, size, offset: size, mtimeMs: 1, codex: null });
+  must(store.flush());
+  const mtime = Math.max(NOW, Math.ceil(birthtimeMs) + 1000);
+  utimesSync(file, mtime / 1000, mtime / 1000);
+
+  assert.equal(w.pass().rows.counted, 1);
+  assert.equal(w.pass().filesRead, 0);
+});
+
 test("TP-42: Cursor backfill scans old rotations before the live mtime filter and sets its mark once", (t) => {
   const w = cursorRun(t);
   const old = horizonStartMs(NOW) - DAY_MS;
@@ -186,6 +201,34 @@ test("TP-42: Cursor backfill scans old rotations before the live mtime filter an
   assert.deepEqual(days.dates(), ["2026-10-23", "2026-10-31"]);
   for (const date of days.dates()) assert.deepEqual(days.get(date)?.routes.get("cursor"), COLUMNS);
   assert.equal(must(loadBucketMonth(w.dataDir, "2026-10")).size, 0);
+});
+
+test("TP-36: backfill reports new estimates and failures without a second count in the live scan", (t) => {
+  const w = cursorRun(t);
+  const old = horizonStartMs(NOW) - DAY_MS;
+  const estimate = usageLine(1, { source: "estimate" }, old);
+  const invalid = usageLine(2, { outcome: "unknown" }, old);
+  w.log("1234", estimate + invalid + '{"outcome":\n["outcome"]\n', "cursor-usage.1.jsonl", old);
+  w.log("4321", estimate + usageLine(3, { source: "estimate" }, old) + invalid + usageLine(4, { source: "estimate" }));
+
+  const first = w.pass();
+  assert.equal(first.backfill.rows, 2);
+  assert.deepEqual([first.rows.cursorEstimates, first.rows.skipped.bad_field, first.rows.badJson, first.rows.notObject], [3, 2, 1, 1]);
+  assert.equal(w.pass().rows.cursorEstimates, 0);
+});
+
+test("TP-42: an oversize rotation does not spend the byte budget for valid history", (t) => {
+  const w = cursorRun(t);
+  const old = horizonStartMs(NOW) - DAY_MS;
+  const line = usageLine(1, {}, old);
+  w.log("1234", line, "cursor-usage.7.jsonl", old);
+  const large = w.log("1234", "", "cursor-usage.6.jsonl");
+  truncateSync(large, 4 * 1024 * 1024 + 1);
+  utimesSync(large, old / 1000 + 1, old / 1000 + 1);
+
+  const report = w.pass({ maxBackfillBytes: Buffer.byteLength(line) });
+  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: true });
+  assert.equal(report.unreadable, 1);
 });
 
 test("TP-42: Cursor backfill spends its shared byte budget on old rotations first", (t) => {
@@ -267,6 +310,15 @@ test("TP-38: strict reads refuse hard links, group access, symlinks, and nonregu
   assert.deepEqual(otherOwner, { ok: false, error: { code: "unsafe_file", sys: null } });
 });
 
+test("TP-40: the strict reader refuses an offset from a different file", (t) => {
+  const w = world(t);
+  const first = put(w.path("first"), "a\nb\n");
+  const second = put(w.path("second"), "c\nd\n");
+  const identity = statSync(first);
+  const read = readLines(second, { ...STRICT, offset: 2, identity }, () => assert.fail("wrong file"));
+  assert.deepEqual(read, { ok: false, error: { code: "unsafe_file", sys: null } });
+});
+
 test("TP-38: strict reads refuse files over 4 MiB, even with a smaller scan budget", (t) => {
   const w = world(t);
   const path = put(w.path("large"), "ok\n");
@@ -320,6 +372,23 @@ test("TP-41: a run ID is the sole dedupe key within the UTC day", (t) => {
   const saved = JSON.parse(readFileSync(w.path("data", dedupeName(LIVE)), "utf8")) as { entries: Record<string, unknown> };
   assert.deepEqual(Object.keys(saved.entries), [key]);
   assert.deepEqual(w.open().applyCursor(1234, RAW, ENTRY), REPEAT);
+});
+
+test("a damaged Cursor dedupe day stops collect before it advances the ledger", (t) => {
+  const w = cursorRun(t);
+  const file = w.log("1234", usageLine(1));
+  w.pass();
+  const name = dedupeName(LIVE);
+  put(w.path("data", name), JSON.stringify({ version: 2, entries: { invalid: [] } }));
+  const ledger = w.path("data", LEDGER_FILE);
+  const before = readFileSync(ledger);
+  appendFileSync(file, usageLine(2));
+  utimesSync(file, NOW / 1000, NOW / 1000);
+  const result = collect({ dataDir: w.dataDir, zone: ZONE, roots: { claude: null, codex: null, cursor: w.cursor }, budget: DEFAULT_BUDGET },
+    { ...defaultDeps(), nowMs: () => NOW });
+  assert.deepEqual(result, { ok: false, error: { code: "store_corrupt", file: name } });
+  assert.deepEqual(readFileSync(ledger), before);
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).values()], [COLUMNS]);
 });
 
 test("TP-41: fallback keys distinguish port and raw bytes", (t) => {
@@ -425,6 +494,19 @@ test("TP-44: a full UTC day counts and skips new keys, keeps earlier keys, and e
   const later = w.open(Date.parse("2027-01-30T12:00:00Z"));
   assert.equal(must(later.flush()).pruned, 1);
   assert.equal(existsSync(path), false);
+});
+
+test("TP-44: a historical day at its cap keeps its tokens and marks the backfill incomplete", (t) => {
+  const w = world(t);
+  const store = w.open();
+  const entry = { ...ENTRY, at: horizonStartMs(NOW) - DAY_MS };
+  for (let i = 0; i <= DAY_CAP; i += 1) store.backfillCursor(1234, RAW, { ...entry, runId: `run-${i}` });
+  assert.equal(store.cursorDayFull, 1);
+  assert.deepEqual(must(store.finishBackfill(false)), { rows: DAY_CAP, cut: true });
+  must(store.flush());
+  const days = must(loadDayRows(w.dataDir));
+  assert.notEqual(days.cutThrough, null);
+  assert.deepEqual(days.get("2026-10-23")?.routes.get("cursor"), COLUMNS.map((n) => n * DAY_CAP));
 });
 
 test("TP-44: backfill shares the pass key budget", (t) => {

@@ -334,7 +334,7 @@ export interface OpenedFile {
   readonly nlink: number;
 }
 
-const STRICT_FILE_CAP_BYTES = 4 * 1024 * 1024;
+export const STRICT_FILE_CAP_BYTES = 4 * 1024 * 1024;
 
 interface RegularReadOptions {
   readonly privateOnly?: boolean;

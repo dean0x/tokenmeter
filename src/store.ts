@@ -700,6 +700,7 @@ export class Store {
   readonly #cursor = new Map<number, Map<string, DedupeEntry>>();
   readonly #cursorDirty = new Set<number>();
   #cursorDayFull = 0;
+  #cursorEstimates = 0;
   readonly #months = new Map<string, BucketMonth>();
   readonly #rowCounters = { bad_key: 0, model_folds: 0, other_models: 0 };
   readonly #monthOfDay = new Map<number, string>();
@@ -799,6 +800,10 @@ export class Store {
 
   get rowCounters(): StoreRowCounters {
     return { ...this.#rowCounters };
+  }
+
+  get cursorEstimates(): number {
+    return this.#cursorEstimates;
   }
 
   get cursorDayFull(): number {
@@ -925,10 +930,15 @@ export class Store {
     const key = cursorKey(port, raw, entry.runId);
     const keys = this.#oldCursor.get(day);
     if (keys?.has(key)) return;
-    if (this.#cursorDayIsFull(keys?.size ?? 0) || !this.#hasKeyRoom()) return;
+    if (this.#cursorDayIsFull(keys?.size ?? 0)) {
+      this.#backfillCut = true;
+      return;
+    }
+    if (!this.#hasKeyRoom()) return;
     if (keys === undefined) this.#oldCursor.set(day, new Set([key]));
     else keys.add(key);
     this.#oldCursorCount += 1;
+    if (entry.basis === "estimate") this.#cursorEstimates += 1;
     this.#days.add(date, "cursor", incoming[MODEL_INDEX], columnsOf(incoming), 1);
   }
 
@@ -1022,6 +1032,7 @@ export class Store {
     if (!added.ok) return added;
     entries.value.set(key, fitted.value);
     this.#cursorDirty.add(day);
+    if (entry.basis === "estimate") this.#cursorEstimates += 1;
     return this.#applied("added", incoming, fitted.value);
   }
 

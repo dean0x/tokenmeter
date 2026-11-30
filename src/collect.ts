@@ -30,6 +30,7 @@ import {
   type FsDeps,
   type FsError,
   type Lock,
+  STRICT_FILE_CAP_BYTES,
   acquireLock,
   attemptFs,
   defaultDeps,
@@ -208,6 +209,7 @@ type Candidate = Source & {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
+  readonly birthtimeMs: number;
   readonly dev: number;
   readonly ino: number;
 };
@@ -359,8 +361,10 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
     finder.skippedLinks += 1;
     return;
   }
-  if (provider === "cursor" && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1)) {
+  // Refused files must not spend the one-time backfill budget.
+  if (provider === "cursor" && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1 || stats.size > STRICT_FILE_CAP_BYTES)) {
     finder.cursorUnreadable += 1;
+    finder.incomplete.cursor = true;
     return;
   }
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
@@ -368,7 +372,8 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
     if (provider === "cursor") finder.cursorUnreadable += 1;
     return;
   }
-  finder.found.push({ ...source, path, size: stats.size, mtimeMs: stats.mtimeMs, dev: stats.dev, ino: stats.ino });
+  const { size, mtimeMs, birthtimeMs, dev, ino } = stats;
+  finder.found.push({ ...source, path, size, mtimeMs, birthtimeMs, dev, ino });
   finder.foundBy[provider] += 1;
 }
 
@@ -591,7 +596,6 @@ interface Tally {
   notObject: number;
   skippedLong: number;
   codexCacheInvalid: number;
-  cursorEstimates: number;
   readonly skipped: Record<string, number>;
 }
 
@@ -606,7 +610,6 @@ function newTally(): Tally {
     notObject: 0,
     skippedLong: 0,
     codexCacheInvalid: 0,
-    cursorEstimates: 0,
     skipped: {},
   };
 }
@@ -824,9 +827,7 @@ function scanCursor(
       pass.failure = applied.error;
       return;
     }
-    if (applied.value === "day_full") return;
-    noteApplied(pass.tally, applied.value);
-    if (applied.value === "added" && entry.basis === "estimate") pass.tally.cursorEstimates += 1;
+    if (applied.value !== "day_full") noteApplied(pass.tally, applied.value);
   }, pass.deps);
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
@@ -842,6 +843,10 @@ function scanFile(pass: Pass, file: Candidate, start: number, maxBytes: number, 
 function startOffset(saved: LedgerEntry | undefined, file: Candidate): number {
   if (saved === undefined) return 0;
   if (file.provider === "claude" && (saved.rev ?? 0) < CLAUDE_PARSER_REV) return 0;
+  // Rotation can free an inode for a new file of the same size. If the file
+  // changed and we cannot confirm its age, replay it through run dedupe.
+  if (file.provider === "cursor" && saved.mtimeMs !== file.mtimeMs &&
+      (saved.mtimeMs === null || file.birthtimeMs === 0 || file.birthtimeMs > saved.mtimeMs)) return 0;
   const replaced = saved.dev !== file.dev || saved.ino !== file.ino || file.size < saved.offset;
   return replaced ? 0 : saved.offset;
 }
@@ -923,7 +928,8 @@ const NO_BACKFILL: BackfillReport = { ran: false, files: 0, rows: 0, cut: false 
 interface BackfillScan {
   readonly report: BackfillReport;
   readonly oldCursorUnreadable: number;
-  readonly oldCursorLongLines: number;
+  // Only failures from files that the normal mtime filter will not visit.
+  readonly oldCursorRows: Tally;
 }
 
 interface BackfillTimes {
@@ -985,7 +991,7 @@ function runBackfill(
   let bytesLeft = byteLimit;
   let files = 0;
   let oldCursorUnreadable = 0;
-  let oldCursorLongLines = 0;
+  const oldCursorPass = { ...pass, tally: newTally() };
   for (const file of backfillOrder(found.candidates, horizonMs)) {
     if (file.size === 0) continue;
     if (bytesLeft < byteLimit) {
@@ -1003,18 +1009,18 @@ function runBackfill(
     if (allowed < file.size) cut = true;
     // Report file and line failures that the normal mtime filter would hide.
     const oldCursorFile = file.provider === "cursor" && file.mtimeMs < horizonMs;
-    const scanned = scanFile(pass, file, 0, allowed, CODEX_INITIAL_STATE);
+    const scanned = scanFile(oldCursorFile ? oldCursorPass : pass, file, 0, allowed, CODEX_INITIAL_STATE);
     if (!scanned.ok) {
       if (oldCursorFile) oldCursorUnreadable += 1;
       cut = true;
       continue;
     }
-    if (oldCursorFile) oldCursorLongLines += scanned.value.scan.skippedLong;
+    if (oldCursorFile) noteScan(oldCursorPass.tally, scanned.value.scan);
     files += 1;
   }
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
-  return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldCursorUnreadable, oldCursorLongLines });
+  return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldCursorUnreadable, oldCursorRows: oldCursorPass.tally });
 }
 
 function runPass(
@@ -1032,7 +1038,7 @@ function runPass(
   const store = opened.value;
 
   const horizonMs = horizonStartMs(startMs);
-  let backfill: BackfillScan = { report: NO_BACKFILL, oldCursorUnreadable: 0, oldCursorLongLines: 0 };
+  let backfill: BackfillScan = { report: NO_BACKFILL, oldCursorUnreadable: 0, oldCursorRows: newTally() };
   if (store.needsBackfill) {
     const done = runBackfill(input, deps, { startMs, horizonMs, zone }, hold, store);
     if (!done.ok) return done;
@@ -1043,7 +1049,7 @@ function runPass(
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
-  const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: null, failure: null };
+  const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null };
   if (found.finder.invalidCursorPorts > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidCursorPorts;
   const seen: Record<ScanSource, Set<string>> = { claude: new Set(), codex: new Set(), cursor: new Set() };
 
@@ -1142,9 +1148,9 @@ function runPass(
       skipped: tally.skipped,
       badJson: tally.badJson,
       notObject: tally.notObject,
-      skippedLong: tally.skippedLong + backfill.oldCursorLongLines,
+      skippedLong: tally.skippedLong,
       codexCacheInvalid: tally.codexCacheInvalid,
-      cursorEstimates: tally.cursorEstimates,
+      cursorEstimates: store.cursorEstimates,
       cursorDayFull: store.cursorDayFull,
     },
     skippedLinks: found.finder.skippedLinks,
