@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
+import { collect, DEFAULT_BUDGET, type CollectInput } from "../src/collect.ts";
 import { CHUNK_BYTES, MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, TOKEN_MAX, type Result } from "../src/core.ts";
 import { DAYS_FILE } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
@@ -49,6 +51,170 @@ function put(path: string, body: string, mode = 0o600): string {
   writeFileSync(path, body, { mode });
   return path;
 }
+
+function cursorRun(t: TestContext) {
+  const w = world(t);
+  const cursor = w.path("cursor");
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const roots = { cursor, claude: null, codex: null };
+  return {
+    ...w, cursor,
+    pass: (patch: Partial<CollectInput> = {}, fsDeps = deps) =>
+      must(collect({ dataDir: w.dataDir, zone: ZONE, roots, budget: DEFAULT_BUDGET, ...patch }, fsDeps)),
+    log: (port: string, body: string, name = "cursor-usage.jsonl", mtime = NOW) => {
+      mkdirSync(w.path("cursor", port), { recursive: true, mode: 0o700 });
+      const path = put(w.path("cursor", port, name), body);
+      utimesSync(path, mtime / 1000, mtime / 1000);
+      return path;
+    },
+  };
+}
+
+function usageLine(id: number, patch: Readonly<Record<string, unknown>> = {}, at = LIVE): string {
+  const ts = new Date(at).toISOString();
+  return JSON.stringify({
+    v: 1, ts, day: ts.slice(0, 10), runId: `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`,
+    model: MODEL, inputTokens: 11, outputTokens: 7, cacheReadTokens: 5, cacheWriteTokens: 3,
+    source: "result", outcome: "end_turn", ...patch,
+  }) + "\n";
+}
+
+test("TP-36: collect sums measured and estimated usage from two ports by model and local day", (t) => {
+  const w = cursorRun(t);
+  w.log("1234", usageLine(1) + usageLine(2, { source: "estimate", outcome: "error" }) + "not-json\n");
+  w.log("4321", usageLine(3, { source: "estimate" }) + usageLine(4, { outcome: "error" }) +
+    usageLine(5, { outcome: "error", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }));
+
+  const report = w.pass();
+  const total = COLUMNS.map((n) => 3 * n);
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11"))], [[bucketKey(slotOf(LIVE), "cursor", MODEL, UNKNOWN_FOLDER), total]]);
+  assert.deepEqual(must(loadDayRows(w.dataDir)).get("2026-10-31")?.routes.get("cursor"), total);
+  assert.deepEqual([report.rows.counted, report.rows.cursorEstimates, report.rows.skipped.cursor_error, report.rows.badJson], [3, 1, 2, 0]);
+});
+
+test("TP-38: collect skips unsafe ports and files, invalid ports, and an oversize line", (t) => {
+  const w = cursorRun(t);
+  w.log("1234", usageLine(1) + usageLine(2, { model: "a".repeat(5 * 1024) }));
+  w.log("65535", usageLine(3));
+  chmodSync(w.log("2345", usageLine(4)), 0o640);
+  mkdirSync(w.path("cursor", "3456"), { mode: 0o700 });
+  linkSync(put(w.path("original"), usageLine(5)), w.path("cursor", "3456", "cursor-usage.jsonl"));
+  w.log("4567", usageLine(6));
+  chmodSync(w.path("cursor", "4567"), 0o770);
+  symlinkSync(w.path("cursor", "1234"), w.path("cursor", "5678"));
+  for (const port of ["0", "01234", "70000"]) w.log(port, usageLine(7));
+  w.log("1234", usageLine(8), "cursor-usage.8.jsonl");
+
+  const report = w.pass();
+  assert.equal(report.roots.cursor, "scanned");
+  assert.deepEqual([report.rows.counted, report.rows.skippedLong, report.skippedLinks, report.rows.skipped.cursor_port], [2, 1, 1, 3]);
+  assert.ok(report.unreadable >= 3);
+});
+
+test("TP-39: collect treats a missing Cursor root as quiet and refuses an unsafe parent or root", (t) => {
+  const w = cursorRun(t);
+  const absent = w.pass();
+  assert.deepEqual([absent.roots.cursor, absent.files, absent.unreadable], ["missing", 0, 0]);
+  w.log("1234", usageLine(1));
+  const direct = (cursor: string) => w.pass({ roots: { claude: null, codex: null, cursor } });
+  symlinkSync(w.cursor, w.path("root-link"));
+  symlinkSync(w.root, w.path("parent-link"));
+  for (const path of [w.path("root-link"), w.path("parent-link", "cursor")]) {
+    assert.equal(direct(path).roots.cursor, "unsafe");
+  }
+  chmodSync(w.root, 0o770);
+  assert.equal(w.pass().roots.cursor, "unsafe");
+});
+
+test("TP-40: collect follows all eight inodes across rotation and dedupes after ledger loss", (t) => {
+  const w = cursorRun(t);
+  const name = (i: number) => i === 0 ? "cursor-usage.jsonl" : `cursor-usage.${i}.jsonl`;
+  const path = (i: number) => w.path("cursor", "1234", name(i));
+  for (let i = 0; i < 8; i += 1) w.log("1234", usageLine(i + 1), name(i));
+  assert.equal(w.pass().rows.counted, 8);
+  renameSync(path(7), w.path("removed"));
+  for (let i = 6; i >= 0; i -= 1) renameSync(path(i), path(i + 1));
+  w.log("1234", usageLine(9));
+  appendFileSync(path(1), usageLine(10));
+  utimesSync(path(1), NOW / 1000, NOW / 1000);
+
+  const rotated = w.pass().rows;
+  assert.deepEqual([rotated.counted, rotated.repeats], [2, 0]);
+  unlinkSync(w.path("data", LEDGER_FILE));
+  const replayed = w.pass().rows;
+  assert.deepEqual([replayed.counted, replayed.repeats], [0, 9]);
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).values()], [COLUMNS.map((n) => 10 * n)]);
+});
+
+test("TP-42: Cursor backfill scans old rotations before the live mtime filter and sets its mark once", (t) => {
+  const w = cursorRun(t);
+  const old = horizonStartMs(NOW) - DAY_MS;
+  w.log("1234", usageLine(1, {}, old), "cursor-usage.7.jsonl", old);
+  w.log("1234", usageLine(2));
+
+  const first = w.pass();
+  assert.deepEqual(first.backfill, { ran: true, files: 2, rows: 1, cut: false });
+  assert.deepEqual([first.files, first.rows.counted], [1, 1]);
+  assert.equal(w.pass().backfill.ran, false);
+  const days = must(loadDayRows(w.dataDir));
+  assert.deepEqual(days.dates(), ["2026-10-23", "2026-10-31"]);
+  for (const date of days.dates()) assert.deepEqual(days.get(date)?.routes.get("cursor"), COLUMNS);
+  assert.equal(must(loadBucketMonth(w.dataDir, "2026-10")).size, 0);
+});
+
+test("TP-42: Cursor backfill spends its shared byte budget on old rotations first", (t) => {
+  const w = cursorRun(t);
+  const old = horizonStartMs(NOW) - DAY_MS;
+  const line = usageLine(1, {}, old);
+  w.log("1234", usageLine(2));
+  w.log("1234", line, "cursor-usage.7.jsonl", old);
+
+  const first = w.pass({ maxBackfillBytes: Buffer.byteLength(line) });
+  assert.deepEqual(first.backfill, { ran: true, files: 1, rows: 1, cut: true });
+  assert.equal(first.rows.counted, 1);
+  assert.equal(w.pass().backfill.ran, false);
+});
+
+test("TP-43 and TP-53: a PR 1 store backfills Cursor once without visiting the transcript roots twice", (t) => {
+  const w = cursorRun(t);
+  const marks = { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } };
+  put(w.path("data", DAYS_FILE), JSON.stringify({ version: 2, marks, days: {} }));
+  const claude = w.path("claude");
+  const codex = w.path("codex");
+  mkdirSync(w.path("claude", "project"), { recursive: true });
+  mkdirSync(w.path("codex", "2026", "11", "01"), { recursive: true });
+  const a = put(w.path("claude", "project", "transcript.jsonl"), "{}\n");
+  const b = put(w.path("codex", "2026", "11", "01", "rollout-test.jsonl"), "{}\n");
+  for (const path of [a, b]) utimesSync(path, NOW / 1000, NOW / 1000);
+  const old = horizonStartMs(NOW) - DAY_MS;
+  const c = w.log("1234", usageLine(1, {}, old), "cursor-usage.1.jsonl", old);
+  const open = fs.openSync;
+  const opendir = fs.opendirSync;
+  const read = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => open(...args));
+  const list = t.mock.method(fs, "opendirSync", (...args: Parameters<typeof opendir>) => opendir(...args));
+  syncBuiltinESMExports();
+  try {
+    const roots = { claude, codex, cursor: w.cursor };
+    const first = w.pass({ roots });
+    assert.deepEqual(first.backfill, { ran: true, files: 1, rows: 1, cut: false });
+    assert.deepEqual(list.mock.calls.map(({ arguments: [path] }) => path).filter((p) => p === claude || p === codex), [claude, codex]);
+    const files = read.mock.calls.map(({ arguments: [path] }) => path).filter((p) => p === a || p === b || p === c);
+    assert.deepEqual([files[0], ...files.slice(1).sort()], [c, a, b]);
+    assert.equal(w.pass({ roots }).backfill.ran, false);
+  } finally {
+    read.mock.restore();
+    list.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("TP-44: collect scans at most 64 Cursor ports and counts the extras", (t) => {
+  const w = cursorRun(t);
+  for (let i = 1; i <= 66; i += 1) w.log(String(i), usageLine(i));
+
+  const report = w.pass();
+  assert.deepEqual([report.files, report.rows.counted, report.cursorPortsCapped], [64, 64, 2]);
+});
 
 function readCode(path: string): string {
   const result = readLines(path, STRICT, () => assert.fail("refused file delivered a line"));

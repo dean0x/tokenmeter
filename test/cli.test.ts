@@ -1358,7 +1358,34 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing" });
+});
+
+test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
+  const w = makeWorld(t);
+  const flag = w.sb.path("explicit");
+  const cache = w.sb.path("cache");
+  const roots = [flag, join(cache, "subswitch", "cursor-usage"), join(w.sb.home, ".cache", "subswitch", "cursor-usage")];
+  for (const [index, root] of roots.entries()) {
+    for (let port = 1; port <= index + 1; port += 1) {
+      const file = join(root, String(port), "cursor-usage.jsonl");
+      put(file, "{}\n");
+      chmodSync(file, 0o600);
+    }
+  }
+
+  assert.ok(parseArgs(["doctor", `--cursor-root=${flag}`]).ok);
+  assert.equal(parseArgs(["status", "--cursor-root", flag]).ok, false);
+  for (const [args, cacheHome, expected] of [
+    [["--cursor-root", flag], cache, 1],
+    [[], cache, 2],
+    [[], "relative", 3],
+  ] as const) {
+    const env = { ...w.sb.env, XDG_CACHE_HOME: cacheHome };
+    const run = await cli(w, [...collectArgs(w), ...args], { io: { env } });
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.env.data.counters.files, expected);
+  }
 });
 
 test("a scan that stops at its budget shows counting with the progress, and a later pass finishes", async (t) => {

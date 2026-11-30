@@ -1,6 +1,6 @@
 // One collect pass (plan 3.3, 3.4, 3.8).
 //
-// Finds the Claude and Codex files inside the horizon, newest first, reads the
+// Finds source files inside the horizon, newest first, reads the
 // new lines of each within a byte and time budget, and counts them into the
 // store. The roots, the budget, the clock and the data folder are parameters:
 // nothing here reads a default home path.
@@ -10,8 +10,8 @@
 // The pass refreshes its lock while it works. It checks that it still holds the
 // lock right before the write: a lock that another pass took over writes nothing.
 
-import { realpathSync } from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
+import { type Stats, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   BACKFILL_BUDGET_BYTES,
   BACKFILL_BUDGET_MS,
@@ -33,12 +33,13 @@ import {
   acquireLock,
   attemptFs,
   defaultDeps,
+  isOwnPrivateFile,
   lstatEntry,
   listDir,
   refreshLock,
   releaseLock,
 } from "./fsafe.ts";
-import { type RowScan, readRows } from "./lines.ts";
+import { CURSOR_LINE_CAP_BYTES, type RowScan, readRows } from "./lines.ts";
 import { type Zone, localZone } from "./periods.ts";
 import {
   CLAUDE_PARSER_REV,
@@ -47,6 +48,7 @@ import {
   type CodexQuotaSample,
   type QuotaWindow,
   parseClaudeRow,
+  parseCursorRow,
   stepCodexRow,
 } from "./sources.ts";
 import {
@@ -75,7 +77,11 @@ export interface CollectRoots {
   readonly claude: string | null;
   // Absolute path of the Codex sessions folder, or null to skip it.
   readonly codex: string | null;
+  // Absolute path of the Cursor usage folder. Omit it for a transcript-only pass.
+  readonly cursor?: string | null;
 }
+
+type RootStates = { readonly claude: RootState; readonly codex: RootState; readonly cursor?: RootState };
 
 export interface CollectBudget {
   // Bytes read from source files in one pass. At least 1.
@@ -92,7 +98,7 @@ export interface CollectInput {
   readonly budget: CollectBudget;
   // Entries read per folder. Defaults to MAX_ENTRIES_PER_FOLDER.
   readonly maxEntriesPerFolder?: number;
-  // Files found in one pass, both providers together. Defaults to MAX_FILES_PER_PASS.
+  // Files found in one pass, all sources together. Defaults to MAX_FILES_PER_PASS.
   readonly maxFilesPerPass?: number;
   // The zone of the local days in the day rows. Defaults to the zone of this process.
   readonly zone?: Zone;
@@ -128,6 +134,8 @@ export interface RowCounts extends StoreRowCounters {
   // Codex events counted for the first time whose cache write count was not valid.
   // The count was taken as 0 and the event stays counted.
   readonly codexCacheInvalid: number;
+  readonly cursorEstimates: number;
+  readonly cursorDayFull: number;
 }
 
 // The one-time backfill of the day rows from the logs. It runs in the first
@@ -143,7 +151,7 @@ export interface BackfillReport {
 
 export interface CollectReport {
   readonly stoppedBy: "none" | "bytes" | "time";
-  readonly roots: { readonly claude: RootState; readonly codex: RootState };
+  readonly roots: RootStates;
   // Files inside the horizon.
   readonly files: number;
   readonly filesRead: number;
@@ -155,6 +163,7 @@ export interface CollectReport {
   readonly skippedLinks: number;
   readonly unreadable: number;
   readonly cappedFolders: number;
+  readonly cursorPortsCapped: number;
   readonly prunedFiles: number;
   // Stays 0 unless the store files disagree. For the doctor.
   readonly bucketUnderflow: number;
@@ -173,6 +182,14 @@ export const DEFAULT_BUDGET: CollectBudget = { bytes: SCAN_BUDGET_BYTES, ms: SCA
 const LOCK_FILE = "collect.lock";
 const CLAUDE_PREFILTER: readonly string[] = ['"usage"'];
 export const CODEX_PREFILTER: readonly string[] = ["token_count", "session_meta", "turn_context"];
+const CURSOR_PREFILTER: readonly string[] = ['"outcome"'];
+const CURSOR_PORT = /^[1-9][0-9]{0,4}$/;
+const CURSOR_MAX_PORT = 65_535;
+const CURSOR_MAX_PORTS = 64;
+const CURSOR_FILE_NAMES = [
+  "cursor-usage.jsonl", ...Array.from({ length: 7 }, (_, i) => `cursor-usage.${i + 1}.jsonl`),
+];
+const SCAN_SOURCES = ["claude", "codex", "cursor"] as const;
 const MAX_FILES_PER_PASS = 100_000;
 const SUBAGENTS_FOLDER = "subagents";
 const JSONL_SUFFIX = ".jsonl";
@@ -184,14 +201,16 @@ const TWO_DIGITS = /^\d{2}$/;
 // Discovery
 // ---------------------------------------------------------------------------
 
-interface Candidate {
+type Source = { readonly provider: Provider } | { readonly provider: "cursor"; readonly port: number };
+type ScanSource = Source["provider"];
+
+type Candidate = Source & {
   readonly path: string;
-  readonly provider: Provider;
   readonly size: number;
   readonly mtimeMs: number;
   readonly dev: number;
   readonly ino: number;
-}
+};
 
 // The time the walk may take: it ends at the first folder after `deadlineMs`.
 interface WalkClock {
@@ -205,15 +224,19 @@ interface Finder {
   readonly maxEntries: number;
   readonly maxFiles: number;
   readonly clock: WalkClock;
+  readonly uid: number;
   readonly found: Candidate[];
   // Files found for each provider.
-  readonly foundBy: Record<Provider, number>;
+  readonly foundBy: Record<ScanSource, number>;
   skippedLinks: number;
   cappedFolders: number;
+  cursorPortsCapped: number;
+  invalidCursorPorts: number;
+  cursorUnreadable: number;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
-  readonly incomplete: Record<Provider, boolean>;
+  readonly incomplete: Record<ScanSource, boolean>;
   // True when the walk of a provider ended early, at the file cap or at the deadline.
-  readonly halted: Record<Provider, boolean>;
+  readonly halted: Record<ScanSource, boolean>;
 }
 
 interface OpenedRoot {
@@ -237,28 +260,57 @@ export function rootStateOf(root: string | null): RootState {
   return openRoot(root).state;
 }
 
+function isCursorFolder(info: Stats, uid: number): boolean {
+  return info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0;
+}
+
+function cursorFolderState(path: string, uid: number): RootState {
+  const info = lstatEntry(path);
+  if (!info.ok) return info.error.code === "not_found" ? "missing" : "unsafe";
+  return isCursorFolder(info.value, uid) ? "scanned" : "unsafe";
+}
+
+function openCursorRoot(root: string | null, uid: number): OpenedRoot {
+  if (root === null) return { state: "skipped", real: null };
+  if (!isAbsolute(root)) return { state: "unsafe", real: null };
+  const path = resolve(root);
+  const parent = dirname(path);
+  const parentState = cursorFolderState(parent, uid);
+  if (parentState !== "scanned") return { state: parentState, real: null };
+  const rootState = cursorFolderState(path, uid);
+  if (rootState !== "scanned") return { state: rootState, real: null };
+
+  const realParent = attemptFs(() => realpathSync.native(parent));
+  const realRoot = attemptFs(() => realpathSync.native(path));
+  if (!realParent.ok || !realRoot.ok || realRoot.value !== join(realParent.value, basename(path))) {
+    return { state: "unsafe", real: null };
+  }
+  return { state: "scanned", real: realRoot.value };
+}
+
 function isInside(realRoot: string, path: string): boolean {
   const resolved = attemptFs(() => realpathSync.native(path));
   return resolved.ok && (resolved.value === realRoot || resolved.value.startsWith(`${realRoot}${sep}`));
 }
 
-function haltWalk(finder: Finder, provider: Provider): void {
+function haltWalk(finder: Finder, provider: ScanSource): void {
   finder.halted[provider] = true;
   finder.incomplete[provider] = true;
 }
 
 // Collect checks its deadline only after it finds a file for this provider.
-function walkStopped(finder: Finder, provider: Provider): boolean {
+function walkStopped(finder: Finder, provider: ScanSource): boolean {
   if (!finder.halted[provider] && (!finder.allowFirstFile || finder.foundBy[provider] > 0)
     && finder.clock.nowMs() >= finder.clock.deadlineMs) haltWalk(finder, provider);
   return finder.halted[provider];
 }
 
-function listFolder(finder: Finder, provider: Provider, path: string): readonly string[] {
+function listFolder(finder: Finder, provider: ScanSource, path: string): readonly string[] {
   if (walkStopped(finder, provider)) return [];
   const listing = listDir(path, finder.maxEntries);
   if (!listing.ok) {
     finder.incomplete[provider] = true;
+    if (provider === "cursor") finder.cursorUnreadable += 1;
     return [];
   }
   if (listing.value.capped) {
@@ -284,14 +336,18 @@ function enterFolder(finder: Finder, provider: Provider, realRoot: string, path:
 
 // A regular file that is not a link. A link is counted and skipped. At the file
 // cap the walk ends, before it looks at the file.
-function addFile(finder: Finder, provider: Provider, path: string, checkAge: boolean, realRoot?: string): void {
+function addFile(finder: Finder, source: Source, path: string, checkAge: boolean, realRoot?: string): void {
+  const { provider } = source;
   if (finder.found.length >= finder.maxFiles) {
     haltWalk(finder, provider);
     return;
   }
   const info = lstatEntry(path);
   if (!info.ok) {
-    if (info.error.code !== "not_found") finder.incomplete[provider] = true;
+    if (info.error.code !== "not_found") {
+      finder.incomplete[provider] = true;
+      if (provider === "cursor") finder.cursorUnreadable += 1;
+    }
     return;
   }
   const stats = info.value;
@@ -299,16 +355,23 @@ function addFile(finder: Finder, provider: Provider, path: string, checkAge: boo
     finder.skippedLinks += 1;
     return;
   }
+  if (provider === "cursor" && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1)) {
+    finder.cursorUnreadable += 1;
+    return;
+  }
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
-  if (realRoot !== undefined && !isInside(realRoot, path)) return;
-  finder.found.push({ path, provider, size: stats.size, mtimeMs: stats.mtimeMs, dev: stats.dev, ino: stats.ino });
+  if (realRoot !== undefined && !isInside(realRoot, path)) {
+    if (provider === "cursor") finder.cursorUnreadable += 1;
+    return;
+  }
+  finder.found.push({ ...source, path, size: stats.size, mtimeMs: stats.mtimeMs, dev: stats.dev, ino: stats.ino });
   finder.foundBy[provider] += 1;
 }
 
 function addFolderFiles(finder: Finder, provider: Provider, folder: string, wanted: (name: string) => boolean): void {
   for (const name of listFolder(finder, provider, folder)) {
     if (finder.halted[provider]) return;
-    if (wanted(name)) addFile(finder, provider, join(folder, name), provider === "claude");
+    if (wanted(name)) addFile(finder, { provider }, join(folder, name), provider === "claude");
   }
 }
 
@@ -325,7 +388,7 @@ function findClaude(finder: Finder, realRoot: string): void {
       if (finder.halted.claude) return;
       const path = join(projectPath, name);
       if (isClaudeFile(name)) {
-        addFile(finder, "claude", path, true);
+        addFile(finder, { provider: "claude" }, path, true);
         continue;
       }
       // A session folder may hold subagents/*.jsonl. The session folder is
@@ -367,6 +430,43 @@ function findCodex(finder: Finder, realRoot: string): void {
   }
 }
 
+function enterCursorPort(finder: Finder, path: string): boolean {
+  const info = lstatEntry(path);
+  if (info.ok && info.value.isSymbolicLink()) {
+    finder.skippedLinks += 1;
+    return false;
+  }
+  const real = info.ok && isCursorFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
+  if (real?.ok && real.value === path) return true;
+  finder.cursorUnreadable += 1;
+  finder.incomplete.cursor = true;
+  return false;
+}
+
+function findCursor(finder: Finder, realRoot: string): void {
+  let ports = 0;
+  for (const name of listFolder(finder, "cursor", realRoot)) {
+    const port = Number(name);
+    if (!CURSOR_PORT.test(name) || port > CURSOR_MAX_PORT) {
+      finder.invalidCursorPorts += 1;
+      continue;
+    }
+    ports += 1;
+    if (ports > CURSOR_MAX_PORTS) {
+      finder.cursorPortsCapped += 1;
+      finder.incomplete.cursor = true;
+      continue;
+    }
+    if (walkStopped(finder, "cursor")) continue;
+    const path = join(realRoot, name);
+    if (!enterCursorPort(finder, path)) continue;
+    for (const file of CURSOR_FILE_NAMES) {
+      if (walkStopped(finder, "cursor")) break;
+      addFile(finder, { provider: "cursor", port }, join(path, file), true, path);
+    }
+  }
+}
+
 function newestFirst(a: Candidate, b: Candidate): number {
   if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
   if (a.path === b.path) return 0;
@@ -399,7 +499,7 @@ export function findCodexFiles(
   const { state, real } = openRoot(root);
   if (state === "unsafe") return err({ code: "unsafe_file", sys: null });
   if (real === null || maxDays === 0 || maxFilesPerDay === 0) return ok([]);
-  const finder = makeFinder(nowMs - CODEX_MTIME_AGE_MS, MAX_ENTRIES_PER_FOLDER, maxDays * maxFilesPerDay, clock, false);
+  const finder = makeFinder(nowMs - CODEX_MTIME_AGE_MS, MAX_ENTRIES_PER_FOLDER, maxDays * maxFilesPerDay, clock, false, deps.uid);
   findCodexByMtime(finder, real, maxDays, maxFilesPerDay);
   return ok(finder.found.sort(newestFirst));
 }
@@ -421,7 +521,7 @@ function findCodexByMtime(finder: Finder, real: string, maxDays: number, maxFile
         days += 1;
         for (const name of descendingNames(finder, dayPath, CODEX_FILE).slice(0, maxFilesPerDay)) {
           if (walkStopped(finder, "codex")) return;
-          addFile(finder, "codex", join(dayPath, name), true, real);
+          addFile(finder, { provider: "codex" }, join(dayPath, name), true, real);
         }
         if (days >= maxDays) return;
       }
@@ -431,37 +531,44 @@ function findCodexByMtime(finder: Finder, real: string, maxDays: number, maxFile
 
 interface Discovery {
   readonly candidates: readonly Candidate[];
-  readonly roots: { readonly claude: RootState; readonly codex: RootState };
+  readonly roots: RootStates;
   readonly finder: Finder;
 }
 
-function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clock: WalkClock, allowFirstFile: boolean): Finder {
+function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clock: WalkClock, allowFirstFile: boolean, uid: number): Finder {
   return {
     horizonMs,
     maxEntries,
     maxFiles,
     clock,
     allowFirstFile,
+    uid,
     found: [],
-    foundBy: { claude: 0, codex: 0 },
+    foundBy: { claude: 0, codex: 0, cursor: 0 },
     skippedLinks: 0,
     cappedFolders: 0,
-    incomplete: { claude: false, codex: false },
-    halted: { claude: false, codex: false },
+    cursorPortsCapped: 0,
+    invalidCursorPorts: 0,
+    cursorUnreadable: 0,
+    incomplete: { claude: false, codex: false, cursor: false },
+    halted: { claude: false, codex: false, cursor: false },
   };
 }
 
-function discover(input: CollectInput, horizonMs: number, clock: WalkClock): Discovery {
+function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid: number, backfill: Pass["backfill"]): Discovery {
   const finder = makeFinder(
-    horizonMs, input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER, input.maxFilesPerPass ?? MAX_FILES_PER_PASS, clock, true,
+    horizonMs, input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER, input.maxFilesPerPass ?? MAX_FILES_PER_PASS, clock, true, uid,
   );
-  const claude = openRoot(input.roots.claude);
-  const codex = openRoot(input.roots.codex);
+  // Claude files can hold rows for any transcript route, including Codex.
+  const claude = openRoot(backfill === null || backfill.some((route) => route !== "cursor") ? input.roots.claude : null);
+  const codex = openRoot(backfill === null || backfill.includes("codex") ? input.roots.codex : null);
+  const cursor = openCursorRoot(backfill === null || backfill.includes("cursor") ? input.roots.cursor ?? null : null, uid);
   if (claude.real !== null) findClaude(finder, claude.real);
   if (codex.real !== null) findCodex(finder, codex.real);
+  if (cursor.real !== null) findCursor(finder, cursor.real);
   return {
     candidates: [...finder.found].sort(newestFirst),
-    roots: { claude: claude.state, codex: codex.state },
+    roots: { claude: claude.state, codex: codex.state, ...(input.roots.cursor === undefined ? {} : { cursor: cursor.state }) },
     finder,
   };
 }
@@ -480,6 +587,7 @@ interface Tally {
   notObject: number;
   skippedLong: number;
   codexCacheInvalid: number;
+  cursorEstimates: number;
   readonly skipped: Record<string, number>;
 }
 
@@ -494,6 +602,7 @@ function newTally(): Tally {
     notObject: 0,
     skippedLong: 0,
     codexCacheInvalid: 0,
+    cursorEstimates: 0,
     skipped: {},
   };
 }
@@ -682,6 +791,48 @@ function scanCodex(
   return scanned.ok ? ok({ scan: scanned.value, codex: state }) : scanned;
 }
 
+function scanCursor(
+  pass: Pass,
+  file: Candidate & { readonly provider: "cursor" },
+  start: number,
+  maxBytes: number,
+): Result<FileScan, FsError> {
+  const scanned = readRows(file.path, {
+    offset: start, maxBytes, strict: true, lineCap: CURSOR_LINE_CAP_BYTES, prefilter: CURSOR_PREFILTER, identity: file,
+  }, (row, raw) => {
+    if (pass.failure !== null) return;
+    const parsed = parseCursorRow(row, pass.nowMs);
+    if (!parsed.ok) {
+      noteSkip(pass.tally, parsed.error);
+      return;
+    }
+    const entry = parsed.value;
+    if (pass.backfill !== null) {
+      if (entry.at < pass.horizonMs) pass.store.backfillCursor(file.port, raw, entry);
+      return;
+    }
+    if (entry.at < pass.horizonMs) {
+      pass.tally.beforeHorizon += 1;
+      return;
+    }
+    const applied = pass.store.applyCursor(file.port, raw, entry);
+    if (!applied.ok) {
+      pass.failure = applied.error;
+      return;
+    }
+    if (applied.value === "day_full") return;
+    noteApplied(pass.tally, applied.value);
+    if (applied.value === "added" && entry.basis === "estimate") pass.tally.cursorEstimates += 1;
+  }, pass.deps);
+  return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
+}
+
+function scanFile(pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState): Result<FileScan, FsError> {
+  if (file.provider === "cursor") return scanCursor(pass, file, start, maxBytes);
+  if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes);
+  return scanCodex(pass, file, start, maxBytes, codex);
+}
+
 // A file is read again from 0 after a change in identity or a shrink past the
 // saved offset. A Claude file also restarts after a parser revision increase.
 function startOffset(saved: LedgerEntry | undefined, file: Candidate): number {
@@ -708,9 +859,9 @@ function ledgerEntryFor(file: Candidate, at: Position, codex: CodexFileState): L
     offset: lost ? 0 : at.offset,
     mtimeMs: file.mtimeMs,
   };
-  return file.provider === "claude"
-    ? { ...position, provider: "claude", rev: CLAUDE_PARSER_REV, codex: null }
-    : { ...position, provider: "codex", codex: snapshotOf(lost ? CODEX_INITIAL_STATE : codex) };
+  if (file.provider === "claude") return { ...position, provider: "claude", rev: CLAUDE_PARSER_REV, codex: null };
+  if (file.provider === "cursor") return { ...position, provider: "cursor", codex: null };
+  return { ...position, provider: "codex", codex: snapshotOf(lost ? CODEX_INITIAL_STATE : codex) };
 }
 
 // The Codex state to go on with: the saved one, or a fresh one when the file starts at 0.
@@ -765,6 +916,12 @@ function holdLock(hold: LockHold, deps: FsDeps, nowMs: number, force: boolean): 
 
 const NO_BACKFILL: BackfillReport = { ran: false, files: 0, rows: 0, cut: false };
 
+interface BackfillScan {
+  readonly report: BackfillReport;
+  readonly oldCursorUnreadable: number;
+  readonly oldCursorLongLines: number;
+}
+
 interface BackfillTimes {
   readonly startMs: number;
   // The horizon of the 15 minute rows: the backfill takes the rows before it.
@@ -781,7 +938,7 @@ interface BackfillTimes {
 // folder more than one day after the horizon day has no old line, so it is left out.
 function backfillOrder(candidates: readonly Candidate[], horizonMs: number): Candidate[] {
   const lastFolder = dayStampOf(horizonMs + DAY_MS);
-  const wanted = candidates.filter((file) => file.provider === "claude" || folderStampOf(file.path) <= lastFolder);
+  const wanted = candidates.filter((file) => file.provider !== "codex" || folderStampOf(file.path) <= lastFolder);
   return [...wanted.filter((file) => file.mtimeMs < horizonMs), ...wanted.filter((file) => file.mtimeMs >= horizonMs)];
 }
 
@@ -812,18 +969,19 @@ function runBackfill(
   { startMs, horizonMs, zone }: BackfillTimes,
   hold: LockHold,
   store: Store,
-): Result<BackfillReport, CollectError> {
+): Result<BackfillScan, CollectError> {
   const limitMs = input.maxBackfillMs ?? BACKFILL_BUDGET_MS;
   // A day of slack: a local day starts at most 14 hours from UTC midnight.
   const floorMs = Date.parse(`${cutoffDateOf(zone, startMs)}T00:00:00Z`) - DAY_MS;
   const backfill = store.pendingBackfillRoutes;
-  const sources = backfill.includes("codex") ? input : { ...input, roots: { ...input.roots, codex: null } };
-  const found = discover(sources, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs });
+  const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps.uid, backfill);
   const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null };
-  let cut = found.finder.incomplete.claude || found.finder.incomplete.codex;
+  let cut = SCAN_SOURCES.some((source) => found.finder.incomplete[source]);
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
   let bytesLeft = byteLimit;
   let files = 0;
+  let oldCursorUnreadable = 0;
+  let oldCursorLongLines = 0;
   for (const file of backfillOrder(found.candidates, horizonMs)) {
     if (file.size === 0) continue;
     if (bytesLeft < byteLimit) {
@@ -839,19 +997,20 @@ function runBackfill(
     // A failed read can already have consumed part of its allowance.
     bytesLeft -= allowed;
     if (allowed < file.size) cut = true;
-    const scanned =
-      file.provider === "claude"
-        ? scanClaude(pass, file, 0, allowed)
-        : scanCodex(pass, file, 0, allowed, CODEX_INITIAL_STATE);
+    // Report file and line failures that the normal mtime filter would hide.
+    const oldCursorFile = file.provider === "cursor" && file.mtimeMs < horizonMs;
+    const scanned = scanFile(pass, file, 0, allowed, CODEX_INITIAL_STATE);
     if (!scanned.ok) {
+      if (oldCursorFile) oldCursorUnreadable += 1;
       cut = true;
       continue;
     }
+    if (oldCursorFile) oldCursorLongLines += scanned.value.scan.skippedLong;
     files += 1;
   }
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
-  return ok({ ran: true, files, rows: done.value.rows, cut: done.value.cut });
+  return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldCursorUnreadable, oldCursorLongLines });
 }
 
 function runPass(
@@ -861,12 +1020,15 @@ function runPass(
   hold: LockHold,
 ): Result<CollectReport, CollectError> {
   const zone = input.zone ?? localZone();
-  const opened = Store.open(input.dataDir, { zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS }, deps);
+  const readCursor = typeof input.roots.cursor === "string";
+  const opened = Store.open(input.dataDir, {
+    zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, readCursor,
+  }, deps);
   if (!opened.ok) return err(toCollectError(opened.error));
   const store = opened.value;
 
   const horizonMs = horizonStartMs(startMs);
-  let backfill = NO_BACKFILL;
+  let backfill: BackfillScan = { report: NO_BACKFILL, oldCursorUnreadable: 0, oldCursorLongLines: 0 };
   if (store.needsBackfill) {
     const done = runBackfill(input, deps, { startMs, horizonMs, zone }, hold, store);
     if (!done.ok) return done;
@@ -876,22 +1038,23 @@ function runPass(
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
-  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms });
+  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
   const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: null, failure: null };
-  const seen: Record<Provider, Set<string>> = { claude: new Set(), codex: new Set() };
+  if (found.finder.invalidCursorPorts > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidCursorPorts;
+  const seen: Record<ScanSource, Set<string>> = { claude: new Set(), codex: new Set(), cursor: new Set() };
 
   let stoppedBy: CollectReport["stoppedBy"] = "none";
   let bytesLeft = input.budget.bytes;
   let bytesRead = 0;
   let filesRead = 0;
-  let unreadable = 0;
+  let unreadable = found.finder.cursorUnreadable + backfill.oldCursorUnreadable;
   let totalBytes = 0;
   let backlogBytes = 0;
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
     seen[file.provider].add(fileKey);
-    const saved = store.ledgerGet(fileKey);
+    const saved = file.provider === "cursor" ? store.ledgerGetCursor(file.dev, file.ino) : store.ledgerGet(fileKey);
     const start = startOffset(saved, file);
     const remaining = file.size - start;
     totalBytes += file.size;
@@ -922,10 +1085,7 @@ function runPass(
     }
 
     const allowed = Math.min(remaining, bytesLeft);
-    const scanned =
-      file.provider === "claude"
-        ? scanClaude(pass, file, start, allowed)
-        : scanCodex(pass, file, start, allowed, codexStart);
+    const scanned = scanFile(pass, file, start, allowed, codexStart);
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
       unreadable += 1;
@@ -943,7 +1103,8 @@ function runPass(
   // listing was seen. Otherwise it drops only the files that are older than the
   // horizon, so that a listing which stays incomplete cannot grow the ledger
   // without end.
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of SCAN_SOURCES) {
+    if (provider === "cursor" && !readCursor) continue;
     if (found.roots[provider] === "scanned" && !found.finder.incomplete[provider]) {
       store.ledgerRetain(provider, seen[provider]);
     } else {
@@ -977,16 +1138,19 @@ function runPass(
       skipped: tally.skipped,
       badJson: tally.badJson,
       notObject: tally.notObject,
-      skippedLong: tally.skippedLong,
+      skippedLong: tally.skippedLong + backfill.oldCursorLongLines,
       codexCacheInvalid: tally.codexCacheInvalid,
+      cursorEstimates: tally.cursorEstimates,
+      cursorDayFull: store.cursorDayFull,
     },
     skippedLinks: found.finder.skippedLinks,
     unreadable,
     cappedFolders: found.finder.cappedFolders,
+    cursorPortsCapped: found.finder.cursorPortsCapped,
     prunedFiles: flushed.value.pruned,
     bucketUnderflow: store.bucketUnderflow,
     filesWritten: flushed.value.written,
-    backfill,
+    backfill: backfill.report,
     codexQuota: [...pass.quota].sort(sampleOrder),
   });
 }
