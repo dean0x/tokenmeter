@@ -321,6 +321,7 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
   const w = makeWorld(t);
   plantSources(w, NOW - HOUR_MS);
   const cursor = join(w.sb.home, ".cache", "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
+  mkdirSync(dirname(assertGuarded(cursor)), { recursive: true, mode: 0o700 });
   plant(cursor, fixtureText("cursor-usage.jsonl"), NOW - HOUR_MS);
   chmodSync(cursor, 0o600);
   const dataDir = w.sb.dataDir;

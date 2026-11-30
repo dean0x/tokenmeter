@@ -1369,6 +1369,7 @@ test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cach
   for (const [index, root] of roots.entries()) {
     for (let port = 1; port <= index + 1; port += 1) {
       const file = join(root, String(port), "cursor-usage.jsonl");
+      mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
       put(file, "{}\n");
       chmodSync(file, 0o600);
     }
