@@ -233,7 +233,14 @@ Use folders that you own for the root, its parent and each port.
 These folders must not be links or allow group or other writes.
 `doctor` shows the current Cursor root state in `roots.cursor`. If the root is missing, `collect` has no Cursor source.
 
+Before the first `collect` after the upgrade, run `tokenmeter doctor`.
+Make sure that `roots.cursor` is `scanned`.
+If the root is unsafe on that first run, the backfill sets the Cursor mark but reads no Cursor lines.
+Later runs do not count lines from before the store horizon, even after you fix the folder.
+
 Each port folder can hold `cursor-usage.jsonl` and seven rotated files, `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`.
+Each usage file must be a regular file that you own. It must have no group or other permissions and exactly one hard link.
+`collect` skips files that fail these checks and counts them in `unreadable`. For symbolic links, it uses `skipped_links` instead.
 `collect` checks at most 64 ports. It accepts files up to 4 MiB and lines up to 4 KiB.
 It counts estimates unless the run ends with an error. A run with an error counts only if it reports actual, nonzero usage.
 The `cursor_estimates` counter shows new estimate rows. `cursor_day_full` and `cursor_ports_capped` show skips at the day and port caps.
