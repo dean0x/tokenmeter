@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Count Cursor runs through subswitch from local usage logs. Show the totals by model family and local day, not by task.
+- Add a one-time Cursor backfill for logs still on disk. `doctor` shows the Cursor root state and the last collect's Cursor counters.
+
 ## 0.4.0
 
 - The store now uses version 2. Before the first `collect` with the new build, make a copy of the data folder.
