@@ -20,7 +20,7 @@
 // data folder. No command prints source text or the text of a failure.
 
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   BACKFILL_BUDGET_MS,
   type ErrorCode,
@@ -42,6 +42,7 @@ import {
   type CollectRoots,
   DEFAULT_BUDGET,
   collect,
+  cursorRootStateOf,
   rootStateOf,
 } from "./collect.ts";
 import {
@@ -181,12 +182,12 @@ type CommandName =
   | "config"
   | "record"
   | "statusline";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--week-start" | "--backfill-ms";
+type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms";
 
 const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--week-start", "--backfill-ms"];
+const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms"];
 const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
-const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root"];
+const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"];
 // The periods of status and usage take the first day of the week.
 const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
 // Root flags are for the two commands that look at the sources.
@@ -264,9 +265,13 @@ interface Ctx {
 function rootsOf(ctx: Ctx): CollectRoots {
   const claude = ctx.flags.get("--claude-root");
   const codex = ctx.flags.get("--codex-root");
+  const cursor = ctx.flags.get("--cursor-root");
+  const xdgCache = ctx.io.env["XDG_CACHE_HOME"];
+  const cache = xdgCache !== undefined && isAbsolute(xdgCache) ? xdgCache : join(ctx.io.homeDir, ".cache");
   return {
     claude: resolve(claude ?? join(ctx.io.homeDir, ".claude", "projects")),
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
+    cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
   };
 }
 
@@ -628,7 +633,11 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       at: snap?.data?.written_at ?? null,
     },
     counters: snap?.report ?? null,
-    roots: { claude: rootStateOf(roots.claude), codex: rootStateOf(roots.codex) },
+    roots: {
+      claude: rootStateOf(roots.claude),
+      codex: rootStateOf(roots.codex),
+      cursor: cursorRootStateOf(roots.cursor ?? null, deps.uid),
+    },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },
     cross_day_claude_keys: crossDay.value,

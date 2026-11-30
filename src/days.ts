@@ -22,7 +22,8 @@ import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, SUBSCRIPTIONS, TOKEN
 import type { Zone } from "./periods.ts";
 
 export const DAYS_FILE = "days.json";
-export const READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
+export const TRANSCRIPT_READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
+export const READ_ROUTES = [...TRANSCRIPT_READ_ROUTES, "cursor"] as const;
 
 const DAY_MS = 86_400_000;
 const DATE_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -212,7 +213,7 @@ export class DayRows {
 
   // The file body. A day keeps at most DAYS_MAX_MODELS models. Dates and model
   // keys are in text order.
-  toJson(): unknown {
+  toJson(readRoutes: readonly string[] = TRANSCRIPT_READ_ROUTES): unknown {
     const days: Record<string, unknown> = {};
     for (const date of this.dates()) {
       const day = this.#days.get(date);
@@ -222,7 +223,7 @@ export class DayRows {
       for (const entry of day.models) {
         const route = entry[0].slice(0, entry[0].indexOf("|"));
         // Keep unread names from a saved day. A rebuilt day ranks all its bucket names together.
-        if (this.#fromFile.has(day) && !READ_ROUTES.some((name) => name === route)) unread.push(entry);
+        if (this.#fromFile.has(day) && !readRoutes.includes(route)) unread.push(entry);
         else read.push(entry);
       }
       const kept = [...unread, ...topModels(read, DAYS_MAX_MODELS - unread.length)];

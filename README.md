@@ -70,8 +70,9 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter hud` | Prints the stored Codex quota. It can start a background refresh. |
 | `tokenmeter config` | Prints the effective `app_server` setting. Add `app_server on` or `app_server off` to set it. |
 
-`collect` and `doctor` take `--claude-root` and `--codex-root`.
-The defaults are `~/.claude/projects` and `~/.codex/sessions`.
+`collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
+The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
+See [Cursor through subswitch](#cursor-through-subswitch) for the Cursor root rule.
 Every command except `record`, `statusline` and `hud` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See "Days, weeks and months".
 An unknown command or flag gives `usage_error`.
@@ -136,6 +137,14 @@ Each route and month can add 32 model names. Extra names count under `other`.
 The size test uses 33 names with `other`, one route and one 200-character folder key in every slot.
 With maximum-length model names and maximum sums, it uses 36,063,190 bytes, about 367 bytes per row.
 
+Cursor uses one fixed folder key, `unknown`. A Cursor row uses at most `S + M + 27 + 4 × D` bytes.
+`S` is the largest slot ID width. `M` is the model name width. `D` is the largest token sum width.
+The 27 bytes include the route, folder key, zero 1-hour cache write and separators. The row size includes its final comma.
+A UTC day can add 100,000 entries of at most 100,000,000 tokens per column. Use `D = 14` to bound each column sum.
+For `B = S + 27 + 4 × D`, the Cursor rows in a 31-day month use at most `2,976 × (32 × (B + 64) + B + 5) + 22` bytes.
+The 5 bytes are for `other`. The 22 bytes are for the JSON wrapper less the last comma.
+Even at `S = 9`, the Cursor rows use less than 15 MiB of the 40 MiB bucket cap.
+
 Bucket files stay in the data folder. A typical month adds about 1 MB.
 Extra routes or folder keys can put a month over 40 MiB.
 If a bucket file in the store horizon exceeds this cap, `collect` stops with `store_too_large` and does not update the store.
@@ -198,8 +207,7 @@ Other rows without `requestId` can count as `proxy` if the ID and model name are
 The model name must not start with `claude-` or `gpt-`, and must not be `other`.
 For these proxy rows, `collect` skips shared IDs such as `msg_codex` as `shared_id`.
 It skips names of more than 64 characters as `bad_model`. A native row with a long model name counts under `other`.
-It skips IDs that start with `msg_cursor_` as `cursor_route`. This version does not count Cursor runs.
-Cursor IDE use and direct Cursor CLI use do not leave local usage records that tokenmeter can read.
+It skips IDs that start with `msg_cursor_` as `cursor_route`. The Cursor usage log supplies the count instead.
 
 Within the store horizon, a proxy reply counts once across adjacent UTC dates. The earliest slot and the largest output apply.
 A copy two or more UTC dates after the earliest row can count again.
@@ -215,6 +223,31 @@ Then `collect` counts the event in `codex_cache_invalid`, and the event stays.
 Codex rollout events have no 1-hour cache write. That column is 0 for these events.
 A Claude-format Codex reply can report a 1-hour cache write. These tokens count with weight 2.
 A Codex row that `collect` stored before this rule keeps its old split. tokenmeter does not count it again.
+
+### Cursor through subswitch
+
+`collect` reads Cursor usage from subswitch 0.10.0 or newer. It adds tokens by model and local day.
+The root is `--cursor-root` if set. Otherwise it is `$XDG_CACHE_HOME/subswitch/cursor-usage` if `XDG_CACHE_HOME` is absolute.
+The default is `~/.cache/subswitch/cursor-usage`. A relative `XDG_CACHE_HOME` has no effect.
+Use folders that you own for the root, its parent and each port.
+These folders must not be links or allow group or other writes.
+`doctor` shows the current Cursor root state in `roots.cursor`. If the root is missing, `collect` has no Cursor source.
+
+Before the first `collect` after the upgrade, run `tokenmeter doctor`.
+Make sure that `roots.cursor` is `scanned`.
+If the root is unsafe on that first run, the backfill sets the Cursor mark but reads no Cursor lines.
+Later runs do not count lines from before the store horizon, even after you fix the folder.
+
+Each port folder can hold `cursor-usage.jsonl` and seven rotated files, `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`.
+Each usage file must be a regular file that you own. It must have no group or other permissions and exactly one hard link.
+`collect` skips files that fail these checks and counts them in `unreadable`. For symbolic links, it uses `skipped_links` instead.
+`collect` checks at most 64 ports. It accepts files up to 4 MiB and lines up to 4 KiB.
+It counts estimates unless the run ends with an error. A run with an error counts only if it reports actual, nonzero usage.
+The `cursor_estimates` counter shows new estimate rows. `cursor_day_full` and `cursor_ports_capped` show skips at the day and port caps.
+
+A run ID counts once per UTC date. With no run ID, two byte-equal lines in the same port count as one.
+If you copy a port folder to a different port, lines without run IDs can count twice.
+Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI use are outside this count.
 
 ## Tasks and tags
 
@@ -706,12 +739,13 @@ If only `days.json` is damaged, delete that one file. The next `collect` builds 
 ### The backfill
 
 `collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
-A completed version 1 backfill supplies the marks for Claude and Codex. The new `proxy` route gets its own backfill.
-A new route can get history only from transcripts that still exist. The normal scan handles rows inside the store horizon.
+A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy` and `cursor` routes get their own marks.
+A new route gets history only from logs that still exist. The normal scan handles rows inside the store horizon.
 
 - If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
   For a month before the horizon, an unreadable bucket file cuts the backfill. Inside the horizon, it stops `collect`.
-- The backfill adds older log rows from the last 400 days. It reads Claude logs, and Codex logs only if Codex has no mark.
+- The backfill adds older log rows from the last 400 days. It reads the logs for routes that have no mark.
+  If only Cursor has no mark, it reads only Cursor usage logs.
   It uses each route's saved bucket rows to avoid double counts. It skips proxy replies on a date with bucket rows for that route.
   It counts a native Claude message once per UTC day. It skips a Codex key that the recent dedupe files already hold.
 
@@ -897,9 +931,11 @@ Its `routes` map gives the raw token sum for today, the week and the month for e
 The schema stays `tokenmeter.v1`.
 
 The top-level `routes` list has totals for `proxy` and `cursor`, separate from `subscriptions`.
-It includes all families, not only those in `models`. Proxy uses the Claude log root. Cursor shows `root: skipped` in this version.
+It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
+Proxy uses the Claude log root. Cursor uses the subswitch usage root.
 An older snapshot can have an empty `routes` list until the next `collect`.
-The status family week adds each route's own week. Proxy uses the last seven days, while Claude and Codex use their quota weeks.
+Proxy and Cursor use the last seven days for their status week. Claude and Codex use their quota weeks.
+The status family week adds each route's own week.
 The `periods` lists use the same local calendar week for all routes.
 
 ### Codex quota for a HUD

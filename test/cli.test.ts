@@ -1358,7 +1358,35 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing" });
+});
+
+test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
+  const w = makeWorld(t);
+  const flag = w.sb.path("explicit");
+  const cache = w.sb.path("cache");
+  const roots = [flag, join(cache, "subswitch", "cursor-usage"), join(w.sb.home, ".cache", "subswitch", "cursor-usage")];
+  for (const [index, root] of roots.entries()) {
+    for (let port = 1; port <= index + 1; port += 1) {
+      const file = join(root, String(port), "cursor-usage.jsonl");
+      mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
+      put(file, "{}\n");
+      chmodSync(file, 0o600);
+    }
+  }
+
+  assert.ok(parseArgs(["doctor", `--cursor-root=${flag}`]).ok);
+  assert.equal(parseArgs(["status", "--cursor-root", flag]).ok, false);
+  for (const [args, cacheHome, expected] of [
+    [["--cursor-root", flag], cache, 1],
+    [[], cache, 2],
+    [[], "relative", 3],
+  ] as const) {
+    const env = { ...w.sb.env, XDG_CACHE_HOME: cacheHome };
+    const run = await cli(w, [...collectArgs(w), ...args], { io: { env } });
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.env.data.counters.files, expected);
+  }
 });
 
 test("a scan that stops at its budget shows counting with the progress, and a later pass finishes", async (t) => {
@@ -2919,7 +2947,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -2929,6 +2957,27 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.codex_quota_appended, 7);
   assert.equal(doctor.counters.codex_quota_skipped, 1);
   assert.equal(doctor.counters.codex_quota_full, 0);
+});
+
+test("TP-39: doctor checks the current Cursor root and its parent, not the last scan", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const root = w.sb.path("cache", "cursor-usage");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const args = ["doctor", "--cursor-root", root];
+  const safe = await cli(w, args);
+  assert.equal(safe.code, 0, safe.text);
+  assert.equal(safe.env.data.roots.cursor, "scanned");
+  assert.equal(safe.env.data.counters.roots.cursor, "missing");
+
+  for (const folder of [root, dirname(root)]) {
+    chmodSync(folder, 0o770);
+    const unsafe = await cli(w, args);
+    assert.equal(unsafe.code, 0, unsafe.text);
+    assert.equal(unsafe.env.data.roots.cursor, "unsafe");
+    assert.equal(unsafe.text.includes(root), false);
+    chmodSync(folder, 0o700);
+  }
 });
 
 test("doctor: a quota month file at its cap shows in codex_quota_full, apart from the repeats", async (t) => {

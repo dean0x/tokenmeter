@@ -21,6 +21,7 @@ import {
   type CodexStep,
   type SkipReason,
   parseClaudeRow,
+  parseCursorRow,
   stepCodexRow,
 } from "../src/sources.ts";
 import { installSuiteGuard } from "./helpers.ts";
@@ -939,8 +940,108 @@ test("codex quota: a counted event carries its samples too", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+const CURSOR_FIXTURE = "cursor-usage.jsonl";
+const CURSOR_ROW = {
+  v: 1,
+  ts: AT_ISO,
+  day: "2026-11-03",
+  runId: "00000000-0000-4000-8000-000000000001",
+  model: "cursor-test",
+  inputTokens: 11,
+  outputTokens: 7,
+  cacheReadTokens: 5,
+  cacheWriteTokens: 3,
+  source: "result",
+  outcome: "end_turn",
+} as const;
+
+function cursorRows(name = CURSOR_FIXTURE): readonly Row[] {
+  const rows: Row[] = [];
+  must(readRows(fixture(name), { offset: 0 }, (row) => rows.push(row)));
+  return rows;
+}
+
+function parseCursor(row: Row) {
+  return parseCursorRow(row, NOW);
+}
+
+test("TP-36: Cursor returns the estimate basis and keeps each count in its own column", () => {
+  const result = parseCursor({ ...CURSOR_ROW, source: "estimate", extra: CANARY });
+  assert.deepEqual(result, {
+    ok: true,
+    value: {
+      at: AT_MS,
+      model: "cursor-test",
+      runId: CURSOR_ROW.runId,
+      basis: "estimate",
+      outcome: "end_turn",
+      tokens: { input: 11, cacheWrite5m: 3, cacheWrite1h: 0, cacheRead: 5, output: 7 },
+    },
+  });
+});
+
+test("TP-36: Cursor accepts each outcome but skips estimate errors and errors with no counts", () => {
+  const result = cursorRows().map(parseCursor).map((entry) =>
+    entry.ok ? [entry.value.basis, entry.value.outcome, entry.value.model] : entry.error,
+  );
+  assert.deepEqual(result, [
+    ["result", "end_turn", "cursor-test"],
+    ["estimate", "tool_use", "cursor-test"],
+    ["result", "max_tokens", "cursor-test"],
+    ["result", "stopped", "other"],
+    ["result", "error", "cursor-test"],
+    "cursor_error",
+    "cursor_error",
+    "bad_field",
+    "bad_field",
+  ]);
+});
+
+test("TP-35: Cursor refuses invalid fields under closed reasons", () => {
+  const cases: readonly (readonly [Row, SkipReason])[] = [
+    [{ ...CURSOR_ROW, ["__proto__"]: null }, "bad_field"],
+    [{ ...CURSOR_ROW, v: 2 }, "bad_version"],
+    [{ ...CURSOR_ROW, ts: "2026-11-03T13:00:00Z" }, "bad_time"],
+    [{ ...CURSOR_ROW, day: "2026-11-02" }, "bad_time"],
+    [{ ...CURSOR_ROW, ts: "2026-11-03T08:01:00+00:00" }, "bad_time"],
+    [{ ...CURSOR_ROW, ts: "2026-02-30T08:01:00Z", day: "2026-03-02" }, "bad_time"],
+    [{ ...CURSOR_ROW, source: CANARY }, "bad_field"],
+    [{ ...CURSOR_ROW, outcome: CANARY }, "bad_field"],
+    [{ ...CURSOR_ROW, inputTokens: -1 }, "bad_token"],
+    [{ ...CURSOR_ROW, outputTokens: 0.5 }, "bad_token"],
+    [{ ...CURSOR_ROW, cacheReadTokens: undefined }, "bad_token"],
+    [{ ...CURSOR_ROW, cacheWriteTokens: "3" }, "bad_token"],
+  ];
+  for (const [row, error] of cases) assert.deepEqual(parseCursor(row), { ok: false, error });
+});
+
+test("TP-35: inherited fields cannot supply Cursor values", () => {
+  const { v, source, inputTokens, runId, model, ...rest } = CURSOR_ROW;
+  const cases = [
+    [{ __proto__: { v }, source, inputTokens, ...rest }, "bad_version"],
+    [{ __proto__: { source }, v, inputTokens, ...rest }, "bad_field"],
+    [{ __proto__: { inputTokens }, v, source, ...rest }, "bad_token"],
+  ] as const;
+  for (const [row, error] of cases) assert.deepEqual(parseCursor(row), { ok: false, error });
+  const result = must(parseCursor({ __proto__: { model, runId }, v, source, inputTokens, ...rest }));
+  assert.equal(result.model, "other");
+  assert.equal(result.runId, null);
+});
+
+test("TP-41: Cursor supplies no run id when the field is absent or fails the id grammar", () => {
+  const { runId, ...rest } = CURSOR_ROW;
+  assert.equal(must(parseCursor(rest)).runId, null);
+  assert.equal(must(parseCursor({ ...rest, runId: `${runId} ${CANARY}` })).runId, null);
+});
+
+// ---------------------------------------------------------------------------
 // Canary (TP-10 part)
 // ---------------------------------------------------------------------------
+
+const SAME_RUN_FIXTURE = "cursor-same-run.jsonl";
 
 const FIXTURE_NAMES = [
   "claude-basic.jsonl",
@@ -949,6 +1050,8 @@ const FIXTURE_NAMES = [
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  SAME_RUN_FIXTURE,
+  CURSOR_FIXTURE,
 ] as const;
 
 const TEXT_KEYS = new Set([
@@ -980,6 +1083,8 @@ function textFields(value: unknown, key: string, depth: number, found: string[])
 
 test("canary fixtures: every text field of every fixture holds the canary", () => {
   for (const name of FIXTURE_NAMES) {
+    // The Cursor fixture has no free text fields. Its schema fields have separate probes.
+    if (name === CURSOR_FIXTURE) continue;
     const found: string[] = [];
     const lines = readFileSync(fixture(name), "utf8").split("\n").filter((line) => line.length > 0);
     for (const line of lines) {
@@ -999,7 +1104,13 @@ test("canary fixtures: every text field of every fixture holds the canary", () =
 
 test("canary: no parser output holds the canary", () => {
   for (const name of FIXTURE_NAMES) {
-    const run = name.startsWith("claude") ? runClaude(name) : runCodex(name);
+    if (name === CURSOR_FIXTURE || name === SAME_RUN_FIXTURE) {
+      const outcomes = cursorRows(name).map(parseCursor);
+      assert.ok(outcomes.some((outcome) => outcome.ok));
+      assert.ok(!JSON.stringify(outcomes).includes(CANARY), `${name}: output holds the canary`);
+      if (name === CURSOR_FIXTURE) continue;
+    }
+    const run = name.startsWith("claude") || name === SAME_RUN_FIXTURE ? runClaude(name) : runCodex(name);
     const rows = "outcomes" in run ? run.outcomes : run.steps;
     assert.ok(rows.length > 0);
     assert.ok(!JSON.stringify(run).includes(CANARY), `${name}: output holds the canary`);

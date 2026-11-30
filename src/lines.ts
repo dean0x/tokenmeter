@@ -14,6 +14,7 @@ import {
   closeFd,
   defaultDeps,
   openRegularRead,
+  openStrictRead,
 } from "./fsafe.ts";
 
 export interface LineOptions {
@@ -21,6 +22,10 @@ export interface LineOptions {
   readonly offset: number;
   // Read budget for this call in bytes. Omitted means up to the file size.
   readonly maxBytes?: number;
+  // Require a private file with one link and enforce the strict file size limit.
+  readonly strict?: boolean;
+  // Byte cap before decode. Omitted means LINE_CAP_BYTES.
+  readonly lineCap?: number;
   // A line is delivered only if it holds at least one of these substrings.
   // Omitted or empty means every line passes. The test runs on bytes, before any decode.
   readonly prefilter?: readonly string[];
@@ -55,6 +60,10 @@ export type ParseReason = "bad_json" | "not_object";
 
 export type Row = Readonly<Record<string, unknown>>;
 
+export const CURSOR_LINE_CAP_BYTES = 4 * 1024;
+
+type OnLine = (line: string, raw: Uint8Array) => void;
+
 const NEWLINE = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 // Slack on the read loop bound, for short reads.
@@ -87,21 +96,22 @@ interface Counts {
 
 // Strips a trailing CR, skips an empty line, applies the pre-filter, then
 // decodes (invalid UTF-8 replaced) and delivers.
-function deliver(raw: Buffer, needles: readonly Buffer[], counts: Counts, onLine: (line: string) => void): void {
+function deliver(raw: Buffer, needles: readonly Buffer[], counts: Counts, onLine: OnLine): void {
   const end = raw.length > 0 && raw[raw.length - 1] === CARRIAGE_RETURN ? raw.length - 1 : raw.length;
   if (end === 0) return;
   const line = raw.subarray(0, end);
   counts.lines += 1;
   if (needles.length > 0 && !needles.some((needle) => line.includes(needle))) return;
   counts.delivered += 1;
-  onLine(DECODER.decode(line));
+  onLine(DECODER.decode(line), raw);
 }
 
 function scanOpened(
   file: OpenedFile,
   options: LineOptions,
-  onLine: (line: string) => void,
+  onLine: OnLine,
 ): Result<LineScan, FsError> {
+  const lineCap = options.lineCap ?? LINE_CAP_BYTES;
   const needles = (options.prefilter ?? []).map((text) => Buffer.from(text, "utf8"));
   const limit = options.maxBytes === undefined ? file.size : Math.min(file.size, options.offset + options.maxBytes);
   const counts: Counts = { lines: 0, delivered: 0, skippedLong: 0 };
@@ -134,7 +144,7 @@ function scanOpened(
       } else if (skipping) {
         skipping = false;
         counts.skippedLong += 1;
-      } else if (pendingLen + (newline - start) > LINE_CAP_BYTES) {
+      } else if (pendingLen + (newline - start) > lineCap) {
         counts.skippedLong += 1;
       } else {
         const piece = view.subarray(start, newline);
@@ -148,7 +158,7 @@ function scanOpened(
 
     if (start < n && !skipping) {
       const tailLength = n - start;
-      if (pendingLen + tailLength > LINE_CAP_BYTES) {
+      if (pendingLen + tailLength > lineCap) {
         skipping = true;
         pending = [];
         pendingLen = 0;
@@ -172,15 +182,17 @@ function scanOpened(
   });
 }
 
-// Delivers lines to `onLine`; the reader keeps none of them.
+// The raw view excludes LF and is valid only for the duration of the callback.
 export function readLines(
   path: string,
   options: LineOptions,
-  onLine: (line: string) => void,
+  onLine: OnLine,
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
+  const { lineCap } = options;
   if (!isCount(options.offset) || !isCount(options.maxBytes)) return err(BAD_INPUT);
-  const opened = openRegularRead(path, deps);
+  if (lineCap !== undefined && (!isCount(lineCap) || lineCap === 0 || lineCap > LINE_CAP_BYTES)) return err(BAD_INPUT);
+  const opened = options.strict ? openStrictRead(path, deps) : openRegularRead(path, deps);
   if (!opened.ok) return opened;
   try {
     const { identity } = options;
@@ -198,7 +210,7 @@ export function readLines(
 export function readRows(
   path: string,
   options: LineOptions,
-  onRow: (row: Row) => void,
+  onRow: (row: Row, raw: Uint8Array) => void,
   deps: FsDeps = defaultDeps(),
 ): Result<RowScan, FsError> {
   let rows = 0;
@@ -207,11 +219,11 @@ export function readRows(
   const scanned = readLines(
     path,
     options,
-    (line) => {
+    (line, raw) => {
       const parsed = parseRow(line);
       if (parsed.ok) {
         rows += 1;
-        onRow(parsed.value);
+        onRow(parsed.value, raw);
       } else if (parsed.error === "bad_json") {
         badJson += 1;
       } else {

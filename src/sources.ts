@@ -1,4 +1,4 @@
-// Row parsers for Claude transcripts and Codex rollouts (plan 3.3).
+// Row parsers for Claude transcripts, Codex rollouts and Cursor usage.
 //
 // Each parser takes one parsed row and returns a fixed record, or a skip reason
 // code. Only named fields are copied into new records. The parsed row, and every
@@ -18,6 +18,7 @@ import {
   folderKey as toFolderKey,
   ok,
   quotaPoint,
+  rawTokens,
   sanitizeModel,
   sanitizeTime,
   sanitizeTokens,
@@ -40,6 +41,9 @@ export const SKIP_REASONS = [
   "shared_id",
   "bad_token",
   "bad_time",
+  "bad_version",
+  "bad_field",
+  "cursor_error",
   "ignored_type",
   "repeat_event",
   "other_limit",
@@ -157,6 +161,74 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
     at: at.value,
     model,
     folderKey: folderOf(row["cwd"]),
+    tokens: tokens.value,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+export interface CursorEntry {
+  // Epoch milliseconds.
+  readonly at: number;
+  readonly model: string;
+  readonly runId: string | null;
+  readonly basis: "result" | "estimate";
+  readonly outcome: "end_turn" | "tool_use" | "max_tokens" | "stopped" | "error";
+  readonly tokens: TokenRecord;
+}
+
+function ownCursorField(row: Row, field: string): unknown {
+  return Object.hasOwn(row, field) ? row[field] : undefined;
+}
+
+function readCursorTokens(row: Row): Result<TokenRecord, "bad_token"> {
+  const input = sanitizeTokens(ownCursorField(row, "inputTokens"));
+  if (!input.ok) return input;
+  const output = sanitizeTokens(ownCursorField(row, "outputTokens"));
+  if (!output.ok) return output;
+  const cacheRead = sanitizeTokens(ownCursorField(row, "cacheReadTokens"));
+  if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = sanitizeTokens(ownCursorField(row, "cacheWriteTokens"));
+  if (!cacheWrite.ok) return cacheWrite;
+  return ok({
+    input: input.value,
+    cacheWrite5m: cacheWrite.value,
+    cacheWrite1h: 0,
+    cacheRead: cacheRead.value,
+    output: output.value,
+  });
+}
+
+export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, SkipReason> {
+  if (Object.hasOwn(row, "__proto__")) return err("bad_field");
+  if (ownCursorField(row, "v") !== 1) return err("bad_version");
+
+  const ts = ownCursorField(row, "ts");
+  if (typeof ts !== "string" || !ts.endsWith("Z")) return err("bad_time");
+  const at = sanitizeTime(ts, nowMs);
+  if (!at.ok) return at;
+  const day = ownCursorField(row, "day");
+  if (day !== ts.slice(0, 10) || day !== new Date(at.value).toISOString().slice(0, 10)) return err("bad_time");
+
+  const basis = ownCursorField(row, "source");
+  if (basis !== "result" && basis !== "estimate") return err("bad_field");
+  const outcome = ownCursorField(row, "outcome");
+  if (outcome !== "end_turn" && outcome !== "tool_use" && outcome !== "max_tokens" && outcome !== "stopped" && outcome !== "error") {
+    return err("bad_field");
+  }
+  const tokens = readCursorTokens(row);
+  if (!tokens.ok) return tokens;
+  // D6: Count an error only if its measured usage is not zero.
+  if (outcome === "error" && (basis === "estimate" || rawTokens(tokens.value) === 0)) return err("cursor_error");
+
+  return ok({
+    at: at.value,
+    model: sanitizeModel(ownCursorField(row, "model")),
+    runId: readId(ownCursorField(row, "runId")),
+    basis,
+    outcome,
     tokens: tokens.value,
   });
 }

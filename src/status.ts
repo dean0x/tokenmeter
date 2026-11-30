@@ -510,7 +510,7 @@ export interface BuildInput {
   readonly analysis: Analysis;
   readonly collectState: CollectState;
   readonly progressPct: number;
-  readonly roots: { readonly claude: RootState; readonly codex: RootState };
+  readonly roots: CollectReport["roots"];
   // The usage of every known window, split against every other known window.
   readonly usage: readonly WindowUsage[];
   readonly history: readonly TaskEntry[];
@@ -1022,8 +1022,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
-    // Proxy rows use the Claude root. This build has no Cursor reader.
-    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : "skipped")),
+    // Proxy rows use the Claude root.
+    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : input.roots.cursor ?? "skipped")),
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs),
@@ -1247,6 +1247,9 @@ const COUNTER_FIELDS = [
   "model_folds",
   "other_models",
   "bad_key",
+  "cursor_estimates",
+  "cursor_day_full",
+  "cursor_ports_capped",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1254,7 +1257,7 @@ type CounterField = (typeof COUNTER_FIELDS)[number];
 // Numbers and fixed codes only: no path, no name and no text from a source.
 export type Counters = { readonly [F in CounterField]: number } & {
   readonly stopped_by: CollectReport["stoppedBy"];
-  readonly roots: { readonly claude: RootState; readonly codex: RootState };
+  readonly roots: CollectReport["roots"];
   // Skipped rows by reason code.
   readonly skipped: Readonly<Record<string, number>>;
 };
@@ -1309,6 +1312,9 @@ export function countersOf({ report, quota, freeze, featuresRefused, estimateLog
     model_folds: report.rows.model_folds,
     other_models: report.rows.other_models,
     bad_key: report.rows.bad_key,
+    cursor_estimates: report.rows.cursorEstimates,
+    cursor_day_full: report.rows.cursorDayFull,
+    cursor_ports_capped: report.cursorPortsCapped,
   };
 }
 
@@ -1453,6 +1459,8 @@ function isCounters(value: unknown): value is Counters {
   if (roots === null || !ROOT_STATES.includes(String(roots["claude"])) || !ROOT_STATES.includes(String(roots["codex"]))) {
     return false;
   }
+  const cursor = roots["cursor"];
+  if (cursor !== undefined && (typeof cursor !== "string" || !ROOT_STATES.includes(cursor))) return false;
   const skipped = asRow(row["skipped"]);
   if (skipped === null) return false;
   const codes = Object.keys(skipped);
@@ -1471,6 +1479,9 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "model_folds",
   "other_models",
   "bad_key",
+  "cursor_estimates",
+  "cursor_day_full",
+  "cursor_ports_capped",
 ];
 
 function readCounters(value: unknown): Counters | null {

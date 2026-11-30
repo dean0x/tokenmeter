@@ -290,7 +290,25 @@ const FIXTURE_NAMES = [
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  "cursor-same-run.jsonl",
+  "cursor-usage.jsonl",
 ] as const;
+
+test("TP-35: the Cursor fixture probes the model, source and outcome fields", () => {
+  const rows = fixtureText("cursor-usage.jsonl").trimEnd().split("\n").map((line) => {
+    const parsed = parseJson(line);
+    assert.ok(parsed.ok);
+    const row = asRow(parsed.value);
+    assert.ok(row !== null);
+    return row;
+  });
+  for (const field of ["model", "source", "outcome"]) {
+    assert.ok(rows.some((row) => {
+      const value = row[field];
+      return typeof value === "string" && value.includes(CANARY);
+    }), field);
+  }
+});
 
 test("TP-10: the fixtures carry the canary in their text fields", () => {
   for (const name of FIXTURE_NAMES) {
@@ -302,6 +320,10 @@ test("TP-10: the fixtures carry the canary in their text fields", () => {
 test("TP-10: the JSON commands print and store no canary, and the bad lines were really read and counted", async (t) => {
   const w = makeWorld(t);
   plantSources(w, NOW - HOUR_MS);
+  const cursor = join(w.sb.home, ".cache", "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
+  mkdirSync(dirname(assertGuarded(cursor)), { recursive: true, mode: 0o700 });
+  plant(cursor, fixtureText("cursor-usage.jsonl"), NOW - HOUR_MS);
+  chmodSync(cursor, 0o600);
   const dataDir = w.sb.dataDir;
   for (const step of jsonSteps(w)) {
     const run = await runHere(w, step);
@@ -310,7 +332,12 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
     assert.equal(run.stdout.split("\n").length, 2, `${step.name}: one line of JSON`);
     assert.equal(run.stderr, "", `${step.name}: stderr`);
     assertNoCanaryStored(step.name, dataDir);
-    if (step.name === "collect") assertBadLinesWereRead(run.stdout);
+    if (step.name === "collect") {
+      assertBadLinesWereRead(run.stdout);
+      const counters = countersOf(run.stdout);
+      assert.equal(counters.cursor_estimates, 1);
+      assert.equal(asRow(counters.skipped)?.bad_field, 2);
+    }
   }
   assert.ok(filesUnder(dataDir).length >= 3, "the data folder holds files");
 });
