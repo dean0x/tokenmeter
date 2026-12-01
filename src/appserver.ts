@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { replyRows, type AccountRow, type UsageError } from "./account-usage.ts";
-import { RESET_SLACK_MS, asRow, err, ok, parseJson, quotaPoint, type Result } from "./core.ts";
+import { RESET_SLACK_MS, asRow, err, fitsFiveHour, ok, parseJson, quotaPoint, type Result } from "./core.ts";
 import type { CodexQuotaSample } from "./sources.ts";
 import { checkCodexVersion, runCodex, type CodexExchange, type CodexRunError, type CodexRunOptions, type ResolvedCodex } from "./spawn.ts";
 
@@ -43,8 +43,12 @@ function sample(value: unknown, at: number, reached: boolean): CodexQuotaSample 
   const mins = row["windowDurationMins"];
   if (mins !== 300 && mins !== 10_080) return null;
   const point = quotaPoint(row["usedPercent"], row["resetsAt"], at);
-  if (!point.ok || point.value.resetsAt > at + mins * 60_000 + RESET_SLACK_MS) return null;
-  return { ...point.value, window: mins === 300 ? "five_hour" : "week", at, reached };
+  if (!point.ok) return null;
+  const window = mins === 300 ? "five_hour" : "week";
+  const { resetsAt } = point.value;
+  const fits = window === "five_hour" ? fitsFiveHour(at, resetsAt) : resetsAt <= at + mins * 60_000 + RESET_SLACK_MS;
+  if (!fits) return null;
+  return { ...point.value, window, at, reached };
 }
 
 function reading(result: Row, at: number): Result<Reading, "shape"> {

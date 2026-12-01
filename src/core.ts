@@ -357,6 +357,10 @@ export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
 const MILLISECOND_EPOCH_FLOOR = 1e11;
 const MS_PER_SECOND = 1000;
 
+export function fitsFiveHour(at: number, resetsAt: number): boolean {
+  return at >= resetsAt - FIVE_HOUR_MS - RESET_SLACK_MS;
+}
+
 // A reset time in epoch seconds or milliseconds, as epoch milliseconds.
 export function epochMs(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;

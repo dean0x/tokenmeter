@@ -1194,6 +1194,22 @@ test("codex latest: inside one pass the highest percent of the newest reset time
   assert.deepEqual(observed(w, "five_hour"), mk("codex", "five_hour", NOW - MINUTE_MS, 7, FIVE_RESET_MS));
 });
 
+test("codex latest: a far five-hour reset does not win over a valid rollout in the same pass", (t) => {
+  const w = makeWorld(t);
+  const valid = mk("codex", "five_hour", NOW - MINUTE_MS, 25, FIVE_RESET_MS);
+  const far = mk("codex", "five_hour", NOW, 50, NOW + DAY_MS);
+  must(storeCodexQuota(w.dir, [valid, far], BASE_DEPS));
+  assert.deepEqual(observed(w, "five_hour"), valid);
+});
+
+test("codex latest: a valid rollout replaces a stored five-hour point with a far reset", (t) => {
+  const w = makeWorld(t);
+  const valid = mk("codex", "five_hour", NOW, 25, FIVE_RESET_MS);
+  writeLatest(w, { ...latestBody(null, null), codex: { five_hour: storedPoint(50, NOW + DAY_MS, NOW) } });
+  must(storeCodexQuota(w.dir, [valid], { ...BASE_DEPS, nowMs: () => NOW }));
+  assert.deepEqual(observed(w, "five_hour"), valid);
+});
+
 test("codex latest: the Claude windows of the latest file stay, and record keeps the Codex windows", (t) => {
   const w = makeWorld(t);
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(10, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));

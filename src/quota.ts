@@ -32,14 +32,13 @@
 import { join } from "node:path";
 import {
   EARLIEST_TIME_MS,
-  FIVE_HOUR_MS,
   FUTURE_SLACK_MS,
-  RESET_SLACK_MS,
   type QuotaPoint,
   type Result,
   asRow,
   checkQuotaPoint,
   err,
+  fitsFiveHour,
   ok,
   parseJson,
   quotaPoint,
@@ -325,7 +324,7 @@ function judgeCodex(stored: StoredWindow, window: QuotaWindow, nowMs: number): C
   const reading = judge(stored, nowMs);
   if (!reading.ok) return unknown(reading.error);
   const { usedPercent, resetsAt, at, src } = reading.value;
-  if (window === "five_hour" && at < resetsAt - FIVE_HOUR_MS - RESET_SLACK_MS) return unknown("out_of_range");
+  if (window === "five_hour" && !fitsFiveHour(at, resetsAt)) return unknown("out_of_range");
   return { known: true, usedPercent, resetsAt, at, src: src ?? "rollouts" };
 }
 
@@ -599,7 +598,8 @@ function storedKeys(path: string, deps: FsDeps): Set<string> {
 
 // Compare sources by time. The app-server wins a tie. Only two rollout points
 // use the reset and percent rule, which keeps restamped child copies in order.
-function replacesCodexPoint(old: StoredPoint, next: StoredPoint, nowMs: number): boolean {
+function replacesCodexPoint(window: QuotaWindow, old: StoredPoint, next: StoredPoint, nowMs: number): boolean {
+  if (window === "five_hour" && !fitsFiveHour(old.at, old.resetsAt)) return true;
   if (old.at > nowMs + FUTURE_SLACK_MS) return true;
   if (next.src === "appserver") return next.at >= old.at;
   if (old.src === "appserver") return next.at > old.at;
@@ -616,13 +616,14 @@ function latestCodexPoint(
   let best: RolloutQuotaSample | null = null;
   for (const sample of samples) {
     if (sample.window !== window) continue;
+    if (window === "five_hour" && !fitsFiveHour(sample.at, sample.resetsAt)) continue;
     if (best === null || (src === "appserver" ? sample.at >= best.at : beats(sample, best))) best = sample;
   }
   if (best === null) return null;
   const { usedPercent, resetsAt, at, reached = false } = best;
   const next = { usedPercent, resetsAt, at, src, reached };
   if (old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok) {
-    if (!replacesCodexPoint(old, next, nowMs)) return null;
+    if (!replacesCodexPoint(window, old, next, nowMs)) return null;
   }
   return next;
 }

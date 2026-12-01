@@ -27,7 +27,7 @@ import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
-import { QUOTA_LATEST_FILE } from "../src/quota.ts";
+import { QUOTA_LATEST_FILE, storeCodexQuota } from "../src/quota.ts";
 import {
   STATUS_FILE,
   type BuildInput,
@@ -159,6 +159,7 @@ function quotaStatusWorld(t: TestContext) {
   assert.ok(writeSnapshot(sandbox.dataDir, { stopped: null, data: snapshot, report }).ok);
   const latestPath = join(sandbox.dataDir, QUOTA_LATEST_FILE);
   return {
+    dataDir: sandbox.dataDir,
     writeQuota: (body: object | string) => {
       writeFileSync(latestPath, typeof body === "string" ? body : JSON.stringify(body), { mode: 0o600 });
     },
@@ -228,6 +229,25 @@ test("status reports an out-of-range Codex five-hour point and keeps the rollout
   assert.partialDeepStrictEqual(await w.run("status"), { subscriptions: [{ id: "codex", quota: {
     five_hour: null, seven_day: { pct: 24 }, source: "rollouts", unknown: { five_hour: "out_of_range", seven_day: null },
   } }] });
+});
+
+test("status shows the Codex five-hour forecast after a valid rollout replaces a far reset", async (t) => {
+  const w = quotaStatusWorld(t);
+  const at = QUOTA_NOW;
+  const resetsAt = at + 3 * HOUR;
+  w.writeQuota({ version: 1, claude: {}, codex: { five_hour: { usedPercent: 50, at, resetsAt: at + 24 * HOUR } } });
+  assert.ok(storeCodexQuota(w.dataDir, [{ window: "five_hour", usedPercent: 40, at, resetsAt }], {
+    ...defaultDeps(), nowMs: () => at,
+  }).ok);
+
+  const reading = { pct: 40, at, resets_at: resetsAt };
+  assert.partialDeepStrictEqual(await w.run("status"), {
+    subscriptions: [{ id: "codex", quota: { five_hour: reading, unknown: { five_hour: null }, source: "rollouts" } }],
+    limits: [{
+      id: "codex", five_hour: { ...reading, source: "rollouts" },
+      forecast: { five_hour: { burn_pct_per_h: 20, at_reset_pct: 100, runs_out_at: resetsAt, at, basis: "latest sample" } },
+    }],
+  });
 });
 
 test("status does not fall back to the Codex snapshot when no saved window is usable", async (t) => {
