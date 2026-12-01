@@ -14,15 +14,18 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { ERROR_CODES, asRow, parseJson } from "../src/core.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
+import { writeAppServerSetting } from "../src/config.ts";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
+import { storeAppServerReading } from "../src/quota.ts";
 import { LEDGER_FILE } from "../src/store.ts";
+import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 import { probeStarts } from "./spawn-probe.ts";
 
@@ -522,6 +525,28 @@ test("record and statusline start no process", (t) => {
   const input = statuslineJson(false);
   for (const command of ["record", "statusline"] as const) {
     assert.deepEqual(probeStarts(box, command, env, input).starts, [], command);
+  }
+});
+
+test("status and usage start no process when a Codex refresh is due", async (t) => {
+  const w = makeWorld(t);
+  const { sb: box } = w;
+  const collected = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
+  assert.equal(collected.code, 0, collected.stdout);
+  const env = { ...box.env, PATH: box.path("bin") };
+  writeFakeCodex(env.PATH, "rpc");
+  assert.ok(writeAppServerSetting(box.dataDir, "on").ok);
+  const now = Date.now();
+  const stored = storeAppServerReading(box.dataDir, [
+    { window: "five_hour", at: now - 120_000, usedPercent: 24, resetsAt: now + HOUR_MS, reached: false },
+  ]);
+  assert.ok(stored.ok && stored.value.latestWritten);
+
+  for (const command of ["status", "usage"] as const) {
+    const { stdout, starts } = probeStarts(box, command, env);
+    assert.deepEqual(starts, [], command);
+    assert.equal(jsonObject(stdout).ok, true, command);
+    assert.equal(existsSync(join(box.dataDir, "app-server-calls")), false, command);
   }
 });
 

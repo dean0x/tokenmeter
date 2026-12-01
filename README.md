@@ -59,8 +59,8 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints the last result of `collect`, the latest Claude quota, available Codex account totals, and `periods` (days, weeks and months). It never reads the logs. |
-| `tokenmeter usage` | The same as `status`, with up to 200 model families. `status` shows the top 8. |
+| `tokenmeter status` | Prints the last result of `collect`, saved quotas for Claude and Codex, available Codex account totals, calendar periods and rolling windows. It never reads the logs or starts a process. |
+| `tokenmeter usage` | The same as `status`, with up to 200 families in the top-level `models` list. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints an estimate for each. |
@@ -122,9 +122,9 @@ The folder holds no log file path, session ID or text from a session.
 | Dedupe files | 64 MiB per file | JSON wrapper plus the reply or event entries. At 625 bytes per entry, 107,374 entries fit. |
 | `windows.json` | 4 MiB | JSON wrapper plus up to 500 windows and 500 open items. |
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
-| `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families and no period lists. |
+| `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
-| `status` and `usage` output | 900 KiB | Status fields plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| `status` and `usage` output | 900 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
@@ -159,13 +159,14 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 |---|---|---|
 | `tokenmeter` was not found | `not_installed` | A tool that calls tokenmeter reports this when the command is missing. tokenmeter itself never prints it. |
 | Never collected | `not_collected` | Run `tokenmeter collect`. |
-| Scan backlog | ok, `collect.state: counting` | The scan is not complete. This includes the one-time re-read after the update. `progress_pct` shows the progress. No period row is full. |
+| Scan backlog | ok, `collect.state: counting` | The scan is not complete. This includes the one-time re-read after the update. `progress_pct` shows the progress. No period row is full and no rolling window is complete. |
 | Damaged store file | `store_corrupt` | `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program | `store_newer` | A newer tokenmeter wrote the data. Nothing is written. Update tokenmeter. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Damaged or newer days file | ok, `periods: null`, `periods_error` | `status` and `usage` print all their other fields. `periods_error` is `store_corrupt` or `store_newer`. `collect` stops with that code. Delete `days.json` to clear it. See "Days, weeks and months". |
+| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window and sets their `use_d30` to `null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See the section about the data folder. |
-| No Claude samples | ok, `quota.source: none` | No status line has run `record` or `statusline` yet. |
+| No usable Claude quota | ok, `quota.source: none` | Neither saved window has a usable value. Run `record` or `statusline` from the Claude Code status line. |
+| No usable Codex quota window | ok, `quota.unknown` | The window is `null`. `missing` means no saved window. `bad_shape` means invalid data. A window whose reset time has passed is `stale`. An invalid time or percent gives `out_of_range`. |
 | Codex folder missing | ok, `root: root_missing` | No local Codex logs are available. |
 | Codex account data absent, damaged or at least 24 hours old | ok, `source: logs` | `status` and `usage` use log totals. `account` and `subs.codex.account` are `null`. |
 | No calibration | ok, `calibration: null` | Shares of the week are not ready yet. |
@@ -179,9 +180,11 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | Node older than 22.0 | `node_too_old` | Install a newer Node. |
 | Unexpected failure | `internal_error` | No text of the failure is printed. |
 
-A window of the Claude quota that has no usable value shows a reason code instead:
+An unknown Claude or Codex quota window has a reason in `quota.unknown`:
 `missing`, `unsafe`, `too_large`, `bad_shape`, `out_of_range`, `stale`, `absent`, `bad_percent` or `bad_reset`.
-A display should show `?` for it.
+Show `?` for an unknown window.
+If the latest file has no Codex section, both Codex windows show `missing`, even if the snapshot has a quota.
+A Codex five-hour sample taken more than 5 hours and 5 minutes before its reset gives `out_of_range`.
 
 ## What it counts
 
@@ -190,11 +193,17 @@ Model-scoped weekly limits (Opus, Sonnet) and Claude Desktop transcripts do not.
 
 The Claude quota comes from the status line, with `record` or `statusline`.
 `collect` gets Codex quota from the session logs. The [HUD refresh](#codex-quota-for-a-hud) can also read current limits from Codex.
+`status` and `usage` read the quotas for both subscriptions from `quota-latest.json` when they run. They do not use the quotas in the snapshot.
+The Codex subscription's `quota.source` is `appserver` if at least one known window came from the app-server.
+If all known windows came from the logs, the source is `rollouts`. If neither window is known, it is `none`.
+Use `limits` for the source of each window.
 
-The forecast uses one reading of the week percent.
-The burn is the percent used, divided by the hours from the week start to the time of that reading.
-The run-out time and `at_reset_pct` use the same burn and the same reading.
-`forecast.at` is the time of that reading, in milliseconds. It is the last time the percent was seen, also for Claude.
+The subscription forecast uses the latest usable seven-day reading. `limits` also has a five-hour forecast for Codex, but not for Claude.
+`burn_pct_per_h` is the percent used, divided by the hours from the window start to the sample time.
+`runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
+`forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.
+If the sample is in the first 3 percent of the window, the forecast is `null`.
+`runs_out_at` is `null` if the forecast does not reach the limit by the reset.
 
 A token count has five columns: input, cache write (5 minutes), cache write (1 hour), cache read and output.
 A weighted count adds them with the weights 1, 1.25, 2, 0.1 and 5.
@@ -783,9 +792,10 @@ It reports whether the backfill ran, how many files it read and rows it added, a
 
 ### The periods of status and usage
 
-`status` and `usage` add `periods` and `periods_error`. They read `days.json` when they run, so `periods` is not in the snapshot.
-A folder with no `days.json` gives empty lists.
-A damaged or newer `days.json` does not stop the command. All the other fields stay, `periods` is `null`, and `periods_error` is `store_corrupt` or `store_newer`.
+`status` and `usage` read `days.json` once for `periods` and `rolling`. These fields are not in the snapshot.
+A folder with no `days.json` gives empty period lists and zero rolling totals.
+A damaged or oversize `days.json` gives `store_corrupt`. A file from a newer store version gives `store_newer`.
+See [Error and empty states](#error-and-empty-states) for the output on a days file fault. An `internal_error` still fails the command.
 `periods_error` is `null` when `periods` is there.
 
 ```json
@@ -836,14 +846,15 @@ A week or month row omits extra family names after the first 16. `periods.cut` d
 ## Time
 
 Every time in the JSON is in milliseconds since 1970.
-Today and the month follow the time zone of the process.
-The days of `days.json` follow the zone of the `collect` process.
+Today and the month follow the time zone of the process. `rolling.today` uses the zone of `status` or `usage`.
+The days of `days.json` follow the zone of the `collect` process. The commands do not shift those dates.
+Each rolling window includes stored day rows up to two days after `rolling.today` to allow for a clock or zone change.
 `TZ` sets the zone, for example on a remote server: `TZ=Europe/Berlin tokenmeter collect`.
 
 Codex reports account totals by UTC date. A period row matches those date names without a time zone shift.
 The Codex subscription month uses the date names of the local month to select UTC dates.
 The Codex subscription week selects whole UTC dates for both sources. Noon must be at or after the week start and before the week end.
-After a reset, that sum uses the new week. The saved `week` and log columns stay the same until the next `collect`.
+After a scheduled reset, that sum advances by whole weeks from the saved reset time. The saved `week` and log columns stay the same until the next `collect`.
 The noon rule applies only if the week has a reset time. Without a reset time, the sum uses the current UTC date and the six UTC dates before it.
 The account-only sum for period rows uses the dates between the oldest and newest stored dates. A gap in that span counts as zero.
 A period that overlaps only part of that span can show a partial account sum. A period outside the span has no account sum.
@@ -922,6 +933,7 @@ The names of the fields are in snake_case. Times are in milliseconds since 1970.
 Match subscriptions by `id`, not by `label`.
 Each subscription token period has `total` in raw tokens and `source` as `logs`, `account` or `mixed`.
 Today always uses the logs. Claude uses the logs for all periods.
+A new Codex quota reset does not change the saved `week` or its log tokens. Task week shares can be `null` until the next `collect`.
 
 For the Codex week and month, use the account value for each UTC date it reports.
 For other dates, use the Codex log total for that UTC date. A `mixed` total adds no date twice.
@@ -954,9 +966,53 @@ The top-level `routes` list has totals for `proxy` and `cursor`, separate from `
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
 Proxy uses the Claude log root. Cursor uses the subswitch usage root.
 An older snapshot can have an empty `routes` list until the next `collect`.
-Proxy and Cursor use the last seven days for their status week. Claude and Codex use their quota weeks.
+Proxy and Cursor use the last seven days for their status week. Claude and Codex use their quota weeks when available.
 The status family week adds each route's own week.
 The `periods` lists use the same local calendar week for all routes.
+
+### Rolling windows, providers and limits
+
+Both `status` and `usage` return `rolling`, `rolling_error` and `limits`.
+`rolling.today` is a local date in `YYYY-MM-DD` format. `d1` starts today, `d7` starts 6 days before today, and `d30` starts 29 days before today.
+Each window has `start` and `end` in the same format. `end` is today, even if the window includes future rows as described under [Time](#time).
+`complete` is `true` only if `collect.state` is `ok` and `start` is after the first day with data in the store horizon.
+If the backfill was cut, `start` must also be after `cutThrough` in `days.json`.
+Check `collect.at` for the age of the data. `complete` does not tell you how recently `collect` ran.
+
+`d7` uses whole local dates. `routes[].tokens.week` uses a seven-day span of time slots from the last `collect`.
+`subscriptions[].tokens.week` uses the saved subscription period and can include Codex account totals.
+All `rolling` totals come from log day rows only, including Codex totals.
+
+- `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
+  Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
+- `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
+- `models` lists up to 16 families by weighted tokens, largest first. Ties go in name order.
+  Each row has `model` (the family name), `raw`, `in` and `out`. `models_other.count` counts the available families that did not fit.
+- `rolling_error` is `null` when `rolling` is present. On a days file fault, see [Error and empty states](#error-and-empty-states).
+
+The split of the `proxy` route is a guess by model name. It ignores case and uses the first match:
+
+| Model name | Provider ID |
+|---|---|
+| Contains `gemini` | `gemini` |
+| Has no `/` and starts with `kimi`, `k3` or `moonshot` | `kimi` |
+| Contains `/` | `together` |
+| Any other name | `proxy_other` |
+
+The other routes keep their own provider IDs. This includes Codex replies from Claude-format logs that count as Codex.
+The named proxy totals are lower bounds for this split. The store folds names past 32 per route per month, and each day keeps at most 40 models.
+For each day and token column, `proxy_other` is the proxy route total minus the named parts, with a minimum of zero.
+Each provider's `cache_hit_rate` is `raw.cache_read / in`, or `null` if `in` is zero.
+If a proxy reports cache reads as input, those reads do not count toward the hit rate.
+
+`limits` lists providers in the same order as `providers`. `use_d30` is the provider's `{in, out}` from `d30`, or `null` if `rolling` is `null`.
+
+- Claude and Codex have `has_limit: true`. They appear if they have nonzero `d30` use or at least one known quota window.
+  Each known window (`five_hour` or `seven_day`) has `pct`, `resets_at`, `at` and `source` (`record`, `rollouts` or `appserver`).
+  An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
+  `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
+- Other providers appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
+  `has_limit: false` means tokenmeter has no quota source for that provider.
 
 ### Codex quota for a HUD
 
@@ -988,8 +1044,11 @@ tokenmeter config app_server off
 ```
 
 The off switch prevents new Codex processes and stops the account usage request. The refresh still reads the local logs.
-Saved account totals stay available until they expire. `status` and `usage` do not start a refresh.
+Saved account totals stay available until they expire.
 Run `tokenmeter config app_server on` to enable both requests again.
+
+For current Codex readings, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
+`status` and `usage` read the saved values. They do not start a refresh or any other process.
 
 ### Keep the numbers fresh
 

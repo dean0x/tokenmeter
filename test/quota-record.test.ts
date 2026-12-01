@@ -40,6 +40,7 @@ import {
   quotaMonthFile,
   readCodexLatest,
   readLatestQuota,
+  readLatestQuotas,
   readObservations,
   readQuotaSamples,
   recordStatuslineQuota,
@@ -741,6 +742,107 @@ test("reasons: a stored reason that is not one of the codes reads as bad_shape",
 
 const UNKNOWN_MISSING = { known: false, reason: "missing" } as const;
 
+test("reader: one checked file read gives both providers and the Codex sources", (t) => {
+  const w = makeWorld(t);
+  const week = storedPoint(40, WEEK_RESET_MS, NOW);
+  const appserver = { ...storedPoint(25, FIVE_RESET_MS, NOW), src: "appserver", reached: true };
+  writeLatest(w, { ...latestBody(null, week), codex: { five_hour: appserver, week } });
+  let reads = 0;
+  const view = readLatestQuotas(w.dir, NOW, {
+    ...BASE_DEPS,
+    get uid() {
+      reads += 1;
+      return BASE_DEPS.uid;
+    },
+  });
+  assert.deepEqual(view, {
+    claude: { five_hour: UNKNOWN_MISSING, week: { known: true, ...week } },
+    codex: {
+      five_hour: { known: true, usedPercent: 25, resetsAt: FIVE_RESET_MS, at: NOW, src: "appserver" },
+      week: { known: true, ...week, src: "rollouts" },
+    },
+  });
+  assert.equal(reads, 1);
+});
+
+test("reader: Codex windows that end at or before now are stale", (t) => {
+  const w = makeWorld(t);
+  writeLatest(w, {
+    ...latestBody(null, null),
+    codex: { five_hour: storedPoint(25, NOW, NOW - HOUR_MS), week: storedPoint(40, NOW - 1, NOW - DAY_MS) },
+  });
+  const stale = { known: false, reason: "stale" };
+  assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS).codex, { five_hour: stale, week: stale });
+});
+
+test("reader: the Codex five-hour window accepts the slack edge but not an earlier sample", (t) => {
+  const w = makeWorld(t);
+  const edge = FIVE_RESET_MS - 5 * HOUR_MS - 5 * MINUTE_MS;
+  const week = storedPoint(40, NOW + 7 * DAY_MS, NOW);
+  const outOfRange = { known: false, reason: "out_of_range" };
+  const cases: readonly [number, number, object][] = [
+    [edge, FIVE_RESET_MS, { known: true, ...storedPoint(25, FIVE_RESET_MS, edge), src: "rollouts" }],
+    [edge - 1, FIVE_RESET_MS, outOfRange],
+    [NOW, NOW + 7 * DAY_MS, outOfRange],
+    [NOW + 1, NOW + 1, outOfRange],
+  ];
+  for (const [at, resetsAt, expected] of cases) {
+    writeLatest(w, { ...latestBody(null, null), codex: { five_hour: storedPoint(25, resetsAt, at), week } });
+    assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS).codex, {
+      five_hour: expected,
+      week: { known: true, ...week, src: "rollouts" },
+    }, `sample at ${at}, reset at ${resetsAt}`);
+  }
+});
+
+test("reader: a file with no Codex section has two missing Codex windows", (t) => {
+  const w = makeWorld(t);
+  writeLatest(w, latestBody(storedPoint(25, FIVE_RESET_MS, NOW), null));
+  assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS).codex, { five_hour: UNKNOWN_MISSING, week: UNKNOWN_MISSING });
+});
+
+test("reader: an invalid Codex section gives bad_shape for both windows and keeps the Claude quota", (t) => {
+  const w = makeWorld(t);
+  const week = storedPoint(40, WEEK_RESET_MS, NOW);
+  const bad = { known: false, reason: "bad_shape" };
+  writeLatest(w, { ...latestBody(null, week), codex: [] });
+  assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS), {
+    claude: { five_hour: UNKNOWN_MISSING, week: { known: true, ...week } },
+    codex: { five_hour: bad, week: bad },
+  });
+});
+
+test("reader: each bad Codex window gives its own reason without a change to Claude", (t) => {
+  const w = makeWorld(t);
+  const five = storedPoint(25, FIVE_RESET_MS, NOW);
+  writeLatest(w, {
+    ...latestBody(five, null),
+    codex: { five_hour: { ...five, src: "other" }, week: { reason: "bad_percent", at: NOW } },
+  });
+  assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS), {
+    claude: { five_hour: { known: true, ...five }, week: UNKNOWN_MISSING },
+    codex: { five_hour: { known: false, reason: "bad_shape" }, week: { known: false, reason: "bad_percent" } },
+  });
+});
+
+test("reader: a file fault gives the same reason to all four windows", (t) => {
+  const w = makeWorld(t);
+  const five = storedPoint(25, FIVE_RESET_MS, NOW);
+  const good = { ...latestBody(five, null), codex: { five_hour: five } };
+  const cases = [
+    { reason: "missing" },
+    { reason: "bad_shape", body: "{not json" },
+    { reason: "too_large", body: JSON.stringify(good) + " ".repeat(4 * KIB) },
+    { reason: "unsafe", body: good, mode: 0o644 },
+  ];
+  for (const { reason, body, mode } of cases) {
+    if (body !== undefined) writeLatest(w, body, mode);
+    const unknown = { known: false, reason };
+    const section = { five_hour: unknown, week: unknown };
+    assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS), { claude: section, codex: section }, reason);
+  }
+});
+
 test("reader: no file reads as unknown", (t) => {
   const w = makeWorld(t);
   assert.deepEqual(readLatestQuota(w.dir, NOW, BASE_DEPS), { five_hour: UNKNOWN_MISSING, week: UNKNOWN_MISSING });
@@ -1090,6 +1192,22 @@ test("codex latest: inside one pass the highest percent of the newest reset time
   must(storeCodexQuota(w.dir, samples, BASE_DEPS));
   assert.deepEqual(observed(w, "week"), mk("codex", "week", NOW - MINUTE_MS, 40, WEEK_RESET_MS));
   assert.deepEqual(observed(w, "five_hour"), mk("codex", "five_hour", NOW - MINUTE_MS, 7, FIVE_RESET_MS));
+});
+
+test("codex latest: a far five-hour reset does not win over a valid rollout in the same pass", (t) => {
+  const w = makeWorld(t);
+  const valid = mk("codex", "five_hour", NOW - MINUTE_MS, 25, FIVE_RESET_MS);
+  const far = mk("codex", "five_hour", NOW, 50, NOW + DAY_MS);
+  must(storeCodexQuota(w.dir, [valid, far], BASE_DEPS));
+  assert.deepEqual(observed(w, "five_hour"), valid);
+});
+
+test("codex latest: a valid rollout replaces a stored five-hour point with a far reset", (t) => {
+  const w = makeWorld(t);
+  const valid = mk("codex", "five_hour", NOW, 25, FIVE_RESET_MS);
+  writeLatest(w, { ...latestBody(null, null), codex: { five_hour: storedPoint(50, NOW + DAY_MS, NOW) } });
+  must(storeCodexQuota(w.dir, [valid], { ...BASE_DEPS, nowMs: () => NOW }));
+  assert.deepEqual(observed(w, "five_hour"), valid);
 });
 
 test("codex latest: the Claude windows of the latest file stay, and record keeps the Codex windows", (t) => {

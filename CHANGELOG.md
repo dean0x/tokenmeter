@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Add `rolling`, `rolling_error` and `limits` to `status` and `usage`. See log totals for 1, 7 and 30 local days, with provider totals, top models and cache hit rates.
+- Read the Codex subscription quota and weekly forecast from the latest saved quota, not from the snapshot. `quota.source` can now be `appserver`.
+  The Codex `week` period and `tokens.week` stay from the last `collect`, so they can be older than a new quota reset.
+- Show the source of each quota window and a Codex five-hour forecast in `limits`. Call `hud` to refresh Codex readings; `status` and `usage` start no process.
+
 ## 0.6.0
 
 - Use walk-forward errors to set shared task ranges. The new ranges can change `error_factor` and `bias`. Both still use the geometric middle of the range.

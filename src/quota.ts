@@ -38,6 +38,7 @@ import {
   asRow,
   checkQuotaPoint,
   err,
+  fitsFiveHour,
   ok,
   parseJson,
   quotaPoint,
@@ -210,11 +211,22 @@ export type UnknownReason =
   | "stale"
   | WindowReason;
 
-export type QuotaReading =
-  | { readonly known: true; readonly usedPercent: number; readonly resetsAt: number; readonly at: number }
-  | { readonly known: false; readonly reason: UnknownReason };
+interface KnownQuotaReading extends QuotaPoint {
+  readonly known: true;
+  readonly at: number;
+}
 
+type UnknownReading = { readonly known: false; readonly reason: UnknownReason };
+
+export type QuotaReading = KnownQuotaReading | UnknownReading;
+export type CodexQuotaReading = (KnownQuotaReading & { readonly src: CodexSource }) | UnknownReading;
 export type LatestQuota = { readonly [W in QuotaWindow]: QuotaReading };
+export type CodexLatestQuota = { readonly [W in QuotaWindow]: CodexQuotaReading };
+
+export interface LatestQuotas {
+  readonly claude: LatestQuota;
+  readonly codex: CodexLatestQuota;
+}
 
 interface StoredPoint extends QuotaPoint {
   // The last time the percent was confirmed, epoch milliseconds.
@@ -267,6 +279,7 @@ function storedWindow(value: unknown): StoredWindow {
 
 function storedSection(value: unknown): StoredSection {
   const section = asRow(value);
+  if (value !== undefined && section === null) return { five_hour: err("bad_shape"), week: err("bad_shape") };
   return { five_hour: storedWindow(section?.["five_hour"]), week: storedWindow(section?.["week"]) };
 }
 
@@ -284,29 +297,53 @@ function loadStored(dataDir: string, deps: FsDeps): Result<StoredFile, UnknownRe
   return ok({ claude: storedSection(root?.["claude"]), codex: storedSection(root?.["codex"]) });
 }
 
-function unknown(reason: UnknownReason): QuotaReading {
+function unknown(reason: UnknownReason): UnknownReading {
   return { known: false, reason };
 }
 
-function judge(stored: StoredWindow, nowMs: number): QuotaReading {
-  if (!stored.ok) return unknown("bad_shape");
+function judge(stored: StoredWindow, nowMs: number): Result<StoredPoint, UnknownReason> {
+  if (!stored.ok) return stored;
   const point = stored.value;
-  if (point === null) return unknown("missing");
-  if (isStoredReason(point)) return unknown(point.reason);
-  if (!(point.at >= EARLIEST_TIME_MS && point.at <= nowMs + FUTURE_SLACK_MS)) return unknown("out_of_range");
-  if (!checkQuotaPoint(point.usedPercent, point.resetsAt, point.at).ok) return unknown("out_of_range");
+  if (point === null) return err("missing");
+  if (isStoredReason(point)) return err(point.reason);
+  if (!(point.at >= EARLIEST_TIME_MS && point.at <= nowMs + FUTURE_SLACK_MS)) return err("out_of_range");
+  if (!checkQuotaPoint(point.usedPercent, point.resetsAt, point.at).ok) return err("out_of_range");
   // The window has ended: the percent belongs to a period that is over.
-  if (point.resetsAt <= nowMs) return unknown("stale");
-  return { known: true, usedPercent: point.usedPercent, resetsAt: point.resetsAt, at: point.at };
+  if (point.resetsAt <= nowMs) return err("stale");
+  return ok(point);
 }
 
-// The Claude quota of the latest file. Never fails: a missing, unsafe, over-size,
-// damaged, out of range or ended reading is unknown.
-export function readLatestQuota(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuota {
+function judgeClaude(stored: StoredWindow, nowMs: number): QuotaReading {
+  const reading = judge(stored, nowMs);
+  if (!reading.ok) return unknown(reading.error);
+  const { usedPercent, resetsAt, at } = reading.value;
+  return { known: true, usedPercent, resetsAt, at };
+}
+
+function judgeCodex(stored: StoredWindow, window: QuotaWindow, nowMs: number): CodexQuotaReading {
+  const reading = judge(stored, nowMs);
+  if (!reading.ok) return unknown(reading.error);
+  const { usedPercent, resetsAt, at, src } = reading.value;
+  if (window === "five_hour" && !fitsFiveHour(at, resetsAt)) return unknown("out_of_range");
+  return { known: true, usedPercent, resetsAt, at, src: src ?? "rollouts" };
+}
+
+// One checked file read gives both providers' quotas. Each unknown window has a reason.
+export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuotas {
   const stored = loadStored(dataDir, deps);
-  if (!stored.ok) return { five_hour: unknown(stored.error), week: unknown(stored.error) };
-  const { claude } = stored.value;
-  return { five_hour: judge(claude.five_hour, nowMs), week: judge(claude.week, nowMs) };
+  if (!stored.ok) {
+    const section = { five_hour: unknown(stored.error), week: unknown(stored.error) };
+    return { claude: section, codex: section };
+  }
+  const { claude, codex } = stored.value;
+  return {
+    claude: { five_hour: judgeClaude(claude.five_hour, nowMs), week: judgeClaude(claude.week, nowMs) },
+    codex: { five_hour: judgeCodex(codex.five_hour, "five_hour", nowMs), week: judgeCodex(codex.week, "week", nowMs) },
+  };
+}
+
+export function readLatestQuota(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuota {
+  return readLatestQuotas(dataDir, nowMs, deps).claude;
 }
 
 function observedPoint(entry: StoredWindow, nowMs: number): StoredPoint | null {
@@ -561,7 +598,8 @@ function storedKeys(path: string, deps: FsDeps): Set<string> {
 
 // Compare sources by time. The app-server wins a tie. Only two rollout points
 // use the reset and percent rule, which keeps restamped child copies in order.
-function replacesCodexPoint(old: StoredPoint, next: StoredPoint, nowMs: number): boolean {
+function replacesCodexPoint(window: QuotaWindow, old: StoredPoint, next: StoredPoint, nowMs: number): boolean {
+  if (window === "five_hour" && !fitsFiveHour(old.at, old.resetsAt)) return true;
   if (old.at > nowMs + FUTURE_SLACK_MS) return true;
   if (next.src === "appserver") return next.at >= old.at;
   if (old.src === "appserver") return next.at > old.at;
@@ -578,13 +616,14 @@ function latestCodexPoint(
   let best: RolloutQuotaSample | null = null;
   for (const sample of samples) {
     if (sample.window !== window) continue;
+    if (window === "five_hour" && !fitsFiveHour(sample.at, sample.resetsAt)) continue;
     if (best === null || (src === "appserver" ? sample.at >= best.at : beats(sample, best))) best = sample;
   }
   if (best === null) return null;
   const { usedPercent, resetsAt, at, reached = false } = best;
   const next = { usedPercent, resetsAt, at, src, reached };
   if (old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok) {
-    if (!replacesCodexPoint(old, next, nowMs)) return null;
+    if (!replacesCodexPoint(window, old, next, nowMs)) return null;
   }
   return next;
 }

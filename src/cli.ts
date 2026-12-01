@@ -62,8 +62,9 @@ import {
 } from "./fsafe.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
-import { readLatestQuota, storeCodexQuota } from "./quota.ts";
+import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
+import { type LimitJson, type RollingJson, limitsOf, rollingOf } from "./rolling.ts";
 import { type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
 import { statuslineMain } from "./statusline.ts";
 import {
@@ -77,8 +78,8 @@ import {
   claudeQuotaJson,
   countersOf,
   estimateJson,
-  overlayClaudeQuota,
   overlayCodexAccount,
+  overlayLatestQuota,
   progressPercent,
   readSnapshot,
   withTopModels,
@@ -466,6 +467,7 @@ interface Current {
   readonly dataDir: string;
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
+  readonly quotas: LatestQuotas;
   readonly nowMs: number;
 }
 
@@ -475,10 +477,10 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
   const { dataDir } = loaded.value;
   const { deps, env, zone } = ctx.io;
   const nowMs = deps.nowMs();
-  const latest = readLatestQuota(dataDir, nowMs, deps);
-  const withQuota = overlayClaudeQuota(loaded.value.data, latest, poolFromEnv(env), nowMs);
+  const quotas = readLatestQuotas(dataDir, nowMs, deps);
+  const withQuota = overlayLatestQuota(loaded.value.data, quotas, poolFromEnv(env), nowMs);
   const account = readAccountUsage(dataDir, nowMs, deps);
-  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, nowMs });
+  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, quotas, nowMs });
 }
 
 // The first day of the week: the flag, else the first weekday of the locale.
@@ -488,17 +490,18 @@ function weekStartOf(ctx: Ctx): Result<Weekday, ErrorRecord> {
   return isWeekday(flag) ? ok(flag) : fail("usage_error");
 }
 
-// The faults of days.json that status and usage tell in `periods_error` and do
-// not fail on: the rest of their output does not depend on the file.
+// A days fault leaves the rest of the status and usage output available.
 type DaysFault = Exclude<StoreError["code"], "internal_error">;
 
-function isDaysFault(code: StoreError["code"]): code is DaysFault {
-  return code !== "internal_error";
-}
+type StatusWithRolling = StatusData & {
+  readonly rolling: RollingJson | null;
+  readonly rolling_error: DaysFault | null;
+  readonly limits: readonly LimitJson[];
+};
 
 // The bytes that the periods may take: the budget of the whole output less the
 // output without them.
-function periodsBudget(rest: StatusData): number {
+function periodsBudget(rest: StatusWithRolling): number {
   const framed = JSON.stringify({ schema: SCHEMA_ID, ok: true, data: { ...rest, periods: null, periods_error: null } });
   // One more byte for the line end.
   return Math.max(0, STATUS_OUTPUT_MAX_BYTES - Buffer.byteLength(framed) - 1);
@@ -509,35 +512,35 @@ interface PeriodsPart {
   readonly periods_error: DaysFault | null;
 }
 
-// The days, weeks and months come from days.json, read when the command runs:
-// the snapshot stays small, and a day row is as new as the last collect. A damaged,
-// newer or too large file gives no periods and its code; any other fault fails.
-function periodsPart(ctx: Ctx, current: Current, shaped: StatusData, weekStart: Weekday): Result<PeriodsPart, ErrorRecord> {
-  const { dataDir, account, nowMs } = current;
-  const rows = loadDayRows(dataDir, ctx.io.deps);
-  if (!rows.ok) {
-    return isDaysFault(rows.error.code) ? ok({ periods: null, periods_error: rows.error.code }) : fail(rows.error.code);
-  }
+function periodsPart(
+  ctx: Ctx, current: Current, rows: ReturnType<typeof loadDayRows>, shaped: StatusWithRolling, weekStart: Weekday,
+): PeriodsPart {
+  if (!rows.ok) return { periods: null, periods_error: shaped.rolling_error };
   const periods = periodsOf({
     rows: rows.value,
     zone: ctx.io.zone,
-    nowMs,
+    nowMs: current.nowMs,
     weekStart,
     collect: { at: shaped.collect.at, complete: shaped.collect.state === "ok" },
-    account,
+    account: current.account,
     maxBytes: periodsBudget(shaped),
   });
-  return ok({ periods, periods_error: null });
+  return { periods, periods_error: null };
 }
 
-function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): Result<unknown, ErrorRecord> {
+function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): Result<StatusWithRolling & PeriodsPart, ErrorRecord> {
   const weekStart = weekStartOf(ctx);
   if (!weekStart.ok) return weekStart;
   const current = currentStatus(ctx);
   if (!current.ok) return current;
-  const shaped = shape(current.value.data);
-  const part = periodsPart(ctx, current.value, shaped, weekStart.value);
-  return part.ok ? ok({ ...shaped, ...part.value }) : part;
+  const { dataDir, data, quotas, nowMs } = current.value;
+  const { deps, zone } = ctx.io;
+  const rows = loadDayRows(dataDir, deps);
+  const rolling_error = rows.ok ? null : rows.error.code;
+  if (rolling_error === "internal_error") return fail(rolling_error);
+  const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect }) : null;
+  const shaped = { ...shape(data), rolling, rolling_error, limits: limitsOf(data.subscriptions, quotas, rolling) };
+  return ok({ ...shaped, ...periodsPart(ctx, current.value, rows, shaped, weekStart.value) });
 }
 
 function statusCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
@@ -548,8 +551,7 @@ function usageCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   return withPeriods(ctx, (data) => data);
 }
 
-// The tasks of the snapshot, with the week percents of the latest Claude quota,
-// so that they agree with `status`.
+// The tasks of the snapshot use the latest week percents, as in `status`.
 function tasksCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const current = currentStatus(ctx);
   return current.ok ? ok({ tasks: current.value.data.tasks }) : current;

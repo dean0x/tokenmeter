@@ -77,7 +77,7 @@ import {
 } from "./estimator.ts";
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
-import type { LatestQuota, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
+import type { CodexLatestQuota, LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import type { PoolConfig } from "./pool.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
@@ -130,7 +130,7 @@ export interface QuotaPointJson {
   readonly at: number;
 }
 
-export type QuotaSource = "record" | "rollouts" | "none";
+export type QuotaSource = "record" | "rollouts" | "appserver" | "none";
 
 // `unknown` holds the reason code of each window that has no usable value.
 export interface QuotaJson {
@@ -385,7 +385,7 @@ export function tokensJson(totals: TokenTotals): TokenColumnsJson {
   };
 }
 
-function forecastJson(forecast: Forecast): ForecastJson {
+export function forecastJson(forecast: Forecast): ForecastJson {
   return {
     burn_pct_per_h: forecast.burnPctPerHour,
     at_reset_pct: forecast.atResetPct,
@@ -1049,38 +1049,37 @@ function readingReason(reading: LatestQuota["five_hour"]): UnknownReason | null 
   return reading.known ? null : reading.reason;
 }
 
-// The Claude quota of quota-latest.json, as the status JSON shows it.
-export function claudeQuotaJson(latest: LatestQuota): QuotaJson {
+function quotaJson(latest: LatestQuota, source: QuotaSource): QuotaJson {
   const five = readingJson(latest.five_hour);
   const week = readingJson(latest.week);
   return {
     five_hour: five,
     seven_day: week,
-    source: five === null && week === null ? "none" : "record",
+    source: five === null && week === null ? "none" : source,
     unknown: { five_hour: readingReason(latest.five_hour), seven_day: readingReason(latest.week) },
   };
 }
 
-// The Claude subscription takes the quota of the latest file. The forecast is
-// worked out again from its week reading: arithmetic only. So are the week
-// percents of the shares and the pool, which depend on the seven day percents.
-export function overlayClaudeQuota(data: StatusData, latest: LatestQuota, pool: PoolConfig, nowMs: number): StatusData {
-  const week = latest.week;
-  const forecast = week.known
-    ? forecastFrom({ usedPercent: week.usedPercent, resetsAt: week.resetsAt, at: week.at })
-    : null;
-  return refreshShares(
-    {
-      ...data,
-      subscriptions: data.subscriptions.map((sub) =>
-        sub.id === "claude"
-          ? { ...sub, quota: claudeQuotaJson(latest), forecast: forecast === null ? null : forecastJson(forecast) }
-          : sub,
-      ),
-    },
-    pool,
-    nowMs,
-  );
+export function claudeQuotaJson(latest: LatestQuota): QuotaJson {
+  return quotaJson(latest, "record");
+}
+
+function codexQuotaJson(latest: CodexLatestQuota): QuotaJson {
+  const { five_hour: five, week } = latest;
+  const fromAppServer = (five.known && five.src === "appserver") || (week.known && week.src === "appserver");
+  return quotaJson(latest, fromAppServer ? "appserver" : "rollouts");
+}
+
+// Use the latest quotas for both forecasts before the share refresh. The weeks
+// and token counts stay from the snapshot, even if a quota reset moved.
+export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number): StatusData {
+  const subscriptions = data.subscriptions.map((sub) => {
+    const quota = sub.id === "claude" ? claudeQuotaJson(quotas.claude) : codexQuotaJson(quotas.codex);
+    const week = quotas[sub.id].week;
+    const forecast = week.known ? forecastFrom(week) : null;
+    return { ...sub, quota, forecast: forecast === null ? null : forecastJson(forecast) };
+  });
+  return refreshShares({ ...data, subscriptions }, pool, nowMs);
 }
 
 type CodexRaw = Omit<CodexRawJson, "utc_days"> & { readonly utc_days: ReadonlyMap<string, number> };
