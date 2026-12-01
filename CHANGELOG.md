@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.6.0
+
 - Use walk-forward errors to set shared task ranges. The new ranges can change `error_factor` and `bias`. Both still use the geometric middle of the range.
 - Add `estimator` and `typical` to estimate log lines. The version change adds one line per open item once.
 
