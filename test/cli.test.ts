@@ -1449,9 +1449,18 @@ test("tasks sync: a folder collision gives the collisions field, one warning lin
   assert.equal(synced.stderr, COLLISION_WARNING);
 });
 
+// The bin reads the real clock, so its windows are open: an open window never leaves the horizon.
+const OPEN_COLLISION_BODY = JSON.stringify({
+  windows: [
+    { label: "T-1", start: "2026-11-03T07:00:00Z", match: { folders: ["/work/a-b"] }, tags: {} },
+    { label: "T-2", start: "2026-11-03T07:00:00Z", match: { folders: ["/work/a/b"] }, tags: {} },
+  ],
+  open: [],
+});
+
 test("tasks sync: the bin writes the collision warning to stderr and keeps stdout one line of JSON", async (t) => {
   const w = makeWorld(t);
-  const run = await runBin(["tasks", "sync"], w.sb.env, COLLISION_BODY);
+  const run = await runBin(["tasks", "sync"], w.sb.env, OPEN_COLLISION_BODY);
   assert.equal(run.code, 0, run.stdout);
   assert.equal(run.stderr, COLLISION_WARNING);
   assert.equal(run.stdout.split("\n").length, 2, "one line of JSON on stdout");

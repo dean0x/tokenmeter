@@ -341,15 +341,24 @@ The project range ends, the `spent` basis, the self-check and the queue use no f
 The selector scores each candidate with leave-one-out.
 For each finished task, it predicts the cost from the other tasks.
 The score is the median error of the candidate, divided by the median error of all on the same tasks.
-The item takes the candidate with the lowest score.
+The item takes the candidate with the lowest score that can give it a range.
 If two scores are equal, the simpler candidate wins: all, then type, then a feature fit, then a pair fit.
 
-The range is an honest 80% range. It is meant to hold the cost of 8 of 10 new tasks.
+The shared range aims to hold the cost of 8 of 10 new tasks. It uses walk-forward errors from past tasks.
 
-- For a feature fit or a pair fit, the range is the prediction, moved by the 10th and the 90th percentile of the leave-one-out errors of the fit.
-  A fit with fewer than 9 tasks has too few errors for these percentiles.
-  Then each end moves outward by half of the extreme error.
-- For type and all, the range is the 10th to 90th percentile of the costs of the group.
+- Each candidate tries at most 100 targets, the tasks with the most recent start times that match that candidate.
+  For each target, the candidate learns only from tasks that ended at least 1 hour before the target started.
+  These earlier tasks must meet the current fit floor. A target below the floor can still give an error.
+  A task without valid start and end times cannot give an error or enter an earlier fit.
+- An error is the actual log cost minus the predicted log cost.
+  With at least 20 errors, the candidate shifts its current log cost prediction by two errors in sorted order.
+  For `n` errors, take the errors at ranks `floor((n + 1) / 10)` and `ceil(9 * (n + 1) / 10)`, from rank 1.
+- If the candidate's errors cannot give a range, it tries the `all` errors with the same prediction.
+  This fallback also needs at least 20 errors. The estimate reads `wide` and keeps its candidate name.
+- If neither set of errors can give a range, the candidate uses the cold-start rule.
+  For type and all, the ends are the 10th and 90th percentiles of the costs of the group.
+  For feature and pair fits, the prediction shifts by the same ranks of the leave-one-out errors.
+  With fewer than 9 tasks, each end moves outward by half the size of its extreme error.
 
 A project needs at least 9 finished tasks at or over the floor for its own range.
 The selector tries at most 8 projects: those with the most fit tasks, with ties by name.
@@ -379,13 +388,14 @@ A pair does this for each of its two features.
 The typical cost and the budget cost (see below) are the ones at that value too.
 The range then reads rough: its basis word is `wide`, and `basis_name` and both ends stay.
 A value equal to the largest or smallest value is not clamped.
-The estimate log keeps the basis of the fit, so a clamp writes no new line.
+The estimate log keeps the basis of the fit. A clamp alone writes no new line.
 
 The basis word says how much to trust the range:
 
-- `similar`: a feature fit or a pair fit.
+- `similar`: a feature fit or a pair fit that is not rough.
 - `wide`: type, all, a project range, `spent` or a rough range. The range has low confidence.
-  An open range or a range with a clamp is rough.
+  An open range, a range with a clamp or a range that uses the `all` fallback is rough.
+  The log keeps the candidate basis for these rough ranges.
 - `none`: no basis. The estimate has no range.
 
 An item that has not started keeps a wide range: the signals at intake are weak.
@@ -402,10 +412,12 @@ An estimate with a basis has these fields, in this order, after `key`, `subscrip
   So the two ranges have the same factor between their ends.
   For a project range, the median uses all project tasks with a cost. For `spent`, it uses all finished tasks.
   In a snapshot that an older tokenmeter wrote, `raw_low` and `raw_high` are `null` until the next `collect`.
-- `count`: the number of finished tasks that the range rests on. A project range counts only the fit tasks of the project.
+- `count`: the number of finished tasks in the basis. A shared range counts fit tasks, not errors.
+  A project range counts only the fit tasks of the project.
 - `typical_pct`: the typical cost, in percent of the week.
-  For shared type, shared all and `spent`, it is the median cost.
-  For a feature or pair fit, it is the prediction with the median leave-one-out error applied.
+  For a shared walk-forward range, the prediction shifts by the median of the errors that set the range.
+  For a cold-start type or all range, or for `spent`, it is the median of the costs of the basis.
+  For a cold-start feature or pair fit, the prediction shifts by the median leave-one-out error.
 - `budget_pct`: the cost to plan with, in percent of the week. It uses the 80th percentile instead of the 50th.
 - `basis_project`: the project value when the estimate uses the project range. Then `basis` is `wide` and `basis_name` is `all`.
   This field is `null` for a shared range, a kept fit or `spent`. tokenmeter reads an absent snapshot field as `null`.
@@ -526,10 +538,16 @@ A line has these fields:
 - `stage`: the `stage` tag of the item, or `null` when the item has none. A line with the basis name `spent` has the stage `run`.
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
+- `estimator`: the rule version. The walk-forward update writes `2`. An absent or `null` value means version 1.
+- `typical`: the typical cost in weighted tokens, at least as high as `low`.
+  This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 
 `collect` checks the latest line for the key. It writes one line if there is no match for the key.
-It also writes one if the basis, basis name, feature names, stage or `basis_project` differs.
-A repeat with the same values writes none.
+It also writes one if the basis, basis name, feature names, stage, `basis_project` or rule version differs.
+A repeat with the same values writes none. A change to the range or typical cost alone writes no line.
+
+A new rule version adds one line per open item, even if its basis stays the same. This happens once per version change.
+If the month file is at its cap, `collect` refuses these lines and tries them again on the next pass.
 
 The first use of a project range writes one extra line per affected open item, even if the basis name stays the same.
 Each later gate change that moves an item to or from a project range writes one more line.
@@ -537,7 +555,7 @@ Each later gate change that moves an item to or from a project range writes one 
 A change of stage with the same basis writes one new line.
 While an item is on the `spent` basis, its stage is `run` whatever its tag says. So a change of its `stage` tag writes no line.
 An item that loses its `stage` tag writes a line with `stage` `null`.
-A range that moves is not a change. An item with no basis gets a line too.
+An item with no basis gets a line too.
 `collect` writes the snapshot first, then it appends the new lines.
 A crash between the two steps loses the new lines of that pass. The next `collect` writes them again.
 
@@ -552,6 +570,8 @@ It is not valid either when its basis name is a pair that holds a name which is 
 This is true for the lines that an older tokenmeter wrote too.
 A line with no `stage` reads as `stage` `null`.
 A line is not valid if `basis_project` is neither `null` nor a label. It is also not valid if it has a project value but no basis.
+If `estimator` is not `null`, it must be a positive safe integer.
+If `typical` is not `null`, it must be finite, at least `low` and at most `high`.
 `collect` refuses a line that cannot read back as written. It counts that line in `append_failed` and leaves the file unchanged.
 It counts a data folder with more than 1000 names, or a data folder that it cannot list, in `estimate_log_damaged` too.
 The append follows the read. `collect` writes no line to a month file that it did not read.
@@ -590,8 +610,7 @@ With fewer than 30 finished tasks, it deletes nothing. It deletes nothing, too, 
 For a recent finished task, an open item and an ended window, the prune keeps the month of the latest line of each stage, not only the month of the latest line.
 So an old line of an early stage can keep an old month file.
 Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month files that `collect` reads.
-The first `collect` after the update writes one line for each open item that has a `stage` tag, because its stage changes from `null` to the label.
-This growth happens once.
+The self-check can use lines from different estimator versions for its 30 most recent tasks.
 
 `status` shows `self_check` in `data`:
 `{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.
@@ -606,6 +625,7 @@ This growth happens once.
 - `bias`: the median of middle over cost. With an even number of tasks, it is the geometric mean of the two middle values.
   Above 1, the ranges sit above the cost: the estimates are high. Below 1, they sit below the cost: the estimates are low.
   It is `null` when it is not a finite number above 0.
+  Both `error_factor` and `bias` still use the geometric middle, not the logged `typical`. New ranges can change both values.
 - `band_low` and `band_high`: the normal range of `hit_rate`, from 0 to 1.
   If the ranges are honest 80% ranges, `hit_rate` lands inside this band 95 times in 100.
   A `hit_rate` inside the band is what chance looks like. It is noise, not a fault.

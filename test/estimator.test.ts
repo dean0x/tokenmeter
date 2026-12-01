@@ -1,5 +1,5 @@
 // Tests for the pure estimator: one-signal and two-signal fits, the candidate
-// selector, the honest range from leave-one-out errors, the lines of the estimate
+// selector, the ranges from signed walk errors, the lines of the estimate
 // log and the self-check, and the queue sum. TP-8 to TP-16, TP-19, TP-23, TP-27,
 // TP-28, TP-32 to TP-40, TP-43, TP-47, TP-50 to TP-52, TP-63 to TP-66 and TP-68.
 //
@@ -17,6 +17,7 @@ import {
   BASIS_TYPE,
   MODEL_BASIS_NAMES,
   SYNC_MAX_OPEN_ITEMS,
+  TASK_FREEZE_DELAY_MS,
   isFeatureName,
   percentile,
   utcMonthOf,
@@ -35,9 +36,11 @@ import {
   type SignalEstimate,
   type StageCheck,
   type WindowSpan,
+  ESTIMATOR_VERSION,
   QUEUE_DRAWS,
   QUEUE_SEED,
   SELF_CHECK_TASKS,
+  WALK_TARGETS,
   checkOf,
   estimateFromSignals,
   fitAll,
@@ -56,6 +59,8 @@ import {
   scoreCandidates,
   scoreRatio,
   selfCheck,
+  settledLines,
+  walkForward,
 } from "../src/estimator.ts";
 
 test("TP-101: the own project tag takes precedence over the own repo tag", () => {
@@ -129,6 +134,25 @@ function task(weighted: number, type: string | null, features: Record<string, nu
   return taskFrom([weighted, 0, 0, 0, 0], type, features);
 }
 
+function timed(entry: EstimateTask, startMs: number, endMs: number): EstimateTask & { start: number; end: number } {
+  return { ...entry, start: startMs, end: endMs };
+}
+
+const WALK_START = Date.UTC(2026, 0, 1);
+const HOUR = TASK_FREEZE_DELAY_MS;
+
+function byTime(entry: EstimateTask, index: number) {
+  const start = WALK_START + index * 2 * HOUR;
+  return timed(entry, start, start + HOUR / 2);
+}
+
+function errorsFor(history: readonly EstimateTask[], model: Candidate["model"] = { kind: "all" }, floor = 0) {
+  const { fitted } = fitAll(history, "claude", floor);
+  const candidate = candidateOf(fitted.map((fit) => fit.candidate), model);
+  assert.ok(candidate, `no candidate for ${JSON.stringify(model)}`);
+  return walkForward(history, "claude", floor, fitted).pools.get(candidate) ?? [];
+}
+
 function item(key: string, type: string | null, features: Record<string, number> = {}, spent?: number): EstimateItem {
   return { key, tags: type === null ? {} : { type }, features, ...(spent === undefined ? {} : { spent }) };
 }
@@ -183,6 +207,263 @@ function pairTasks(count: number, seed: number, w1: number, w2: number, noise: n
     return task(Math.exp(y), `t${i % 3}`, { f1: Math.expm1(z1), f2: Math.expm1(z2) });
   });
 }
+
+// ---------------------------------------------------------------------------
+// Walk-forward error pools
+// ---------------------------------------------------------------------------
+
+test("TP-4: the prefix includes only tasks past the freeze delay", () => {
+  const prefix = [10, 20, 40].map((cost) => timed(task(cost, null), WALK_START, WALK_START));
+  const start = WALK_START + HOUR;
+  const target = timed(task(80, null), start, start);
+  const near = timed(task(900, null), WALK_START, WALK_START + 1);
+  const future = timed(task(2000, null), start + 1, start + 1);
+  const errors = errorsFor([future, ...prefix, near, target]);
+  assert.equal(errors.length, 2);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  close(at(errors, 1), Math.log(2000) - (Math.log(20) + Math.log(40)) / 2);
+});
+
+test("TP-5: a cost below the fit floor is a target but not a prefix member", () => {
+  const history = [10, 20, 40, 2, 80].map((cost, i) => byTime(task(cost, null), i));
+  const errors = errorsFor(history, { kind: "all" }, 10);
+  assert.equal(errors.length, 2);
+  close(at(errors, 0), Math.log(2) - Math.log(20));
+  close(at(errors, 1), Math.log(80) - Math.log(20));
+});
+
+test("TP-6: walk errors keep the direction of the change in cost", () => {
+  for (const direction of [1, -1]) {
+    const history = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(direction * i / 4), null), i));
+    const errors = errorsFor(history);
+    assert.equal(errors.length, 22);
+    assert.ok(rangeShifts([...errors].sort((a, b) => a - b)).low * direction > 0);
+  }
+});
+
+test("TP-7: only the newest 100 targets by start, end, and input order give errors", () => {
+  const prefix = [10, 20, 40].map((cost, i) => byTime(task(cost, null), i));
+  const start = WALK_START + 8 * HOUR;
+  const targets = Array.from({ length: 4997 }, (_, i) => timed(task(100 + i, null), start, start + i % 2));
+  const errors = errorsFor([at(targets, 0), ...prefix, ...targets.slice(1)]);
+  assert.equal(errors.length, 100);
+  const expected = targets.filter((entry) => entry.end > start).slice(-100);
+  expected.forEach((entry, i) => close(at(errors, i), Math.log(entry.totals.claude.weighted) - Math.log(20)));
+});
+
+test("TP-10: incomplete, reversed, and non-finite times do not join the walk", () => {
+  const bare = task(1000, null);
+  const history = [10, 20, 40].map((cost, i) => byTime(task(cost, null), i));
+  const mixed = [
+    ...history, byTime(task(80, null), 5), { ...bare, start: WALK_START }, { ...bare, end: WALK_START },
+    timed(bare, WALK_START + 1, WALK_START), timed(bare, -Infinity, WALK_START), timed(bare, WALK_START, NaN),
+  ];
+  const errors = errorsFor(mixed);
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+});
+
+test("TP-12: zero and non-finite costs give no error or non-finite range", () => {
+  const history = [10, 0, 20, Infinity, NaN, 40, 80].map((cost, i) => byTime(task(cost, null), i));
+  const errors = errorsFor(history);
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  assert.ok(ladderOf(ranged(only(estimateFromSignals([item("next", null)], history, CAL)))).every(Number.isFinite));
+});
+
+test("TP-14: a type named __proto__ has its own pool, even in project constructor", () => {
+  const history = [10, 20, 40, 80, 500, 1000, 2000, 4000].map((cost, i) => {
+    const entry = byTime(tagged(task(cost, i < 4 ? "__proto__" : "other"), "constructor"), i);
+    if (i !== 7) return entry;
+    const tags: Record<string, string> = { project: "constructor" };
+    Object.setPrototypeOf(tags, { type: "__proto__" });
+    return { ...entry, tags };
+  });
+  const { projectGroups } = fitAll(history, "claude", 0);
+  assert.equal(projectGroups.fit.get("constructor")?.length, history.length);
+  const errors = errorsFor(history, { kind: "type", type: "__proto__" });
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(80) - Math.log(20));
+  assert.equal(errorsFor(history).length, 5);
+});
+
+test("TP-64: a line needs unequal feature values in its prefix", () => {
+  const prefix = Array.from({ length: 8 }, (_, i) => byTime(task(20 + i, null, { size: 17 }), i));
+  const history = [...prefix, byTime(task(80, null, { size: 40 }), 8), byTime(task(160, null, { size: 80 }), 9), ...sizeTasks(25, 11)];
+  const errors = errorsFor(history, { kind: "single", feature: "size" });
+  assert.equal(errors.length, 1);
+  close(at(errors, 0), Math.log(2));
+});
+
+for (const [name, values, count] of [
+  ["TP-65: a pair cannot predict from a collinear prefix", (i: number) => [i / 10, i / 5] as const, 2],
+  ["TP-12: a pair cannot give a non-finite error from a tiny determinant", (i: number) => [i * 1e-90, (i % 5) * 1e-90] as const, 1],
+] as const) {
+  test(name, () => {
+    const prefix = Array.from({ length: 40 }, (_, i) => {
+      const [z1, z2] = values(i);
+      return timed(task(Math.exp(2 + z1 + z2), null, { f1: Math.expm1(z1), f2: Math.expm1(z2) }), WALK_START, WALK_START);
+    });
+    const anchors = pairTasks(60, 5, 1, 1, 0);
+    const history = [...prefix, ...anchors.slice(0, 3).map((entry, i) => byTime(entry, i + 1)), ...anchors.slice(3)];
+    const errors = errorsFor(history, { kind: "pair", features: ["f1", "f2"] });
+    assert.equal(errors.length, count);
+    assert.ok(errors.every(Number.isFinite));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Estimates from walk-forward errors
+// ---------------------------------------------------------------------------
+
+function assertWalkRange(row: Ranged, prediction: number, errors: readonly number[]): void {
+  assert.ok(errors.length >= 20);
+  const sorted = [...errors].sort((a, b) => a - b);
+  const { low, high } = rangeShifts(sorted);
+  const shifts = [low, percentile(sorted, 0.5), percentile(sorted, 0.8), high];
+  ladderOf(row).forEach((value, i) => close(value, Math.exp(prediction + at(shifts, i)) / PER_PCT));
+}
+
+function groupWalkErrors(history: readonly EstimateTask[]): number[] {
+  const ys = history.map(logCost);
+  return ys.slice(3).map((y, i) => y - median(ys.slice(0, i + 3)));
+}
+
+function featureColumn(history: readonly EstimateTask[], name: string): number[] {
+  return history.map((entry) => Math.log1p(entry.features[name] ?? NaN));
+}
+
+function clampedZ(z: number, column: readonly number[]): number {
+  return Math.min(Math.max(z, Math.min(...column)), Math.max(...column));
+}
+
+function linePoint(history: readonly EstimateTask[], z: number): number {
+  const column = featureColumn(history, "size");
+  return lineOf(column, history.map(logCost))(clampedZ(z, column));
+}
+
+test("TP-1: a feature range adds its own signed walk errors to its fit prediction", () => {
+  const history = sizeTasks(40, 17).map(byTime);
+  const errors = history.slice(8).map((entry, i) => {
+    const z = Math.log1p(entry.features.size ?? NaN);
+    return logCost(entry) - linePoint(history.slice(0, i + 8), z);
+  });
+  const row = sizeEstimate(history, Math.expm1(5));
+  assert.equal(row.basisName, "size");
+  assertWalkRange(row, linePoint(history, 5), errors);
+});
+
+test("TP-1: a pair uses its own walk errors at the clamped fit prediction", () => {
+  const history = pairTasks(75, 9, 0.8, 1.1, 0.35).map(byTime);
+  const point = (prefix: readonly EstimateTask[], entry: Pick<EstimateTask, "features">): number => {
+    const f1 = featureColumn(prefix, "f1");
+    const f2 = featureColumn(prefix, "f2");
+    const fit = fitPlane(f1, f2, prefix.map(logCost));
+    assert.ok(fit);
+    return fit.intercept + fit.slopes[0] * clampedZ(Math.log1p(entry.features.f1 ?? NaN), f1)
+      + fit.slopes[1] * clampedZ(Math.log1p(entry.features.f2 ?? NaN), f2);
+  };
+  const entries = [item("next", null, { f1: 0, f2: Math.expm1(10) })];
+  const row = ranged(only(estimateFromSignals(entries, history, CAL)));
+  const errors = history.slice(40).map((entry, i) => logCost(entry) - point(history.slice(0, i + 40), entry));
+  assert.equal(row.basisName, "f1+f2");
+  assert.equal(row.rough, true);
+  assertWalkRange(row, point(history, at(entries, 0)), errors);
+});
+
+test("TP-2: all and type shift the median log cost by their own walk errors", () => {
+  const own = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(3 + i * 0.03), "own"), i * 2));
+  const other = Array.from({ length: 25 }, (_, i) => byTime(task(Math.exp(9 + i * 0.05), "other"), i * 2 + 1));
+  const history = own.flatMap((entry, i) => [entry, at(other, i)]);
+  const rows = estimateFromSignals([item("all", null), item("own", "own")], history, CAL);
+  const all = ranged(at(rows, 0));
+  const type = ranged(at(rows, 1));
+  assert.equal(all.basisName, BASIS_ALL);
+  assert.equal(type.basisName, BASIS_TYPE);
+  assertWalkRange(all, median(history.map(logCost)), groupWalkErrors(history));
+  assertWalkRange(type, median(own.map(logCost)), groupWalkErrors(own));
+});
+
+test("TP-3: earlier log ranges do not change the range from the same history", () => {
+  const history = costSeries(25, 10).map(byTime);
+  const entries = [item("next", null)];
+  const prior = logged("next", 1, [1, 1e9], { basisName: "size" });
+  const rows = estimateFromSignals(entries, history, CAL);
+  assertWalkRange(ranged(only(rows)), median(history.map(logCost)), groupWalkErrors(history));
+  assert.deepEqual(newLogLines(entries, rows, [prior], 2), newLogLines(entries, rows, [], 2));
+});
+
+test("TP-8: 19 feature errors use all shifts and mark the row rough, but 20 use its own shifts", () => {
+  const feature = sizeTasks(28, 17);
+  const other = plainTasks(35, 91).map((entry, i) => byTime(entry, i + feature.length));
+  const history = [...feature.map(byTime), ...other];
+  const sparse = [...history.slice(0, 27), at(feature, 27), ...other];
+  const value = Math.expm1(5);
+  const own = sizeEstimate(history, value);
+  const pooled = sizeEstimate(sparse, value);
+  const model = { kind: "single", feature: "size" } as const;
+  const sparseErrors = errorsFor(sparse, model);
+  const ownErrors = errorsFor(history, model);
+  const fitTasks = feature.length;
+  assert.equal(sparseErrors.length, 19);
+  assert.equal(ownErrors.length, 20);
+  assert.notEqual(fitTasks, sparseErrors.length);
+  assert.notEqual(fitTasks, ownErrors.length);
+  assert.deepEqual([pooled.basisName, pooled.rough, pooled.label], ["size", true, "wide, low confidence"]);
+  assert.deepEqual([own.basisName, own.rough, own.label], ["size", false, "similar"]);
+  assert.deepEqual([pooled.count, own.count], [fitTasks, fitTasks], "both ranges count feature fit tasks");
+  const prediction = linePoint(feature, 5);
+  assertWalkRange(pooled, prediction, errorsFor(sparse));
+  assertWalkRange(own, prediction, ownErrors);
+  const entries = [item("A", null, { size: value })];
+  assert.deepEqual(newLogLines(entries, [pooled], newLogLines(entries, [own], [], 1), 2), []);
+});
+
+test("TP-9: under 20 all errors, the cold range and rough flag are unchanged", () => {
+  const history = costSeries(23, 10);
+  const entries = [item("next", null)];
+  const cold = estimateFromSignals(entries, history, CAL);
+  const sparse = [...history.slice(0, 22).map(byTime), at(history, 22)];
+  assert.deepEqual(estimateFromSignals(entries, sparse, CAL), cold);
+  assert.notDeepEqual(estimateFromSignals(entries, history.map(byTime), CAL), cold);
+});
+
+test("TP-13: an overflowing own range uses all shifts, or the cold range if both overflow", () => {
+  const prefix = [10, 20, 40].map((cost) => timed(task(cost, "large"), WALK_START, WALK_START));
+  const start = WALK_START + HOUR;
+  const targets = Array.from({ length: 20 }, (_, i) => timed(task(1e300 * (1 + i / 20), "large"), start, start));
+  const other = costSeries(110, 12);
+  const own = [...prefix, ...targets];
+  const entries = [item("next", "large")];
+  const cold = estimateFromSignals(entries, own.map(({ start: _start, end: _end, ...entry }) => entry).concat(other), CAL);
+  const history = [...own, ...other.map((entry, i) => byTime(entry, i + 2))];
+  const pooled = ranged(only(estimateFromSignals(entries, history, CAL)));
+  const prediction = median(own.map(logCost));
+  assert.deepEqual([pooled.basisName, pooled.rough], [BASIS_TYPE, true]);
+  assertWalkRange(pooled, prediction, errorsFor(history));
+  const sparse = [...own, ...other];
+  assert.equal(errorsFor(sparse, { kind: "type", type: "large" }).length, 20);
+  assert.equal(errorsFor(sparse).length, 20);
+  assert.deepEqual(estimateFromSignals(entries, sparse, CAL), cold);
+});
+
+test("TP-25: the project, spent, and open fixtures stay the same with timed tasks", () => {
+  const history = projectFixture();
+  const entries = [ALPHA, item("spent", null, {}, 15), item("open", null, {}, 1000), item("shared", null)];
+  const cold = estimateFromSignals(entries, history, CAL);
+  const walk = estimateFromSignals(entries, history.map(byTime), CAL);
+  assert.equal(ownScope(at(walk, 0)), "alpha");
+  assert.equal(ranged(at(walk, 1)).basisName, BASIS_SPENT);
+  assert.equal(ranged(at(walk, 2)).open, true);
+  assert.deepEqual(walk.slice(0, 3), cold.slice(0, 3));
+  assert.notDeepEqual(at(walk, 3), at(cold, 3));
+
+  const smaller = costSeries(25, 120);
+  const opened = item("open-shared", null, {}, 200);
+  const open = scoped(opened, smaller.map(byTime), 1000);
+  assert.deepEqual([open.basisName, open.open, open.rough], [BASIS_ALL, true, true]);
+  assert.deepEqual(open, scoped(opened, smaller, 1000));
+});
 
 // ---------------------------------------------------------------------------
 // The 30-task fixture (cost in millions of weighted tokens, type, six features)
@@ -1208,12 +1489,14 @@ function day(n: number): number {
 
 // A log line with a wide range.
 function logged(key: string, atMs: number, range: readonly [number, number] = [100, 400], over: Partial<RangedLogLine> = {}): RangedLogLine {
-  return { at: atMs, key, basis: "wide", basisName: "all", features: [], stage: null, low: range[0], high: range[1], ...over };
+  return { at: atMs, key, basis: "wide", basisName: "all", features: [], stage: null,
+    low: range[0], high: range[1], estimator: ESTIMATOR_VERSION, typical: null, ...over };
 }
 
 // A log line with no basis.
 function loggedNone(key: string, atMs: number, stage: string | null = null): NoBasisLogLine {
-  return { at: atMs, key, basis: "none", basisName: "none", features: [], stage, low: null, high: null };
+  return { at: atMs, key, basis: "none", basisName: "none", features: [], stage,
+    low: null, high: null, estimator: ESTIMATOR_VERSION, typical: null };
 }
 
 // An open item that carries a stage tag.
@@ -1249,12 +1532,74 @@ function estimateOf(key: string, basisName: string, low = 100, high = 400): Sign
   };
 }
 
+test("TP-18: absent, null and explicit version 1 count as one basis until the version changes", () => {
+  const legacy: RangedLogLine = {
+    at: day(1), key: "A", basis: "wide", basisName: "all", features: [], stage: null, low: 100, high: 400,
+  };
+  const old = [legacy, { ...legacy, at: day(2), estimator: null }, { ...legacy, at: day(3), estimator: 1 }];
+  const fresh = newLogLines([item("A", null), item("A", null)], [estimateOf("A", "all"), estimateOf("A", "all")], old, LOG_NOW);
+  assert.deepEqual(fresh, [{ ...legacy, at: LOG_NOW, basisProject: null, estimator: 2, typical: null }]);
+  assert.deepEqual(settledLines([...old, ...fresh]), [legacy, ...fresh]);
+});
+
+test("TP-19: a second pass at the same estimator version and basis adds no line", () => {
+  const items = [item("A", null)];
+  const estimates = [estimateOf("A", "all")];
+  const first = newLogLines(items, estimates, [], LOG_NOW);
+  assert.deepEqual(first, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: null }]);
+  assert.deepEqual(newLogLines(items, estimates, first, LOG_NOW + DAY_MS), []);
+});
+
+test("TP-21: the log uses the weighted typical cost raised to the low end", () => {
+  const history = bandTasks();
+  const base = bandEstimate(history);
+  assert.ok(base.typicalPct !== null);
+  const spent = base.typicalPct * WEEK_PER_PCT + 1;
+  assert.ok(spent < base.weightedHigh);
+  const running = item("A", "t0", { size: BAND_SIZE }, spent);
+  const [line] = newLogLines([running], [bandEstimate(history, spent)], [], LOG_NOW);
+  assert.deepEqual(line, {
+    ...logged("A", LOG_NOW, [spent, base.weightedHigh]),
+    basis: "similar", basisName: "size", features: ["size"], basisProject: null, estimator: 2, typical: spent,
+  });
+});
+
+test("TP-21: a change to the typical cost alone adds no line", () => {
+  const items = [item("A", null)];
+  const estimate = ranged(estimateOf("A", "all"));
+  const first = { ...estimate, weightedTypical: 200 };
+  const moved = { ...estimate, weightedTypical: 300 };
+  const initial = newLogLines(items, [first], [], LOG_NOW);
+  assert.deepEqual(initial, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: 200 }]);
+  assert.deepEqual(newLogLines(items, [moved], initial, LOG_NOW + DAY_MS), []);
+});
+
+test("TP-23: open estimates and estimates with no basis log a null typical cost", () => {
+  const open = { ...ranged(estimateOf("A", "all", 400, 400)), open: true, weightedTypical: 400 };
+  const none = estimateOf("B", "none");
+  assert.deepEqual(newLogLines([item("A", null), item("B", null)], [open, none], [], LOG_NOW), [
+    { ...logged("A", LOG_NOW, [400, 400]), basisProject: null, estimator: 2, typical: null },
+    { ...loggedNone("B", LOG_NOW), basisProject: null, estimator: 2, typical: null },
+  ]);
+});
+
+test("TP-66: an invalid typical cost is null on a new basis line", () => {
+  const items = [item("A", null)];
+  const estimate = ranged(estimateOf("A", "all"));
+  const old = [logged("A", day(1), [100, 400], { basisName: "type" })];
+  for (const weightedTypical of [99, 401, Infinity, NaN]) {
+    const invalid = { ...estimate, weightedTypical };
+    const lines = newLogLines(items, [invalid], old, LOG_NOW);
+    assert.deepEqual(lines, [{ ...logged("A", LOG_NOW), basisProject: null, estimator: 2, typical: null }]);
+  }
+});
+
 test("TP-23: a line is written only when the key, the basis or the feature names change", () => {
   const items = [item("A", null, { size: 5 }), item("B", null)];
   const first = newLogLines(items, [estimateOf("A", "size", 100, 400), estimateOf("B", "all", 10, 20)], [], LOG_NOW);
   assert.deepEqual(first, [
-    { at: LOG_NOW, key: "A", basis: "similar", basisName: "size", features: ["size"], stage: null, basisProject: null, low: 100, high: 400 },
-    { at: LOG_NOW, key: "B", basis: "wide", basisName: "all", features: [], stage: null, basisProject: null, low: 10, high: 20 },
+    { ...logged("A", LOG_NOW), basis: "similar", basisName: "size", features: ["size"], basisProject: null },
+    { ...logged("B", LOG_NOW, [10, 20]), basisProject: null },
   ]);
 
   const same = [estimateOf("A", "size", 50, 900), estimateOf("B", "all", 10, 20)];
@@ -1264,7 +1609,7 @@ test("TP-23: a line is written only when the key, the basis or the feature names
   const renamed = newLogLines(items, [estimateOf("A", "type"), estimateOf("B", "all")], first, LOG_NOW + DAY_MS);
   assert.deepEqual(renamed.map((l) => [l.key, l.basis, l.basisName]), [["A", "wide", "type"]]);
   const lost = newLogLines(items, [estimateOf("A", "none"), estimateOf("B", "all")], first, LOG_NOW + DAY_MS);
-  assert.deepEqual(lost, [{ at: LOG_NOW + DAY_MS, key: "A", basis: "none", basisName: "none", features: ["size"], stage: null, basisProject: null, low: null, high: null }]);
+  assert.deepEqual(lost, [{ ...loggedNone("A", LOG_NOW + DAY_MS), features: ["size"], basisProject: null }]);
   const moreNames = newLogLines([item("A", null, { size: 5, churn: 3 }), item("B", null)], same, first, LOG_NOW + DAY_MS);
   assert.deepEqual(moreNames.map((l) => [l.key, l.features]), [["A", ["churn", "size"]]]);
   const newKey = newLogLines([...items, item("C", null)], [...same, estimateOf("C", "all")], first, LOG_NOW + DAY_MS);
@@ -2613,6 +2958,12 @@ test("TP-145: a project win keeps a shared feature only when it is better on its
   assert.equal(scoped(good, history).basisName, "files");
   assert.equal(scoped(worse, withoutProjects(history)).basisName, "commits");
   assert.equal(ownScope(scoped(worse, history)), "alpha");
+
+  const timedHistory = history.map(byTime);
+  const kept = scoped(good, timedHistory);
+  assert.equal(ownScope(scoped(ALPHA, timedHistory)), "alpha");
+  assert.deepEqual([kept.basisName, kept.rough], ["files", true]);
+  assert.deepEqual(kept, scoped(good, withoutProjects(timedHistory)));
 });
 
 // ---------------------------------------------------------------------------
@@ -2630,7 +2981,7 @@ test("TP-16: five thousand rows and five hundred items finish in about two secon
   const history = Array.from({ length: 5000 }, (_, i) => {
     const own = features();
     const size = Object.values(own).reduce((a, b) => a + Math.log1p(b), 0);
-    return task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own);
+    return byTime(task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own), i);
   });
   const items = Array.from({ length: 500 }, (_, i) => item(`K${i}`, `type${i % 6}`, features()));
   const start = performance.now();
@@ -2652,7 +3003,7 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
       const own = features();
       const size = Object.values(own).reduce((sum, value) => sum + Math.log1p(value), 0);
       const cost = Math.exp(4 + 0.3 * size + random() + (projects === 2 ? 3 * (i % 2) : 0));
-      const entry = task(cost, `type${i % 5}`, own);
+      const entry = byTime(task(cost, `type${i % 5}`, own), i);
       return i < projects * Math.floor(5000 / projects) ? tagged(entry, `alpha-${i % projects}`) : entry;
     });
     const entries = Array.from({ length: 500 }, (_, i) => tagged(item(`K${i}`, `type${i % 6}`, features()), `alpha-${i % projects}`));
@@ -2666,6 +3017,42 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
   const maximum = Math.max(...times);
   t.diagnostic(`TP-131 maximum: ${maximum.toFixed(1)} ms`);
   assert.ok(maximum < 2000, `${maximum} ms`);
+});
+
+test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 features", (t) => {
+  const random = lcg(101);
+  const names = Array.from({ length: 16 }, (_, i) => `f${i}`);
+  const history = Array.from({ length: 5000 }, (_, i) => {
+    const values = names.map(() => Math.floor(10 ** (1 + 4 * random())));
+    const features = Object.fromEntries(names.map((name, j) => [name, at(values, j)]));
+    const cost = Math.exp(3 + 0.5 * Math.log1p(at(values, 0)) + 0.7 * Math.log1p(at(values, 1)) + random());
+    return byTime(task(cost, i < 4 ? "rare" : null, features), i);
+  });
+  const { fitted } = fitAll(history, "claude", 0);
+  assert.equal(fitted.filter(({ candidate }) => candidate.model.kind === "single").length, names.length);
+  const rare = candidateOf(fitted.map(({ candidate }) => candidate), { kind: "type", type: "rare" });
+  assert.ok(rare, "the rare type has a candidate");
+  let predictions = 0;
+  let visits = 0;
+  let maxPredictions = 0;
+  let maxVisits = 0;
+  for (const fit of fitted) {
+    const walk = walkForward(history, "claude", 0, [fit]);
+    if (fit.candidate === rare) {
+      assert.deepEqual(walk.pools.get(rare), groupWalkErrors(history.slice(0, 4)), "the rare type has one signed walk error");
+    }
+    const counts = `${walk.predictions} predictions and ${walk.visits} visits for one candidate`;
+    assert.ok(walk.predictions <= WALK_TARGETS, counts);
+    assert.ok(walk.visits <= 2 * history.length, counts);
+    predictions += walk.predictions;
+    visits += walk.visits;
+    maxPredictions = Math.max(maxPredictions, walk.predictions);
+    maxVisits = Math.max(maxVisits, walk.visits);
+  }
+  t.diagnostic(`${predictions} predictions and ${visits} visits for ${fitted.length} candidates`);
+  t.diagnostic(`Per-candidate maxima: ${maxPredictions} predictions and ${maxVisits} visits`);
+  assert.ok(predictions > 0 && predictions <= WALK_TARGETS * fitted.length, `${predictions} predictions`);
+  assert.ok(visits >= predictions && visits <= 2 * history.length * fitted.length, `${visits} visits`);
 });
 
 // ---------------------------------------------------------------------------

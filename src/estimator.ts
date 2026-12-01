@@ -8,8 +8,8 @@
 // tokens of the finished tasks. A candidate is the history as a whole ("all"),
 // the tasks of one type, a line on one feature, or a plane on two features.
 // Each candidate is scored on its own tasks by its leave-one-out error divided by
-// the leave-one-out error of "all" on the same tasks. The lowest score wins. Its
-// range comes from its own leave-one-out errors.
+// the leave-one-out error of "all" on the same tasks. The lowest score wins.
+// Its range uses signed walk-forward errors when enough timed tasks give errors.
 //
 // The queue sum (`queueSum`) adds up the costs of all open items by draws from the
 // costs of the finished tasks.
@@ -20,7 +20,7 @@
 // line that the log must keep (`keepTime`).
 
 import type { Calibration, TokenTotals } from "./analysis.ts";
-import { BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, compareText, percentile, rawTokens } from "./core.ts";
+import { BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, TASK_FREEZE_DELAY_MS, compareText, percentile, rawTokens } from "./core.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,6 +45,9 @@ export interface EstimateTask {
   readonly tags: Readonly<Record<string, string>>;
   readonly features: Readonly<Record<string, number>>;
   readonly totals: Readonly<Record<Subscription, TokenTotals>>;
+  // Epoch milliseconds. The walk uses a task only when both times are valid.
+  readonly start?: number;
+  readonly end?: number;
 }
 
 // An open item as the estimator reads it.
@@ -64,6 +67,8 @@ export interface EstimateItem {
 
 // An estimate needs this many finished tasks, of the same type or in all.
 const MIN_GROUP_TASKS = 3;
+export const WALK_TARGETS = 100;
+export const MIN_ERRORS = 20;
 // A finished task under this part of the week, in percent, is out of every fit:
 // its cost says little about the cost of a task that is worth a plan.
 const FIT_FLOOR_PCT = 0.1;
@@ -169,6 +174,8 @@ interface ItemRange extends Span {
   // True when a feature value of the item lay outside the values of the tasks
   // that the fit learned from, and the range is that at the nearest value.
   readonly clamped: boolean;
+  // True when the prediction uses the errors of the shared all candidate.
+  readonly pooled: boolean;
 }
 
 export interface Candidate extends Scored {
@@ -179,6 +186,15 @@ export interface Candidate extends Scored {
   // The range of weighted tokens for an item, or null when the item lacks what
   // the model needs.
   readonly rangeFor: (item: EstimateItem) => ItemRange | null;
+}
+
+interface ItemPoint {
+  readonly prediction: number;
+  readonly clamped: boolean;
+}
+
+interface FitCandidate extends Candidate {
+  readonly pointFor: (item: EstimateItem) => ItemPoint | null;
 }
 
 // A switch over a model ends here, so a new kind fails to compile until each
@@ -368,8 +384,8 @@ export function fitPlane(z1s: readonly number[], z2s: readonly number[], ys: rea
   return { intercept, slopes: [slope1, slope2], errors };
 }
 
-// The two ends of the honest 80% range, as shifts of a log prediction, from the
-// leave-one-out errors sorted ascending. The 1-based indexes are
+// The two ends of the 80% range, as shifts of a log prediction, from errors
+// sorted ascending. The 1-based indexes are
 // floor(0.1 (n + 1)) and ceil(0.9 (n + 1)), worked out in whole numbers so that
 // no rounding error moves one. An index outside 1 to n moves that end outward by
 // half the extreme error.
@@ -399,6 +415,9 @@ interface Observed {
   readonly ratio: number;
   readonly type: string | null;
   readonly project: string | null;
+  readonly start: number | null;
+  readonly end: number | null;
+  readonly index: number;
   // log(1 + value) of each feature that the task carries.
   readonly z: ReadonlyMap<string, number>;
 }
@@ -412,7 +431,7 @@ interface Sample extends Observed {
 
 // The leave-one-out errors have the same order as the samples in the group.
 interface Fitted {
-  readonly candidate: Candidate;
+  readonly candidate: FitCandidate;
   readonly group: readonly Sample[];
   readonly errors: readonly number[];
 }
@@ -425,7 +444,7 @@ function isFeatureValue(value: unknown): value is number {
 // floor, at least the floor. A NaN floor leaves every task out.
 function observedOf(history: readonly EstimateTask[], subscription: Subscription, floor = 0): Observed[] {
   const observed: Observed[] = [];
-  for (const entry of history) {
+  for (const [index, entry] of history.entries()) {
     const totals = entry.totals[subscription];
     const weightedTokens = totals.weighted;
     if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens) || !(weightedTokens >= floor)) continue;
@@ -433,12 +452,17 @@ function observedOf(history: readonly EstimateTask[], subscription: Subscription
     for (const [name, value] of Object.entries(entry.features)) {
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
     }
+    const { start, end } = entry;
+    const timed = start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) && start <= end;
     observed.push({
       y: Math.log(weightedTokens),
       weighted: weightedTokens,
       ratio: rawTokens(totals) / weightedTokens,
       type: typeOf(entry.tags),
       project: projectOf(entry.tags),
+      start: timed ? start : null,
+      end: timed ? end : null,
+      index,
       z,
     });
   }
@@ -543,7 +567,7 @@ interface Shifts extends Span {
   readonly budget: number;
 }
 
-// The shifts from the leave-one-out errors of a fit. The errors are sorted once.
+// Sort the errors once for all four shifts.
 function shiftsOf(errors: readonly number[]): Shifts {
   const sorted = sortedAscending(errors);
   return { ...rangeShifts(sorted), typical: percentile(sorted, MEDIAN), budget: percentile(sorted, BUDGET_FRACTION) };
@@ -570,7 +594,7 @@ function rangeAt(prediction: number, shifts: Shifts, clamped: boolean): ItemRang
   const low = Math.exp(prediction + shifts.low);
   const high = Math.exp(prediction + shifts.high);
   if (!(low > 0) || !Number.isFinite(high)) return null;
-  return { low, high, typical: Math.exp(prediction + shifts.typical), budget: Math.exp(prediction + shifts.budget), clamped };
+  return { low, high, typical: Math.exp(prediction + shifts.typical), budget: Math.exp(prediction + shifts.budget), clamped, pooled: false };
 }
 
 // Type and all: the 10th, 50th, 80th and 90th percentile of the weighted tokens of the group.
@@ -586,12 +610,16 @@ function groupCandidate(model: RankedModel, group: readonly Sample[]): Fitted | 
     typical: percentile(costs, MEDIAN),
     budget: percentile(costs, BUDGET_FRACTION),
     clamped: false,
+    pooled: false,
   };
   const type = model.kind === "type" ? model.type : null;
-  const candidate: Candidate = {
+  const applies = (item: EstimateItem): boolean => type === null || typeOf(item.tags) === type;
+  const point = { prediction: medianOf(ysOf(group)), clamped: false };
+  const candidate: FitCandidate = {
     ...standing,
     model,
-    rangeFor: (item) => (type === null || typeOf(item.tags) === type ? range : null),
+    pointFor: (item) => applies(item) ? point : null,
+    rangeFor: (item) => applies(item) ? range : null,
   };
   return { candidate, group, errors };
 }
@@ -604,15 +632,20 @@ function singleCandidate(feature: string, samples: readonly Sample[]): Fitted | 
   if (standing === null) return null;
   const shifts = shiftsOf(fit.errors);
   const bounds = boundsOf(zs);
-  const candidate: Candidate = {
+  const pointFor = (item: EstimateItem): ItemPoint | null => {
+    const z = featureValue(item.features, feature);
+    if (z === null) return null;
+    // The fit does not predict outside the values that it learned from.
+    const inside = clampTo(z, bounds);
+    return { prediction: fit.intercept + fit.slope * inside, clamped: inside !== z };
+  };
+  const candidate: FitCandidate = {
     ...standing,
     model: { kind: "single", feature },
+    pointFor,
     rangeFor: (item) => {
-      const z = featureValue(item.features, feature);
-      if (z === null) return null;
-      // The fit does not predict outside the values that it learned from.
-      const inside = clampTo(z, bounds);
-      return rangeAt(fit.intercept + fit.slope * inside, shifts, inside !== z);
+      const point = pointFor(item);
+      return point === null ? null : rangeAt(point.prediction, shifts, point.clamped);
     },
   };
   return { candidate, group, errors: fit.errors };
@@ -638,16 +671,24 @@ function pairCandidate(names: readonly [string, string], samples: readonly Sampl
   const shifts = shiftsOf(fit.errors);
   const bounds1 = boundsOf(z1s);
   const bounds2 = boundsOf(z2s);
-  const candidate: Candidate = {
+  const pointFor = (item: EstimateItem): ItemPoint | null => {
+    const z1 = featureValue(item.features, first);
+    const z2 = featureValue(item.features, second);
+    if (z1 === null || z2 === null) return null;
+    const inside1 = clampTo(z1, bounds1);
+    const inside2 = clampTo(z2, bounds2);
+    return {
+      prediction: fit.intercept + fit.slopes[0] * inside1 + fit.slopes[1] * inside2,
+      clamped: inside1 !== z1 || inside2 !== z2,
+    };
+  };
+  const candidate: FitCandidate = {
     ...standing,
     model: { kind: "pair", features: names },
+    pointFor,
     rangeFor: (item) => {
-      const z1 = featureValue(item.features, first);
-      const z2 = featureValue(item.features, second);
-      if (z1 === null || z2 === null) return null;
-      const inside1 = clampTo(z1, bounds1);
-      const inside2 = clampTo(z2, bounds2);
-      return rangeAt(fit.intercept + fit.slopes[0] * inside1 + fit.slopes[1] * inside2, shifts, inside1 !== z1 || inside2 !== z2);
+      const point = pointFor(item);
+      return point === null ? null : rangeAt(point.prediction, shifts, point.clamped);
     },
   };
   return { candidate, group, errors: fit.errors };
@@ -726,6 +767,195 @@ export function fitAll(history: readonly EstimateTask[], subscription: Subscript
   const singles = singleCandidates(samples);
   const fitted = [...allCandidates(samples), ...typeCandidates(samples), ...singles, ...pairCandidates(samples, singles)];
   return { samples, fitted, observed, projectGroups: { fit: groupByProject(samples), rank: groupByProject(observed) } };
+}
+
+// ---------------------------------------------------------------------------
+// Signal estimate: walk-forward errors
+// ---------------------------------------------------------------------------
+
+type TimedObserved = Observed & { readonly start: number; readonly end: number };
+type WalkPoint = Pick<TimedObserved, "start" | "y" | "z">;
+
+interface WalkPrefix {
+  readonly add: (point: WalkPoint) => void;
+  readonly predict: (point: WalkPoint) => number | null;
+}
+
+function appliesTo(model: RankedModel, task: Observed): boolean {
+  switch (model.kind) {
+    case "all": return true;
+    case "type": return model.type === task.type;
+    case "single": return task.z.has(model.feature);
+    case "pair": return task.z.has(model.features[0]) && task.z.has(model.features[1]);
+    default: return exhaustive(model);
+  }
+}
+
+function medianPrefix(): WalkPrefix {
+  const ys: number[] = [];
+  return {
+    add: ({ y }) => { ys.splice(firstAtOrAbove(ys, y), 0, y); },
+    predict: () => ys.length < MIN_GROUP_TASKS ? null : percentile(ys, MEDIAN),
+  };
+}
+
+function regressionPrefix(first: string, second?: string): WalkPrefix {
+  let count = 0;
+  let mean1 = 0;
+  let mean2 = 0;
+  let meanY = 0;
+  let s11 = 0;
+  let s22 = 0;
+  let s12 = 0;
+  let s1y = 0;
+  let s2y = 0;
+  const bounds1 = { low: Infinity, high: -Infinity };
+  const bounds2 = { low: Infinity, high: -Infinity };
+  return {
+    add: ({ y, z }) => {
+      const z1 = z.get(first);
+      const z2 = second === undefined ? 0 : z.get(second);
+      if (z1 === undefined || z2 === undefined) return;
+      count += 1;
+      // Welford updates keep the same centered sums as fitLine and fitPlane.
+      const d1 = z1 - mean1;
+      mean1 += d1 / count;
+      meanY += (y - meanY) / count;
+      s11 += d1 * (z1 - mean1);
+      s1y += d1 * (y - meanY);
+      bounds1.low = Math.min(bounds1.low, z1);
+      bounds1.high = Math.max(bounds1.high, z1);
+      if (second === undefined) return;
+      const d2 = z2 - mean2;
+      mean2 += d2 / count;
+      s22 += d2 * (z2 - mean2);
+      s12 += d1 * (z2 - mean2);
+      s2y += d2 * (y - meanY);
+      bounds2.low = Math.min(bounds2.low, z2);
+      bounds2.high = Math.max(bounds2.high, z2);
+    },
+    predict: ({ z }) => {
+      const z1 = z.get(first);
+      if (z1 === undefined || !(bounds1.low < bounds1.high) || !(s11 > 0)) return null;
+      const x1 = clampTo(z1, bounds1) - mean1;
+      if (second === undefined) return count < MIN_FEATURE_TASKS ? null : meanY + (s1y / s11) * x1;
+      const z2 = z.get(second);
+      if (count < MIN_PAIR_TASKS || z2 === undefined || !(s22 > 0)) return null;
+      const product = s11 * s22;
+      const determinant = product - s12 * s12;
+      if (!(determinant > 0) || !(determinant >= PAIR_DETERMINANT_FLOOR * product)) return null;
+      const slope1 = (s22 * s1y - s12 * s2y) / determinant;
+      const slope2 = (s11 * s2y - s12 * s1y) / determinant;
+      return meanY + slope1 * x1 + slope2 * (clampTo(z2, bounds2) - mean2);
+    },
+  };
+}
+
+function prefixOf(model: RankedModel): WalkPrefix {
+  switch (model.kind) {
+    case "all":
+    case "type": return medianPrefix();
+    case "single": return regressionPrefix(model.feature);
+    case "pair": return regressionPrefix(...model.features);
+    default: return exhaustive(model);
+  }
+}
+
+function walkCandidate(model: RankedModel, newest: readonly TimedObserved[], members: readonly TimedObserved[]) {
+  const targets: WalkPoint[] = [];
+  let visits = 0;
+  for (const task of newest) {
+    visits += 1;
+    if (!appliesTo(model, task)) continue;
+    targets.push({ start: task.start, y: task.y, z: task.z });
+    if (targets.length === WALK_TARGETS) break;
+  }
+  const errors: number[] = [];
+  if (targets.length === 0) return { errors, predictions: 0, visits };
+  const prefix = prefixOf(model);
+  let predictions = 0;
+  const record = (target: WalkPoint): void => {
+    predictions += 1;
+    const prediction = prefix.predict(target);
+    if (prediction === null) return;
+    const error = target.y - prediction;
+    if (Number.isFinite(error)) errors.push(error);
+  };
+  // Merge in time order. Each iteration removes one of at most WALK_TARGETS targets.
+  let target = targets.pop();
+  for (const member of members) {
+    visits += 1;
+    for (; target !== undefined && target.start - member.end < TASK_FREEZE_DELAY_MS; target = targets.pop()) record(target);
+    if (target === undefined) break;
+    if (appliesTo(model, member)) prefix.add(member);
+  }
+  for (; target !== undefined; target = targets.pop()) record(target);
+  return { errors, predictions, visits };
+}
+
+function walkForwardOf(observed: readonly Observed[], floor: number, fitted: readonly Fitted[]) {
+  const pools = new Map<Candidate, readonly number[]>();
+  let predictions = 0;
+  let visits = 0;
+  if (fitted.length === 0) return { pools, predictions, visits };
+  const timed = observed.filter((task): task is TimedObserved => task.start !== null && task.end !== null);
+  const members = timed.filter((task) => task.weighted >= floor).sort((a, b) => a.end - b.end);
+  const newest = timed.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
+  for (const { candidate } of fitted) {
+    const walk = walkCandidate(candidate.model, newest, members);
+    pools.set(candidate, walk.errors);
+    predictions += walk.predictions;
+    visits += walk.visits;
+  }
+  return { pools, predictions, visits };
+}
+
+// Signed errors from the timed history, keyed by the candidates of the same fit pass.
+export function walkForward(
+  history: readonly EstimateTask[], subscription: Subscription, floor: number, fitted: readonly Fitted[],
+): { pools: ReadonlyMap<Candidate, readonly number[]>; predictions: number; visits: number } {
+  return walkForwardOf(observedOf(history, subscription), floor, fitted);
+}
+
+function honestRange(point: ItemPoint, shifts: Shifts | undefined, pooled: boolean): ItemRange | null {
+  if (shifts === undefined) return null;
+  const range = rangeAt(point.prediction, shifts, point.clamped);
+  if (range === null) return null;
+  const { low, typical, budget, high } = range;
+  if (!(Number.isFinite(low) && low <= typical && typical <= budget && budget <= high)) return null;
+  return pooled ? { ...range, pooled } : range;
+}
+
+function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: Shifts | undefined): FitCandidate {
+  if (own === undefined && all === undefined) return candidate;
+  return {
+    ...candidate,
+    rangeFor: (item) => {
+      const point = candidate.pointFor(item);
+      if (point === null) return null;
+      return honestRange(point, own, false)
+        ?? honestRange(point, all, true)
+        ?? candidate.rangeFor(item);
+    },
+  };
+}
+
+function honestPass(pass: FitPass, floor: number): FitPass {
+  const { pools } = walkForwardOf(pass.observed, floor, pass.fitted);
+  const shifts = new Map<Candidate, Shifts>();
+  let all: Shifts | undefined;
+  for (const [candidate, errors] of pools) {
+    if (errors.length < MIN_ERRORS) continue;
+    const value = shiftsOf(errors);
+    shifts.set(candidate, value);
+    if (candidate.model.kind === "all") all = value;
+  }
+  if (shifts.size === 0) return pass;
+  const fitted = pass.fitted.map((fit) => {
+    const own = shifts.get(fit.candidate);
+    return { ...fit, candidate: honestCandidate(fit.candidate, own, own === all ? undefined : all) };
+  });
+  return { ...pass, fitted };
 }
 
 // A project task gets the shared weight k plus the project weight N. When one
@@ -840,7 +1070,7 @@ function blendFit(
   if (middle === null || upper === null) return null;
   const typical = clampTo(middle, span);
   const budget = Math.max(typical, clampTo(upper, span));
-  const range = { ...span, typical, budget, clamped: false };
+  const range = { ...span, typical, budget, clamped: false, pooled: false };
   return {
     candidate: {
       model: { kind: "all" },
@@ -904,6 +1134,7 @@ export type SignalEstimate =
       // The same range in weighted tokens, the unit of the fit and of the estimate log.
       readonly weightedLow: number;
       readonly weightedHigh: number;
+      readonly weightedTypical?: number | null;
       readonly count: number;
       // True when a running item has used more than the high end of the range of
       // its basis. The range is then open from the cost so far: it has no high
@@ -1028,21 +1259,28 @@ function estimateOne(
     low,
     high: Math.max(best.range.high, low),
     open,
-    rough: open || best.range.clamped,
+    rough: open || best.range.clamped || best.range.pooled,
     ...(basisProject === undefined ? {} : { basisProject }),
   });
 }
 
-// The typical and budget costs in percent of the week, raised to the low end and
-// to the typical cost. Both are null for an open range, and when one of them is
-// not a finite number above 0.
-function costsOf(range: ItemRange, low: number, open: boolean, perPct: number): { typicalPct: number | null; budgetPct: number | null } {
-  if (open) return { typicalPct: null, budgetPct: null };
+// The typical cost is at least the low end. The budget is at least the typical
+// cost. Both percentages are null if either is not finite and above 0.
+// An open range has neither cost.
+function costsOf(range: ItemRange, low: number, open: boolean, perPct: number): {
+  weightedTypical: number | null;
+  typicalPct: number | null;
+  budgetPct: number | null;
+} {
+  if (open) return { weightedTypical: null, typicalPct: null, budgetPct: null };
   const typical = Math.max(range.typical, low);
   const budget = Math.max(range.budget, typical);
+  const weightedTypical = isLogTypical(typical, low, range.high) ? typical : null;
   const typicalPct = finitePositive(typical / perPct);
   const budgetPct = finitePositive(budget / perPct);
-  return typicalPct === null || budgetPct === null ? { typicalPct: null, budgetPct: null } : { typicalPct, budgetPct };
+  return typicalPct === null || budgetPct === null
+    ? { weightedTypical, typicalPct: null, budgetPct: null }
+    : { weightedTypical, typicalPct, budgetPct };
 }
 
 // The weighted tokens of the finished tasks, smallest first.
@@ -1086,13 +1324,14 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
   const costs = base.costs.slice(firstAtOrAbove(base.costs, spent));
   const open = costs.length < SPENT_MIN_TASKS;
   const range: ItemRange = open
-    ? { low: spent, high: spent, typical: spent, budget: spent, clamped: false }
+    ? { low: spent, high: spent, typical: spent, budget: spent, clamped: false, pooled: false }
     : {
         low: percentile(costs, RANGE_LOW),
         high: percentile(costs, RANGE_HIGH),
         typical: percentile(costs, MEDIAN),
         budget: percentile(costs, BUDGET_FRACTION),
         clamped: false,
+        pooled: false,
       };
   return {
     basis: "wide",
@@ -1107,13 +1346,13 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 }
 
 // One estimate for each open item, in the order given. Each item takes the
-// candidate with the lowest score among those it can use. The range of a fit is
-// its prediction shifted by its leave-one-out errors, at the feature values of
-// the item moved to the nearest value that the fit learned from. The range of
-// type and all is the 10th to 90th percentile of their costs. Each range has a
-// typical cost (the median) and a budget cost (the 80th percentile). The percent range and the raw
-// range have the same factors. With no ready calibration there is no basis. A
-// finished task under FIT_FLOOR_PCT of the week is left out of every fit. A project
+// candidate with the lowest score among those it can use. The fit prediction
+// uses the nearest feature values inside the fit bounds. Signed walk errors
+// shift that prediction. Use the candidate's pool first, then the all pool,
+// then the cold range. Each range has a typical cost (the median) and a budget
+// cost (the 80th percentile). The percent and raw ranges have the same factors.
+// With no ready calibration there is no basis. A finished task under
+// FIT_FLOOR_PCT of the week gives a walk error but stays out of the fit. A project
 // that wins the gate uses its rank range or a better shared feature fit. A running
 // item that has used SPENT_START_PCT of the week or more takes the spent basis.
 export function estimateFromSignals(
@@ -1124,7 +1363,8 @@ export function estimateFromSignals(
 ): readonly SignalEstimate[] {
   const perPct = perPctOf(calibrations[subscription]);
   if (perPct === null || items.length === 0) return items.map((item) => noBasis(item.key, subscription));
-  const pass = fitAll(history, subscription, perPct * FIT_FLOOR_PCT);
+  const floor = perPct * FIT_FLOOR_PCT;
+  const pass = honestPass(fitAll(history, subscription, floor), floor);
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
   const spentBase = spentBaseOf(pass.observed);
@@ -1317,6 +1557,8 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
+export const ESTIMATOR_VERSION = 2;
+
 interface EstimateLogLineBase {
   // Epoch milliseconds.
   readonly at: number;
@@ -1328,6 +1570,8 @@ interface EstimateLogLineBase {
   readonly stage: string | null;
   // The project of the basis, if any. An absent scope has the same meaning as null.
   readonly basisProject?: string | null;
+  // An absent version or null means version 1.
+  readonly estimator?: number | null;
 }
 
 // A line of an estimate with a basis, and the range that it showed in weighted tokens.
@@ -1335,6 +1579,7 @@ export interface RangedLogLine extends EstimateLogLineBase {
   readonly basis: "similar" | "wide";
   readonly low: number;
   readonly high: number;
+  readonly typical?: number | null;
 }
 
 // A line of an estimate with no basis: it showed no range.
@@ -1343,42 +1588,50 @@ export interface NoBasisLogLine extends EstimateLogLineBase {
   readonly basisProject?: null;
   readonly low: null;
   readonly high: null;
+  readonly typical?: null;
 }
 
 // One line of the estimate log: what the estimate of an item rested on when the
 // line was written.
 export type EstimateLogLine = RangedLogLine | NoBasisLogLine;
 
+// A numeric typical cost must sit inside the logged range.
+export function isLogTypical(value: unknown, low: number, high: number): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= low && value <= high;
+}
+
 function logLineOf(item: EstimateItem, estimate: SignalEstimate, at: number): EstimateLogLine {
   const features = Object.keys(item.features).sort(compareText);
   const stage = stageOf(item.tags);
+  const head = { at, key: item.key, features, estimator: ESTIMATOR_VERSION };
   if (estimate.basis === "none") {
-    return { at, key: item.key, basis: "none", basisName: BASIS_NONE, features, stage, basisProject: null, low: null, high: null };
+    return { ...head, basis: "none", basisName: BASIS_NONE, stage, basisProject: null, low: null, high: null, typical: null };
   }
+  const { weightedLow: low, weightedHigh: high, weightedTypical, open } = estimate;
   return {
-    at,
-    key: item.key,
+    ...head,
     basis: estimate.basis,
     basisName: estimate.basisName,
-    features,
     // A spent line has a fixed stage, so the stage tag of the item cannot start a new line.
     stage: estimate.basisName === BASIS_SPENT ? SPENT_STAGE : stage,
     basisProject: estimate.basisProject ?? null,
-    low: estimate.weightedLow,
+    low,
     // An open range logs its low end as its high end. The item has already used
     // more than the range of its basis, so the self-check scores the line a miss
     // unless the item stops at its cost so far.
-    high: estimate.weightedHigh,
+    high,
+    typical: !open && isLogTypical(weightedTypical, low, high) ? weightedTypical : null,
   };
 }
 
-// The same basis, basis name, project scope, feature names and stage. The
-// range is not part of it: a range moves with every new finished task.
+// The same basis, basis name, project scope, feature names, stage and estimator
+// version. The range is not part of it: it moves with every new finished task.
 function sameBasis(a: EstimateLogLine, b: EstimateLogLine): boolean {
   return (
     a.basis === b.basis &&
     a.basisName === b.basisName &&
     (a.basisProject ?? null) === (b.basisProject ?? null) &&
+    (a.estimator ?? 1) === (b.estimator ?? 1) &&
     a.stage === b.stage &&
     a.features.length === b.features.length &&
     a.features.every((name, index) => name === b.features[index])
@@ -1411,7 +1664,8 @@ function latestByKey(lines: readonly EstimateLogLine[]): Map<string, EstimateLog
 
 // The lines to write for the estimates of a pass: one for each key that has no
 // line yet, and one for each key whose basis, basis name, project scope, feature
-// names or stage differ from its latest line. `estimates` is in the order of `items`.
+// names, stage or estimator version differ from its latest line. `estimates` is
+// in the order of `items`.
 export function newLogLines(
   items: readonly EstimateItem[],
   estimates: readonly SignalEstimate[],
