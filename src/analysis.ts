@@ -278,12 +278,11 @@ function modelUsage(name: string, family: FamilyAcc): ModelUsage {
 // Forecast
 // ---------------------------------------------------------------------------
 
-// Arithmetic only. The week starts 7 days before the reset time of the sample.
-// Burn is percent per hour since the week start, up to the time of the reading.
-// No burn in the first 3 percent of the week.
-export function forecastFrom(point: ForecastPoint): Forecast | null {
-  const elapsedMs = point.at - (point.resetsAt - WEEK_MS);
-  if (!(elapsedMs >= BURN_FREE_FRACTION * WEEK_MS)) return null;
+// Burn is percent per hour from the window start to the sample.
+// No burn in the first 3 percent of the window.
+export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast | null {
+  const elapsedMs = point.at - (point.resetsAt - windowMs);
+  if (!(elapsedMs >= BURN_FREE_FRACTION * windowMs)) return null;
   const burn = point.usedPercent / (elapsedMs / HOUR_MS);
   const atResetPct = point.usedPercent + burn * ((point.resetsAt - point.at) / HOUR_MS);
   const runsOut = burn > 0 ? point.at + ((PERCENT_MAX - point.usedPercent) / burn) * HOUR_MS : Number.POSITIVE_INFINITY;

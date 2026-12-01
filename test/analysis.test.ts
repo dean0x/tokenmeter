@@ -27,6 +27,7 @@ import {
   readAnalysis,
 } from "../src/analysis.ts";
 import {
+  FIVE_HOUR_MS,
   HOUR_MS,
   WEEK_MS,
   type Zone,
@@ -57,6 +58,7 @@ const PROBE = join(import.meta.dirname, "fixtures", "tz-probe.ts");
 // A Friday reset, a Thursday "now" inside that week.
 const RESET = Date.parse("2026-11-06T09:00:00Z");
 const START = RESET - WEEK_MS;
+const FIVE_HOUR_START = RESET - 300 * MINUTE_MS;
 const NOW = Date.parse("2026-11-05T12:00:00Z");
 
 const UTC: Zone = { offsetMs: () => 0 };
@@ -546,6 +548,52 @@ test("there is no burn in the first 3 percent of the week", () => {
   near(kept.burnPctPerHour, 3 / 5.04);
   assert.equal(sub(run({ samples: [sample("claude", START + 5 * HOUR_MS, 5)] }), "claude").forecast, null);
   assert.notEqual(sub(run({ samples: [sample("claude", START + 6 * HOUR_MS, 5)] }), "claude").forecast, null);
+});
+
+test("the default forecast keeps the week output", () => {
+  const at = START + 24 * HOUR_MS;
+  assert.deepEqual(forecastFrom({ usedPercent: 24, resetsAt: RESET, at }), {
+    burnPctPerHour: 1,
+    atResetPct: 168,
+    runsOutAt: START + 100 * HOUR_MS,
+    at,
+    basis: "latest sample",
+  });
+});
+
+test("the five-hour forecast is null one millisecond before nine minutes", () => {
+  const at = FIVE_HOUR_START + 9 * MINUTE_MS - 1;
+  assert.equal(forecastFrom({ usedPercent: 3, resetsAt: RESET, at }, FIVE_HOUR_MS), null);
+});
+
+test("the five-hour forecast starts at nine minutes", () => {
+  const at = FIVE_HOUR_START + 9 * MINUTE_MS;
+  assert.deepEqual(forecastFrom({ usedPercent: 3, resetsAt: RESET, at }, FIVE_HOUR_MS), {
+    burnPctPerHour: 20,
+    atResetPct: 100,
+    runsOutAt: RESET,
+    at,
+    basis: "latest sample",
+  });
+});
+
+test("the five-hour forecast is null at the window start", () => {
+  assert.equal(forecastFrom({ usedPercent: 3, resetsAt: RESET, at: FIVE_HOUR_START }, FIVE_HOUR_MS), null);
+});
+
+test("the five-hour forecast is null when the reset is NaN", () => {
+  assert.equal(forecastFrom({ usedPercent: 3, resetsAt: Number.NaN, at: FIVE_HOUR_START }, FIVE_HOUR_MS), null);
+});
+
+test("the five-hour forecast omits a run-out after the reset", () => {
+  const at = FIVE_HOUR_START + 2 * HOUR_MS;
+  assert.deepEqual(forecastFrom({ usedPercent: 20, resetsAt: RESET, at }, FIVE_HOUR_MS), {
+    burnPctPerHour: 10,
+    atResetPct: 50,
+    runsOutAt: null,
+    at,
+    basis: "latest sample",
+  });
 });
 
 test("a full quota runs out at the sample time and an unused one never runs out", () => {

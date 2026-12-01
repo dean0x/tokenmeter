@@ -13,6 +13,7 @@ import { ANY_RESET, type QuotaProvider, type QuotaSample, pickLatestSample } fro
 import { DAY_MS, slotOf } from "./store.ts";
 
 export const HOUR_MS = 3_600_000;
+export const FIVE_HOUR_MS = 5 * HOUR_MS;
 export const WEEK_MS = 7 * DAY_MS;
 
 const MS_PER_SECOND = 1000;
