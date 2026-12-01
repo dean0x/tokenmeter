@@ -1,4 +1,4 @@
-// Row parsers for Claude transcripts and Codex rollouts (plan 3.3).
+// Row parsers for Claude transcripts, Codex rollouts and Cursor usage.
 //
 // Each parser takes one parsed row and returns a fixed record, or a skip reason
 // code. Only named fields are copied into new records. The parsed row, and every
@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import {
   CLAUDE_KEY_SEPARATOR,
   CODEX_PROXY_KEY_TAG,
+  CURSOR_ROUTE_ID_PREFIX,
+  RESERVED_KEY_TAGS,
   type Result,
   type TokenRecord,
   asRow,
@@ -16,6 +18,7 @@ import {
   folderKey as toFolderKey,
   ok,
   quotaPoint,
+  rawTokens,
   sanitizeModel,
   sanitizeTime,
   sanitizeTokens,
@@ -32,9 +35,15 @@ export const SKIP_REASONS = [
   "api_error",
   "synthetic",
   "no_usage",
+  "cursor_route",
   "missing_id",
+  "bad_model",
+  "shared_id",
   "bad_token",
   "bad_time",
+  "bad_version",
+  "bad_field",
+  "cursor_error",
   "ignored_type",
   "repeat_event",
   "other_limit",
@@ -81,7 +90,22 @@ export interface ClaudeEntry {
 }
 
 // Bump this when the Claude parser rule changes. Each bump re-reads all discovered Claude data once.
-export const CLAUDE_PARSER_REV = 1;
+export const CLAUDE_PARSER_REV = 2;
+
+const SHARED_PROXY_ID = /^msg_[a-z]+$/;
+
+function claudeKeySuffix(messageId: string, rawRequestId: unknown, model: string): Result<string, SkipReason> {
+  if (rawRequestId !== undefined) {
+    const requestId = readId(rawRequestId);
+    if (requestId === null || RESERVED_KEY_TAGS.some((tag) => tag === requestId)) return err("missing_id");
+    return ok(requestId);
+  }
+  if (messageId.startsWith("resp_") && model.startsWith("gpt-")) return ok(CODEX_PROXY_KEY_TAG);
+  if (model === "other") return err("bad_model");
+  if (model.startsWith("claude-") || model.startsWith("gpt-")) return err("missing_id");
+  if (SHARED_PROXY_ID.test(messageId)) return err("shared_id");
+  return ok("proxy");
+}
 
 function readOneHourWrite(creation: unknown): Result<number, "bad_token"> {
   if (creation === undefined || creation === null) return ok(0);
@@ -120,23 +144,91 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
   const usage = asRow(message["usage"]);
   if (usage === null) return err("no_usage");
 
-  const messageId = readId(message["id"]);
-  const requestId = readId(row["requestId"]);
-  if (messageId === null || requestId === CODEX_PROXY_KEY_TAG) return err("missing_id");
+  const rawId = message["id"];
+  if (typeof rawId === "string" && rawId.startsWith(CURSOR_ROUTE_ID_PREFIX)) return err("cursor_route");
+  const messageId = readId(rawId);
+  if (messageId === null) return err("missing_id");
   const model = sanitizeModel(message["model"]);
-  const proxy = row["requestId"] === undefined && messageId.startsWith("resp_") && model.startsWith("gpt-");
-  const suffix = proxy ? CODEX_PROXY_KEY_TAG : requestId;
-  if (suffix === null) return err("missing_id");
+  const suffix = claudeKeySuffix(messageId, row["requestId"], model);
+  if (!suffix.ok) return suffix;
   const at = sanitizeTime(row["timestamp"], nowMs);
   if (!at.ok) return at;
   const tokens = readClaudeTokens(usage);
   if (!tokens.ok) return tokens;
 
   return ok({
-    key: `${messageId}${CLAUDE_KEY_SEPARATOR}${suffix}`,
+    key: `${messageId}${CLAUDE_KEY_SEPARATOR}${suffix.value}`,
     at: at.value,
     model,
     folderKey: folderOf(row["cwd"]),
+    tokens: tokens.value,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+export interface CursorEntry {
+  // Epoch milliseconds.
+  readonly at: number;
+  readonly model: string;
+  readonly runId: string | null;
+  readonly basis: "result" | "estimate";
+  readonly outcome: "end_turn" | "tool_use" | "max_tokens" | "stopped" | "error";
+  readonly tokens: TokenRecord;
+}
+
+function ownCursorField(row: Row, field: string): unknown {
+  return Object.hasOwn(row, field) ? row[field] : undefined;
+}
+
+function readCursorTokens(row: Row): Result<TokenRecord, "bad_token"> {
+  const input = sanitizeTokens(ownCursorField(row, "inputTokens"));
+  if (!input.ok) return input;
+  const output = sanitizeTokens(ownCursorField(row, "outputTokens"));
+  if (!output.ok) return output;
+  const cacheRead = sanitizeTokens(ownCursorField(row, "cacheReadTokens"));
+  if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = sanitizeTokens(ownCursorField(row, "cacheWriteTokens"));
+  if (!cacheWrite.ok) return cacheWrite;
+  return ok({
+    input: input.value,
+    cacheWrite5m: cacheWrite.value,
+    cacheWrite1h: 0,
+    cacheRead: cacheRead.value,
+    output: output.value,
+  });
+}
+
+export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, SkipReason> {
+  if (Object.hasOwn(row, "__proto__")) return err("bad_field");
+  if (ownCursorField(row, "v") !== 1) return err("bad_version");
+
+  const ts = ownCursorField(row, "ts");
+  if (typeof ts !== "string" || !ts.endsWith("Z")) return err("bad_time");
+  const at = sanitizeTime(ts, nowMs);
+  if (!at.ok) return at;
+  const day = ownCursorField(row, "day");
+  if (day !== ts.slice(0, 10) || day !== new Date(at.value).toISOString().slice(0, 10)) return err("bad_time");
+
+  const basis = ownCursorField(row, "source");
+  if (basis !== "result" && basis !== "estimate") return err("bad_field");
+  const outcome = ownCursorField(row, "outcome");
+  if (outcome !== "end_turn" && outcome !== "tool_use" && outcome !== "max_tokens" && outcome !== "stopped" && outcome !== "error") {
+    return err("bad_field");
+  }
+  const tokens = readCursorTokens(row);
+  if (!tokens.ok) return tokens;
+  // D6: Count an error only if its measured usage is not zero.
+  if (outcome === "error" && (basis === "estimate" || rawTokens(tokens.value) === 0)) return err("cursor_error");
+
+  return ok({
+    at: at.value,
+    model: sanitizeModel(ownCursorField(row, "model")),
+    runId: readId(ownCursorField(row, "runId")),
+    basis,
+    outcome,
     tokens: tokens.value,
   });
 }

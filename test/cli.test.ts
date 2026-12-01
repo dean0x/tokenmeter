@@ -30,9 +30,9 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE } from "../src/account-usage.ts";
+import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, STORE_VERSION, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, errorRecord, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, errorRecord, weighted } from "../src/core.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -48,7 +48,7 @@ import {
   type StatuslineQuota,
   recordStatuslineQuota,
 } from "../src/quota.ts";
-import { FILE_CAPS, loadDayRows } from "../src/store.ts";
+import { FILE_CAPS, bucketKey, loadDayRows, slotOf } from "../src/store.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { PeriodsJson } from "../src/rollup.ts";
 import { readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
@@ -718,11 +718,11 @@ test("status: the top level fields, the subscriptions and the token columns", as
   assert.equal(run.code, 0);
   assert.equal(run.env.schema, SCHEMA_ID);
   const data = run.env.data;
-  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "periods", "periods_error"]);
+  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "routes", "periods", "periods_error"]);
   assert.deepEqual(data.queue, ZERO_QUEUE, "no open item: a queue of count 0 and sums of 0");
   assert.equal(data.periods_error, null);
   assert.deepEqual(data.self_check, unscored(0), "no estimate log yet: nothing was scored, and no stage line");
-  assert.equal(data.version, 1);
+  assert.equal(data.version, 2);
   assert.equal(data.written_at, NOW);
   assert.deepEqual(data.collect, { at: NOW, state: "ok", progress_pct: 100 });
   assert.deepEqual(data.subscriptions.map((s: { id: string; label: string }) => [s.id, s.label]), [
@@ -747,9 +747,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
     { ...claude.tokens.today, weighted: Math.round(claude.tokens.today.weighted) },
     { input: 112, cache_write: 720, cache_write_1h: 600, cache_read: 350, output: 84, weighted: CLAUDE_FIXTURE_WEIGHTED, total: 1866, source: "logs" },
   );
-  // Codex has no cache write columns; its input and output are counted.
-  assert.equal(codex.tokens.week.cache_write, null);
-  assert.equal(codex.tokens.week.cache_write_1h, null);
+  // The Codex cache write columns are zero when the log has no cache writes.
+  assert.equal(codex.tokens.week.cache_write, 0);
+  assert.equal(codex.tokens.week.cache_write_1h, 0);
   assert.ok(codex.tokens.week.input > 0 && codex.tokens.week.output > 0);
   assert.deepEqual(
     data.models.map((m: { name: string; subscription: string }) => [m.subscription, m.name]).filter(([s]: string[]) => s === "claude"),
@@ -786,7 +786,7 @@ test("status keeps the top 8 models by week, and usage lists all of them", async
 const ACCOUNT_ROWS: readonly AccountRow[] = [["2026-11-01", 7], ["2026-11-02", 11], ["2026-11-03", 13]];
 
 function accountText(rows: readonly AccountRow[] = ACCOUNT_ROWS, fetchedAt = NOW): string {
-  return JSON.stringify({ version: STORE_VERSION, fetched_at: fetchedAt, attempt_at: fetchedAt, attempt: "ok", bin_key: null, rows } satisfies AccountFile);
+  return JSON.stringify({ version: ACCOUNT_USAGE_VERSION, fetched_at: fetchedAt, attempt_at: fetchedAt, attempt: "ok", bin_key: null, rows } satisfies AccountFile);
 }
 
 function logColumns({ total, source, ...columns }: PeriodTotalJson) {
@@ -859,7 +859,9 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   });
   assert.deepEqual([before.tokens.today.total, before.tokens.week.total, before.tokens.month.total], [2630, 2855, 2855]);
   assert.equal(before.tokens.today.input, 1420);
-  assert.equal(before.tokens.today.cache_write, null);
+  const { input, cache_write, cache_write_1h, cache_read, output, total } = before.tokens.today;
+  assert.deepEqual([cache_write, cache_write_1h], [30, 0]);
+  assert.equal(total, input + (cache_write ?? 0) + (cache_write_1h ?? 0) + cache_read + output);
   assert.equal(before.tokens.today.source, "logs");
   const claude = at(logs.subscriptions, 0);
   assert.equal(claude.tokens.month.total, SONNET_ALPHA_RAW + OPUS_BETA_RAW);
@@ -898,7 +900,11 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
     assert.equal(month.subs.codex.account, 18);
     assert.notEqual(month.subs.codex.account, after.tokens.month.total);
     assert.deepEqual(month.subs.total, localMonth.subs.total);
-    assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855);
+    // The period total includes all routes. Each of the two proxy rows has one input and one output.
+    const proxyRaw = 2 * (1 + 1);
+    assert.equal(month.subs.proxy?.raw.input, 2);
+    assert.equal(month.subs.proxy?.raw.output, 2);
+    assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855 + proxyRaw);
   }
   const tasks: { tasks: StatusData["tasks"] } = await dataOf(w, "tasks", options);
   assert.deepEqual(tasks, { tasks: logs.tasks });
@@ -911,10 +917,9 @@ test("an optional Codex raw field does not change the version 1 snapshot check",
   writeFileSync(join(dataDir(w), ACCOUNT_USAGE_FILE), accountText(), { mode: 0o600 });
   const path = join(dataDir(w), "status.json");
   const { data: { codex_raw, ...snapshotData }, ...body } = JSON.parse(readFileSync(path, "utf8"));
-  assert.equal(body.version, 1);
 
   for (const raw of [undefined, { ...codex_raw, utc_days: [] }]) {
-    writeFileSync(path, JSON.stringify({ ...body, data: { ...snapshotData, codex_raw: raw } }));
+    writeFileSync(path, JSON.stringify({ ...body, version: 1, data: { ...snapshotData, version: 1, codex_raw: raw } }));
     const read = readSnapshot(dataDir(w), DEPS);
     assert.ok(read.ok && read.value?.data);
     const { subscriptions: [, codex], ...output } = await dataOf(w, "status");
@@ -951,7 +956,7 @@ for (const fault of ACCOUNT_FAULTS) {
     switch (fault) {
       case "missing": break;
       case "damaged": writeFileSync(path, "{", mode); break;
-      case "newer": writeFileSync(path, JSON.stringify({ ...JSON.parse(good), version: STORE_VERSION + 1 }), mode); break;
+      case "newer": writeFileSync(path, JSON.stringify({ ...JSON.parse(good), version: ACCOUNT_USAGE_VERSION + 1 }), mode); break;
       case "over cap": writeFileSync(path, good.padEnd(ACCOUNT_READ_CAP_BYTES + 1), mode); break;
       case "loose mode": writeFileSync(path, good); chmodSync(path, 0o644); break;
       case "stale": writeFileSync(path, accountText(ACCOUNT_ROWS, NOW - ACCOUNT_MAX_AGE_MS), mode); break;
@@ -1029,6 +1034,31 @@ test("periods: collect tells the one-time backfill of the day rows in days_backf
   assert.deepEqual(second.data.days_backfill, { ran: false, files: 0, rows: 0, cut: false });
 });
 
+for (const [flag, files] of [["1000", 1], ["600000", 2]] as const) {
+  test(`TP-46: collect uses the requested ${flag} ms backfill limit`, async (t) => {
+    const w = makeWorld(t);
+    const at = "2026-09-10T10:00:00Z";
+    put(claudeFile(w, "older"), claudeLine({ id: "older", at, model: "claude-sonnet-5-5" }));
+    put(claudeFile(w, "old"), claudeLine({ id: "old", at, model: "claude-sonnet-5-5" }));
+    let reads = 0;
+    const deps = { ...DEPS, nowMs: () => reads++ === 0 ? NOW : NOW + 5000 };
+
+    const run = await cli(w, [...collectArgs(w), "--backfill-ms", flag], { io: { deps } });
+
+    assert.equal(run.code, 0, run.text);
+    assert.deepEqual(run.env.data.days_backfill, { ran: true, files, rows: files, cut: files === 1 });
+  });
+}
+
+test("TP-46: invalid backfill limits and use on another command give usage_error without a write", async (t) => {
+  const w = makeWorld(t);
+  for (const flag of ["999", "600001", "1000.5", "1e3", "0x3e8", " 1000"]) {
+    assert.equal(failureOf(await cli(w, [...collectArgs(w), "--backfill-ms", flag])), "usage_error", flag);
+  }
+  assert.equal(failureOf(await cli(w, ["doctor", "--backfill-ms", "1000"])), "usage_error");
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
 test("periods: the week starts on the flag, else on the first weekday of the locale", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);
@@ -1090,7 +1120,7 @@ function withoutPeriods(data: Record<string, unknown>): Record<string, unknown> 
 const DAYS_FAULTS: readonly (readonly [string, string, string])[] = [
   ["a damaged days file", "{not json", "store_corrupt"],
   ["a days file with a body of the wrong shape", JSON.stringify({ version: 1, backfilled: true, cutThrough: null, days: [] }), "store_corrupt"],
-  ["a days file of a newer version", JSON.stringify({ version: 2, backfilled: true, cutThrough: null, days: {} }), "store_newer"],
+  ["a days file of a newer version", JSON.stringify({ version: 3, backfilled: true, cutThrough: null, days: {} }), "store_newer"],
   // A read counts a file over its cap as damaged.
   ["a days file over its size cap", " ".repeat(FILE_CAPS.days + 1), "store_corrupt"],
 ];
@@ -1178,9 +1208,11 @@ function longKey(index: number): string {
   return String(index).padStart(4, "0").padEnd(64, "k");
 }
 
-// A raise to this ceiling needs a reason in its PR.
+// A raise to either ceiling needs a reason in its PR.
 // Codex account fields (total, source, account) add about 300 bytes to the worst-case fixed part.
 const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
+// The top-level route rows, model route splits, and task route periods share this budget.
+const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
 const MIN_PERIOD_ROOM_BYTES = 60 * 1024;
 const LONG_PROJECTS = Array.from({ length: 8 }, (_, i) => `alpha${i}`.padEnd(64, "a"));
 
@@ -1214,17 +1246,25 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
   assert.ok(collected <= MIB && stored <= MIB, `status.json is ${stored} bytes`);
   plantWorstPeriods(w);
 
-  let maxFixed = 0;
   for (const command of ["status", "usage"] as const) {
     const run = await cli(w, [command]);
     assert.equal(run.code, 0, run.text.slice(0, 200));
     const { periods, estimates, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: { ...run.env.data, periods: null, periods_error: null } })) + 1;
-    maxFixed = Math.max(maxFixed, fixed);
+    const fixedData = { ...run.env.data, periods: null, periods_error: null };
+    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
+    // The route fields extend the output at the top level and in each model and task.
+    const { routes, models, tasks, ...rest }: StatusOutputData = fixedData;
+    const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
+      ...rest,
+      models: models.map(({ route, routes, ...model }) => model),
+      tasks: tasks.map(({ routes, ...task }) => task),
+    } })) + 1;
+    assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes: ${earlier} bytes`);
+    assert.ok(fixed - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${fixed - earlier} bytes`);
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    t.diagnostic(`${command}: fixed=${fixed}, before routes=${earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.deepEqual(periods.cut, { days: DAYS_HORIZON_DAYS - periods.days.length, weeks: 0, months: 0 });
@@ -1233,7 +1273,6 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     assert.deepEqual(estimates.map((row: Record<string, unknown>) => [row.key, row.basis_project]), open.map((item) => [item.key, item.tags.project]));
     assert.equal(queue.count, SYNC_MAX_OPEN_ITEMS, "the queue counts every item");
   }
-  assert.ok(maxFixed <= FIXED_OUTPUT_CEILING_BYTES, `largest fixed part: ${maxFixed} bytes`);
 });
 
 // Days 2026-11-01 and 2026-11-02 beside the collected 2026-11-03.
@@ -1319,7 +1358,35 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing" });
+});
+
+test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
+  const w = makeWorld(t);
+  const flag = w.sb.path("explicit");
+  const cache = w.sb.path("cache");
+  const roots = [flag, join(cache, "subswitch", "cursor-usage"), join(w.sb.home, ".cache", "subswitch", "cursor-usage")];
+  for (const [index, root] of roots.entries()) {
+    for (let port = 1; port <= index + 1; port += 1) {
+      const file = join(root, String(port), "cursor-usage.jsonl");
+      mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
+      put(file, "{}\n");
+      chmodSync(file, 0o600);
+    }
+  }
+
+  assert.ok(parseArgs(["doctor", `--cursor-root=${flag}`]).ok);
+  assert.equal(parseArgs(["status", "--cursor-root", flag]).ok, false);
+  for (const [args, cacheHome, expected] of [
+    [["--cursor-root", flag], cache, 1],
+    [[], cache, 2],
+    [[], "relative", 3],
+  ] as const) {
+    const env = { ...w.sb.env, XDG_CACHE_HOME: cacheHome };
+    const run = await cli(w, [...collectArgs(w), ...args], { io: { env } });
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.env.data.counters.files, expected);
+  }
 });
 
 test("a scan that stops at its budget shows counting with the progress, and a later pass finishes", async (t) => {
@@ -1763,9 +1830,9 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  assert.deepEqual(top.filter((key) => key !== "queue"), OLD_TOP_KEYS);
+  assert.deepEqual(top.filter((key) => key !== "queue" && key !== "routes"), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
-  assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [1, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
+  assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
 
   const checkKeys = Object.keys(data.self_check);
   assert.deepEqual(checkKeys.filter((key) => !NEW_SELF_CHECK_KEYS.includes(key)), OLD_SELF_CHECK_KEYS);
@@ -2873,14 +2940,14 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   const doctor = run.env.data;
   assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool"]);
   assert.deepEqual(doctor.pool, { mode: "separate", reason: null });
-  assert.deepEqual(doctor.store, { version: 1 });
+  assert.deepEqual(doctor.store, { version: 2 });
   assert.deepEqual(doctor.snapshot, { state: "ok", stopped: null, at: NOW });
   assert.equal(doctor.counters.stopped_by, "none");
   assert.equal(doctor.counters.files, 2);
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -2890,6 +2957,27 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.codex_quota_appended, 7);
   assert.equal(doctor.counters.codex_quota_skipped, 1);
   assert.equal(doctor.counters.codex_quota_full, 0);
+});
+
+test("TP-39: doctor checks the current Cursor root and its parent, not the last scan", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const root = w.sb.path("cache", "cursor-usage");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const args = ["doctor", "--cursor-root", root];
+  const safe = await cli(w, args);
+  assert.equal(safe.code, 0, safe.text);
+  assert.equal(safe.env.data.roots.cursor, "scanned");
+  assert.equal(safe.env.data.counters.roots.cursor, "missing");
+
+  for (const folder of [root, dirname(root)]) {
+    chmodSync(folder, 0o770);
+    const unsafe = await cli(w, args);
+    assert.equal(unsafe.code, 0, unsafe.text);
+    assert.equal(unsafe.env.data.roots.cursor, "unsafe");
+    assert.equal(unsafe.text.includes(root), false);
+    chmodSync(folder, 0o700);
+  }
 });
 
 test("doctor: a quota month file at its cap shows in codex_quota_full, apart from the repeats", async (t) => {
@@ -2927,7 +3015,7 @@ test("a damaged store file stops collect with no store write, and status tells i
   const after = folderState(dataDir(w));
   sameExcept(before, after, "status.json");
   assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "status.json"), "utf8")), {
-    version: 1,
+    version: 2,
     stopped: "store_corrupt",
     data: null,
     report: null,
@@ -2956,11 +3044,117 @@ test("a damaged task window file stops collect the same way", async (t) => {
   assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
 });
 
-test("a store newer than the CLI is refused, with no write at all", async (t) => {
+function seedV1Store(w: World): string {
+  const dir = dataDir(w);
+  const snapshot = join(dir, "status.json");
+  const saved = JSON.parse(readFileSync(snapshot, "utf8")) as {
+    version: number;
+    data: Record<string, unknown>;
+    report: Record<string, unknown>;
+  };
+  assert.equal(saved.version, 2);
+  delete saved.data["routes"];
+  for (const field of ["model_folds", "other_models", "bad_key"]) delete saved.report[field];
+  const old = JSON.stringify({ ...saved, version: 1, data: { ...saved.data, version: 1 } });
+  writeFileSync(snapshot, old);
+  for (const name of readdirSync(dir)) {
+    if (!/^(?:buckets-|dedupe-|codex-dedupe-|store\.json$|ledger\.json$)/.test(name)) continue;
+    const path = join(dir, name);
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), version: 1 }));
+  }
+  const dayFile = join(dir, "days.json");
+  const { days } = JSON.parse(readFileSync(dayFile, "utf8")) as { days: Record<string, { routes: object; models: object }> };
+  const legacy = Object.fromEntries(Object.entries(days).map(([date, { routes, models }]) => [date, { ...routes, models }]));
+  writeFileSync(dayFile, JSON.stringify({ version: 1, backfilled: true, cutThrough: null, days: legacy }));
+  writeFileSync(join(dir, "windows.json"), '{"version":1,"windows":[],"open":[]}', { mode: 0o600 });
+  const start = NOW - 60_000;
+  const task = { version: 1, label: "A-1", tags: {}, start, end: NOW, shared: false, claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] };
+  writeFileSync(join(dir, "tasks.jsonl"), `${JSON.stringify(task)}\n`, { mode: 0o600 });
+  return old;
+}
+
+test("TP-12: status answers on a v1 store before its first v2 collect", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);
   await collectOk(w);
-  writeFileSync(join(dataDir(w), "store.json"), JSON.stringify({ version: 2 }), { mode: 0o600 });
+  const old = seedV1Store(w);
+  const run = await cli(w, ["status"]);
+  assert.equal(run.code, 0);
+  assert.equal(run.env.schema, "tokenmeter.v1");
+  assert.deepEqual(run.env.data.routes, []);
+  const { counters } = await dataOf(w, "doctor");
+  assert.deepEqual([counters.model_folds, counters.other_models, counters.bad_key], [0, 0, 0]);
+  assert.equal(readFileSync(join(dataDir(w), "status.json"), "utf8"), old);
+  await collectOk(w);
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "store.json"), "utf8")), { version: 2 });
+});
+
+test("TP-14 / TP-18: status and usage keep the v1 schema and read the saved route totals", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "proxy"), fixtureText("claude-proxy-open.jsonl"));
+  await collectOk(w);
+
+  const status = await cli(w, ["status"]);
+  const usage = await cli(w, ["usage"]);
+  assert.equal(status.code, 0, status.text);
+  assert.equal(usage.code, 0, usage.text);
+  assert.deepEqual([status.env.schema, usage.env.schema], ["tokenmeter.v1", "tokenmeter.v1"]);
+  const routes: StatusData["routes"] = status.env.data.routes;
+  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor"]);
+  assert.ok((routes[0]?.tokens.week.output ?? 0) > 0);
+  assert.deepEqual(usage.env.data.routes, routes);
+});
+
+test("TP-18: a route total can exceed the safe integer limit for one bucket", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const bucket = [2 ** 52, 0, 0, 0, 0];
+  const slot = slotOf(NOW);
+  const rows = { [bucketKey(slot, "cursor", "model", "one")]: bucket, [bucketKey(slot, "cursor", "model", "two")]: bucket };
+  writeFileSync(join(dataDir(w), "buckets-2026-11.json"), JSON.stringify({ version: 2, rows }), { mode: 0o600 });
+  await collectOk(w);
+
+  const { routes }: StatusOutputData = await dataOf(w, "status");
+  assert.equal(routes.find(({ id }) => id === "cursor")?.tokens.week.input, 2 ** 53);
+});
+
+test("doctor reports model folds, other models and bad keys from the last collect", async (t) => {
+  const w = makeWorld(t);
+  const lines = Array.from({ length: ROUTE_MAX_MODELS_PER_MONTH + 1 }, (_, index) =>
+    claudeLine({ id: `fold-${index}`, at: "2026-11-03T09:00:00Z", model: `model-${index}` }));
+  put(claudeFile(w, "fold"), lines.join(""));
+  await collectOk(w);
+  const { counters } = await dataOf(w, "doctor");
+  assert.deepEqual([counters.model_folds, counters.other_models, counters.bad_key], [1, 1, 0]);
+});
+
+test("a snapshot with damaged route data or counters gives store_corrupt", async (t) => {
+  const w = makeWorld(t);
+  seedFixtures(w);
+  await collectOk(w);
+  const path = join(dataDir(w), "status.json");
+  const saved = JSON.parse(readFileSync(path, "utf8")) as { data: StatusData; report: Record<string, unknown> };
+  const tokens = at(saved.data.subscriptions, 0).tokens;
+  const route = { id: "proxy", label: "Proxy", root: "ok", tokens };
+  const badRoutes = [
+    null, [{ ...route, id: "claude" }], [route, route],
+    [{ ...route, tokens: { ...tokens, week: { ...tokens.week, input: -1 } } }],
+  ];
+  for (const routes of badRoutes) {
+    writeFileSync(path, JSON.stringify({ ...saved, data: { ...saved.data, routes } }));
+    assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
+  }
+  for (const field of ["model_folds", "other_models", "bad_key"]) {
+    writeFileSync(path, JSON.stringify({ ...saved, report: { ...saved.report, [field]: -1 } }));
+    assert.equal(failureOf(await cli(w, ["doctor"])), "store_corrupt", field);
+  }
+});
+
+test("TP-14: a store newer than the CLI is refused, with no write at all", async (t) => {
+  const w = makeWorld(t);
+  seedFixtures(w);
+  await collectOk(w);
+  writeFileSync(join(dataDir(w), "store.json"), JSON.stringify({ version: 3 }), { mode: 0o600 });
   const before = folderState(dataDir(w));
   const run = await cli(w, collectArgs(w));
   assert.equal(run.code, 1);
@@ -2973,7 +3167,7 @@ test("a snapshot that a newer tokenmeter wrote is refused by every read, and nev
   seedFixtures(w);
   await collectOk(w);
   const path = join(dataDir(w), "status.json");
-  writeFileSync(path, JSON.stringify({ version: 2, anything: true }), { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ version: 3, anything: true }), { mode: 0o600 });
   for (const command of ["status", "usage", "tasks", "doctor"]) {
     assert.equal(failureOf(await cli(w, [command])), "store_newer", command);
   }

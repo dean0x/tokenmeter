@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## 0.5.0
+
+- Count Cursor runs through subswitch from local usage logs. Show the totals by model family and local day, not by task.
+- Add a one-time Cursor backfill for logs still on disk. `doctor` shows the Cursor root state and the last collect's Cursor counters.
+
+## 0.4.0
+
+- The store now uses version 2. Before the first `collect` with the new build, make a copy of the data folder.
+  An older build reports `store_newer` and leaves the status snapshot unchanged. To use it again, restore the copy from before the upgrade.
+- Count valid Claude log replies without `requestId` from other models, such as Kimi, under `proxy`.
+  Replies with an ID that starts with `resp_` and a model that starts with `gpt-` still count as Codex.
+  Skip shared IDs and IDs that start with `msg_cursor_`. This version does not count Cursor runs.
+- Backfill the new route once from transcripts that still exist. The default budget is 30 seconds.
+  Use `collect --backfill-ms <n>` with a decimal integer from 1000 to 600000 to set the budget for one run.
+  A cut backfill does not resume. Days it did not reach stay as they are.
+- Show model families and their route totals in `status`, `usage` and `periods`. The top-level `routes` list covers routes without a subscription.
+  `models[].subscription` can now be `claude`, `codex` or `null`. A family whose main route has no subscription uses `null`.
+- Show the task's weighted proxy totals for today, the week and the month in `tasks[].routes.proxy`.
+  Proxy route totals stay out of quota shares, calibration, estimates, the pool and the queue.
+- Show numeric Codex cache writes. Codex log totals equal the sum of the visible columns.
+- Limit bucket files to 40 MiB per month and day totals to 8 MiB. Extra model names count under `other` after 32 names per route and month.
+  Limit each dedupe file to 64 MiB and the ledger to 32 MiB. The data folder can have at most 1,000 names.
+  Limit store metadata to 4 KiB, task windows to 4 MiB and task history to 16 MiB.
+  Limit the snapshot to 1 MiB and `status` and `usage` output to 900 KiB. Week and month rows show up to 16 families.
 - Count use from a local proxy that sends Claude Code requests to Codex. Task shares and calibration include this use. If the proxy reports cache reads as input, the weighted counts can be too high.
 - Run a one-time re-read of Claude log files after the update, within the normal scan budget. The ledger field `rev` records the parser revision. Rows outside the store horizon stay out, and frozen tasks keep their totals.
 - For the Codex week and month, use the account for each UTC date it reports and the logs for the other dates. The account can report a date about one day late, so `source` can be `mixed`. With no account date in the period, use the log total. Codex log totals include cache writes.

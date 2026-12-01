@@ -20,8 +20,9 @@
 // data folder. No command prints source text or the text of a failure.
 
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
+  BACKFILL_BUDGET_MS,
   type ErrorCode,
   type ErrorRecord,
   type Result,
@@ -41,6 +42,7 @@ import {
   type CollectRoots,
   DEFAULT_BUDGET,
   collect,
+  cursorRootStateOf,
   rootStateOf,
 } from "./collect.ts";
 import {
@@ -180,17 +182,17 @@ type CommandName =
   | "config"
   | "record"
   | "statusline";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--week-start";
+type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms";
 
 const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--week-start"];
+const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms"];
 const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
-const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root"];
+const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"];
 // The periods of status and usage take the first day of the week.
 const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
 // Root flags are for the two commands that look at the sources.
 const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
-  collect: ROOT_FLAGS,
+  collect: [...ROOT_FLAGS, "--backfill-ms"],
   doctor: ROOT_FLAGS,
   status: PERIOD_FLAGS,
   usage: PERIOD_FLAGS,
@@ -263,9 +265,13 @@ interface Ctx {
 function rootsOf(ctx: Ctx): CollectRoots {
   const claude = ctx.flags.get("--claude-root");
   const codex = ctx.flags.get("--codex-root");
+  const cursor = ctx.flags.get("--cursor-root");
+  const xdgCache = ctx.io.env["XDG_CACHE_HOME"];
+  const cache = xdgCache !== undefined && isAbsolute(xdgCache) ? xdgCache : join(ctx.io.homeDir, ".cache");
   return {
     claude: resolve(claude ?? join(ctx.io.homeDir, ".claude", "projects")),
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
+    cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
   };
 }
 
@@ -308,11 +314,19 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 
 function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps, zone, budget } = ctx.io;
+  const flag = ctx.flags.get("--backfill-ms");
+  let maxBackfillMs = BACKFILL_BUDGET_MS;
+  if (flag !== undefined) {
+    if (!/^[0-9]{4,6}$/.test(flag)) return fail("usage_error");
+    maxBackfillMs = Number(flag);
+    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return fail("usage_error");
+  }
+
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
   const dataDir = dir.value;
 
-  const scanned = collect({ dataDir, roots: rootsOf(ctx), budget, zone }, deps);
+  const scanned = collect({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const report = scanned.value;
   const nowMs = deps.nowMs();
@@ -619,7 +633,11 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       at: snap?.data?.written_at ?? null,
     },
     counters: snap?.report ?? null,
-    roots: { claude: rootStateOf(roots.claude), codex: rootStateOf(roots.codex) },
+    roots: {
+      claude: rootStateOf(roots.claude),
+      codex: rootStateOf(roots.codex),
+      cursor: cursorRootStateOf(roots.cursor ?? null, deps.uid),
+    },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },
     cross_day_claude_keys: crossDay.value,

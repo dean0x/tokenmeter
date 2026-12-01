@@ -3,7 +3,7 @@
 //   windows.json   { version, windows: [{label, start, end, folderKeys, tags, features}],
 //                    open: [{key, tags, features}] }
 //   tasks.jsonl    one line for each frozen task:
-//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], features}
+//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5], features}
 //
 // `sync` replaces windows.json with the windows of the input that are still
 // needed: the open ones, and the ones that ended inside the horizon. Folder
@@ -73,6 +73,7 @@ import {
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { type FsDeps, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
+import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   FILE_CAPS,
   type Provider,
@@ -80,6 +81,7 @@ import {
   failure,
   horizonStartMs,
   isCount,
+  isSubscriptionRoute,
   openVersioned,
   readJson,
 } from "./store.ts";
@@ -171,11 +173,18 @@ export type PeriodWeighted = Readonly<Record<PeriodName, number>>;
 
 export type SubscriptionPeriods = Readonly<Record<Provider, PeriodWeighted>>;
 
+interface RouteUsage {
+  readonly total: TokenTotals;
+  readonly periods: PeriodWeighted;
+}
+
 export interface WindowUsage {
   readonly window: TaskWindow;
   readonly totals: SubscriptionTotals;
   // The weighted tokens of the window inside each period, split like `totals`.
   readonly periods: SubscriptionPeriods;
+  /** Proxy use is measured apart from the quota and estimate inputs. */
+  readonly routes: { readonly proxy: RouteUsage };
   // The window split at least one row with another window.
   readonly shared: boolean;
 }
@@ -188,6 +197,7 @@ export interface TaskEntry {
   readonly end: number;
   readonly shared: boolean;
   readonly totals: SubscriptionTotals;
+  readonly routes: { readonly proxy: TokenTotals };
   readonly features: Features;
 }
 
@@ -551,6 +561,7 @@ function entryLine(entry: TaskEntry): string {
     shared: entry.shared,
     claude: columnsOf(entry.totals.claude),
     codex: columnsOf(entry.totals.codex),
+    proxy: columnsOf(entry.routes.proxy),
     features: entry.features,
   });
 }
@@ -560,6 +571,8 @@ function parseColumns(value: unknown): TokenTotals | null {
   const valid = columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount);
   return valid ? totalsOf(columns as number[]) : null;
 }
+
+const ZERO_TOTALS = totalsOf([]);
 
 // A line holds raw columns only. The weighted value is worked out from them, so
 // a change of the weights cannot leave an old value in the history.
@@ -573,6 +586,7 @@ function parseEntryLine(line: string): Result<Parsed<TaskEntry>, StoreError> {
   const features = parseFeatures(body.value["features"]);
   const claude = parseColumns(body.value["claude"]);
   const codex = parseColumns(body.value["codex"]);
+  const proxy = body.value["proxy"] === undefined ? ZERO_TOTALS : parseColumns(body.value["proxy"]);
   const valid =
     isLabel(label) &&
     tags !== null &&
@@ -581,10 +595,11 @@ function parseEntryLine(line: string): Result<Parsed<TaskEntry>, StoreError> {
     end > start &&
     typeof shared === "boolean" &&
     claude !== null &&
-    codex !== null;
+    codex !== null &&
+    proxy !== null;
   if (!valid) return failure("store_corrupt", TASK_HISTORY_FILE);
   return ok({
-    item: { label, tags, start, end, shared, totals: { claude, codex }, features: features.item },
+    item: { label, tags, start, end, shared, totals: { claude, codex }, routes: { proxy }, features: features.item },
     featuresRefused: features.featuresRefused,
   });
 }
@@ -655,16 +670,25 @@ export function sync(
 // Attribution
 // ---------------------------------------------------------------------------
 
+interface RouteColumns {
+  readonly total: number[];
+  readonly periods: Readonly<Record<PeriodName, number[]>>;
+}
+
 // Private accumulator of one attribute() call, changed in place.
 interface Acc {
   readonly window: TaskWindow;
-  readonly columns: Readonly<Record<Provider, number[]>>;
-  readonly periodColumns: Readonly<Record<Provider, Readonly<Record<PeriodName, number[]>>>>;
+  readonly routes: Map<keyof PeriodSlots, RouteColumns>;
   shared: boolean;
 }
 
-function newPeriodColumns(): Readonly<Record<PeriodName, number[]>> {
-  return { today: newColumns(), week: newColumns(), month: newColumns() };
+const EMPTY_ROUTE_USAGE: RouteUsage = { total: ZERO_TOTALS, periods: { today: 0, week: 0, month: 0 } };
+
+function routeUsage(columns: RouteColumns | undefined): RouteUsage {
+  return columns === undefined ? EMPTY_ROUTE_USAGE : {
+    total: roundedTotals(columns.total),
+    periods: periodWeighted(columns.periods),
+  };
 }
 
 function periodWeighted(columns: Readonly<Record<PeriodName, readonly number[]>>): PeriodWeighted {
@@ -729,8 +753,7 @@ export function attribute(
   const accs = windows.map(
     (window): Acc => ({
       window,
-      columns: { claude: newColumns(), codex: newColumns() },
-      periodColumns: { claude: newPeriodColumns(), codex: newPeriodColumns() },
+      routes: new Map(),
       shared: false,
     }),
   );
@@ -743,22 +766,35 @@ export function attribute(
     }
   }
   for (const row of rows) {
+    const { provider } = row;
+    if (provider !== "proxy" && !isSubscriptionRoute(provider)) continue;
+    if (row.folderKey === UNKNOWN_FOLDER) continue;
     const matched = matchingWindows(byFolder, row);
     if (matched.length === 0) continue;
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
-    const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[row.provider][period]));
+    const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
     for (const acc of matched) {
-      addColumns(acc.columns[row.provider], tokens);
-      for (const period of inside) addColumns(acc.periodColumns[row.provider][period], tokens);
+      let columns = acc.routes.get(provider);
+      if (columns === undefined) {
+        columns = { total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() } };
+        acc.routes.set(provider, columns);
+      }
+      addColumns(columns.total, tokens);
+      for (const period of inside) addColumns(columns.periods[period], tokens);
       if (matched.length > 1) acc.shared = true;
     }
   }
-  return accs.map((acc) => ({
-    window: acc.window,
-    totals: { claude: roundedTotals(acc.columns.claude), codex: roundedTotals(acc.columns.codex) },
-    periods: { claude: periodWeighted(acc.periodColumns.claude), codex: periodWeighted(acc.periodColumns.codex) },
-    shared: acc.shared,
-  }));
+  return accs.map((acc) => {
+    const claude = routeUsage(acc.routes.get("claude"));
+    const codex = routeUsage(acc.routes.get("codex"));
+    return {
+      window: acc.window,
+      totals: { claude: claude.total, codex: codex.total },
+      periods: { claude: claude.periods, codex: codex.periods },
+      routes: { proxy: routeUsage(acc.routes.get("proxy")) },
+      shared: acc.shared,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +820,7 @@ function entryOf(usage: WindowUsage): TaskEntry | null {
     end: window.end,
     shared: usage.shared,
     totals: usage.totals,
+    routes: { proxy: usage.routes.proxy.total },
     features: window.features,
   };
 }

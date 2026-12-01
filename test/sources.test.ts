@@ -7,8 +7,8 @@ import {
   type TokenRecord,
   TOKEN_BUCKETS,
   WEIGHTS,
-  providerOfClaudeKey,
   rawTokens,
+  routeOfClaudeKey,
   weighted,
 } from "../src/core.ts";
 import { type Row, type RowScan, readRows } from "../src/lines.ts";
@@ -21,6 +21,7 @@ import {
   type CodexStep,
   type SkipReason,
   parseClaudeRow,
+  parseCursorRow,
   stepCodexRow,
 } from "../src/sources.ts";
 import { installSuiteGuard } from "./helpers.ts";
@@ -192,7 +193,7 @@ test("claude fixture: each row gives its five buckets or a skip reason", () => {
   assert.deepEqual(outcomes.map(summarise), expected);
 });
 
-test("claude proxy fixture: only valid proxy rows keep their model, key and token counts", () => {
+test("TP-3: the Codex proxy fixture keeps its Codex keys, models and token counts", () => {
   const { outcomes } = runClaude("claude-proxy.jsonl");
   const actual = outcomes.map((outcome) => {
     if (!outcome.ok) return outcome.error;
@@ -204,9 +205,27 @@ test("claude proxy fixture: only valid proxy rows keep their model, key and toke
     ["resp_A|codex", "gpt-9-test", [100, 0, 0, 30, 20]],
     ["resp_A|codex", "gpt-9-test", [100, 0, 0, 30, 30]],
     ["resp_B|codex", "gpt-9-test", [50, 0, 0, 10, 5]],
+    ["resp_C|proxy", "other-test", [1, 0, 0, 0, 1]],
     "missing_id",
     "missing_id",
-    "missing_id",
+  ]);
+});
+
+test("TP-1, TP-2: open proxy rows keep their models but Cursor rows skip", () => {
+  const { outcomes } = runClaude("claude-proxy-open.jsonl");
+  const actual = outcomes.map((outcome) => {
+    if (!outcome.ok) return outcome.error;
+    const { key, model, tokens } = outcome.value;
+    return [key, routeOfClaudeKey(key), model, bucketsOf(tokens)];
+  });
+  assert.deepEqual(actual, [
+    ["chatcmpl-kimi1|proxy", "proxy", "k3.1-pro", [10, 0, 0, 0, 5]],
+    ["chatcmpl-together1|proxy", "proxy", "moonshotai/Kimi-K3.1-Pro", [20, 0, 0, 0, 6]],
+    ["msg_2f6a579a|proxy", "proxy", "gemini-3-pro-preview", [30, 0, 0, 0, 7]],
+    ["msg_X1|proxy", "proxy", "constructor", [1, 0, 0, 0, 1]],
+    ["msg_X2|proxy", "proxy", "toString", [1, 0, 0, 0, 1]],
+    "cursor_route",
+    "cursor_route",
   ]);
 });
 
@@ -217,12 +236,15 @@ test("claude proxy: the key preserves a 128-character message id", () => {
   assert.equal(outcome.ok ? outcome.value.key : outcome.error, `${id}|codex`);
 });
 
-test("claude keys: only the reserved suffix marks a row as Codex", () => {
-  const message = { id: "resp_X", model: "gpt-9-test" };
-  const proxy = must(parseClaudeRow(assistantRow(BASE_USAGE, message, { requestId: undefined }), NOW));
-  const native = must(parseClaudeRow(assistantRow(BASE_USAGE, message, { requestId: "codex_other" }), NOW));
-  assert.equal(providerOfClaudeKey(proxy.key), "codex");
-  assert.equal(providerOfClaudeKey(native.key), "claude");
+test("TP-3: a request id that contains a reserved tag stays on the Claude route", () => {
+  for (const model of ["gpt-9-test", "k3.1-pro"]) {
+    const row = assistantRow(BASE_USAGE, { id: "resp_X", model }, { requestId: "codex_other" });
+    const outcome = parseClaudeRow(row, NOW);
+    assert.deepEqual(
+      outcome.ok ? [outcome.value.key, routeOfClaudeKey(outcome.value.key), outcome.value.model] : outcome.error,
+      ["resp_X|codex_other", "claude", model],
+    );
+  }
 });
 
 test("claude fixture: the line reader counts the bad lines by reason", () => {
@@ -325,8 +347,8 @@ test("claude: bad or out of range times skip the row", () => {
   }
 });
 
-test("claude: an invalid or reserved request id skips even a proxy-shaped message", () => {
-  const ids = [null, 7, "", "req with space", "req|pipe", "r".repeat(129), "codex"];
+test("TP-3: an invalid or reserved request id skips even a proxy-shaped message", () => {
+  const ids = [null, 7, "", "req with space", "req|pipe", "r".repeat(129), "codex", "proxy"];
   for (const requestId of ids) {
     const row = assistantRow(
       { output_tokens: -1 },
@@ -337,17 +359,32 @@ test("claude: an invalid or reserved request id skips even a proxy-shaped messag
   }
 });
 
-test("claude: a missing request id requires a safe proxy message id and model", () => {
-  const cases: Row[] = [
-    assistantRow(BASE_USAGE, {}, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X", model: "other-test" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X", model: "gpt-unsafe model" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { model: "gpt-9-test" }, { requestId: undefined }),
-    assistantRow(BASE_USAGE, { id: "resp_X|other", model: "gpt-9-test" }, { requestId: undefined }),
-  ];
-  for (const row of cases) {
-    assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: "missing_id" });
+test("TP-2: a row without a request id skips with a closed reason", () => {
+  const cases = [
+    ["msg_codex", "k3.1-pro", "shared_id"],
+    ["msg_X", "claude-sonnet-5-5", "missing_id"],
+    ["msg_X", "gpt-9-test", "missing_id"],
+    ["msg_X", "k".repeat(65), "bad_model"],
+    ["msg_X", "other", "bad_model"],
+    ["resp_X", "gpt-unsafe model", "bad_model"],
+    ["resp_X|other", "gpt-9-test", "missing_id"],
+  ] as const;
+  for (const [id, model, reason] of cases) {
+    const row = assistantRow(BASE_USAGE, { id, model }, { requestId: undefined });
+    assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: reason }, id);
   }
+});
+
+test("TP-2: the Cursor reason takes priority over the reserved request id reason", () => {
+  const row = assistantRow(BASE_USAGE, { id: "msg_cursor_A" }, { requestId: "codex" });
+  assert.deepEqual(parseClaudeRow(row, NOW), { ok: false, error: "cursor_route" });
+});
+
+test("TP-1: a proxy model of 64 characters stays out of the dedupe key", () => {
+  const model = "k".repeat(64);
+  const row = assistantRow(BASE_USAGE, { id: "resp_X", model }, { requestId: undefined });
+  const outcome = parseClaudeRow(row, NOW);
+  assert.deepEqual(outcome.ok ? [outcome.value.key, outcome.value.model] : outcome.error, ["resp_X|proxy", model]);
 });
 
 test("claude: a missing or unsafe message id skips the row", () => {
@@ -903,15 +940,118 @@ test("codex quota: a counted event carries its samples too", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+const CURSOR_FIXTURE = "cursor-usage.jsonl";
+const CURSOR_ROW = {
+  v: 1,
+  ts: AT_ISO,
+  day: "2026-11-03",
+  runId: "00000000-0000-4000-8000-000000000001",
+  model: "cursor-test",
+  inputTokens: 11,
+  outputTokens: 7,
+  cacheReadTokens: 5,
+  cacheWriteTokens: 3,
+  source: "result",
+  outcome: "end_turn",
+} as const;
+
+function cursorRows(name = CURSOR_FIXTURE): readonly Row[] {
+  const rows: Row[] = [];
+  must(readRows(fixture(name), { offset: 0 }, (row) => rows.push(row)));
+  return rows;
+}
+
+function parseCursor(row: Row) {
+  return parseCursorRow(row, NOW);
+}
+
+test("TP-36: Cursor returns the estimate basis and keeps each count in its own column", () => {
+  const result = parseCursor({ ...CURSOR_ROW, source: "estimate", extra: CANARY });
+  assert.deepEqual(result, {
+    ok: true,
+    value: {
+      at: AT_MS,
+      model: "cursor-test",
+      runId: CURSOR_ROW.runId,
+      basis: "estimate",
+      outcome: "end_turn",
+      tokens: { input: 11, cacheWrite5m: 3, cacheWrite1h: 0, cacheRead: 5, output: 7 },
+    },
+  });
+});
+
+test("TP-36: Cursor accepts each outcome but skips estimate errors and errors with no counts", () => {
+  const result = cursorRows().map(parseCursor).map((entry) =>
+    entry.ok ? [entry.value.basis, entry.value.outcome, entry.value.model] : entry.error,
+  );
+  assert.deepEqual(result, [
+    ["result", "end_turn", "cursor-test"],
+    ["estimate", "tool_use", "cursor-test"],
+    ["result", "max_tokens", "cursor-test"],
+    ["result", "stopped", "other"],
+    ["result", "error", "cursor-test"],
+    "cursor_error",
+    "cursor_error",
+    "bad_field",
+    "bad_field",
+  ]);
+});
+
+test("TP-35: Cursor refuses invalid fields under closed reasons", () => {
+  const cases: readonly (readonly [Row, SkipReason])[] = [
+    [{ ...CURSOR_ROW, ["__proto__"]: null }, "bad_field"],
+    [{ ...CURSOR_ROW, v: 2 }, "bad_version"],
+    [{ ...CURSOR_ROW, ts: "2026-11-03T13:00:00Z" }, "bad_time"],
+    [{ ...CURSOR_ROW, day: "2026-11-02" }, "bad_time"],
+    [{ ...CURSOR_ROW, ts: "2026-11-03T08:01:00+00:00" }, "bad_time"],
+    [{ ...CURSOR_ROW, ts: "2026-02-30T08:01:00Z", day: "2026-03-02" }, "bad_time"],
+    [{ ...CURSOR_ROW, source: CANARY }, "bad_field"],
+    [{ ...CURSOR_ROW, outcome: CANARY }, "bad_field"],
+    [{ ...CURSOR_ROW, inputTokens: -1 }, "bad_token"],
+    [{ ...CURSOR_ROW, outputTokens: 0.5 }, "bad_token"],
+    [{ ...CURSOR_ROW, cacheReadTokens: undefined }, "bad_token"],
+    [{ ...CURSOR_ROW, cacheWriteTokens: "3" }, "bad_token"],
+  ];
+  for (const [row, error] of cases) assert.deepEqual(parseCursor(row), { ok: false, error });
+});
+
+test("TP-35: inherited fields cannot supply Cursor values", () => {
+  const { v, source, inputTokens, runId, model, ...rest } = CURSOR_ROW;
+  const cases = [
+    [{ __proto__: { v }, source, inputTokens, ...rest }, "bad_version"],
+    [{ __proto__: { source }, v, inputTokens, ...rest }, "bad_field"],
+    [{ __proto__: { inputTokens }, v, source, ...rest }, "bad_token"],
+  ] as const;
+  for (const [row, error] of cases) assert.deepEqual(parseCursor(row), { ok: false, error });
+  const result = must(parseCursor({ __proto__: { model, runId }, v, source, inputTokens, ...rest }));
+  assert.equal(result.model, "other");
+  assert.equal(result.runId, null);
+});
+
+test("TP-41: Cursor supplies no run id when the field is absent or fails the id grammar", () => {
+  const { runId, ...rest } = CURSOR_ROW;
+  assert.equal(must(parseCursor(rest)).runId, null);
+  assert.equal(must(parseCursor({ ...rest, runId: `${runId} ${CANARY}` })).runId, null);
+});
+
+// ---------------------------------------------------------------------------
 // Canary (TP-10 part)
 // ---------------------------------------------------------------------------
+
+const SAME_RUN_FIXTURE = "cursor-same-run.jsonl";
 
 const FIXTURE_NAMES = [
   "claude-basic.jsonl",
   "claude-proxy.jsonl",
+  "claude-proxy-open.jsonl",
   "codex-basic.jsonl",
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
+  SAME_RUN_FIXTURE,
+  CURSOR_FIXTURE,
 ] as const;
 
 const TEXT_KEYS = new Set([
@@ -943,6 +1083,8 @@ function textFields(value: unknown, key: string, depth: number, found: string[])
 
 test("canary fixtures: every text field of every fixture holds the canary", () => {
   for (const name of FIXTURE_NAMES) {
+    // The Cursor fixture has no free text fields. Its schema fields have separate probes.
+    if (name === CURSOR_FIXTURE) continue;
     const found: string[] = [];
     const lines = readFileSync(fixture(name), "utf8").split("\n").filter((line) => line.length > 0);
     for (const line of lines) {
@@ -962,7 +1104,13 @@ test("canary fixtures: every text field of every fixture holds the canary", () =
 
 test("canary: no parser output holds the canary", () => {
   for (const name of FIXTURE_NAMES) {
-    const run = name.startsWith("claude") ? runClaude(name) : runCodex(name);
+    if (name === CURSOR_FIXTURE || name === SAME_RUN_FIXTURE) {
+      const outcomes = cursorRows(name).map(parseCursor);
+      assert.ok(outcomes.some((outcome) => outcome.ok));
+      assert.ok(!JSON.stringify(outcomes).includes(CANARY), `${name}: output holds the canary`);
+      if (name === CURSOR_FIXTURE) continue;
+    }
+    const run = name.startsWith("claude") || name === SAME_RUN_FIXTURE ? runClaude(name) : runCodex(name);
     const rows = "outcomes" in run ? run.outcomes : run.steps;
     assert.ok(rows.length > 0);
     assert.ok(!JSON.stringify(run).includes(CANARY), `${name}: output holds the canary`);

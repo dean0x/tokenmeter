@@ -1,10 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readAccountFile, usageDue, writeAccountFile, type AccountFile } from "./account-usage.ts";
+import { ACCOUNT_USAGE_VERSION, readAccountFile, usageDue, writeAccountFile, type AccountFile } from "./account-usage.ts";
 import { readAppServerLimits } from "./appserver.ts";
 import { readCodexTail } from "./codex-tail.ts";
 import { readAppServerSetting } from "./config.ts";
-import { STORE_VERSION, ok, type Result } from "./core.ts";
+import { ok, type Result } from "./core.ts";
 import { defaultDeps, prepareDataDir, releaseLock, resolveDataDirPath, type FsDeps, type FsError } from "./fsafe.ts";
 import {
   acquireRefreshLock, appServerGate, backoffMs, readRefreshState, refreshDue, REFRESH_INTERVAL_MS,
@@ -39,7 +39,7 @@ function recordUsageAttempt(dataDir: string, binKey: string, deps: FsDeps): Acco
   const old = readAccountFile(dataDir, now, deps);
   if (!usageDue(old, binKey, now)) return null;
   const attempt: AccountFile = {
-    version: STORE_VERSION, fetched_at: old?.fetched_at ?? null, rows: old?.rows ?? [],
+    version: ACCOUNT_USAGE_VERSION, fetched_at: old?.fetched_at ?? null, rows: old?.rows ?? [],
     attempt_at: now, attempt: "error", bin_key: binKey,
   };
   return writeAccountFile(dataDir, attempt, deps).ok ? attempt : null;

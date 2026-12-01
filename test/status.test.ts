@@ -5,7 +5,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, analyze, totalsOf } from "../src/analysis.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
+import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
   MAX_STAGES,
@@ -16,11 +19,13 @@ import {
   hitRateBand,
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
+import { SLOT_MS, SNAPSHOT_MAX_MODELS } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
 import {
+  STATUS_FILE,
   type BuildInput,
   type EstimateJson,
   type QueueJson,
@@ -32,13 +37,16 @@ import {
   type TaskJson,
   type TokenColumnsJson,
   buildStatus,
+  countersOf,
   estimateJson,
   overlayCodexAccount,
+  readSnapshot,
   refreshShares,
+  writeSnapshot,
 } from "../src/status.ts";
-import type { Provider } from "../src/store.ts";
-import type { TaskEntry } from "../src/tasks.ts";
-import { installSuiteGuard } from "./helpers.ts";
+import { type Provider, slotOf } from "../src/store.ts";
+import { type TaskEntry, attribute, freezeDue } from "../src/tasks.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -110,6 +118,7 @@ function data(subscriptions: readonly SubscriptionJson[], tasks: readonly TaskJs
     self_check: null,
     pool: { mode: "separate" },
     queue: null,
+    routes: [],
   };
 }
 
@@ -520,6 +529,7 @@ test("refreshShares changes nothing in its input and keeps the field order", () 
     "shared",
     "shares",
     "pool_pct",
+    "routes",
   ]);
 });
 
@@ -1175,7 +1185,8 @@ function history(costs: readonly number[]): TaskEntry[] {
     start: SEP_1 + (2 + i) * DAY,
     end: SEP_1 + (3 + i) * DAY,
     shared: false,
-    totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([]) },
+    routes: { proxy: totalsOf([]) },
     features: {},
   }));
 }
@@ -1200,6 +1211,256 @@ function buildInput(lines: readonly EstimateLogLine[], entries: readonly TaskEnt
     estimateLog: { lines, damaged },
   };
 }
+
+function buildUsage(rows: AnalysisInput["rows"], samples: AnalysisInput["samples"] = []): StatusData {
+  const input = buildInput([], []);
+  return buildStatus({ ...input, analysis: analyze({ nowMs: NOW, zone: UTC, rows, samples, observations: [], collectState: "ok" }) }).data;
+}
+
+test("TP-18: route totals include families below the snapshot model limit", () => {
+  const row = { model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]) };
+  const rows = [
+    ...Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({ ...row, provider: "proxy", model: `model-${i}` })),
+    { ...row, provider: "cursor" }, { ...row, provider: "claude" }, { ...row, provider: "codex" },
+  ];
+  const { subscriptions, estimates, routes } = buildUsage(rows);
+  const samePeriods = (count: number) => ({ today: columns(count), week: columns(count), month: columns(count) });
+  assert.deepEqual(routes, [
+    { id: "proxy", label: "Proxy", root: "ok", tokens: samePeriods((SNAPSHOT_MAX_MODELS + 1) * 2) },
+    { id: "cursor", label: "Cursor", root: "skipped", tokens: samePeriods(2) },
+  ]);
+  assert.deepEqual(subscriptions.map(({ id, tokens }) => [id, tokens]), [["claude", samePeriods(2)], ["codex", samePeriods(2)]]);
+  assert.deepEqual(estimates, []);
+});
+
+test("TP-39: status maps the last collect's Cursor root state to the route", () => {
+  const input = buildInput([], []);
+  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"]] as const;
+  for (const [cursor, expected] of states) {
+    const roots = { ...input.roots, cursor };
+    const { routes } = buildStatus({ ...input, roots }).data;
+    assert.equal(routes?.find(({ id }) => id === "cursor")?.root, expected);
+  }
+});
+
+test("TP-19: proxy week counts the latest seven days of slots through now", () => {
+  const first = slotOf(NOW - WEEK_MS + SLOT_MS);
+  const slots = [[first - 1, 8], [first, 2], [slotOf(NOW), 4], [slotOf(NOW) + 1, 16]] as const;
+  const rows = slots.map(([slot, count]) => ({ provider: "proxy", model: "m", folderKey: "p", slot, tokens: totalsOf([count]) }));
+  const { routes } = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
+  assert.equal(routes?.find(({ id }) => id === "proxy")?.tokens.week.input, 6);
+});
+
+test("TP-20: task proxy periods use the rolling week without an effect on shares, calibration, pool or estimates", () => {
+  const taskRow = { model: "m", folderKey: "-work", slot: slotOf(START + SLOT_MS), tokens: totalsOf([100]) };
+  const native = [{ ...taskRow, provider: "claude" }, { ...taskRow, provider: "codex" }];
+  const proxy = ([[NOW - WEEK_MS, 1_000], [START - HOUR, 200], [START + SLOT_MS, 300]] as const).map(([at, count]) =>
+    ({ ...taskRow, slot: slotOf(at), tokens: totalsOf([count]), provider: "proxy" }));
+  const samples: AnalysisInput["samples"] = (["claude", "codex"] as const).map((provider) => ({
+    provider, window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 10,
+  }));
+  const windows = [{ label: "A", start: NOW - WEEK_MS, end: null, folderKeys: ["-work"], tags: {}, features: {} }];
+  const build = (rows: AnalysisInput["rows"]) => {
+    const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples, observations: [], collectState: "ok" });
+    const input = buildInput([], history([30, 40, 80, 100, 120]));
+    const usage = attribute(windows, rows, periodSlots(analysis));
+    const openItems = [{ key: "A", tags: {}, features: {} }];
+    return refreshShares(buildStatus({ ...input, analysis, usage, openItems }).data, COMBINED, NOW);
+  };
+  const before = build(native);
+  const after = build([...native, ...proxy]);
+
+  assert.partialDeepStrictEqual(after.tasks[0], { routes: { proxy: { today_weighted: 300, week_weighted: 500, month_weighted: 300 } } });
+  assert.equal(firstShare(before).week_pct, 10);
+  assert.equal(before.tasks[0]?.pool_pct, 15);
+  assert.equal(before.subscriptions[0]?.calibration?.per_pct_weighted, 10);
+  assert.ok(before.estimates.some(({ basis }) => basis !== "none"));
+  assert.deepEqual(after.tasks[0]?.shares, before.tasks[0]?.shares);
+  assert.deepEqual(after.tasks[0]?.pool_pct, before.tasks[0]?.pool_pct);
+  assert.deepEqual(after.subscriptions, before.subscriptions);
+  assert.deepEqual(after.pool, before.pool);
+  assert.deepEqual(after.estimates, before.estimates);
+  assert.deepEqual(after.queue, before.queue);
+});
+
+test("TP-20: a frozen proxy task has period counts while its window stays and unknown counts after it is dropped", () => {
+  const end = START - HOUR;
+  const windows = [{ label: "A", start: end - HOUR, end, folderKeys: ["-work"], tags: {}, features: {} }];
+  const rows = [{ model: "m", folderKey: "-work", slot: slotOf(end - SLOT_MS), tokens: totalsOf([42]), provider: "proxy" }];
+  const entries = freezeDue({ windows, history: [], rows, nowMs: NOW });
+  const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples: [], observations: [], collectState: "ok" });
+  const input = { ...buildInput([], entries), analysis };
+  const kept = buildStatus({ ...input, usage: attribute(windows, rows, periodSlots(analysis)) }).data.tasks[0];
+  const gone = buildStatus(input).data.tasks[0];
+  assert.partialDeepStrictEqual(kept, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: 42, month_weighted: 0 } } });
+  assert.partialDeepStrictEqual(gone, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 0 } } });
+});
+
+function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
+  mkdirSync(dataDir, { mode: 0o700 });
+  const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
+  assert.ok(collected.ok);
+  return countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
+    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+}
+
+const CURSOR_COUNTERS = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
+
+function pickCursorCounters(report: Record<string, unknown> | null | undefined) {
+  return Object.fromEntries(Object.keys(CURSOR_COUNTERS).map((key) => [key, report?.[key]]));
+}
+
+test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
+  assert.ok(collected.ok);
+  const report = { ...collected.value, cursorPortsCapped: 4, rows: { ...collected.value.rows, cursorEstimates: 2, cursorDayFull: 3 } };
+  const counters = countersOf({ report, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
+    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+  assert.deepEqual(pickCursorCounters(counters), CURSOR_COUNTERS);
+});
+
+test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence and refuses bad values", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const save = (saved: Record<string, unknown>) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  const roots = { ...report.roots, cursor: "unsafe" };
+  const current = save({ ...report, ...CURSOR_COUNTERS, roots });
+  assert.ok(current.ok);
+  assert.deepEqual(current.value?.report?.roots, roots);
+  assert.deepEqual(pickCursorCounters(current.value?.report), CURSOR_COUNTERS);
+
+  const old = Object.fromEntries(Object.entries(report).filter(([key]) => !Object.hasOwn(CURSOR_COUNTERS, key)));
+  const legacy = save(old);
+  assert.ok(legacy.ok);
+  assert.deepEqual(legacy.value?.report?.roots, { claude: "skipped", codex: "skipped" });
+  assert.deepEqual(pickCursorCounters(legacy.value?.report), { cursor_estimates: 0, cursor_day_full: 0, cursor_ports_capped: 0 });
+
+  for (const saved of [
+    { ...report, roots: { ...roots, cursor: "unknown" } },
+    { ...report, roots: { ...roots, cursor: ["scanned"] } },
+    { ...report, ...CURSOR_COUNTERS, cursor_estimates: -1 },
+    { ...report, ...CURSOR_COUNTERS, cursor_day_full: "3" },
+    { ...report, ...CURSOR_COUNTERS, cursor_ports_capped: 0.5 },
+  ]) {
+    const read = save(saved);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
+
+test("the snapshot reader accepts legacy models and rejects damaged family rows", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const save = (model: unknown, version = 2) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version, report, stopped: null, data: { ...data, version, models: [model] } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+  const legacyCounts = { ...columns(1), cache_write: null, cache_write_1h: null };
+  const legacy = { name: "legacy", subscription: "codex", today: legacyCounts, week: legacyCounts, month: legacyCounts };
+  assert.ok(save(legacy, 1).ok);
+  const split = { today: 1, week: 1, month: 1 };
+  const counts = columns(1);
+  const family = { ...legacy, today: counts, week: counts, month: counts, subscription: null, route: "future", routes: { future: split } };
+  assert.ok(save(family).ok);
+  for (const model of [null, { ...family, subscription: "codex" }, { ...family, routes: {} },
+    { ...family, routes: { future: split, "bad route": split } }, { ...family, routes: { future: { ...split, week: -1 } } }]) {
+    const read = save(model);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
+
+test("the snapshot reader accepts exactly the model limit and refuses one more valid family", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const counts = columns(1);
+  const models = Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({
+    name: `model-${i}`, subscription: null, route: "proxy", routes: { proxy: { today: 1, week: 1, month: 1 } },
+    today: counts, week: counts, month: counts,
+  }));
+  const save = (rows: typeof models) => {
+    assert.ok(writeSnapshot(dataDir, { stopped: null, report, data: { ...data, models: rows } }).ok);
+    return readSnapshot(dataDir);
+  };
+
+  const atLimit = models.slice(0, SNAPSHOT_MAX_MODELS);
+  const accepted = save(atLimit);
+  assert.ok(accepted.ok);
+  assert.deepEqual(accepted.value?.data?.models, atLimit);
+
+  const refused = save(models);
+  assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
+test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const routes = { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 42 } };
+  const snapshot = { stopped: null, report, data: { ...buildUsage([]), tasks: [{ ...task("A", []), routes }] } };
+  assert.ok(writeSnapshot(dataDir, snapshot).ok);
+  const read = readSnapshot(dataDir);
+  assert.ok(read.ok);
+  assert.partialDeepStrictEqual(read.value?.data?.tasks[0], { routes });
+
+  const malformed = { ...snapshot, data: { ...snapshot.data, tasks: [{ ...task("A", []), routes: {
+    proxy: { ...routes.proxy, today_weighted: -1 },
+  } }] } };
+  writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, ...malformed }), { mode: 0o600 });
+  const refused = readSnapshot(dataDir);
+  assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
+test("TP-20: a task in an older snapshot has unknown proxy periods after share refresh", () => {
+  const old = task("A", [share("claude", 10)]);
+  const read = refreshShares(data([], [old]), SEPARATE, NOW);
+  assert.partialDeepStrictEqual(read.tasks[0], { routes: { proxy: { today_weighted: null, week_weighted: null, month_weighted: null } } });
+  assert.equal(read.tasks[0]?.label, "A");
+});
+
+test("TP-17 / TP-29: a family week adds quota and rolling weeks, and the model keeps its v1 fields", () => {
+  const model = "m";
+  const folderKey = "p";
+  const rows = [
+    { model, folderKey, provider: "claude", slot: slotOf(START - HOUR), tokens: totalsOf([11]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(START - HOUR), tokens: totalsOf([0, 0, 0, 0, 4]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(NOW - 7 * 24 * HOUR), tokens: totalsOf([90]) },
+    { model, folderKey, provider: "claude", slot: slotOf(NOW), tokens: totalsOf([7]) },
+  ];
+  const built = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
+  const read = refreshShares(JSON.parse(JSON.stringify(built)) as StatusData, SEPARATE, NOW);
+  assert.deepEqual(read.models, [{
+    name: "m", subscription: null, route: "proxy",
+    today: columns(7), week: { ...columns(7), output: 4, weighted: 27 }, month: columns(7),
+    routes: { claude: { today: 7, week: 7, month: 7 }, proxy: { today: 0, week: 4, month: 0 } },
+  }]);
+});
+
+test("TP-17: equal family weights choose the first route in the registry", () => {
+  const rows = ["proxy", "codex", "claude", "ahead"].map((provider) => ({
+    provider, model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]),
+  }));
+  assert.equal(buildUsage(rows).models[0]?.subscription, "claude");
+});
+
+test("TP-21: Codex log totals include the cache writes shown in subscriptions and models", () => {
+  const rows = [{ provider: "codex", model: "m", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([7, 2, 3, 5, 11]) }];
+  const { subscriptions, models } = overlay(buildUsage(rows), null);
+  const tokens = subscriptions.find((sub) => sub.id === "codex")?.tokens;
+  const model = models[0];
+  for (const period of ["today", "week", "month"] as const) {
+    const expected = { ...RAW, weighted: 71 };
+    assert.deepEqual(model?.[period], expected);
+    assert.deepEqual(tokens?.[period], { ...expected, total: 28, source: "logs" });
+    assert.equal(model?.routes?.["codex"]?.[period], 28);
+  }
+});
 
 function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly TaskEntry[], damaged = false): SelfCheckJson {
   const check = buildStatus(buildInput(lines, entries, damaged)).data.self_check;
@@ -1418,11 +1679,12 @@ test("TP-42: a count outside 0 to 500 or not a whole number, a bad sum, a broken
 test("TP-43: a snapshot from an older build has no queue key and reads queue null, with the other fields kept", () => {
   const older = data([], [task("A", [share("claude", 10)])]) as unknown as Record<string, unknown>;
   delete older["queue"];
+  delete older["routes"];
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
   assert.equal(read.queue, null);
   assert.deepEqual(Object.keys(read).slice(-2), ["pool", "queue"], "the queue comes after the pool");
   assert.equal(read.tasks.length, 1);
-  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-2), ["pool", "queue"]);
+  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-3), ["pool", "queue", "routes"]);
 });
 
 // Open items for a built status: the key only.
@@ -1432,7 +1694,7 @@ function openItems(count: number): BuildInput["openItems"] {
 
 test("TP-43: a built status has the queue right after the pool: count of the open items, and no sums while the week is not known", () => {
   const built = buildStatus({ ...buildInput([], history([100, 200, 300])), openItems: openItems(2) }).data;
-  assert.deepEqual(Object.keys(built).slice(-3), ["pool", "queue", "codex_raw"]);
+  assert.deepEqual(Object.keys(built).slice(-4), ["pool", "queue", "codex_raw", "routes"]);
   assert.deepEqual(built.queue, { count: 2, ...NO_SUMS });
   assert.deepEqual(Object.keys(built.queue ?? {}), QUEUE_KEYS);
 });
@@ -1454,6 +1716,7 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   const older = { ...data([], []), estimates: [ranged, none], self_check: { ...stage, stages: { plan: stage } } } as unknown as Record<string, unknown>;
   delete older["queue"];
   delete older["codex_raw"];
+  delete older["routes"];
 
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
 

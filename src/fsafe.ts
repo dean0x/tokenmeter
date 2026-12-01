@@ -331,6 +331,15 @@ export interface OpenedFile {
   readonly mtimeMs: number;
   readonly dev: number;
   readonly ino: number;
+  readonly nlink: number;
+}
+
+export const STRICT_FILE_CAP_BYTES = 4 * 1024 * 1024;
+
+interface RegularReadOptions {
+  readonly privateOnly?: boolean;
+  readonly exactMode?: number | undefined;
+  readonly strict?: boolean | undefined;
 }
 
 // Opens read-only without following a link and without blocking on a pipe,
@@ -339,6 +348,14 @@ export interface OpenedFile {
 export function openRegularRead(
   path: string, deps: FsDeps = defaultDeps(), privateOnly = false, exactMode?: number,
 ): Result<OpenedFile, FsError> {
+  return openRead(path, deps, { privateOnly, exactMode });
+}
+
+export function openStrictRead(path: string, deps: FsDeps = defaultDeps()): Result<OpenedFile, FsError> {
+  return openRead(path, deps, { strict: true });
+}
+
+function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Result<OpenedFile, FsError> {
   if (!isValidDirPath(path)) return err(BAD_INPUT);
   const opened = attemptFs(() => openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
   if (!opened.ok) return opened;
@@ -349,12 +366,17 @@ export function openRegularRead(
     return stat;
   }
   const info = stat.value;
-  const safe = privateOnly ? isOwnPrivateFile(info, deps.uid) : info.isFile() && info.uid === deps.uid;
-  if (!safe || (exactMode !== undefined && (info.mode & 0o7777) !== exactMode)) {
+  const { privateOnly, exactMode, strict } = options;
+  const safe = privateOnly || strict ? isOwnPrivateFile(info, deps.uid) : info.isFile() && info.uid === deps.uid;
+  if (!safe || (exactMode !== undefined && (info.mode & 0o7777) !== exactMode) || (strict && info.nlink !== 1)) {
     closeFd(fd);
     return err(UNSAFE_FILE);
   }
-  return ok({ fd, size: info.size, mtimeMs: info.mtimeMs, dev: info.dev, ino: info.ino });
+  if (strict && info.size > STRICT_FILE_CAP_BYTES) {
+    closeFd(fd);
+    return err({ code: "too_large", sys: null });
+  }
+  return ok({ fd, size: info.size, mtimeMs: info.mtimeMs, dev: info.dev, ino: info.ino, nlink: info.nlink });
 }
 
 // Reads exactly `size` bytes unless the file ends early. Bounded by size.

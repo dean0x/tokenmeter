@@ -7,7 +7,8 @@ import {
   readAccountFile, readAccountUsage, replyRows, usageDue, writeAccountFile,
   type AccountFile, type AccountRow,
 } from "../src/account-usage.ts";
-import { FUTURE_SLACK_MS, STORE_VERSION, err, ok } from "../src/core.ts";
+import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
+import { FUTURE_SLACK_MS, err, ok } from "../src/core.ts";
 import { shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { isStoreFileName } from "../src/store.ts";
@@ -19,7 +20,7 @@ const NOW = Date.parse(`${TODAY}T00:01:00Z`);
 const KEY = "a".repeat(64);
 const NEW_KEY = "b".repeat(64);
 const FILE: AccountFile = {
-  version: STORE_VERSION, fetched_at: NOW, attempt_at: NOW, attempt: "ok", bin_key: KEY,
+  version: ACCOUNT_USAGE_VERSION, fetched_at: NOW, attempt_at: NOW, attempt: "ok", bin_key: KEY,
   rows: [[TODAY, 12]],
 };
 const DEPS = { ...defaultDeps(), nowMs: () => NOW };
@@ -173,11 +174,11 @@ test("an attempt-only file holds the wait without fresh data", posix, (t) => {
   assert.equal(usageDue(read, KEY, NOW + USAGE_INTERVAL_MS - 1), false);
 });
 
-test("the account writer stores only allowed fields in a private file outside the collect journal", posix, (t) => {
+test("TP-13: the account writer stores only allowed fields in a private file outside the collect journal", posix, (t) => {
   const { box, path } = fixture(t);
   const file = { ...FILE, extra: "not stored" };
   assert.deepEqual(writeAccountFile(box.dataDir, file, DEPS), ok(null));
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), FILE);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...FILE, version: 1 });
   assert.equal(statSync(path).mode & 0o7777, 0o600);
   assert.equal(isStoreFileName(ACCOUNT_USAGE_FILE), false);
 });
@@ -199,7 +200,7 @@ for (const kind of ["missing", "malformed", "over cap", "linked", "loose mode", 
 }
 
 for (const [name, patch] of [
-  ["newer version", { version: STORE_VERSION + 1 }],
+  ["newer version", { version: 2 }],
   ["unknown outcome", { attempt: "other" }],
   ["inherited outcome name", { attempt: "constructor" }],
   ["bad binary key", { bin_key: "unknown" }],

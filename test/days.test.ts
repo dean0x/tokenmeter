@@ -9,12 +9,12 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DAYS_MAX_MODELS, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, localDateOf } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
-import { bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
+import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { assertGuarded, installSuiteGuard, makeSandbox, type Sandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -133,14 +133,14 @@ function claudeLine(spec: ClaudeSpec): string {
   })}\n`;
 }
 
-function proxyLine(id: string, at: string, output: number): string {
+function proxyLine(id: string, at: string, output: number, model = "gpt-9-test"): string {
   return `${JSON.stringify({
     type: "assistant",
     timestamp: at,
     cwd: "/work/alpha",
     message: {
       id: `resp_${id}`,
-      model: "gpt-9-test",
+      model,
       usage: { input_tokens: 100, cache_read_input_tokens: 30, output_tokens: output },
     },
   })}\n`;
@@ -175,7 +175,8 @@ function dayRows(w: World): DayRows {
 }
 
 function columnsOn(rows: DayRows, date: string, provider: "claude" | "codex"): readonly number[] | undefined {
-  return rows.get(date)?.[provider];
+  const row = rows.get(date);
+  return row === undefined ? undefined : row.routes.get(provider) ?? [0, 0, 0, 0, 0];
 }
 
 // The day rows that the 15 minute rows give, found with the same zone: the
@@ -189,7 +190,7 @@ function daysFromBuckets(w: World, zone: Zone): Map<string, Map<string, number[]
       const date = localDateOf(zone, parts.slot * SLOT_MS);
       const day = out.get(date) ?? new Map<string, number[]>();
       out.set(date, day);
-      for (const name of [`${parts.provider}|*`, `${parts.provider}|${parts.model}`]) {
+      for (const name of [`${parts.route}|*`, `${parts.route}|${parts.model}`]) {
         const sum = day.get(name) ?? [0, 0, 0, 0, 0];
         day.set(name, sum.map((value, index) => value + (columns[index] ?? 0)));
       }
@@ -240,8 +241,8 @@ test("a day row is the sum of its 15 minute rows, also across the 25 hour day of
   for (const [date, byName] of expected) {
     const day = rows.get(date);
     assert.ok(day !== undefined, date);
-    assert.deepEqual(day.claude, byName.get("claude|*") ?? [0, 0, 0, 0, 0], `${date} claude`);
-    assert.deepEqual(day.codex, byName.get("codex|*") ?? [0, 0, 0, 0, 0], `${date} codex`);
+    const routes = new Map([...byName].filter(([name]) => name.endsWith("|*")).map(([name, cols]) => [name.slice(0, -2), cols]));
+    assert.deepEqual(day.routes, routes, `${date} routes`);
     const models = new Map([...byName].filter(([name]) => !name.endsWith("|*")));
     assert.deepEqual(new Map(day.models), models, `${date} models`);
   }
@@ -336,7 +337,7 @@ test("the first pass fills the day rows from the bucket files and from the logs 
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 3, rows: 3, cut: false });
   const rows = dayRows(w);
-  assert.equal(rows.backfilled, true);
+  assert.ok(["claude", "codex", "proxy"].every((route) => rows.hasMark(route)));
   assert.deepEqual(rows.dates(), ["2026-08-05", "2026-08-10", "2026-09-10", "2026-11-02"]);
   assert.deepEqual(columnsOn(rows, "2026-08-05", "claude"), [20, 0, 0, 0, 2]);
   assert.deepEqual(columnsOn(rows, "2026-08-10", "claude"), [1000, 0, 0, 0, 100]);
@@ -359,7 +360,12 @@ test("the first pass fills the day rows from the bucket files and from the logs 
 for (const rebuild of [false, true]) {
   test(`proxy backfill counts only the uncovered date ${rebuild ? "after days.json is deleted" : "on the first pass"}`, (t) => {
     const w = makeWorld(t);
-    seedOldBuckets(w);
+    const date = "2026-08-10";
+    const slot = slotOf(Date.parse(`${date}T10:00:00Z`));
+    const claude = bucketKey(slot, "claude", "claude-sonnet-5-5", PROJECT);
+    const codex = bucketKey(slot, "codex", "gpt-9-test", PROJECT);
+    const bucketRows = { [claude]: [1000, 0, 0, 0, 100], [codex]: [100, 0, 0, 30, 50] };
+    writeFileSync(join(w.data, bucketsFileName("2026-08")), JSON.stringify({ version: 1, rows: bucketRows }));
     if (rebuild) {
       passOk(w);
       rmSync(join(w.data, DAYS_FILE));
@@ -375,7 +381,7 @@ for (const rebuild of [false, true]) {
     const first = passOk(w);
     const rows = dayRows(w);
     assert.deepEqual(first.backfill, { ran: true, files: 1, rows: 1, cut: false });
-    assert.deepEqual(columnsOn(rows, "2026-08-10", "codex"), [0, 0, 0, 0, 0]);
+    assert.deepEqual(columnsOn(rows, "2026-08-10", "codex"), [100, 0, 0, 30, 50]);
     assert.deepEqual(columnsOn(rows, "2026-08-10", "claude"), [1000, 0, 0, 0, 100]);
     assert.deepEqual(columnsOn(rows, "2026-09-10", "codex"), [100, 0, 0, 30, 30]);
     assert.deepEqual(columnsOn(rows, "2026-09-10", "claude"), [0, 0, 0, 0, 0]);
@@ -385,12 +391,140 @@ for (const rebuild of [false, true]) {
   });
 }
 
+for (const order of ["earliest first", "latest first"] as const) {
+  test(`a proxy backfill counts one reply across UTC midnight at its earliest slot, ${order}`, (t) => {
+    const w = makeWorld(t);
+    const early = proxyLine("midnight", "2026-09-10T23:59:00Z", 10, "k3.1-pro");
+    const late = proxyLine("midnight", "2026-09-11T00:01:00Z", 40, "k3.1-pro");
+    put(claudeFile(w, "proxy"), order === "earliest first" ? early + late : late + early);
+
+    const report = passOk(w, { zone: must(zoneNamed("UTC")) });
+    const rows = dayRows(w);
+
+    assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: false });
+    assert.deepEqual(rows.dates(), ["2026-09-10"]);
+    assert.deepEqual(rows.get("2026-09-10")?.routes.get("proxy"), [100, 0, 0, 30, 40]);
+  });
+}
+
+test("a native Claude backfill counts the same key once per UTC day", (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "native"),
+    claudeLine({ id: "midnight", at: "2026-09-10T23:59:00Z", output: 10 }) +
+    claudeLine({ id: "midnight", at: "2026-09-11T00:01:00Z", output: 40 }));
+
+  const report = passOk(w, { zone: must(zoneNamed("UTC")) });
+  const rows = dayRows(w);
+
+  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 2, cut: false });
+  assert.deepEqual(rows.dates(), ["2026-09-10", "2026-09-11"]);
+  assert.deepEqual(columnsOn(rows, "2026-09-10", "claude"), [0, 0, 0, 0, 10]);
+  assert.deepEqual(columnsOn(rows, "2026-09-11", "claude"), [0, 0, 0, 0, 40]);
+});
+
+test("TP-5, TP-47: on an existing days file, only a pending route gets a backfill guard", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-09-10";
+  const next = "2026-09-11";
+  const cols = [0, 0, 0, 0, 10];
+  const file = join(w.data, DAYS_FILE);
+  writeFileSync(file, JSON.stringify({
+    version: 2, marks: V2_MARKS,
+    days: { [date]: { routes: { claude: cols, codex: cols, proxy: cols }, models: {} } },
+  }));
+  const entry = (day: string, hour: string): DedupeEntry => [slotOf(Date.parse(`${day}T${hour}:00Z`)), "model", PROJECT, 0, 0, 0, 0, 10];
+  writeFileSync(join(w.data, bucketsFileName("2026-09")), JSON.stringify({ version: 2, rows: {
+    [bucketKey(entry(date, "10:00")[0], "proxy", "model", PROJECT)]: cols,
+    [bucketKey(entry(next, "10:00")[0], "claude", "model", PROJECT)]: cols,
+  } }));
+
+  const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
+  assert.equal(store.needsBackfill, true);
+  store.backfillClaude("msg_covered|proxy", entry(date, "09:00"));
+  store.backfillClaude("msg_new|proxy", entry(next, "10:00"));
+  store.backfillClaude("resp_old|codex", entry(next, "10:00"));
+  store.backfillClaude("msg_old|req_old", entry(next, "10:00"));
+  assert.deepEqual(must(store.finishBackfill(false)), { rows: 1, cut: false });
+  must(store.flush());
+
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(saved.days[date].routes, { claude: cols, codex: cols, proxy: cols });
+  assert.deepEqual(saved.days[next].routes, { proxy: cols });
+  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null } });
+});
+
+test("TP-5: when days.json is absent, open rebuilds the proxy day totals from buckets", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-09-10";
+  const cols = [1, 0, 0, 0, 10];
+  const key = bucketKey(slotOf(Date.parse(`${date}T10:00:00Z`)), "proxy", "model", PROJECT);
+  writeFileSync(join(w.data, bucketsFileName("2026-09")), JSON.stringify({ version: 2, rows: { [key]: cols } }));
+
+  passOk(w);
+
+  const saved = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8"));
+  assert.deepEqual(saved.days[date], { routes: { proxy: cols }, models: { "proxy|model": cols } });
+});
+
+test("day recovery counts saved buckets for unread routes without a backfill mark", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-09-10";
+  const slot = slotOf(Date.parse(`${date}T10:00:00Z`));
+  const rows = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS + 1 }, (_, i) => [
+    bucketKey(slot, i % 2 === 0 ? "cursor" : "future", `m${i}`, PROJECT), [1, 0, 0, 0, 0],
+  ]));
+  rows[bucketKey(slot, "proxy", "p", PROJECT)] = [10, 0, 0, 0, 0];
+  writeFileSync(join(w.data, bucketsFileName("2026-09")), JSON.stringify({ version: 2, rows }));
+
+  passOk(w);
+  const recovered = dayRows(w);
+  const day = recovered.get(date);
+  assert.deepEqual(day?.routes.get("cursor"), [21, 0, 0, 0, 0]);
+  assert.deepEqual(day?.routes.get("future"), [20, 0, 0, 0, 0]);
+  assert.equal(day?.models.size, DAYS_MAX_MODELS);
+  assert.ok(day?.models.has("proxy|p"));
+  assert.equal(recovered.hasMark("cursor"), false);
+  assert.equal(recovered.hasMark("future"), false);
+  assert.equal(passOk(w).backfill.ran, false);
+});
+
+test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new subscription history", (t) => {
+  const w = makeWorld(t);
+  const file = join(w.data, DAYS_FILE);
+  const date = "2026-08-10";
+  const row = { claude: [1000, 0, 0, 0, 100], codex: [100, 0, 0, 30, 7], models: {} };
+  writeFileSync(file, JSON.stringify({ ...FILE, days: { [date]: row } }));
+  const slot = slotOf(Date.parse(`${date}T10:00:00Z`));
+  writeFileSync(join(w.data, bucketsFileName("2026-08")), JSON.stringify({ version: 1, rows: {
+    [bucketKey(slot, "claude", "claude-sonnet-5-5", PROJECT)]: row.claude,
+    [bucketKey(slot, "codex", "gpt-9-test", PROJECT)]: row.codex,
+  } }));
+  put(claudeFile(w, "v1"),
+    claudeLine({ id: "native", at: `${date}T10:00:00Z`, output: 100 }) +
+    proxyLine("codex", `${date}T11:00:00Z`, 7) +
+    proxyLine("open1", `${date}T12:00:00Z`, 3, "k3.1-pro"));
+  for (const name of ["old-a", "old-b"]) {
+    put(codexFile(w, name, "2026/08/10"), codexEvent(`${date}T12:00:00Z`, 1), Date.parse(`${date}T13:00:00Z`));
+  }
+
+  // The old Codex files would fill the discovery cap if proxy backfill visited that root.
+  assert.deepEqual(passOk(w, { maxFilesPerPass: 2 }).backfill, { ran: true, files: 1, rows: 1, cut: false });
+  assert.equal(passOk(w).backfill.ran, false);
+
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(saved.days, { [date]: {
+    routes: { claude: row.claude, codex: row.codex, proxy: [100, 0, 0, 30, 3] },
+    models: { "proxy|k3.1-pro": [100, 0, 0, 30, 3] },
+  } });
+  assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } });
+});
+
 test("a folder with no source file gets an empty days file and the backfill is marked done", (t) => {
   const w = makeWorld(t);
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 0, rows: 0, cut: false });
   const body = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8")) as unknown;
-  assert.deepEqual(body, { version: 1, backfilled: true, cutThrough: null, days: {} });
+  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } }, days: {} });
   assert.equal(passOk(w).backfill.ran, false);
 });
 
@@ -402,7 +536,7 @@ test("a listing that stopped early cuts the backfill and says so", (t) => {
   assert.equal(report.backfill.ran, true);
   assert.equal(report.backfill.cut, true);
   const rows = dayRows(w);
-  assert.equal(rows.backfilled, true);
+  assert.ok(["claude", "codex", "proxy"].every((route) => rows.hasMark(route)));
   // The 15 minute horizon starts at 2026-10-25T00:00Z, which is 20:00 on 2026-10-24 in New York.
   assert.equal(rows.cutThrough, "2026-10-24");
 });
@@ -429,6 +563,26 @@ test("the backfill reads the files that hold only old lines first, so a byte lim
   assert.deepEqual(columnsOn(rows, "2026-09-10", "claude"), [30, 0, 0, 0, 3]);
   assert.deepEqual(columnsOn(rows, "2026-11-02", "claude"), [40, 0, 0, 0, 4]);
   assert.equal(rows.cutThrough, "2026-10-24");
+});
+
+test("TP-6: a timed backfill marks the pending proxy route and does not run twice", (t) => {
+  const w = makeWorld(t);
+  const file = join(w.data, DAYS_FILE);
+  writeFileSync(file, JSON.stringify({ ...FILE, days: {} }));
+  put(claudeFile(w, "old-a"), proxyLine("old-a", "2026-09-10T10:00:00Z", 1, "k3.1-pro"), NOW - 20 * DAY_MS);
+  put(claudeFile(w, "old-b"), proxyLine("old-b", "2026-09-09T10:00:00Z", 2, "k3.1-pro"), NOW - 21 * DAY_MS);
+
+  const report = must(collect(inputOf(w, { maxBackfillMs: 1000 }), jumpDeps(NOW, NOW + 5000)));
+
+  assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: true });
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(saved.marks, {
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" },
+  });
+  put(claudeFile(w, "new"), claudeLine({ id: "new", at: "2026-11-03T08:00:00Z", output: 6 }));
+  const next = passOk(w);
+  assert.equal(next.backfill.ran, false);
+  assert.equal(next.rows.counted, 1);
 });
 
 test("the backfill ends between files when its time limit has passed, and says it was cut", (t) => {
@@ -600,7 +754,7 @@ test("a removal larger than what a day holds stops at 0, and an empty day has no
   const rows = new DayRows(true);
   rows.add("2026-11-03", "claude", "m", [1, 2, 3, 4, 5], 1);
   rows.add("2026-11-03", "claude", "m", [9, 0, 0, 0, 0], -1);
-  assert.deepEqual(rows.get("2026-11-03")?.claude, [0, 2, 3, 4, 5]);
+  assert.deepEqual(rows.get("2026-11-03")?.routes.get("claude"), [0, 2, 3, 4, 5]);
   rows.add("2026-11-03", "claude", "m", [0, 2, 3, 4, 5], -1);
   assert.equal(rows.get("2026-11-03"), undefined);
   rows.add("2026-11-04", "codex", "m", [1, 0, 0, 0, 0], -1);
@@ -626,7 +780,7 @@ test("a day row keeps the 40 models with the most weighted tokens, and the provi
   assert.equal(names.length, DAYS_MAX_MODELS);
   assert.equal(names.includes("m04"), false);
   assert.equal(names.includes("m05"), true);
-  assert.equal(rows.get("2026-11-03")?.claude[4], (45 * 46) / 2);
+  assert.equal(rows.get("2026-11-03")?.routes.get("claude")?.[4], (45 * 46) / 2);
 });
 
 test("models with equal tokens are cut in text order of their name", () => {
@@ -643,32 +797,150 @@ test("the days file reads back as it was written", (t) => {
   rows.add("2026-11-02", "codex", "gpt-5-codex", [6, 0, 0, 7, 8], 1);
   writeFileSync(join(w.data, DAYS_FILE), JSON.stringify(rows.toJson()), { mode: 0o600 });
   const back = dayRows(w);
-  assert.equal(back.backfilled, true);
+  assert.equal(back.hasMark("claude"), true);
+  assert.equal(back.hasMark("codex"), true);
   assert.deepEqual(back.dates(), ["2026-11-02"]);
-  assert.deepEqual(back.get("2026-11-02")?.claude, [1, 2, 3, 4, 5]);
-  assert.deepEqual(back.get("2026-11-02")?.codex, [6, 0, 0, 7, 8]);
+  assert.deepEqual(back.get("2026-11-02")?.routes.get("claude"), [1, 2, 3, 4, 5]);
+  assert.deepEqual(back.get("2026-11-02")?.routes.get("codex"), [6, 0, 0, 7, 8]);
   assert.deepEqual([...(back.get("2026-11-02")?.models ?? [])], [
     ["claude|claude-sonnet-5-5", [1, 2, 3, 4, 5]],
     ["codex|gpt-5-codex", [6, 0, 0, 7, 8]],
   ]);
 });
 
+test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) => {
+  const w = makeWorld(t);
+  const rows = new DayRows(true);
+  const dayCount = 2 * DAYS_HORIZON_DAYS;
+  const routes = ["claude", "codex", "proxy", "cursor"] as const;
+  const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
+  const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) => [
+    `${routes[i % routes.length]}|${String(i).padStart(MODEL_NAME_MAX, "m")}`, columns,
+  ]));
+  const day = { routes: Object.fromEntries(routes.map((route) => [route, columns])), models };
+  const days = Object.fromEntries(Array.from({ length: dayCount }, (_, i) => [
+    new Date(NOW - i * DAY_MS).toISOString().slice(0, 10), day,
+  ]));
+  const body = JSON.stringify({ ...rows.toJson() as object, days });
+
+  assert.equal(FILE_CAPS.days, 8 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(body) <= FILE_CAPS.days);
+  writeFileSync(join(w.data, DAYS_FILE), body, { mode: 0o600 });
+  const reopened = dayRows(w);
+  assert.equal(reopened.dates().length, dayCount);
+  assert.equal(reopened.get("2026-11-03")?.models.size, DAYS_MAX_MODELS);
+  assert.equal(reopened.get("2026-11-03")?.routes.size, routes.length);
+});
+
+test("a legacy zero total does not keep a day after its last tokens move", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-11-02";
+  writeFileSync(join(w.data, DAYS_FILE), JSON.stringify({ ...FILE, days: { [date]: GOOD_ROW } }));
+  const rows = dayRows(w);
+
+  rows.add(date, "claude", "model", GOOD_ROW.claude, -1);
+
+  assert.deepEqual(rows.dates(), []);
+});
+
 test("a missing days file reads as no rows and no backfill done", (t) => {
   const w = makeWorld(t);
   const rows = dayRows(w);
-  assert.equal(rows.backfilled, false);
+  assert.ok(["claude", "codex", "proxy"].every((route) => !rows.hasMark(route)));
   assert.deepEqual(rows.dates(), []);
 });
 
 const GOOD_ROW = { claude: [0, 0, 0, 0, 1], codex: [0, 0, 0, 0, 0], models: {} };
 const FILE = { version: 1, backfilled: true, cutThrough: null };
+const V2_MARKS = { claude: { cutThrough: null }, codex: { cutThrough: null }, cursor: { cutThrough: null } };
+
+test("TP-52: cutThrough uses the latest date across all route marks and skips null marks", (t) => {
+  const w = makeWorld(t);
+  const file = join(w.data, DAYS_FILE);
+  for (const [marks, cutThrough] of [
+    [{ claude: { cutThrough: null }, codex: { cutThrough: null } }, null],
+    [{ claude: { cutThrough: null }, proxy: { cutThrough: "2026-10-25" } }, "2026-10-25"],
+    [{ claude: { cutThrough: "2026-10-25" }, cursor: { cutThrough: "2026-10-26" } }, "2026-10-26"],
+  ] as const) {
+    writeFileSync(file, JSON.stringify({ version: 2, marks, days: {} }));
+    assert.equal(dayRows(w).cutThrough, cutThrough);
+  }
+});
+
+test("a saved day keeps all unread models and only the highest-weight read models that fit", (t) => {
+  const w = makeWorld(t);
+  const date = "2026-11-03";
+  const rows = new DayRows();
+  const unit = [0, 0, 0, 0, 1];
+  const unread = Array.from({ length: 30 }, (_, i) => [`cursor|m${i}`, unit] as const);
+  rows.load(date, { routes: new Map([["cursor", [0, 0, 0, 0, 30]]]), models: new Map(unread) });
+  const read = Array.from({ length: 15 }, (_, i) => [`m${i}`, [0, 0, 0, 0, i + 2]] as const);
+  for (const [model, counts] of read) rows.add(date, "claude", model, counts, 1);
+
+  const saved = rows.toJson();
+  const kept = new Map<string, readonly number[]>([
+    ...unread, ...read.slice(-10).map(([model, counts]) => [`claude|${model}`, counts] as const),
+  ]);
+  assert.equal(kept.size, DAYS_MAX_MODELS);
+  assert.deepEqual(saved, { version: 2, marks: {}, days: { [date]: {
+    routes: { cursor: [0, 0, 0, 0, 30], claude: [0, 0, 0, 0, 135] },
+    models: Object.fromEntries(kept),
+  } } });
+
+  writeFileSync(join(w.data, DAYS_FILE), JSON.stringify(saved), { mode: 0o600 });
+  assert.deepEqual(dayRows(w).get(date)?.models, kept);
+});
+
+test("TP-15: an unread route keeps its day arrays, models and mark on a day file rewrite", (t) => {
+  const w = makeWorld(t);
+  const file = join(w.data, DAYS_FILE);
+  const cursor = [1, 2, 3, 4, 5];
+  const row = { routes: { claude: GOOD_ROW.claude, cursor }, models: { "cursor|model": cursor } };
+  const date = "2026-11-03";
+  writeFileSync(file, JSON.stringify({ version: 2, marks: V2_MARKS, days: { [date]: row, "2025-01-01": row } }));
+  put(claudeFile(w, "new-row"), `${claudeLine({ id: "new", at: "2026-11-03T10:00:00Z", output: 6 })}\n`);
+
+  passOk(w);
+
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(saved.marks.cursor, V2_MARKS.cursor);
+  assert.deepEqual(saved.days[date].routes.cursor, cursor);
+  assert.deepEqual(saved.days[date].models["cursor|model"], cursor);
+  assert.equal(saved.days["2025-01-01"], undefined);
+});
+
+for (const route of ["claude", "cursor"] as const) {
+  test(`TP-48: a v2 ${route} day rejects invalid counts in its routes and models`, (t) => {
+    const w = makeWorld(t);
+    const valid = [0, 0, 0, 0, 1];
+    const bad = [0, 0, 0, 0, -0.5];
+    const key = `${route}|model`;
+    const path = join(w.data, DAYS_FILE);
+    const save = (routes: Record<string, number[]>, models: Record<string, number[]>): void => {
+      writeFileSync(path, JSON.stringify({ version: 2, marks: V2_MARKS, days: { "2026-11-03": { routes, models } } }));
+    };
+    save({ [route]: valid }, { [key]: valid });
+    assert.deepEqual(dayRows(w).dates(), ["2026-11-03"]);
+    for (const [routes, models] of [[{ [route]: bad }, { [key]: valid }], [{ [route]: valid }, { [key]: bad }]] as const) {
+      save(routes, models);
+      assert.deepEqual(mustFail(loadDayRows(w.data, DEPS)), { code: "store_corrupt", file: DAYS_FILE });
+    }
+  });
+}
+
+const GOOD_DATE = "2026-02-03";
+const V2_ROW = { routes: { claude: GOOD_ROW.claude }, models: { "claude|m": GOOD_ROW.claude } };
+const V2_FILE = { version: 2, marks: V2_MARKS, days: { [GOOD_DATE]: V2_ROW } };
 const BAD_BODIES: readonly (readonly [string, unknown])[] = [
   ["a date that is not a day", { ...FILE, days: { "2026-02-30": GOOD_ROW } }],
   ["a date with extra text", { ...FILE, days: { "2026-02-03x": GOOD_ROW } }],
   ["a row with four columns", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, claude: [1, 2, 3, 4] } } }],
   ["a negative count", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, claude: [0, 0, 0, 0, -1] } } }],
   ["a count with a fraction", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, codex: [0, 0, 0, 0, 1.5] } } }],
-  ["a model key without a provider", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: { "other|m": [0, 0, 0, 0, 1] } } } }],
+  ["a model key without a route", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: { "m": [0, 0, 0, 0, 1] } } } }],
+  ["a v1 model key for a route that is not a subscription", { ...FILE, days: {
+    [GOOD_DATE]: { ...GOOD_ROW, models: { "cursor|m": GOOD_ROW.claude } },
+  } }],
   ["a model key that is __proto__", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: JSON.parse('{"__proto__":[0,0,0,0,1]}') } } }],
   ["41 models in a day", { ...FILE, days: { "2026-02-03": { ...GOOD_ROW, models: Object.fromEntries(Array.from({ length: 41 }, (_, index) => [`claude|m${index}`, [0, 0, 0, 0, 1]])) } } }],
   ["a backfilled mark that is not a boolean", { ...FILE, backfilled: 1, days: {} }],
@@ -677,6 +949,14 @@ const BAD_BODIES: readonly (readonly [string, unknown])[] = [
   ["a cut mark that is not a day", { ...FILE, cutThrough: "2026-02-30", days: {} }],
   ["a cut mark that is not text", { ...FILE, cutThrough: 20260203, days: {} }],
   ["a cut mark before the backfill ran", { ...FILE, backfilled: false, cutThrough: "2026-02-03", days: {} }],
+  ["v2 marks that are not an object", { ...V2_FILE, marks: [] }],
+  ["a v2 mark with an invalid route name", { ...V2_FILE, marks: { ...V2_MARKS, "a|b": { cutThrough: null } } }],
+  ["a v2 mark that is not an object", { ...V2_FILE, marks: { ...V2_MARKS, cursor: true } }],
+  ["a v2 mark with a cut date that is not a day", { ...V2_FILE, marks: { ...V2_MARKS, cursor: { cutThrough: "2026-02-30" } } }],
+  ["a v2 day without routes", { ...V2_FILE, days: { [GOOD_DATE]: { models: V2_ROW.models } } }],
+  ["a v2 day with an invalid route name", { ...V2_FILE, days: {
+    [GOOD_DATE]: { ...V2_ROW, routes: { ...V2_ROW.routes, "a|b": GOOD_ROW.claude } },
+  } }],
 ];
 
 for (const [name, body] of BAD_BODIES) {
