@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Use walk-forward errors to set shared task ranges. The new ranges can change `error_factor` and `bias`. Both still use the geometric middle of the range.
+- Add `estimator` and `typical` to estimate log lines. The version change adds one line per open item once.
+
 ## 0.5.0
 
 - Count Cursor runs through subswitch from local usage logs. Show the totals by model family and local day, not by task.
@@ -29,8 +32,6 @@
 - Count use from a local proxy that sends Claude Code requests to Codex. Task shares and calibration include this use. If the proxy reports cache reads as input, the weighted counts can be too high.
 - Run a one-time re-read of Claude log files after the update, within the normal scan budget. The ledger field `rev` records the parser revision. Rows outside the store horizon stay out, and frozen tasks keep their totals.
 - For the Codex week and month, use the account for each UTC date it reports and the logs for the other dates. The account can report a date about one day late, so `source` can be `mixed`. With no account date in the period, use the log total. Codex log totals include cache writes.
-- Use walk-forward errors to set shared task ranges. The new ranges can change `error_factor` and `bias`. Both still use the geometric middle of the range.
-- Add `estimator` and `typical` to estimate log lines. The version change adds one line per open item once.
 
 ## 0.3.0
 
