@@ -1,11 +1,10 @@
 import { createRequire } from "node:module";
 import { replyRows, type AccountRow, type UsageError } from "./account-usage.ts";
-import { asRow, err, ok, parseJson, quotaPoint, type Result } from "./core.ts";
+import { RESET_SLACK_MS, asRow, err, ok, parseJson, quotaPoint, type Result } from "./core.ts";
 import type { CodexQuotaSample } from "./sources.ts";
 import { checkCodexVersion, runCodex, type CodexExchange, type CodexRunError, type CodexRunOptions, type ResolvedCodex } from "./spawn.ts";
 
 const DEADLINE_MS = 5_000;
-const RESET_SLACK_MS = 300_000;
 const INITIALIZE_ID = 1;
 const LIMITS_ID = 2;
 const USAGE_ID = 3;

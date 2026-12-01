@@ -32,7 +32,9 @@
 import { join } from "node:path";
 import {
   EARLIEST_TIME_MS,
+  FIVE_HOUR_MS,
   FUTURE_SLACK_MS,
+  RESET_SLACK_MS,
   type QuotaPoint,
   type Result,
   asRow,
@@ -210,11 +212,22 @@ export type UnknownReason =
   | "stale"
   | WindowReason;
 
-export type QuotaReading =
-  | { readonly known: true; readonly usedPercent: number; readonly resetsAt: number; readonly at: number }
-  | { readonly known: false; readonly reason: UnknownReason };
+interface KnownQuotaReading extends QuotaPoint {
+  readonly known: true;
+  readonly at: number;
+}
 
+type UnknownReading = { readonly known: false; readonly reason: UnknownReason };
+
+export type QuotaReading = KnownQuotaReading | UnknownReading;
+export type CodexQuotaReading = (KnownQuotaReading & { readonly src: CodexSource }) | UnknownReading;
 export type LatestQuota = { readonly [W in QuotaWindow]: QuotaReading };
+export type CodexLatestQuota = { readonly [W in QuotaWindow]: CodexQuotaReading };
+
+export interface LatestQuotas {
+  readonly claude: LatestQuota;
+  readonly codex: CodexLatestQuota;
+}
 
 interface StoredPoint extends QuotaPoint {
   // The last time the percent was confirmed, epoch milliseconds.
@@ -284,29 +297,53 @@ function loadStored(dataDir: string, deps: FsDeps): Result<StoredFile, UnknownRe
   return ok({ claude: storedSection(root?.["claude"]), codex: storedSection(root?.["codex"]) });
 }
 
-function unknown(reason: UnknownReason): QuotaReading {
+function unknown(reason: UnknownReason): UnknownReading {
   return { known: false, reason };
 }
 
-function judge(stored: StoredWindow, nowMs: number): QuotaReading {
-  if (!stored.ok) return unknown("bad_shape");
+function judge(stored: StoredWindow, nowMs: number): Result<StoredPoint, UnknownReason> {
+  if (!stored.ok) return stored;
   const point = stored.value;
-  if (point === null) return unknown("missing");
-  if (isStoredReason(point)) return unknown(point.reason);
-  if (!(point.at >= EARLIEST_TIME_MS && point.at <= nowMs + FUTURE_SLACK_MS)) return unknown("out_of_range");
-  if (!checkQuotaPoint(point.usedPercent, point.resetsAt, point.at).ok) return unknown("out_of_range");
+  if (point === null) return err("missing");
+  if (isStoredReason(point)) return err(point.reason);
+  if (!(point.at >= EARLIEST_TIME_MS && point.at <= nowMs + FUTURE_SLACK_MS)) return err("out_of_range");
+  if (!checkQuotaPoint(point.usedPercent, point.resetsAt, point.at).ok) return err("out_of_range");
   // The window has ended: the percent belongs to a period that is over.
-  if (point.resetsAt <= nowMs) return unknown("stale");
-  return { known: true, usedPercent: point.usedPercent, resetsAt: point.resetsAt, at: point.at };
+  if (point.resetsAt <= nowMs) return err("stale");
+  return ok(point);
 }
 
-// The Claude quota of the latest file. Never fails: a missing, unsafe, over-size,
-// damaged, out of range or ended reading is unknown.
-export function readLatestQuota(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuota {
+function judgeClaude(stored: StoredWindow, nowMs: number): QuotaReading {
+  const reading = judge(stored, nowMs);
+  if (!reading.ok) return unknown(reading.error);
+  const { usedPercent, resetsAt, at } = reading.value;
+  return { known: true, usedPercent, resetsAt, at };
+}
+
+function judgeCodex(stored: StoredWindow, window: QuotaWindow, nowMs: number): CodexQuotaReading {
+  const reading = judge(stored, nowMs);
+  if (!reading.ok) return unknown(reading.error);
+  const { usedPercent, resetsAt, at, src } = reading.value;
+  if (window === "five_hour" && at < resetsAt - FIVE_HOUR_MS - RESET_SLACK_MS) return unknown("out_of_range");
+  return { known: true, usedPercent, resetsAt, at, src: src ?? "rollouts" };
+}
+
+// One checked file read gives both providers' quotas. Each unknown window has a reason.
+export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuotas {
   const stored = loadStored(dataDir, deps);
-  if (!stored.ok) return { five_hour: unknown(stored.error), week: unknown(stored.error) };
-  const { claude } = stored.value;
-  return { five_hour: judge(claude.five_hour, nowMs), week: judge(claude.week, nowMs) };
+  if (!stored.ok) {
+    const section = { five_hour: unknown(stored.error), week: unknown(stored.error) };
+    return { claude: section, codex: section };
+  }
+  const { claude, codex } = stored.value;
+  return {
+    claude: { five_hour: judgeClaude(claude.five_hour, nowMs), week: judgeClaude(claude.week, nowMs) },
+    codex: { five_hour: judgeCodex(codex.five_hour, "five_hour", nowMs), week: judgeCodex(codex.week, "week", nowMs) },
+  };
+}
+
+export function readLatestQuota(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuota {
+  return readLatestQuotas(dataDir, nowMs, deps).claude;
 }
 
 function observedPoint(entry: StoredWindow, nowMs: number): StoredPoint | null {

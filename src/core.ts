@@ -350,6 +350,8 @@ export function asRow(value: unknown): Readonly<Record<string, unknown>> | null 
 }
 
 export const PERCENT_MAX = 100;
+export const FIVE_HOUR_MS = 5 * HOUR_MS;
+export const RESET_SLACK_MS = 5 * MINUTE_MS;
 export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
 // Epoch values from this size up are milliseconds; smaller ones are seconds.
 const MILLISECOND_EPOCH_FLOOR = 1e11;
