@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.7.0
+
 - Add `rolling`, `rolling_error` and `limits` to `status` and `usage`. See log totals for 1, 7 and 30 local days, with provider totals, top models and cache hit rates.
 - Read the Codex subscription quota and weekly forecast from the latest saved quota, not from the snapshot. `quota.source` can now be `appserver`.
   The Codex `week` period and `tokens.week` stay from the last `collect`, so they can be older than a new quota reset.
