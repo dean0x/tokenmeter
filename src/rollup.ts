@@ -126,16 +126,16 @@ interface FamilySum {
   readonly routes: RouteSums;
 }
 
-interface Sum {
+export interface Sum {
   readonly routes: RouteSums;
   readonly models: Map<string, FamilySum>;
 }
 
-function newSum(): Sum {
+export function newSum(): Sum {
   return { routes: new Map(), models: new Map() };
 }
 
-function addInto(target: number[], columns: readonly number[]): void {
+export function addInto(target: number[], columns: readonly number[]): void {
   target.forEach((value, index) => {
     target[index] = value + (columns[index] ?? 0);
   });
@@ -147,12 +147,15 @@ function addRoute(routes: RouteSums, route: string, columns: readonly number[]):
   routes.set(route, into);
 }
 
-function addDay(sum: Sum, day: DayTotals | undefined): void {
+export function addDay(sum: Sum, day: DayTotals | undefined, routes?: ReadonlySet<string>): void {
   if (day === undefined) return;
-  for (const [route, columns] of day.routes) addRoute(sum.routes, route, columns);
+  for (const [route, columns] of day.routes) {
+    if (routes === undefined || routes.has(route)) addRoute(sum.routes, route, columns);
+  }
   for (const [key, columns] of day.models) {
     const separator = key.indexOf("|");
     const route = key.slice(0, separator);
+    if (routes !== undefined && !routes.has(route)) continue;
     const name = familyOf(route, key.slice(separator + 1));
     const family = sum.models.get(name) ?? { total: zeroColumns(), routes: new Map() };
     addInto(family.total, columns);
@@ -166,7 +169,7 @@ function ioOf(columns: readonly number[]): InOut {
   return [input + cacheWrite5m + cacheWrite1h + cacheRead, output];
 }
 
-function totalJson(columns: readonly number[]): TotalJson {
+export function totalJson(columns: readonly number[]): TotalJson {
   const [input, output] = ioOf(columns);
   return { raw: tokensJson(totalsOf(columns)), in: input, out: output };
 }
@@ -296,7 +299,14 @@ const ZERO_CUT = { days: 0, weeks: 0, months: 0 } as const;
 
 // Day rows older than the day horizon, and rows dated more than two days after
 // today (a clock or zone that moved), are left out.
-const FUTURE_SLACK_DAYS = 2;
+export const FUTURE_SLACK_DAYS = 2;
+
+export function datesInHorizon(rows: DayRows, zone: Zone, nowMs: number): { today: string; dates: string[] } {
+  const today = localDateOf(zone, nowMs);
+  const newest = shiftDate(today, FUTURE_SLACK_DAYS);
+  const cutoff = cutoffDateOf(zone, nowMs);
+  return { today, dates: rows.dates().filter((date) => date >= cutoff && date <= newest) };
+}
 
 // Reserve the JSON frame with the largest possible cut count in each list.
 const FRAME_BYTES = Buffer.byteLength(JSON.stringify({
@@ -317,10 +327,7 @@ export interface PeriodsInput {
 }
 
 export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxBytes }: PeriodsInput): PeriodsJson {
-  const today = localDateOf(zone, nowMs);
-  const newest = shiftDate(today, FUTURE_SLACK_DAYS);
-  const cutoff = cutoffDateOf(zone, nowMs);
-  const dates = rows.dates().filter((date) => date >= cutoff && date <= newest);
+  const { today, dates } = datesInHorizon(rows, zone, nowMs);
   const first = dates[0];
   const last = dates[dates.length - 1];
   if (first === undefined || last === undefined) return { week_start: weekStart, ...EMPTY_LISTS, cut: ZERO_CUT };

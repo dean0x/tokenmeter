@@ -385,7 +385,7 @@ export function tokensJson(totals: TokenTotals): TokenColumnsJson {
   };
 }
 
-function forecastJson(forecast: Forecast): ForecastJson {
+export function forecastJson(forecast: Forecast): ForecastJson {
   return {
     burn_pct_per_h: forecast.burnPctPerHour,
     at_reset_pct: forecast.atResetPct,
