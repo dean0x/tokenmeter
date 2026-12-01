@@ -1187,21 +1187,24 @@ for (const [name, text, code] of DAYS_FAULTS) {
   });
 }
 
-test("periods: the days follow the zone of the collect and the status", async (t) => {
+test("a UTC status keeps the Tokyo collect date and counts its tokens in d1", async (t) => {
   const w = makeWorld(t);
+  const now = Date.parse("2026-11-02T17:00:00Z");
+  const io = { deps: { ...DEPS, nowMs: () => now }, locale: "en-US" };
   // The row is at 16:30 UTC on Nov 2, which is 01:30 on Nov 3 in Tokyo.
-  put(claudeFile(w, "sess-a"), claudeLine({ id: "z1", at: "2026-11-02T16:30:00Z", model: "claude-sonnet-5-5", input: 5, output: 6 }));
-  const tokyo: Zone = { offsetMs: () => 9 * HOUR_MS };
-  await collectOk(w, { io: { zone: tokyo } });
-  const run = await cli(w, ["status"], { io: { zone: tokyo, locale: "en-US" } });
-  assert.equal(run.code, 0, run.text);
-  assert.equal(run.env.data.periods.days[0].start, "2026-11-03");
-  assert.equal(run.env.data.periods.days[0].start_ms, Date.parse("2026-11-02T15:00:00Z"));
-  assert.equal(run.env.data.periods.days[0].subs.claude.in, 5);
-  // A stored day keeps the date of the zone of the collect; a read in another zone only places its midnight.
-  const utc = await cli(w, ["status"], { io: { locale: "en-US" } });
-  assert.equal(utc.env.data.periods.days[0].start, "2026-11-03");
-  assert.equal(utc.env.data.periods.days[0].start_ms, Date.parse("2026-11-03T00:00:00Z"));
+  put(claudeFile(w, "sess-a"), claudeLine({ id: "z1", at: "2026-11-02T16:30:00Z", model: "claude-sonnet-5-5", input: 5, output: 6 }), now);
+  const tokyo = { io: { ...io, zone: { offsetMs: () => 9 * HOUR_MS } } };
+  await collectOk(w, tokyo);
+  const local = await dataOf(w, "status", tokyo);
+  assert.equal(local.rolling.today, "2026-11-03");
+  assert.equal(local.periods.days[0].start, "2026-11-03");
+  assert.equal(local.periods.days[0].start_ms, Date.parse("2026-11-02T15:00:00Z"));
+  assert.equal(local.periods.days[0].subs.claude.in, 5);
+  const utc = await dataOf(w, "status", { io });
+  assert.equal(utc.periods.days[0].start, "2026-11-03");
+  assert.equal(utc.periods.days[0].start_ms, Date.parse("2026-11-03T00:00:00Z"));
+  assert.equal(utc.rolling.today, "2026-11-02");
+  assert.deepEqual([utc.rolling.d1.total.in, utc.rolling.d1.total.out], [5, 6]);
 });
 
 // Fill the day rows, including 1,200 distinct proxy families in the last 30 days.

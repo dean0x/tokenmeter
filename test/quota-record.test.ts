@@ -801,6 +801,17 @@ test("reader: a file with no Codex section has two missing Codex windows", (t) =
   assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS).codex, { five_hour: UNKNOWN_MISSING, week: UNKNOWN_MISSING });
 });
 
+test("reader: an invalid Codex section gives bad_shape for both windows and keeps the Claude quota", (t) => {
+  const w = makeWorld(t);
+  const week = storedPoint(40, WEEK_RESET_MS, NOW);
+  const bad = { known: false, reason: "bad_shape" };
+  writeLatest(w, { ...latestBody(null, week), codex: [] });
+  assert.deepEqual(readLatestQuotas(w.dir, NOW, BASE_DEPS), {
+    claude: { five_hour: UNKNOWN_MISSING, week: { known: true, ...week } },
+    codex: { five_hour: bad, week: bad },
+  });
+});
+
 test("reader: each bad Codex window gives its own reason without a change to Claude", (t) => {
   const w = makeWorld(t);
   const five = storedPoint(25, FIVE_RESET_MS, NOW);

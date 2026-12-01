@@ -280,6 +280,7 @@ function storedWindow(value: unknown): StoredWindow {
 
 function storedSection(value: unknown): StoredSection {
   const section = asRow(value);
+  if (value !== undefined && section === null) return { five_hour: err("bad_shape"), week: err("bad_shape") };
   return { five_hour: storedWindow(section?.["five_hour"]), week: storedWindow(section?.["week"]) };
 }
 
