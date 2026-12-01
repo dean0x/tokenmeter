@@ -110,6 +110,7 @@ test("the proxy residual is per day and per column, and unknown routes are skipp
     { id: "proxy_other", raw: raw(5, 6, 11, 14, 4, 55.9), ...inOut(36, 4) },
   ]);
   assert.deepEqual(window.models.map(({ model }) => model), ["gemini-3", "model", "kimi-k3"]);
+  assert.deepEqual([window.total.in, window.total.out], [56, 16]);
 });
 
 test("each cache hit rate uses all input columns and stays null for output-only use", () => {
