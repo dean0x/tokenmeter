@@ -557,7 +557,7 @@ test("TP-1: status shows the Claude and Codex week and 5 hour percent with the r
     five_hour: null,
     seven_day: { pct: CODEX_WEEK_PCT, resets_at: CODEX_WEEK_RESET, at: CODEX_WEEK_AT },
     source: "rollouts",
-    unknown: { five_hour: "missing", seven_day: null },
+    unknown: { five_hour: "stale", seven_day: null },
   });
 });
 

@@ -922,6 +922,7 @@ The names of the fields are in snake_case. Times are in milliseconds since 1970.
 Match subscriptions by `id`, not by `label`.
 Each subscription token period has `total` in raw tokens and `source` as `logs`, `account` or `mixed`.
 Today always uses the logs. Claude uses the logs for all periods.
+A new Codex quota reset does not change the saved `week` or its log tokens. Task week shares can be `null` until the next `collect`.
 
 For the Codex week and month, use the account value for each UTC date it reports.
 For other dates, use the Codex log total for that UTC date. A `mixed` total adds no date twice.

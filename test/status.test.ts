@@ -3,10 +3,11 @@
 // pool. The function under test is pure: it takes the status data and the pool
 // setting and returns new data.
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
 import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
@@ -19,11 +20,14 @@ import {
   hitRateBand,
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
-import { SLOT_MS, SNAPSHOT_MAX_MODELS } from "../src/core.ts";
+import { runCli } from "../src/cli.ts";
+import { SLOT_MS, SNAPSHOT_MAX_MODELS, asRow, parseJson } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
+import { QUOTA_LATEST_FILE } from "../src/quota.ts";
 import {
   STATUS_FILE,
   type BuildInput,
@@ -140,6 +144,106 @@ const FRESH: AccountUsage = { at: NOW, rows: [["2026-10-31", 200], ["2026-11-01"
 function overlay(input: StatusData, account: AccountUsage | null, zone = UTC, nowMs = NOW) {
   return overlayCodexAccount(input, account, zone, nowMs);
 }
+
+const QUOTA_NOW = START + 24 * HOUR;
+
+function quotaStatusWorld(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  const codex = {
+    ...CODEX,
+    forecast: { burn_pct_per_h: 2.5, at_reset_pct: 420, runs_out_at: START + 40 * HOUR, at: START + 10 * HOUR, basis: "latest sample" },
+  } as const;
+  const input = data([subscription("claude", 100, 10), codex], [task("both", [share("claude", 25), share("codex", 50)])]);
+  const report = emptyReport(sandbox.dataDir);
+  const snapshot = refreshShares(input, COMBINED, QUOTA_NOW);
+  assert.ok(writeSnapshot(sandbox.dataDir, { stopped: null, data: snapshot, report }).ok);
+  const latestPath = join(sandbox.dataDir, QUOTA_LATEST_FILE);
+  return {
+    writeQuota: (body: object | string) => {
+      writeFileSync(latestPath, typeof body === "string" ? body : JSON.stringify(body), { mode: 0o600 });
+    },
+    async run(command: "status" | "usage" | "tasks", nowMs = QUOTA_NOW) {
+      let text = "";
+      const exit = await runCli([command], {
+        stdin: Readable.from([]), stdout: { write: (line) => { text += line; } }, stderr: { write: () => undefined },
+        env: { ...sandbox.env, TOKENMETER_POOL: "combined", TOKENMETER_POOL_WEIGHTS: "claude=0.5,codex=1" },
+        platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => nowMs },
+        zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
+      });
+      const parsed = parseJson(text);
+      assert.equal(exit, 0, text);
+      assert.ok(parsed.ok);
+      assert.partialDeepStrictEqual(parsed.value, { schema: "tokenmeter.v1", ok: true });
+      return asRow(asRow(parsed.value)?.["data"]);
+    },
+  };
+}
+
+test("status uses both saved quotas for the forecast and combined shares", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: { week: { usedPercent: 20, at: QUOTA_NOW, resetsAt: WEEK_END } }, codex: {
+    five_hour: { usedPercent: 12, at: QUOTA_NOW, resetsAt: QUOTA_NOW + HOUR, src: "appserver" },
+    week: { usedPercent: 24, at: QUOTA_NOW, resetsAt: WEEK_END, src: "rollouts" },
+  } });
+  const output = await w.run("status");
+  assert.partialDeepStrictEqual(output, {
+    subscriptions: [
+      { id: "claude", quota: { seven_day: { pct: 20 }, source: "record" } },
+      {
+        id: "codex",
+        quota: {
+          five_hour: { pct: 12, at: QUOTA_NOW, resets_at: QUOTA_NOW + HOUR },
+          seven_day: { pct: 24, at: QUOTA_NOW, resets_at: WEEK_END },
+          source: "appserver", unknown: { five_hour: null, seven_day: null },
+        },
+        forecast: { burn_pct_per_h: 1, at_reset_pct: 168, runs_out_at: START + 100 * HOUR, at: QUOTA_NOW, basis: "latest sample" },
+      },
+    ],
+    pool: { used_pct: 34 },
+    tasks: [{ shares: [{ subscription: "claude", week_pct: 5 }, { subscription: "codex", week_pct: 6 }], pool_pct: 8.5 }],
+  });
+  assert.deepEqual((await w.run("tasks"))?.["tasks"], output?.["tasks"]);
+});
+
+test("a new Codex reset keeps the snapshot week and its tokens but clears the week share", async (t) => {
+  const w = quotaStatusWorld(t);
+  const at = WEEK_END + 24 * HOUR;
+  const resetsAt = WEEK_END + WEEK_MS;
+  w.writeQuota({ version: 1, claude: {}, codex: { week: { usedPercent: 24, at, resetsAt, src: "appserver" } } });
+  assert.partialDeepStrictEqual(await w.run("usage", at), {
+    subscriptions: [{
+      id: "codex", week: CODEX.week, tokens: { week: CODEX.tokens.week },
+      quota: { seven_day: { pct: 24, at, resets_at: resetsAt }, source: "appserver" },
+    }],
+    tasks: [{ shares: [{ subscription: "codex", week_pct: null }], pool_pct: null }],
+  });
+});
+
+test("status reports an out-of-range Codex five-hour point and keeps the rollout week", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: {}, codex: {
+    five_hour: { usedPercent: 12, at: QUOTA_NOW, resetsAt: WEEK_END, src: "appserver" },
+    week: { usedPercent: 24, at: QUOTA_NOW, resetsAt: WEEK_END },
+  } });
+  assert.partialDeepStrictEqual(await w.run("status"), { subscriptions: [{ id: "codex", quota: {
+    five_hour: null, seven_day: { pct: 24 }, source: "rollouts", unknown: { five_hour: "out_of_range", seven_day: null },
+  } }] });
+});
+
+test("status does not fall back to the Codex snapshot when no saved window is usable", async (t) => {
+  const w = quotaStatusWorld(t);
+  const expired = { usedPercent: 24, at: QUOTA_NOW - HOUR, resetsAt: QUOTA_NOW, src: "appserver" };
+  for (const [body, reason] of [
+    [{ version: 1, claude: {} }, "missing"],
+    [{ version: 1, claude: {}, codex: { five_hour: expired, week: expired } }, "stale"],
+    ["{bad json", "bad_shape"],
+  ] as const) {
+    w.writeQuota(body);
+    assert.partialDeepStrictEqual(await w.run("status"), { subscriptions: [{ id: "codex", quota: {
+      five_hour: null, seven_day: null, source: "none", unknown: { five_hour: reason, seven_day: reason },
+    }, forecast: null }] });
+  }
+});
 
 test("the Codex account supplies week and month totals, but not today", () => {
   const codex = { ...CODEX, tokens: { today: RAW, week: RAW, month: RAW } };

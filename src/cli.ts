@@ -62,7 +62,7 @@ import {
 } from "./fsafe.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
-import { readLatestQuota, storeCodexQuota } from "./quota.ts";
+import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
 import { type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
 import { statuslineMain } from "./statusline.ts";
@@ -77,8 +77,8 @@ import {
   claudeQuotaJson,
   countersOf,
   estimateJson,
-  overlayClaudeQuota,
   overlayCodexAccount,
+  overlayLatestQuota,
   progressPercent,
   readSnapshot,
   withTopModels,
@@ -466,6 +466,7 @@ interface Current {
   readonly dataDir: string;
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
+  readonly quotas: LatestQuotas;
   readonly nowMs: number;
 }
 
@@ -475,10 +476,10 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
   const { dataDir } = loaded.value;
   const { deps, env, zone } = ctx.io;
   const nowMs = deps.nowMs();
-  const latest = readLatestQuota(dataDir, nowMs, deps);
-  const withQuota = overlayClaudeQuota(loaded.value.data, latest, poolFromEnv(env), nowMs);
+  const quotas = readLatestQuotas(dataDir, nowMs, deps);
+  const withQuota = overlayLatestQuota(loaded.value.data, quotas, poolFromEnv(env), nowMs);
   const account = readAccountUsage(dataDir, nowMs, deps);
-  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, nowMs });
+  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, quotas, nowMs });
 }
 
 // The first day of the week: the flag, else the first weekday of the locale.
@@ -548,8 +549,7 @@ function usageCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   return withPeriods(ctx, (data) => data);
 }
 
-// The tasks of the snapshot, with the week percents of the latest Claude quota,
-// so that they agree with `status`.
+// The tasks of the snapshot use the latest week percents, as in `status`.
 function tasksCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const current = currentStatus(ctx);
   return current.ok ? ok({ tasks: current.value.data.tasks }) : current;
