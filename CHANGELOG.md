@@ -9,7 +9,8 @@
 - A finished task below the fit floor gives no walk-forward error. Both ends of a shared range can go up.
   The range now aims at tasks at or over the floor. A task under the floor falls below the low end in most cases.
 - The self-check scores only tasks at or over the fit floor. The new `self_check.under_floor` counts the tasks under it.
-  So `n` can be smaller than before, and `hit_rate`, `error_factor`, `bias`, `width` and `useful_rate` can change.
+  So `n` can be smaller than before, and each other value of the check can change, the band included.
+  The same rule applies in `stages` and `projects`. A project with no scored task is not shown.
 - Estimate log lines now write `estimator` 3. The version change adds one line per open item once.
 
 ## 0.7.0

@@ -671,7 +671,7 @@ The self-check can use lines from different estimator versions for its 30 most r
   An item with the stage tag `run` and an item on the `spent` basis count in the same `run` row. The row is one of the 8 places, like any stage.
   The `run` row measures the spent range at the start of the rule: the log keeps one line for each basis and stage, so a larger cost so far writes no new line.
   A task can count in several stages, so the `n` of the stages can add up to more than the `n` above.
-  A stage whose lines all have no basis shows `n` 0 and `null` values.
+  A stage whose lines all have no basis shows `n` 0 and `null` values. So does a stage whose tasks all cost less than the floor.
   `stages` shows at most 8 stages: the ones with the most scored tasks, and the ties go by name. They are in name order.
   A name of only digits, such as `2`, comes before the other names, in number order.
   A stage past the eighth is not shown. Its lines stay in the log.

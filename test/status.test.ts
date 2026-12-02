@@ -1129,7 +1129,7 @@ test("a band that is not the band of the task count makes the whole self_check n
     checkJson({ n: 30, band_low: 0.6, band_high: 0.9 }),
     checkJson({ band_low: 0, band_high: 1 }),
     checkJson({ band_low: 0.5, band_high: 0.5 }),
-    checkJson({ n: SELF_CHECK_TASKS + 1, band_low: 0, band_high: 1 }),
+    checkJson({ n: SELF_CHECK_TASKS + 1, band_low: 0, band_high: 1, under_floor: null }),
   ];
   for (const value of bad) assert.equal(readSelfCheck(value), null, JSON.stringify(value));
 

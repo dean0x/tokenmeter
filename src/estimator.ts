@@ -95,8 +95,6 @@ function perPctOf(calibration: Calibration): number | null {
   return Number.isFinite(perPctWeighted) && perPctWeighted > 0 ? perPctWeighted : null;
 }
 
-// The part of the week, in percent, that some weighted tokens are. Null while
-// the calibration of the subscription is not ready.
 // The fit floor in weighted tokens: FIT_FLOOR_PCT of the week. It is 0, no floor,
 // while the calibration of the subscription is not ready.
 export function fitFloorOf(calibration: Calibration): number {
@@ -104,6 +102,8 @@ export function fitFloorOf(calibration: Calibration): number {
   return perPct === null ? 0 : perPct * FIT_FLOOR_PCT;
 }
 
+// The part of the week, in percent, that some weighted tokens are. Null while
+// the calibration of the subscription is not ready.
 export function pctOfWeek(calibration: Calibration, weightedTokens: number): number | null {
   const perPct = perPctOf(calibration);
   return perPct === null ? null : weightedTokens / perPct;
