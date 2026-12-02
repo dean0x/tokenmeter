@@ -5,7 +5,8 @@
 - A feature fit or a pair fit now needs 50 walk-forward errors for its own range, not 20.
   It gives a range only when that range is narrower than the type or all range of the item. Otherwise the item takes type or all.
   An item that showed a wide range under a feature name with the word `similar` now shows the type or all range.
-- A finished task below the fit floor gives no walk-forward error. The low end of a shared range can go up.
+- A finished task below the fit floor gives no walk-forward error. Both ends of a shared range can go up.
+  The range now aims at tasks at or over the floor. A task under the floor falls below the low end, so `hit_rate` can go down.
 - Estimate log lines now write `estimator` 3. The version change adds one line per open item once.
 
 ## 0.7.0

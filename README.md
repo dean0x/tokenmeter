@@ -354,7 +354,8 @@ The item takes the candidate with the lowest score that can give it a range.
 If two scores are equal, the simpler candidate wins: all, then type, then a feature fit, then a pair fit.
 The score does not measure the ends of a range. So a feature fit or a pair fit must also pass the range rules below.
 
-The shared range aims to hold the cost of 8 of 10 new tasks. It uses walk-forward errors from past tasks.
+The shared range aims to hold the cost of 8 of 10 new tasks at or over the floor. It uses walk-forward errors from past tasks.
+A task that ends under the floor falls below the low end.
 
 - Each candidate tries at most 100 targets, the tasks with the most recent start times that match that candidate.
   For each target, the candidate learns only from tasks that ended at least 1 hour before the target started.
@@ -637,6 +638,7 @@ The self-check can use lines from different estimator versions for its 30 most r
   A task with only `spent` lines is not counted in `n`.
   If a label is used again and its basis does not change, `collect` writes no new line, so the second task is not scored.
 - `hit_rate`: the part of these tasks, from 0 to 1, whose cost fell inside the logged range. An honest 80% range gives about 0.8.
+  A task under the floor counts here and falls below the low end of a shared range. Many such tasks lower the rate.
 - `error_factor`: the median of the larger of cost over middle and middle over cost. It is 1 or more.
   The middle is the geometric middle of the logged range.
 - `bias`: the median of middle over cost. With an even number of tasks, it is the geometric mean of the two middle values.
