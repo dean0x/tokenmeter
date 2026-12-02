@@ -960,6 +960,8 @@ function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: 
 
 // A feature fit gives a range only from its own walk errors, and only when that
 // range is narrower than the range that the item gets from its type or from all.
+// An item that gets no range from type or all has nothing to fall back on: the
+// fit then keeps its range, from its own walk errors or from the cold rule.
 function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups: readonly Candidate[]): FitCandidate {
   return {
     ...candidate,
@@ -967,9 +969,9 @@ function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups:
       const point = candidate.pointFor(item);
       if (point === null) return null;
       const range = honestRange(point, own, false);
-      if (range === null) return null;
       const group = bestApplied(item, groups);
-      return group === null || range.high / range.low < group.range.high / group.range.low ? range : null;
+      if (group === null) return range ?? candidate.rangeFor(item);
+      return range !== null && range.high / range.low < group.range.high / group.range.low ? range : null;
     },
   };
 }

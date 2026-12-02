@@ -373,6 +373,14 @@ test("TP-1: a pair uses its own walk errors at the clamped fit prediction", () =
   assert.equal(row.basisName, "f1+f2");
   assert.equal(row.rough, true);
   assertWalkRange(row, point(history, at(entries, 0)), errors);
+
+  // The same pair on fewer tasks has a score but under 50 errors, so it gives no range.
+  const model = { kind: "pair", features: ["f1", "f2"] } as const;
+  const sparse = history.slice(0, 75);
+  const count = errorsFor(sparse, model).length;
+  assert.ok(count >= MIN_ERRORS && count < MIN_FEATURE_ERRORS, `${count} errors`);
+  assert.ok(candidateOf(scoreCandidates(sparse, "claude"), model), "the pair is a candidate");
+  assert.notEqual(ranged(only(estimateFromSignals(entries, sparse, CAL))).basisName, "f1+f2");
 });
 
 test("TP-2: all and type shift the median log cost by their own walk errors", () => {
@@ -438,6 +446,21 @@ test("TP-8: a feature on 33 tasks with a better score than the type still gives 
   assert.equal(row.basisName, BASIS_TYPE);
   assert.equal(row.highPct, typeRow.highPct);
   assert.deepEqual(ladderOf(row), ladderOf(typeRow));
+});
+
+test("TP-8: an item with no type or all range keeps the cold range of a feature with few errors", () => {
+  // More than half of the tasks cost the same, so all and the type "same" have no score and are no candidates.
+  const same = Array.from({ length: 40 }, () => task(100, "same"));
+  const varied = sizeTasks(25, 17).map((entry, i) => ({ ...entry, tags: { type: "varied" }, features: i < 10 ? entry.features : {} }));
+  const history = [...same, ...varied].map(byTime);
+  const models = scoreCandidates(history, "claude").map((candidate) => candidate.model);
+  assert.deepEqual(models, [{ kind: "type", type: "varied" }, SIZE_MODEL]);
+  assert.ok(errorsFor(history, { kind: "type", type: "varied" }).length >= MIN_ERRORS, "the walk-forward ranges are on");
+  assert.ok(errorsFor(history, SIZE_MODEL).length < MIN_FEATURE_ERRORS);
+  const entries = [item("A", null, { size: Math.expm1(5) })];
+  const row = ranged(only(estimateFromSignals(entries, history, CAL)));
+  assert.equal(row.basisName, "size");
+  assert.deepEqual(row, only(estimateFromSignals(entries, history.map(({ start: _start, end: _end, ...entry }) => entry), CAL)));
 });
 
 // Tasks of the type "loose" follow the feature, but 1 in 4 is far from the line.

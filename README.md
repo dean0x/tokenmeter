@@ -356,7 +356,7 @@ If two scores are equal, the simpler candidate wins: all, then type, then a feat
 The score does not measure the ends of a range. So a feature fit or a pair fit must also pass the range rules below.
 
 The shared range aims to hold the cost of 8 of 10 new tasks at or over the floor. It uses walk-forward errors from past tasks.
-A task that ends under the floor falls below the low end.
+The range does not aim at a task that ends under the floor. Such a task falls below the low end in most cases.
 
 - Each candidate tries at most 100 targets, the tasks with the most recent start times that match that candidate.
   For each target, the candidate learns only from tasks that ended at least 1 hour before the target started.
@@ -371,8 +371,10 @@ A task that ends under the floor falls below the low end.
 - A feature fit or a pair fit has no fallback. It gives a range only from its own errors.
   That range must also be narrower than the range that the item gets from type or all.
   The comparison uses the factor between the high end and the low end, and the type or all candidate with the lowest score.
-  If the fit fails one of these rules, it gives the item no range. The item then takes type or all.
-- If no candidate has enough errors, each candidate uses the cold-start rule.
+  If the fit fails one of these rules, it gives the item no range. The item then takes the next candidate that gives it a range.
+  This is type or all in most cases. It can be another fit that passes the rules, or the project range.
+  If no type or all candidate gives the item a range, the fit keeps its range: from its own errors, or from the cold-start rule.
+- If no candidate has enough errors, each candidate uses the cold-start rule. The two rules for a feature fit or a pair fit do not apply then.
   For type and all, the ends are the 10th and 90th percentiles of the costs of the group.
   For feature and pair fits, the prediction shifts by the same ranks of the leave-one-out errors.
   With fewer than 9 tasks, each end moves outward by half the size of its extreme error.
