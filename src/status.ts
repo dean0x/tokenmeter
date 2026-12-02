@@ -70,6 +70,7 @@ import {
   SELF_CHECK_MIN_SCORED,
   SELF_CHECK_TASKS,
   estimateFromSignals,
+  fitFloorOf,
   hitRateBand,
   newLogLines,
   queueSum,
@@ -281,7 +282,9 @@ export type EstimateJson =
 
 // How the estimates in the estimate log did against the cost of the last 30
 // finished tasks. `n` counts the tasks that had a range in the log before they
-// ended. `hit_rate` (0 to 1) is the part of them whose cost fell inside that
+// ended and that cost at least the fit floor. `under_floor` counts the tasks with
+// such a range that cost less: they are in no other number, at any level, and the
+// count is null in a snapshot from an older build. `hit_rate` (0 to 1) is the part of them whose cost fell inside that
 // range: an honest 80% range hits about 0.8. `error_factor` is the median factor
 // between the cost and the middle of the range, 1 or more. `bias` is the median
 // factor from the cost to the middle of the range: above 1 the ranges sit above
@@ -319,6 +322,7 @@ export interface SelfCheckJson {
   readonly band_high: number | null;
   readonly width: number | null;
   readonly useful_rate: number | null;
+  readonly under_floor: number | null;
   readonly stages: Readonly<Record<string, StageCheckJson>> | null;
   readonly projects: Readonly<Record<string, StageCheckJson>> | null;
 }
@@ -797,8 +801,12 @@ function selfCheckOf(value: unknown): SelfCheckJson | null {
   );
   if (numbers === null || !numbersMatchCount(n, numbers)) return null;
   if (n === null && (row["stages"] ?? null) !== null) return null;
+  const underFloor = row["under_floor"] ?? null;
+  // The scored tasks and the tasks under the floor are both among the SELF_CHECK_TASKS recent ones.
+  if (underFloor !== null && !(isCountValue(underFloor) && n !== null && n + underFloor <= SELF_CHECK_TASKS)) return null;
   return {
     n, ...numbers,
+    under_floor: underFloor,
     stages: checkMapOf(row["stages"], MAX_STAGES),
     projects: n === null ? null : checkMapOf(row["projects"], MAX_PROJECTS),
   };
@@ -932,6 +940,7 @@ const UNREADABLE_SELF_CHECK: SelfCheckJson = {
   band_high: null,
   width: null,
   useful_rate: null,
+  under_floor: null,
   stages: null,
   projects: null,
 };
@@ -956,7 +965,12 @@ function checkMapJson(checks: ReadonlyMap<string, StageCheck>): Readonly<Record<
 }
 
 function selfCheckJson(check: SelfCheck): SelfCheckJson {
-  return { ...stageCheckJson(check), stages: checkMapJson(check.stages), projects: checkMapJson(check.projects) };
+  return {
+    ...stageCheckJson(check),
+    under_floor: check.underFloor,
+    stages: checkMapJson(check.stages),
+    projects: checkMapJson(check.projects),
+  };
 }
 
 function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJson {
@@ -984,7 +998,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
   const calibrations = calibrationsOfAnalysis(analysis);
   const items = withCostSoFar(input.openItems, input.usage);
   const estimates = estimateFromSignals(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION);
-  const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION);
+  const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
+  const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
   const subscriptions = PROVIDERS.map((provider) => {
     const usage = analysis.subscriptions.find((s) => s.provider === provider);
     return usage === undefined ? null : subscriptionJson(usage, input.roots[provider]);

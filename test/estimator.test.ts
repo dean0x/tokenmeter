@@ -2063,12 +2063,28 @@ test("a width that is not finite is null and the other numbers stay: a range fro
   assert.ok(three.errorFactor !== null && three.bias !== null && three.bandLow !== null && three.bandHigh !== null);
 });
 
-test("a scored task under the floor still counts in the self-check", () => {
-  const tiny = checkedTasks([FLOOR / 10, FLOOR / 10, FLOOR / 10, FLOOR / 10, FLOOR / 10], [FLOOR / 20, FLOOR / 5]);
-  const result = selfCheck(tiny.lines, tiny.tasks);
-  assert.equal(result.scored, 5);
-  assert.equal(result.hitRate, 1);
-  assert.equal(result.width, 4);
+test("a task under the floor is in no number of the self-check, and the top level counts it apart", () => {
+  // Five tasks at or over the floor: three inside the range. Three tasks under the floor: one inside it.
+  const costs = [FLOOR, FLOOR * 2, FLOOR * 3, FLOOR * 9, FLOOR * 9, FLOOR / 2, FLOOR / 10, FLOOR / 10];
+  const { lines, tasks } = checkedTasks(costs, [FLOOR / 4, FLOOR * 4]);
+  const staged = lines.map((line) => ({ ...line, stage: "plan" }));
+  const finished = tasks.map((entry) => ({ ...entry, tags: { project: "alpha" } }));
+  const result = selfCheck(staged, finished, "claude", FLOOR);
+  assert.deepEqual([result.scored, result.underFloor, result.hitRate, result.width], [5, 3, 3 / 5, 16]);
+  for (const part of [result.stages.get("plan"), result.projects.get("alpha")]) {
+    assert.deepEqual([part?.scored, part?.hitRate], [5, 3 / 5]);
+  }
+  const exact = selfCheck(staged.slice(0, 1), finished.slice(0, 1), "claude", FLOOR);
+  assert.deepEqual([exact.scored, exact.underFloor], [1, 0], "a task exactly at the floor is scored");
+  const noFloor = selfCheck(staged, finished);
+  assert.deepEqual([noFloor.scored, noFloor.underFloor, noFloor.hitRate], [8, 0, 4 / 8], "with no floor every task counts");
+});
+
+test("a task with no cost or a line with no basis is not counted under the floor", () => {
+  const { lines, tasks } = checkedTasks([0, FLOOR / 2, FLOOR / 2], [FLOOR / 4, FLOOR * 4]);
+  const mixed = [at(lines, 0), at(lines, 1), loggedNone("K2", at(lines, 2).at)];
+  const result = selfCheck(mixed, tasks, "claude", FLOOR);
+  assert.deepEqual([result.scored, result.underFloor], [0, 1]);
 });
 
 test("selfCheck and keepTime change none of their inputs, and give the same answer twice", () => {
@@ -2253,8 +2269,9 @@ test("TP-69: with no spent line in the log the top level is the check of the lat
     logged(task.label, before(task, 2), [10, 20], { stage: "plan" }),
     logged(task.label, before(task, 1), [100, 400]),
   ]);
-  const { stages, projects: _projects, ...top } = selfCheck(lines, tasks);
+  const { stages, projects: _projects, underFloor, ...top } = selfCheck(lines, tasks);
   assert.equal(stages.size, 1);
+  assert.equal(underFloor, 0);
   assert.deepEqual(top, checkOf(tasks.map((task) => ({ task, line: logged(task.label, before(task, 1), [100, 400]) })), "claude"));
   assert.equal(top.hitRate, 1);
 });

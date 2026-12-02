@@ -6,7 +6,9 @@
   It gives a range only when that range is narrower than the type or all range of the item. Otherwise the item takes type or all.
   An item that showed a wide range under a feature name with the word `similar` now shows the type or all range.
 - A finished task below the fit floor gives no walk-forward error. Both ends of a shared range can go up.
-  The range now aims at tasks at or over the floor. A task under the floor falls below the low end, so `hit_rate` can go down.
+  The range now aims at tasks at or over the floor. A task under the floor falls below the low end.
+- The self-check scores only tasks at or over the fit floor. The new `self_check.under_floor` counts the tasks under it.
+  So `n` can be smaller than before, and `hit_rate`, `error_factor`, `bias`, `width` and `useful_rate` can change.
 - Estimate log lines now write `estimator` 3. The version change adds one line per open item once.
 
 ## 0.7.0

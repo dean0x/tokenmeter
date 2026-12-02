@@ -97,6 +97,13 @@ function perPctOf(calibration: Calibration): number | null {
 
 // The part of the week, in percent, that some weighted tokens are. Null while
 // the calibration of the subscription is not ready.
+// The fit floor in weighted tokens: FIT_FLOOR_PCT of the week. It is 0, no floor,
+// while the calibration of the subscription is not ready.
+export function fitFloorOf(calibration: Calibration): number {
+  const perPct = perPctOf(calibration);
+  return perPct === null ? 0 : perPct * FIT_FLOOR_PCT;
+}
+
 export function pctOfWeek(calibration: Calibration, weightedTokens: number): number | null {
   const perPct = perPctOf(calibration);
   return perPct === null ? null : weightedTokens / perPct;
@@ -1399,7 +1406,7 @@ export function estimateFromSignals(
 ): readonly SignalEstimate[] {
   const perPct = perPctOf(calibrations[subscription]);
   if (perPct === null || items.length === 0) return items.map((item) => noBasis(item.key, subscription));
-  const floor = perPct * FIT_FLOOR_PCT;
+  const floor = fitFloorOf(calibrations[subscription]);
   const pass = honestPass(fitAll(history, subscription, floor), floor);
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
@@ -1734,7 +1741,7 @@ export interface FinishedTask {
 // How the logged ranges did on a set of scored tasks.
 export interface StageCheck {
   // The tasks among the most recent finished ones that had a range in the log
-  // before they ended and a cost to compare with it.
+  // before they ended and a cost, at or over the floor, to compare with it.
   readonly scored: number;
   // The part of the scored tasks whose cost fell inside the logged range. Null
   // under SELF_CHECK_MIN_SCORED tasks.
@@ -1764,6 +1771,9 @@ export interface StageCheck {
 }
 
 export interface SelfCheck extends StageCheck {
+  // The tasks that the top level would score but that cost less than the floor.
+  // A shared range does not aim at them, so they are in no number of the check.
+  readonly underFloor: number;
   // Each stage uses its latest linked line unless its project scope differs from
   // the task's project. A line with no stage does not count in the stages. The
   // lines on the spent basis have the stage run, so they count here and not above:
@@ -1895,20 +1905,27 @@ function finitePositive(value: number): number | null {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-// Scores the lines against the cost of their tasks. A line with no basis and a
-// task with no cost are not scored. The numbers show from SELF_CHECK_MIN_SCORED
-// scored tasks, and only with a band: when hitRateBand has none (more scored tasks
-// than it covers) every number is null.
-export function checkOf(pairs: readonly ScoredPair[], subscription: Subscription): StageCheck {
+// The cost of the task of a pair that has a range and a cost to compare, else null.
+function costOf({ task, line }: ScoredPair, subscription: Subscription): number | null {
+  const cost = task.totals[subscription].weighted;
+  return line.basis === "none" || !(cost > 0) || !Number.isFinite(cost) ? null : cost;
+}
+
+// Scores the lines against the cost of their tasks. A line with no basis, a task
+// with no cost and a task under `floor` weighted tokens are not scored. The
+// numbers show from SELF_CHECK_MIN_SCORED scored tasks, and only with a band: when
+// hitRateBand has none (more scored tasks than it covers) every number is null.
+export function checkOf(pairs: readonly ScoredPair[], subscription: Subscription, floor = 0): StageCheck {
   // The log of the middle of the range over the cost, for each scored task.
   const offsets: number[] = [];
   // The high end over the low end, for each scored task.
   const ratios: number[] = [];
   let hits = 0;
   let useful = 0;
-  for (const { task, line } of pairs) {
-    const cost = task.totals[subscription].weighted;
-    if (line.basis === "none" || !(cost > 0) || !Number.isFinite(cost)) continue;
+  for (const pair of pairs) {
+    const { line } = pair;
+    const cost = costOf(pair, subscription);
+    if (line.basis === "none" || cost === null || cost < floor) continue;
     const inside = line.low <= cost && cost <= line.high;
     if (inside) hits += 1;
     if (inside && line.high <= USEFUL_WIDTH * line.low) useful += 1;
@@ -1946,7 +1963,7 @@ function matchesProject(line: EstimateLogLine, project: string | null): boolean 
   return scope === null || scope === project;
 }
 
-function projectChecks(top: readonly ScoredPair[], subscription: Subscription): ReadonlyMap<string, StageCheck> {
+function projectChecks(top: readonly ScoredPair[], subscription: Subscription, floor: number): ReadonlyMap<string, StageCheck> {
   const groups = new Map<string, ScoredPair[]>();
   for (const pair of top) {
     const { task, line } = pair;
@@ -1956,18 +1973,20 @@ function projectChecks(top: readonly ScoredPair[], subscription: Subscription): 
     if (group === undefined) groups.set(project, [pair]);
     else group.push(pair);
   }
-  const checks = [...groups].map(([project, pairs]) => [project, checkOf(pairs, subscription)] as const);
+  const checks = [...groups].map(([project, pairs]) => [project, checkOf(pairs, subscription, floor)] as const);
   return keptChecks(checks.filter(([, check]) => check.scored > 0), MAX_PROJECTS);
 }
 
 // How the logged ranges did against the cost of the SELF_CHECK_TASKS most recent
 // finished tasks. The top level and the project checks use the latest line not
-// on the spent basis. Each stage uses its latest line. This function has no file
-// and no clock.
+// on the spent basis. Each stage uses its latest line. A task under `floor`
+// weighted tokens is scored at no level: the top level counts these tasks apart.
+// This function has no file and no clock.
 export function selfCheck(
   lines: readonly EstimateLogLine[],
   finished: readonly FinishedTask[],
   subscription: Subscription = "claude",
+  floor = 0,
 ): SelfCheck {
   const recent = recentLinked(lines, finished);
   const pairsOfStage = new Map<string, ScoredPair[]>();
@@ -1980,9 +1999,13 @@ export function selfCheck(
       else pairs.push({ task, line });
     }
   }
-  const stages = keptChecks([...pairsOfStage].map(([stage, pairs]) => [stage, checkOf(pairs, subscription)] as const), MAX_STAGES);
+  const stages = keptChecks([...pairsOfStage].map(([stage, pairs]) => [stage, checkOf(pairs, subscription, floor)] as const), MAX_STAGES);
   const top = recent.flatMap(({ task, latestUnspent }) => (latestUnspent === null ? [] : [{ task, line: latestUnspent }]));
-  return { ...checkOf(top, subscription), stages, projects: projectChecks(top, subscription) };
+  const underFloor = top.filter((pair) => {
+    const cost = costOf(pair, subscription);
+    return cost !== null && cost < floor;
+  }).length;
+  return { ...checkOf(top, subscription, floor), underFloor, stages, projects: projectChecks(top, subscription, floor) };
 }
 
 // A window of the last sync, as the keep rule reads it.

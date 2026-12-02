@@ -225,7 +225,7 @@ async function dataOf(w: World, command: string, options: CliOptions = {}): Prom
 // The self_check of a log that was read, with `n` scored tasks and no number to show,
 // and no line of any stage. The keys are in the order of the output.
 function unscored(n: number | null, stages: object | null = {}): object {
-  return { n, hit_rate: null, error_factor: null, bias: null, band_low: null, band_high: null, width: null, useful_rate: null, stages, projects: n === null ? null : {} };
+  return { n, hit_rate: null, error_factor: null, bias: null, band_low: null, band_high: null, width: null, useful_rate: null, under_floor: n === null ? null : 0, stages, projects: n === null ? null : {} };
 }
 
 // The queue of a status with no open item. The keys are in the order of the output.
@@ -1866,7 +1866,7 @@ test("tasks: an estimate from an older snapshot has no raw range and no basis na
 const OLD_TOP_KEYS = ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "periods", "periods_error"];
 const OLD_ESTIMATE_KEYS = ["key", "subscription", "basis", "basis_name", "low_pct", "high_pct", "raw_low", "raw_high", "count"];
 const OLD_SELF_CHECK_KEYS = ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "stages"];
-const NEW_SELF_CHECK_KEYS = ["width", "useful_rate", "projects"];
+const NEW_SELF_CHECK_KEYS = ["width", "useful_rate", "under_floor", "projects"];
 const QUEUE_KEYS = ["count", "expected_pct", "low_pct", "high_pct", "likely_low_pct", "likely_high_pct", "spent_pct"];
 
 test("TP-60: three finished tasks and two open items: each row keeps its old keys and values in order, then gets typical_pct and budget_pct", async (t) => {
@@ -1906,7 +1906,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
 
   const checkKeys = Object.keys(data.self_check);
   assert.deepEqual(checkKeys.filter((key) => !NEW_SELF_CHECK_KEYS.includes(key)), OLD_SELF_CHECK_KEYS);
-  assert.deepEqual(checkKeys, ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "stages", "projects"]);
+  assert.deepEqual(checkKeys, ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "under_floor", "stages", "projects"]);
   assert.deepEqual(data.self_check, unscored(0), "no task was scored yet: the old numbers and the two new ones are null, the stages are empty");
 
   // Two items with no cost so far, each one drawn from the three costs: the mean of the pool is 7015 / 3, and the
@@ -1951,8 +1951,8 @@ test("TP-62: an older snapshot with every new key deleted reads queue null and n
     assert.deepEqual([row.typical_pct, row.budget_pct], [null, null], row.key);
     for (const key of OLD_ESTIMATE_KEYS) assert.deepEqual(row[key], saved.data.estimates[index]?.[key], `${row.key} ${key}`);
   }
-  assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
-  assert.deepEqual(Object.keys(read.self_check), ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "stages", "projects"]);
+  assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, under_floor: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
+  assert.deepEqual(Object.keys(read.self_check), ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "under_floor", "stages", "projects"]);
 });
 
 test("TP-19: a snapshot with the new estimate fields and one without them both read, with no store corrupt flag", async (t) => {
@@ -2663,7 +2663,7 @@ test("a snapshot on disk with a bad stage entry reads with stages null and the r
   const path = join(dataDir(w), "status.json");
   const saved = JSON.parse(readFileSync(path, "utf8")) as { data: Record<string, unknown> };
   const stage = { n: 6, hit_rate: 0.5, error_factor: 2, bias: 1.5, band_low: 0.5, band_high: 1, width: 2, useful_rate: 0.5 };
-  const top = { ...stage };
+  const top = { ...stage, under_floor: 2 };
   const nine = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`s${i}`, stage]));
   const badStages: readonly unknown[] = [
     { plan: { ...stage, bias: -1 } },
