@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.8.0
+
 - A feature fit or a pair fit now needs 50 walk-forward errors for its own range, not 20.
   It gives a range only when that range is narrower than the type or all range of the item.
   Otherwise the item takes the next candidate that gives it a range. This is type or all in most cases.
