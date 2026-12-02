@@ -27,6 +27,7 @@ import {
   type NoBasisLogLine,
   type RangedLogLine,
   type SignalEstimate,
+  ESTIMATOR_VERSION,
   keepTime,
   newLogLines,
   selfCheck,
@@ -296,7 +297,7 @@ test("TP-18: the log keeps one new line for an old key at the new estimator vers
   const read = readEstimateLog(dir, NOW, DEPS);
   assert.deepEqual(read.lines, [{ ...logged("A", oldAt), estimator: null, typical: null }]);
   const fresh = newLogLines([item("A", {})], [estimateOf("A", "all")], read.lines, NOW);
-  assert.deepEqual(fresh, [{ ...logged("A", NOW), estimator: 2, typical: null }]);
+  assert.deepEqual(fresh, [{ ...logged("A", NOW), estimator: ESTIMATOR_VERSION, typical: null }]);
   assert.deepEqual(appendEstimateLines(dir, fresh, read, DEPS), { appended: 1, full: 0, failed: 0 });
   assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [...read.lines, ...fresh]);
 });
@@ -349,7 +350,7 @@ test("TP-66: an invalid typical cost does not stop a line from reaching the file
   const estimate = { ...estimateOf("A", "all"), weightedTypical: 401 };
   const fresh = newLogLines([item("A", {})], [estimate], [], NOW);
   assert.deepEqual(appendEstimateLines(dir, fresh, ALL_READ, DEPS), { appended: 1, full: 0, failed: 0 });
-  assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [{ ...logged("A", NOW), estimator: 2, typical: null }]);
+  assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [{ ...logged("A", NOW), estimator: ESTIMATOR_VERSION, typical: null }]);
 });
 
 test("TP-23: a pass writes a line only when the key, the basis or the feature names change", (t) => {

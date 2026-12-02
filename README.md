@@ -345,29 +345,40 @@ An item can use a candidate only when it has the features or the type that the c
 A finished task that cost less than 0.1 percent of the week is under the floor. It stays out of the fits.
 The floor is a part of the week, so it moves when the size of the week changes. A task near it can enter or leave the fits.
 With fewer than 3 finished tasks at or over the floor, every item gets the basis `none`, unless it is on the `spent` basis.
-The project range ends, the `spent` basis, the self-check and the queue use no floor.
+The project range ends, the `spent` basis and the queue use no floor.
+The self-check does not score a task under the floor. It counts these tasks apart.
 
 The selector scores each candidate with leave-one-out.
 For each finished task, it predicts the cost from the other tasks.
 The score is the median error of the candidate, divided by the median error of all on the same tasks.
 The item takes the candidate with the lowest score that can give it a range.
 If two scores are equal, the simpler candidate wins: all, then type, then a feature fit, then a pair fit.
+The score does not measure the ends of a range. So a feature fit or a pair fit must also pass the range rules below.
 
-The shared range aims to hold the cost of 8 of 10 new tasks. It uses walk-forward errors from past tasks.
+The shared range aims to hold the cost of 8 of 10 new tasks at or over the floor. It uses walk-forward errors from past tasks.
+The range does not aim at a task that ends under the floor. Such a task falls below the low end in most cases.
 
 - Each candidate tries at most 100 targets, the tasks with the most recent start times that match that candidate.
   For each target, the candidate learns only from tasks that ended at least 1 hour before the target started.
-  These earlier tasks must meet the current fit floor. A target below the floor can still give an error.
+  The targets and these earlier tasks must meet the current fit floor. A task below the floor gives no error.
   A task without valid start and end times cannot give an error or enter an earlier fit.
 - An error is the actual log cost minus the predicted log cost.
-  With at least 20 errors, the candidate shifts its current log cost prediction by two errors in sorted order.
+  With enough errors, the candidate shifts its current log cost prediction by two errors in sorted order.
+  Type and all need at least 20 errors. A feature fit or a pair fit needs at least 50.
   For `n` errors, take the errors at ranks `floor((n + 1) / 10)` and `ceil(9 * (n + 1) / 10)`, from rank 1.
-- If the candidate's errors cannot give a range, it tries the `all` errors with the same prediction.
+- If the errors of a type candidate cannot give a range, it tries the `all` errors with the same prediction.
   This fallback also needs at least 20 errors. The estimate reads `wide` and keeps its candidate name.
-- If neither set of errors can give a range, the candidate uses the cold-start rule.
+- A feature fit or a pair fit has no fallback. It gives a range only from its own errors.
+  That range must also be narrower than the range that the item gets from type or all.
+  The comparison uses the factor between the high end and the low end, and the type or all candidate with the lowest score.
+  If the fit fails one of these rules, it gives the item no range. The item then takes the next candidate that gives it a range.
+  This is type or all in most cases. It can be another fit that passes the rules, or the project range.
+  If no type or all candidate gives the item a range, the fit keeps its range: from its own errors, or from the cold-start rule.
+- If no candidate has enough errors, each candidate uses the cold-start rule. The two rules for a feature fit or a pair fit do not apply then.
   For type and all, the ends are the 10th and 90th percentiles of the costs of the group.
   For feature and pair fits, the prediction shifts by the same ranks of the leave-one-out errors.
   With fewer than 9 tasks, each end moves outward by half the size of its extreme error.
+  A type or all candidate also uses this rule when neither set of errors gives it a range.
 
 A project needs at least 9 finished tasks at or over the floor for its own range.
 The selector tries at most 8 projects: those with the most fit tasks, with ties by name.
@@ -387,7 +398,7 @@ With `n` project fit tasks, give the project group weight `n / (n + 9)` and the 
 Each group splits its weight evenly among its tasks.
 Clamp the weighted 50th and 80th percentiles into the range. The budget is at least the typical cost.
 
-The 80% rank rule applies only to items on the project basis. A kept fit uses its own range.
+The 80% rank rule applies only to items on the project basis. A kept fit uses its own range and follows the same range rules.
 The rank rule does not account for the gate or changes in task costs over time.
 The `spent` basis and the queue sum stay shared.
 
@@ -403,7 +414,7 @@ The basis word says how much to trust the range:
 
 - `similar`: a feature fit or a pair fit that is not rough.
 - `wide`: type, all, a project range, `spent` or a rough range. The range has low confidence.
-  An open range, a range with a clamp or a range that uses the `all` fallback is rough.
+  An open range, a range with a clamp or a type range that uses the `all` fallback is rough.
   The log keeps the candidate basis for these rough ranges.
 - `none`: no basis. The estimate has no range.
 
@@ -547,7 +558,8 @@ A line has these fields:
 - `stage`: the `stage` tag of the item, or `null` when the item has none. A line with the basis name `spent` has the stage `run`.
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
-- `estimator`: the rule version. The walk-forward update writes `2`. An absent or `null` value means version 1.
+- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 write `3`.
+  An absent or `null` value means version 1.
 - `typical`: the typical cost in weighted tokens, at least as high as `low`.
   This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 
@@ -622,9 +634,10 @@ Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month fil
 The self-check can use lines from different estimator versions for its 30 most recent tasks.
 
 `status` shows `self_check` in `data`:
-`{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.
+`{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"under_floor":2,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.
 
-- `n`: the tasks, among the 30 most recent finished tasks, that had a range in the log before they ended.
+- `n`: the tasks, among the 30 most recent finished tasks, that had a range in the log before they ended and cost at least the floor.
+  The floor is 0.1 percent of the current week (see "The estimate"). With no ready calibration there is no floor.
   A line belongs to the first finished task of its label that ended after the line time. A task uses the latest line that belongs to it and has not the basis name `spent`.
   A task with only `spent` lines is not counted in `n`.
   If a label is used again and its basis does not change, `collect` writes no new line, so the second task is not scored.
@@ -647,6 +660,9 @@ The self-check can use lines from different estimator versions for its 30 most r
   A smaller width means a tighter range. An open range is logged with equal ends, so it counts as 1.
 - `useful_rate`: the part of these tasks, from 0 to 1, whose cost fell inside the logged range and whose high end was at most 4 times its low end.
   A range that is wider than that hits, but it does not help a week plan. So `useful_rate` is never more than `hit_rate`.
+- `under_floor`: the tasks, among the same 30, that had such a range but cost less than the floor.
+  A shared range does not aim at these tasks. So they are not in `n`, and not in any other value, at the top level or in a stage or a project.
+  `n` plus `under_floor` is at most 30. The field is only at the top level.
 - `stages`: the same eight values for each stage that a line of these 30 tasks names. A stage object has `n`, `hit_rate`, `error_factor`, `bias`, `band_low`, `band_high`, `width` and `useful_rate`.
   A stage uses the latest line of that stage that belongs to the task, over the same 30 most recent finished tasks.
   A line that names a project different from the task's project can count only at the top level, not in `stages` or `projects`.
@@ -655,7 +671,7 @@ The self-check can use lines from different estimator versions for its 30 most r
   An item with the stage tag `run` and an item on the `spent` basis count in the same `run` row. The row is one of the 8 places, like any stage.
   The `run` row measures the spent range at the start of the rule: the log keeps one line for each basis and stage, so a larger cost so far writes no new line.
   A task can count in several stages, so the `n` of the stages can add up to more than the `n` above.
-  A stage whose lines all have no basis shows `n` 0 and `null` values.
+  A stage whose lines all have no basis shows `n` 0 and `null` values. So does a stage whose tasks all cost less than the floor.
   `stages` shows at most 8 stages: the ones with the most scored tasks, and the ties go by name. They are in name order.
   A name of only digits, such as `2`, comes before the other names, in number order.
   A stage past the eighth is not shown. Its lines stay in the log.
@@ -674,11 +690,13 @@ When `collect` cannot read the log in full, all fields are `null`. This includes
 In a snapshot that an older tokenmeter wrote, `self_check` is `null`.
 A snapshot of an older version can lack the newer values of `self_check`, at the top level and in the stages.
 One version has only `n`, `hit_rate` and `error_factor`. A later one has no `width` and no `useful_rate`.
+A snapshot from before 0.8.0 has no `under_floor`, and its `n` also counts the tasks under the floor.
 A value that is not there reads as `null`, and the other values stay.
 A wrong value in `self_check` makes the whole `self_check` `null`, except for `stages` and `projects`.
 A bad or absent map reads as `null`. The other fields stay.
 A band that is not the band of its `n` is a wrong value. So is a number, or a `stages` object, when `n` is `null`.
 So is a `width` under 1, a `useful_rate` outside 0 to 1, and a `useful_rate` above `hit_rate`.
+So is an `under_floor` that is not a whole number from 0, that makes more than 30 with `n`, or that comes with an `n` of `null`.
 When `n` is `null`, `projects` reads as `null` without a change to the other fields.
 `tokenmeter estimate` does not read or write the log.
 
@@ -698,7 +716,7 @@ If you use a version 1 copy with an older build, these limits still apply:
 - It does not update `days.json`, so the days of the file are out of date after it ran. Delete `days.json` after a run of an older tokenmeter.
   The next `collect` of the newer tokenmeter builds the file again with the backfill. See "The backfill" for what the backfill can find.
 - It accepts a feature named `spent` and the stage `run`. Do not send a feature `spent`: the newer tokenmeter refuses it.
-- It reads each field of an estimate and of the self-check by name. So it drops `typical_pct` and `budget_pct`, and `width` and `useful_rate`.
+- It reads each field of an estimate and of the self-check by name. So it drops `typical_pct` and `budget_pct`, and `width`, `useful_rate` and `under_floor`.
 - A build before 0.2.0 drops `basis_project` from estimate rows and `projects` from `self_check`. It ignores `basis_project` in the log.
 - It does not know `queue`. It passes `queue` through unchecked, as it finds it in the snapshot, until its next `collect` writes a snapshot without it.
 - A build before 0.3.0 ignores `account-usage.json`. It shows the label `Codex` and uses only the log totals.

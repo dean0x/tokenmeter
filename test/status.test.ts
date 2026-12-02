@@ -1027,7 +1027,7 @@ test("TP-48: a snapshot without self_check, as an older build wrote it, reads it
   assert.equal(read.version, 1, "the rest of the snapshot is as it was");
 });
 
-const SELF_CHECK_KEYS = ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "stages", "projects"];
+const SELF_CHECK_KEYS = ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "under_floor", "stages", "projects"];
 const STAGE_KEYS = ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate"];
 const NO_NUMBERS = { hit_rate: null, error_factor: null, bias: null, band_low: null, band_high: null, width: null, useful_rate: null };
 
@@ -1042,7 +1042,7 @@ function stageJson(over: Partial<StageCheckJson> = {}): StageCheckJson {
 }
 
 function checkJson(over: Partial<SelfCheckJson> = {}): SelfCheckJson {
-  return { n: 12, hit_rate: 0.75, error_factor: 1.8, bias: 1.2, ...bandOf(over.n ?? 12), width: 2.5, useful_rate: 0.5, stages: { plan: stageJson() }, projects: null, ...over };
+  return { n: 12, hit_rate: 0.75, error_factor: 1.8, bias: 1.2, ...bandOf(over.n ?? 12), width: 2.5, useful_rate: 0.5, under_floor: 0, stages: { plan: stageJson() }, projects: null, ...over };
 }
 
 // A copy of `value` without the named keys: a field that is absent, not null.
@@ -1068,9 +1068,9 @@ test("TP-28: a self_check object keeps its numbers, and nulls for a task count t
     checkJson(),
     checkJson({ stages: {} }),
     checkJson({ n: 30, hit_rate: 0, error_factor: 1, bias: 0.25, band_low: 19 / 30, band_high: 28 / 30, useful_rate: 0, stages: null }),
-    { n: 3, ...NO_NUMBERS, stages: {}, projects: {} },
-    { n: 0, ...NO_NUMBERS, stages: {}, projects: {} },
-    { n: null, ...NO_NUMBERS, stages: null, projects: null },
+    { n: 3, ...NO_NUMBERS, under_floor: 27, stages: {}, projects: {} },
+    { n: 0, ...NO_NUMBERS, under_floor: 0, stages: {}, projects: {} },
+    { n: null, ...NO_NUMBERS, under_floor: null, stages: null, projects: null },
   ];
   for (const value of good) {
     const read: SelfCheckJson | null = readSelfCheck(value);
@@ -1083,10 +1083,10 @@ test("a snapshot from before bias, bands and stages keeps its three numbers and 
   const older: readonly [Record<string, unknown>, SelfCheckJson][] = [
     [
       { n: 12, hit_rate: 0.75, error_factor: 1.8 },
-      { n: 12, hit_rate: 0.75, error_factor: 1.8, bias: null, band_low: null, band_high: null, width: null, useful_rate: null, stages: null, projects: null },
+      { n: 12, hit_rate: 0.75, error_factor: 1.8, bias: null, band_low: null, band_high: null, width: null, useful_rate: null, under_floor: null, stages: null, projects: null },
     ],
-    [{ n: 3, hit_rate: null, error_factor: null }, { n: 3, ...NO_NUMBERS, stages: null, projects: null }],
-    [{ n: null, hit_rate: null, error_factor: null }, { n: null, ...NO_NUMBERS, stages: null, projects: null }],
+    [{ n: 3, hit_rate: null, error_factor: null }, { n: 3, ...NO_NUMBERS, under_floor: null, stages: null, projects: null }],
+    [{ n: null, hit_rate: null, error_factor: null }, { n: null, ...NO_NUMBERS, under_floor: null, stages: null, projects: null }],
   ];
   for (const [value, expected] of older) {
     const read = readSelfCheck(value);
@@ -1129,7 +1129,7 @@ test("a band that is not the band of the task count makes the whole self_check n
     checkJson({ n: 30, band_low: 0.6, band_high: 0.9 }),
     checkJson({ band_low: 0, band_high: 1 }),
     checkJson({ band_low: 0.5, band_high: 0.5 }),
-    checkJson({ n: SELF_CHECK_TASKS + 1, band_low: 0, band_high: 1 }),
+    checkJson({ n: SELF_CHECK_TASKS + 1, band_low: 0, band_high: 1, under_floor: null }),
   ];
   for (const value of bad) assert.equal(readSelfCheck(value), null, JSON.stringify(value));
 
@@ -1153,8 +1153,19 @@ test("a stage band that is not the band of the stage task count gives stages nul
   }
 });
 
+test("under_floor is null or a count that fits with n in the recent tasks, else the whole self_check is null", () => {
+  for (const under_floor of [0, 18, null]) {
+    assert.deepEqual(readSelfCheck(checkJson({ under_floor })), checkJson({ under_floor }));
+  }
+  assert.deepEqual(readSelfCheck(omit(checkJson(), "under_floor")), checkJson({ under_floor: null }), "an absent count reads null");
+  for (const under_floor of [19, -1, 1.5, "2", {}]) {
+    assert.equal(readSelfCheck({ ...checkJson(), under_floor }), null, JSON.stringify(under_floor));
+  }
+  assert.equal(readSelfCheck({ n: null, ...NO_NUMBERS, under_floor: 0, stages: null, projects: null }), null, "a count with n null");
+});
+
 test("a self_check with n null has every number null and stages null or absent, else the whole self_check is null", () => {
-  const unread = { n: null, ...NO_NUMBERS, stages: null, projects: null };
+  const unread = { n: null, ...NO_NUMBERS, under_floor: null, stages: null, projects: null };
   const bad: readonly unknown[] = [
     { ...unread, hit_rate: 0.5 },
     { ...unread, error_factor: 2 },
@@ -1292,7 +1303,7 @@ test("TP-127: an invalid projects map reads as null and keeps the rest of the se
   for (const projects of [{ "has space": stageJson() }, { alpha: stageJson({ n: -1 }) }, tooMany, []]) {
     assert.deepEqual(readSelfCheck({ ...expected, projects }), expected);
   }
-  const noCount = { n: null, ...NO_NUMBERS, stages: null, projects: null };
+  const noCount = { n: null, ...NO_NUMBERS, under_floor: null, stages: null, projects: null };
   assert.deepEqual(readSelfCheck({ ...noCount, projects: { alpha: stageJson() } }), noCount);
 });
 
@@ -1592,6 +1603,22 @@ function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly Tas
   return check;
 }
 
+test("a built self_check leaves the tasks under the fit floor out of its numbers and counts them in under_floor", () => {
+  // 1 percent of the week is 1,000 weighted tokens, so the floor is 100. The range of each line is 100 to 400.
+  const calibration = { ready: true, perPctWeighted: 1_000, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
+  const entries = history([400, 400, 400, 200, 100, 99, 50]);
+  const lines = entries.map((_, i) => lineBefore(i, "plan"));
+  const input = buildInput(lines, entries);
+  const subscriptions = input.analysis.subscriptions.map((sub) => (sub.provider === "claude" ? { ...sub, calibration } : sub));
+  const check = buildStatus({ ...input, analysis: { ...input.analysis, subscriptions } }).data.self_check;
+  assert.ok(check !== null, "the self_check is missing");
+  assert.deepEqual([check.n, check.under_floor, check.hit_rate], [5, 2, 1]);
+  assert.equal(stagesOf(check)["plan"]?.n, 5, "a stage leaves the same tasks out");
+  assert.deepEqual(readSelfCheck(check), check);
+  const noFloor = builtSelfCheck(lines, entries);
+  assert.deepEqual([noFloor.n, noFloor.under_floor, noFloor.hit_rate], [7, 0, 5 / 7], "with no ready calibration there is no floor");
+});
+
 test("a built self_check keeps check fields in order and gives each stage the eight metrics", () => {
   // The range is 100 to 400, so its log middle is 200. The costs 400, 400, 400, 200 and 50 give four hits and
   // one miss. The offsets are ln 1/2 (three times), 0 and ln 4: the bias is exp of their median, 1/2, and the
@@ -1600,7 +1627,7 @@ test("a built self_check keeps check fields in order and gives each stage the ei
   const entries = history([400, 400, 400, 200, 50]);
   const lines = entries.flatMap((_, i) => [lineBefore(i, "plan"), lineBefore(i, "issue", 2)]);
   const check = builtSelfCheck(lines, entries);
-  const expectFive = (value: Omit<SelfCheckJson, "stages" | "projects">): void => {
+  const expectFive = (value: StageCheckJson | SelfCheckJson): void => {
     assert.deepEqual([value.n, value.hit_rate, value.band_low, value.band_high], [5, 0.8, 0.4, 1]);
     near(value.bias, 0.5);
     near(value.error_factor, 2);
@@ -1695,13 +1722,13 @@ test("TP-126: a readable log without stage or project data has empty maps", () =
   const unstaged = builtSelfCheck(entries.map((_, i) => lineBefore(i, null)), entries);
   assert.deepEqual([unstaged.stages, unstaged.projects], [{}, {}]);
   assert.equal(unstaged.n, 5);
-  assert.deepEqual(builtSelfCheck([], entries), { n: 0, ...NO_NUMBERS, stages: {}, projects: {} });
+  assert.deepEqual(builtSelfCheck([], entries), { n: 0, ...NO_NUMBERS, under_floor: 0, stages: {}, projects: {} });
 });
 
 test("TP-126: a damaged log has null metrics and maps", () => {
   const entries = history([200, 200, 200, 200, 200]);
   const check = builtSelfCheck(entries.map((_, i) => lineBefore(i, "plan")), entries, true);
-  assert.deepEqual(check, { n: null, ...NO_NUMBERS, stages: null, projects: null });
+  assert.deepEqual(check, { n: null, ...NO_NUMBERS, under_floor: null, stages: null, projects: null });
   assert.deepEqual(Object.keys(check), SELF_CHECK_KEYS);
 });
 
@@ -1848,7 +1875,7 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   assert.equal(read.queue, null);
   assert.deepEqual(read.estimates, [{ ...ranged, typical_pct: null, budget_pct: null, basis_project: null }, none]);
   assert.deepEqual(Object.keys(read.estimates[0] ?? {}), [...Object.keys(ranged), "typical_pct", "budget_pct", "basis_project"]);
-  assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
-  assert.deepEqual(Object.keys(read.self_check ?? {}), ["n", "hit_rate", "error_factor", "bias", "band_low", "band_high", "width", "useful_rate", "stages", "projects"]);
+  assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, under_floor: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
+  assert.deepEqual(Object.keys(read.self_check ?? {}), SELF_CHECK_KEYS);
   assert.deepEqual([read.version, read.written_at, read.pool], [1, START + HOUR, { mode: "separate" }]);
 });

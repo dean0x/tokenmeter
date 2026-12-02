@@ -10,6 +10,8 @@
 // Each candidate is scored on its own tasks by its leave-one-out error divided by
 // the leave-one-out error of "all" on the same tasks. The lowest score wins.
 // Its range uses signed walk-forward errors when enough timed tasks give errors.
+// With walk-forward ranges, a feature fit gives a range only from its own errors,
+// and only when that range is narrower than the type or all range of the item.
 //
 // The queue sum (`queueSum`) adds up the costs of all open items by draws from the
 // costs of the finished tasks.
@@ -69,6 +71,8 @@ export interface EstimateItem {
 const MIN_GROUP_TASKS = 3;
 export const WALK_TARGETS = 100;
 export const MIN_ERRORS = 20;
+// A line or a plane learns more numbers than a median, so its own range needs more errors.
+export const MIN_FEATURE_ERRORS = 50;
 // A finished task under this part of the week, in percent, is out of every fit:
 // its cost says little about the cost of a task that is worth a plan.
 const FIT_FLOOR_PCT = 0.1;
@@ -89,6 +93,13 @@ function perPctOf(calibration: Calibration): number | null {
   if (!calibration.ready) return null;
   const { perPctWeighted } = calibration;
   return Number.isFinite(perPctWeighted) && perPctWeighted > 0 ? perPctWeighted : null;
+}
+
+// The fit floor in weighted tokens: FIT_FLOOR_PCT of the week. It is 0, no floor,
+// while the calibration of the subscription is not ready.
+export function fitFloorOf(calibration: Calibration): number {
+  const perPct = perPctOf(calibration);
+  return perPct === null ? 0 : perPct * FIT_FLOOR_PCT;
 }
 
 // The part of the week, in percent, that some weighted tokens are. Null while
@@ -234,6 +245,10 @@ function basisNameOf(model: RankedModel): string {
     default:
       return exhaustive(model);
   }
+}
+
+function isFeatureFit(model: RankedModel): boolean {
+  return model.kind === "single" || model.kind === "pair";
 }
 
 // A type or all range is wide, and reads rough. A fit range is similar.
@@ -898,8 +913,11 @@ function walkForwardOf(observed: readonly Observed[], floor: number, fitted: rea
   let predictions = 0;
   let visits = 0;
   if (fitted.length === 0) return { pools, predictions, visits };
-  const timed = observed.filter((task): task is TimedObserved => task.start !== null && task.end !== null);
-  const members = timed.filter((task) => task.weighted >= floor).sort((a, b) => a.end - b.end);
+  // A task below the floor is in no fit, so it is no target and no prefix member.
+  const timed = observed.filter(
+    (task): task is TimedObserved => task.start !== null && task.end !== null && task.weighted >= floor,
+  );
+  const members = [...timed].sort((a, b) => a.end - b.end);
   const newest = timed.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
   for (const { candidate } of fitted) {
     const walk = walkCandidate(candidate.model, newest, members);
@@ -940,21 +958,46 @@ function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: 
   };
 }
 
+// A feature fit gives a range only from its own walk errors, and only when that
+// range is narrower than the range that the item gets from its type or from all.
+// An item that gets no range from type or all has nothing to fall back on: the
+// fit then keeps its range, from its own walk errors or from the cold rule.
+function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups: readonly Candidate[]): FitCandidate {
+  return {
+    ...candidate,
+    rangeFor: (item) => {
+      const point = candidate.pointFor(item);
+      if (point === null) return null;
+      const range = honestRange(point, own, false);
+      const group = bestApplied(item, groups);
+      if (group === null) return range ?? candidate.rangeFor(item);
+      return range !== null && range.high / range.low < group.range.high / group.range.low ? range : null;
+    },
+  };
+}
+
 function honestPass(pass: FitPass, floor: number): FitPass {
   const { pools } = walkForwardOf(pass.observed, floor, pass.fitted);
   const shifts = new Map<Candidate, Shifts>();
   let all: Shifts | undefined;
   for (const [candidate, errors] of pools) {
-    if (errors.length < MIN_ERRORS) continue;
+    if (errors.length < (isFeatureFit(candidate.model) ? MIN_FEATURE_ERRORS : MIN_ERRORS)) continue;
     const value = shiftsOf(errors);
     shifts.set(candidate, value);
     if (candidate.model.kind === "all") all = value;
   }
   if (shifts.size === 0) return pass;
-  const fitted = pass.fitted.map((fit) => {
-    const own = shifts.get(fit.candidate);
-    return { ...fit, candidate: honestCandidate(fit.candidate, own, own === all ? undefined : all) };
-  });
+  const groups = new Map<Candidate, FitCandidate>();
+  for (const { candidate } of pass.fitted) {
+    if (isFeatureFit(candidate.model)) continue;
+    const own = shifts.get(candidate);
+    groups.set(candidate, honestCandidate(candidate, own, own === all ? undefined : all));
+  }
+  const others = [...groups.values()];
+  const fitted = pass.fitted.map((fit) => ({
+    ...fit,
+    candidate: groups.get(fit.candidate) ?? honestFeature(fit.candidate, shifts.get(fit.candidate), others),
+  }));
   return { ...pass, fitted };
 }
 
@@ -1038,7 +1081,7 @@ function projectGate(fitted: readonly Fitted[], errors: ReadonlyMap<Sample, numb
       sharedErrors.push(sharedError);
     }
     const { candidate } = fit;
-    const feature = candidate.model.kind === "single" || candidate.model.kind === "pair";
+    const feature = isFeatureFit(candidate.model);
     if (group.length === 0 || (!feature && group.length < MIN_PROJECT_TASKS)) continue;
     const blendScore = scoreOf(group, blendErrors);
     const sharedScore = scoreOf(group, sharedErrors);
@@ -1348,11 +1391,13 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 // One estimate for each open item, in the order given. Each item takes the
 // candidate with the lowest score among those it can use. The fit prediction
 // uses the nearest feature values inside the fit bounds. Signed walk errors
-// shift that prediction. Use the candidate's pool first, then the all pool,
-// then the cold range. Each range has a typical cost (the median) and a budget
-// cost (the 80th percentile). The percent and raw ranges have the same factors.
-// With no ready calibration there is no basis. A finished task under
-// FIT_FLOOR_PCT of the week gives a walk error but stays out of the fit. A project
+// shift that prediction. A type or all candidate uses its own pool first, then
+// the all pool, then the cold range. A feature fit uses only its own pool, and
+// only for a range narrower than the type or all range of the item. Each range
+// has a typical cost (the median) and a budget cost (the 80th percentile). The
+// percent and raw ranges have the same factors. With no ready calibration there
+// is no basis. A finished task under FIT_FLOOR_PCT of the week gives no walk
+// error and stays out of the fit. A project
 // that wins the gate uses its rank range or a better shared feature fit. A running
 // item that has used SPENT_START_PCT of the week or more takes the spent basis.
 export function estimateFromSignals(
@@ -1363,7 +1408,7 @@ export function estimateFromSignals(
 ): readonly SignalEstimate[] {
   const perPct = perPctOf(calibrations[subscription]);
   if (perPct === null || items.length === 0) return items.map((item) => noBasis(item.key, subscription));
-  const floor = perPct * FIT_FLOOR_PCT;
+  const floor = fitFloorOf(calibrations[subscription]);
   const pass = honestPass(fitAll(history, subscription, floor), floor);
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
@@ -1557,7 +1602,7 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
-export const ESTIMATOR_VERSION = 2;
+export const ESTIMATOR_VERSION = 3;
 
 interface EstimateLogLineBase {
   // Epoch milliseconds.
@@ -1698,7 +1743,7 @@ export interface FinishedTask {
 // How the logged ranges did on a set of scored tasks.
 export interface StageCheck {
   // The tasks among the most recent finished ones that had a range in the log
-  // before they ended and a cost to compare with it.
+  // before they ended and a cost, at or over the floor, to compare with it.
   readonly scored: number;
   // The part of the scored tasks whose cost fell inside the logged range. Null
   // under SELF_CHECK_MIN_SCORED tasks.
@@ -1728,6 +1773,9 @@ export interface StageCheck {
 }
 
 export interface SelfCheck extends StageCheck {
+  // The tasks that the top level would score but that cost less than the floor.
+  // A shared range does not aim at them, so they are in no number of the check.
+  readonly underFloor: number;
   // Each stage uses its latest linked line unless its project scope differs from
   // the task's project. A line with no stage does not count in the stages. The
   // lines on the spent basis have the stage run, so they count here and not above:
@@ -1859,20 +1907,27 @@ function finitePositive(value: number): number | null {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-// Scores the lines against the cost of their tasks. A line with no basis and a
-// task with no cost are not scored. The numbers show from SELF_CHECK_MIN_SCORED
-// scored tasks, and only with a band: when hitRateBand has none (more scored tasks
-// than it covers) every number is null.
-export function checkOf(pairs: readonly ScoredPair[], subscription: Subscription): StageCheck {
+// The cost of the task of a pair that has a range and a cost to compare, else null.
+function costOf({ task, line }: ScoredPair, subscription: Subscription): number | null {
+  const cost = task.totals[subscription].weighted;
+  return line.basis === "none" || !(cost > 0) || !Number.isFinite(cost) ? null : cost;
+}
+
+// Scores the lines against the cost of their tasks. A line with no basis, a task
+// with no cost and a task under `floor` weighted tokens are not scored. The
+// numbers show from SELF_CHECK_MIN_SCORED scored tasks, and only with a band: when
+// hitRateBand has none (more scored tasks than it covers) every number is null.
+export function checkOf(pairs: readonly ScoredPair[], subscription: Subscription, floor = 0): StageCheck {
   // The log of the middle of the range over the cost, for each scored task.
   const offsets: number[] = [];
   // The high end over the low end, for each scored task.
   const ratios: number[] = [];
   let hits = 0;
   let useful = 0;
-  for (const { task, line } of pairs) {
-    const cost = task.totals[subscription].weighted;
-    if (line.basis === "none" || !(cost > 0) || !Number.isFinite(cost)) continue;
+  for (const pair of pairs) {
+    const { line } = pair;
+    const cost = costOf(pair, subscription);
+    if (line.basis === "none" || cost === null || cost < floor) continue;
     const inside = line.low <= cost && cost <= line.high;
     if (inside) hits += 1;
     if (inside && line.high <= USEFUL_WIDTH * line.low) useful += 1;
@@ -1910,7 +1965,7 @@ function matchesProject(line: EstimateLogLine, project: string | null): boolean 
   return scope === null || scope === project;
 }
 
-function projectChecks(top: readonly ScoredPair[], subscription: Subscription): ReadonlyMap<string, StageCheck> {
+function projectChecks(top: readonly ScoredPair[], subscription: Subscription, floor: number): ReadonlyMap<string, StageCheck> {
   const groups = new Map<string, ScoredPair[]>();
   for (const pair of top) {
     const { task, line } = pair;
@@ -1920,18 +1975,20 @@ function projectChecks(top: readonly ScoredPair[], subscription: Subscription): 
     if (group === undefined) groups.set(project, [pair]);
     else group.push(pair);
   }
-  const checks = [...groups].map(([project, pairs]) => [project, checkOf(pairs, subscription)] as const);
+  const checks = [...groups].map(([project, pairs]) => [project, checkOf(pairs, subscription, floor)] as const);
   return keptChecks(checks.filter(([, check]) => check.scored > 0), MAX_PROJECTS);
 }
 
 // How the logged ranges did against the cost of the SELF_CHECK_TASKS most recent
 // finished tasks. The top level and the project checks use the latest line not
-// on the spent basis. Each stage uses its latest line. This function has no file
-// and no clock.
+// on the spent basis. Each stage uses its latest line. A task under `floor`
+// weighted tokens is scored at no level: the top level counts these tasks apart.
+// This function has no file and no clock.
 export function selfCheck(
   lines: readonly EstimateLogLine[],
   finished: readonly FinishedTask[],
   subscription: Subscription = "claude",
+  floor = 0,
 ): SelfCheck {
   const recent = recentLinked(lines, finished);
   const pairsOfStage = new Map<string, ScoredPair[]>();
@@ -1944,9 +2001,13 @@ export function selfCheck(
       else pairs.push({ task, line });
     }
   }
-  const stages = keptChecks([...pairsOfStage].map(([stage, pairs]) => [stage, checkOf(pairs, subscription)] as const), MAX_STAGES);
+  const stages = keptChecks([...pairsOfStage].map(([stage, pairs]) => [stage, checkOf(pairs, subscription, floor)] as const), MAX_STAGES);
   const top = recent.flatMap(({ task, latestUnspent }) => (latestUnspent === null ? [] : [{ task, line: latestUnspent }]));
-  return { ...checkOf(top, subscription), stages, projects: projectChecks(top, subscription) };
+  const underFloor = top.filter((pair) => {
+    const cost = costOf(pair, subscription);
+    return cost !== null && cost < floor;
+  }).length;
+  return { ...checkOf(top, subscription, floor), underFloor, stages, projects: projectChecks(top, subscription, floor) };
 }
 
 // A window of the last sync, as the keep rule reads it.
