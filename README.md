@@ -352,22 +352,29 @@ For each finished task, it predicts the cost from the other tasks.
 The score is the median error of the candidate, divided by the median error of all on the same tasks.
 The item takes the candidate with the lowest score that can give it a range.
 If two scores are equal, the simpler candidate wins: all, then type, then a feature fit, then a pair fit.
+The score does not measure the ends of a range. So a feature fit or a pair fit must also pass the range rules below.
 
 The shared range aims to hold the cost of 8 of 10 new tasks. It uses walk-forward errors from past tasks.
 
 - Each candidate tries at most 100 targets, the tasks with the most recent start times that match that candidate.
   For each target, the candidate learns only from tasks that ended at least 1 hour before the target started.
-  These earlier tasks must meet the current fit floor. A target below the floor can still give an error.
+  The targets and these earlier tasks must meet the current fit floor. A task below the floor gives no error.
   A task without valid start and end times cannot give an error or enter an earlier fit.
 - An error is the actual log cost minus the predicted log cost.
-  With at least 20 errors, the candidate shifts its current log cost prediction by two errors in sorted order.
+  With enough errors, the candidate shifts its current log cost prediction by two errors in sorted order.
+  Type and all need at least 20 errors. A feature fit or a pair fit needs at least 50.
   For `n` errors, take the errors at ranks `floor((n + 1) / 10)` and `ceil(9 * (n + 1) / 10)`, from rank 1.
-- If the candidate's errors cannot give a range, it tries the `all` errors with the same prediction.
+- If the errors of a type candidate cannot give a range, it tries the `all` errors with the same prediction.
   This fallback also needs at least 20 errors. The estimate reads `wide` and keeps its candidate name.
-- If neither set of errors can give a range, the candidate uses the cold-start rule.
+- A feature fit or a pair fit has no fallback. It gives a range only from its own errors.
+  That range must also be narrower than the range that the item gets from type or all.
+  The comparison uses the factor between the high end and the low end, and the type or all candidate with the lowest score.
+  If the fit fails one of these rules, it gives the item no range. The item then takes type or all.
+- If no candidate has enough errors, each candidate uses the cold-start rule.
   For type and all, the ends are the 10th and 90th percentiles of the costs of the group.
   For feature and pair fits, the prediction shifts by the same ranks of the leave-one-out errors.
   With fewer than 9 tasks, each end moves outward by half the size of its extreme error.
+  A type or all candidate also uses this rule when neither set of errors gives it a range.
 
 A project needs at least 9 finished tasks at or over the floor for its own range.
 The selector tries at most 8 projects: those with the most fit tasks, with ties by name.
@@ -387,7 +394,7 @@ With `n` project fit tasks, give the project group weight `n / (n + 9)` and the 
 Each group splits its weight evenly among its tasks.
 Clamp the weighted 50th and 80th percentiles into the range. The budget is at least the typical cost.
 
-The 80% rank rule applies only to items on the project basis. A kept fit uses its own range.
+The 80% rank rule applies only to items on the project basis. A kept fit uses its own range and follows the same range rules.
 The rank rule does not account for the gate or changes in task costs over time.
 The `spent` basis and the queue sum stay shared.
 
@@ -403,7 +410,7 @@ The basis word says how much to trust the range:
 
 - `similar`: a feature fit or a pair fit that is not rough.
 - `wide`: type, all, a project range, `spent` or a rough range. The range has low confidence.
-  An open range, a range with a clamp or a range that uses the `all` fallback is rough.
+  An open range, a range with a clamp or a type range that uses the `all` fallback is rough.
   The log keeps the candidate basis for these rough ranges.
 - `none`: no basis. The estimate has no range.
 
@@ -547,7 +554,8 @@ A line has these fields:
 - `stage`: the `stage` tag of the item, or `null` when the item has none. A line with the basis name `spent` has the stage `run`.
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
-- `estimator`: the rule version. The walk-forward update writes `2`. An absent or `null` value means version 1.
+- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 write `3`.
+  An absent or `null` value means version 1.
 - `typical`: the typical cost in weighted tokens, at least as high as `low`.
   This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 

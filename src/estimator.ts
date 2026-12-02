@@ -10,6 +10,8 @@
 // Each candidate is scored on its own tasks by its leave-one-out error divided by
 // the leave-one-out error of "all" on the same tasks. The lowest score wins.
 // Its range uses signed walk-forward errors when enough timed tasks give errors.
+// With walk-forward ranges, a feature fit gives a range only from its own errors,
+// and only when that range is narrower than the type or all range of the item.
 //
 // The queue sum (`queueSum`) adds up the costs of all open items by draws from the
 // costs of the finished tasks.
@@ -69,6 +71,8 @@ export interface EstimateItem {
 const MIN_GROUP_TASKS = 3;
 export const WALK_TARGETS = 100;
 export const MIN_ERRORS = 20;
+// A line or a plane learns more numbers than a median, so its own range needs more errors.
+export const MIN_FEATURE_ERRORS = 50;
 // A finished task under this part of the week, in percent, is out of every fit:
 // its cost says little about the cost of a task that is worth a plan.
 const FIT_FLOOR_PCT = 0.1;
@@ -234,6 +238,10 @@ function basisNameOf(model: RankedModel): string {
     default:
       return exhaustive(model);
   }
+}
+
+function isFeatureFit(model: RankedModel): boolean {
+  return model.kind === "single" || model.kind === "pair";
 }
 
 // A type or all range is wide, and reads rough. A fit range is similar.
@@ -898,8 +906,11 @@ function walkForwardOf(observed: readonly Observed[], floor: number, fitted: rea
   let predictions = 0;
   let visits = 0;
   if (fitted.length === 0) return { pools, predictions, visits };
-  const timed = observed.filter((task): task is TimedObserved => task.start !== null && task.end !== null);
-  const members = timed.filter((task) => task.weighted >= floor).sort((a, b) => a.end - b.end);
+  // A task below the floor is in no fit, so it is no target and no prefix member.
+  const timed = observed.filter(
+    (task): task is TimedObserved => task.start !== null && task.end !== null && task.weighted >= floor,
+  );
+  const members = [...timed].sort((a, b) => a.end - b.end);
   const newest = timed.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
   for (const { candidate } of fitted) {
     const walk = walkCandidate(candidate.model, newest, members);
@@ -940,21 +951,44 @@ function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: 
   };
 }
 
+// A feature fit gives a range only from its own walk errors, and only when that
+// range is narrower than the range that the item gets from its type or from all.
+function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups: readonly Candidate[]): FitCandidate {
+  return {
+    ...candidate,
+    rangeFor: (item) => {
+      const point = candidate.pointFor(item);
+      if (point === null) return null;
+      const range = honestRange(point, own, false);
+      if (range === null) return null;
+      const group = bestApplied(item, groups);
+      return group === null || range.high / range.low < group.range.high / group.range.low ? range : null;
+    },
+  };
+}
+
 function honestPass(pass: FitPass, floor: number): FitPass {
   const { pools } = walkForwardOf(pass.observed, floor, pass.fitted);
   const shifts = new Map<Candidate, Shifts>();
   let all: Shifts | undefined;
   for (const [candidate, errors] of pools) {
-    if (errors.length < MIN_ERRORS) continue;
+    if (errors.length < (isFeatureFit(candidate.model) ? MIN_FEATURE_ERRORS : MIN_ERRORS)) continue;
     const value = shiftsOf(errors);
     shifts.set(candidate, value);
     if (candidate.model.kind === "all") all = value;
   }
   if (shifts.size === 0) return pass;
-  const fitted = pass.fitted.map((fit) => {
-    const own = shifts.get(fit.candidate);
-    return { ...fit, candidate: honestCandidate(fit.candidate, own, own === all ? undefined : all) };
-  });
+  const groups = new Map<Candidate, FitCandidate>();
+  for (const { candidate } of pass.fitted) {
+    if (isFeatureFit(candidate.model)) continue;
+    const own = shifts.get(candidate);
+    groups.set(candidate, honestCandidate(candidate, own, own === all ? undefined : all));
+  }
+  const others = [...groups.values()];
+  const fitted = pass.fitted.map((fit) => ({
+    ...fit,
+    candidate: groups.get(fit.candidate) ?? honestFeature(fit.candidate, shifts.get(fit.candidate), others),
+  }));
   return { ...pass, fitted };
 }
 
@@ -1038,7 +1072,7 @@ function projectGate(fitted: readonly Fitted[], errors: ReadonlyMap<Sample, numb
       sharedErrors.push(sharedError);
     }
     const { candidate } = fit;
-    const feature = candidate.model.kind === "single" || candidate.model.kind === "pair";
+    const feature = isFeatureFit(candidate.model);
     if (group.length === 0 || (!feature && group.length < MIN_PROJECT_TASKS)) continue;
     const blendScore = scoreOf(group, blendErrors);
     const sharedScore = scoreOf(group, sharedErrors);
@@ -1348,11 +1382,13 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 // One estimate for each open item, in the order given. Each item takes the
 // candidate with the lowest score among those it can use. The fit prediction
 // uses the nearest feature values inside the fit bounds. Signed walk errors
-// shift that prediction. Use the candidate's pool first, then the all pool,
-// then the cold range. Each range has a typical cost (the median) and a budget
-// cost (the 80th percentile). The percent and raw ranges have the same factors.
-// With no ready calibration there is no basis. A finished task under
-// FIT_FLOOR_PCT of the week gives a walk error but stays out of the fit. A project
+// shift that prediction. A type or all candidate uses its own pool first, then
+// the all pool, then the cold range. A feature fit uses only its own pool, and
+// only for a range narrower than the type or all range of the item. Each range
+// has a typical cost (the median) and a budget cost (the 80th percentile). The
+// percent and raw ranges have the same factors. With no ready calibration there
+// is no basis. A finished task under FIT_FLOOR_PCT of the week gives no walk
+// error and stays out of the fit. A project
 // that wins the gate uses its rank range or a better shared feature fit. A running
 // item that has used SPENT_START_PCT of the week or more takes the spent basis.
 export function estimateFromSignals(
@@ -1557,7 +1593,7 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
-export const ESTIMATOR_VERSION = 2;
+export const ESTIMATOR_VERSION = 3;
 
 interface EstimateLogLineBase {
   // Epoch milliseconds.
