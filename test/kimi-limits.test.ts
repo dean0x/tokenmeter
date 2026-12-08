@@ -109,18 +109,30 @@ test("TP-62: an opt-out after the home lookup prevents parent probes", async (t)
   assert.equal(s.calls.length, 0);
 });
 
-test("TP-62: an opt-out at the file check prevents a token read or a hold refresh", async (t) => {
-  const s = setup(t);
-  const path = s.put();
-  const stat = t.mock.method(fs, "lstatSync");
-  syncBuiltinESMExports();
-  t.after(() => { stat.mock.restore(); syncBuiltinESMExports(); });
-  const mayContinue = () => stat.mock.calls.every(({ arguments: args }) => args[0] !== path);
-  assert.deepEqual(await s.adapter.readLimits({ ...s.ctx, mayContinue }), err("off"));
-  stat.mock.resetCalls();
-  assert.deepEqual(await s.adapter.holdKey({ ...s.ctx, mayContinue }), err("off"));
-  assert.equal(s.calls.length, 0);
-});
+for (const [point, action, stopAt, homeStats] of [
+  ["before the token read", "readLimits", 1, 1],
+  ["before the hold key stat", "holdKey", 1, 1],
+  ["before the second home stat", "readLimits", 2, 1],
+  ["before the credential open", "readLimits", 8, 2],
+] as const) {
+  test(`TP-62: an opt-out ${point} prevents further credential access`, async (t) => {
+    const s = setup(t);
+    const path = s.put(GLOBAL_FILE);
+    const stat = t.mock.method(fs, "lstatSync");
+    const open = t.mock.method(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => { stat.mock.restore(); open.mock.restore(); syncBuiltinESMExports(); });
+    const statsOf = (entry: string) => stat.mock.calls.filter(({ arguments: [dir] }) => dir === entry).length;
+    let checksAfterSlot = 0;
+    // The global slot stat ends the slot walk. The token guard and six parent checks precede the open guard.
+    const mayContinue = () => statsOf(path) === 0 || ++checksAfterSlot < stopAt;
+    assert.deepEqual(await s.adapter[action]({ ...s.ctx, mayContinue }), err("off"));
+    assert.equal(statsOf(path), 1);
+    assert.equal(statsOf(s.box.home), homeStats);
+    assert.equal(open.mock.calls.some(({ arguments: [entry] }) => entry === path), false);
+    assert.equal(s.calls.length, 0);
+  });
+}
 
 test("TP-62: an opt-out during the request discards its reply", async (t) => {
   const s = setup(t);
@@ -163,14 +175,30 @@ for (const [name, access_token, expires_at, code] of [
   ["absent token", undefined, EXPIRY, "bad_token"], ["empty token", "", 0, "bad_token"],
   ["short token", "a".repeat(15), EXPIRY, "bad_token"], ["long token", "a".repeat(8_193), EXPIRY, "bad_token"],
   ["token with a control character", `${TOKEN}\n`, EXPIRY, "bad_token"],
-  ["expired token", TOKEN, NOW / 1_000 - 1, "expired"], ["string expiry", TOKEN, `${EXPIRY}`, "shape"],
+  ["expired token", TOKEN, NOW / 1_000 - 1, "expired"],
+  ["expiry equal to the current second", TOKEN, NOW / 1_000, "expired"],
+  ["negative expiry", TOKEN, -1, "shape"], ["string expiry", TOKEN, `${EXPIRY}`, "shape"],
   ["missing expiry", TOKEN, undefined, "shape"], ["non-integer expiry", TOKEN, EXPIRY + 0.5, "shape"],
+  ["unsafe integer expiry", TOKEN, Number.MAX_SAFE_INTEGER + 1, "shape"],
 ] as const) {
   test(`TP-64: ${name} returns ${code} with no request`, async (t) => {
     const s = setup(t);
     s.put(DEFAULT_FILE, { access_token, expires_at });
     assert.deepEqual(await s.adapter.readLimits(s.ctx), err(code));
     assert.equal(s.calls.length, 0);
+  });
+}
+
+for (const [name, access_token, expires_at] of [
+  ["zero expiry", TOKEN, 0],
+  ["16-character token", "a".repeat(16), EXPIRY],
+  ["8,192-character token", "a".repeat(8_192), EXPIRY],
+] as const) {
+  test(`TP-64: ${name} sends one request`, async (t) => {
+    const s = setup(t);
+    s.put(DEFAULT_FILE, { access_token, expires_at });
+    assert.ok((await s.adapter.readLimits(s.ctx)).ok);
+    assert.equal(s.calls.length, 1);
   });
 }
 
@@ -204,15 +232,27 @@ for (const week of [false, true]) {
   });
 }
 
+test("TP-68: a ratio above one caps only its own window at 100 percent", async (t) => {
+  const s = setup(t, { ...USAGES, limit_5h: { ...ENTRY, used_ratio: 1.5 },
+    limit_7d: { ...ENTRY, used_ratio: 0.5 }, limit_month_code: { ...ENTRY, used_ratio: 0.75 } });
+  s.put();
+  const result = await s.adapter.readLimits(s.ctx);
+  assert.ok(result.ok);
+  assert.deepEqual(result.value.windows.map(({ pool, window, pct }) => [pool, window, pct]), [
+    ["main", "five_hour", 100], ["main", "week", 50], ["main", "month", 25], ["code", "month", 75],
+  ]);
+});
+
 for (const [name, entry, code] of [
   ["non-object window", null, "shape"],
   ["blank ratio", { ...ENTRY, used_ratio: "" }, "bad_percent"],
   ["control character in a ratio", { ...ENTRY, used_ratio: "0.4\n" }, "bad_percent"],
   ["long ratio", { ...ENTRY, used_ratio: "0".repeat(65) }, "bad_percent"],
-  ["ratio above one", { ...ENTRY, used_ratio: 1.1 }, "bad_percent"],
+  ["non-finite ratio", { ...ENTRY, used_ratio: "1e999" }, "bad_percent"],
   ["negative ratio", { ...ENTRY, used_ratio: -0.1 }, "bad_percent"],
   ["overflowed calendar date", { ...ENTRY, reset_time: "2026-11-31T01:00:00Z" }, "bad_reset"],
   ["reset with no zone", { ...ENTRY, reset_time: "2026-12-08T00:01:00" }, "bad_reset"],
+  ["ratio above one with a missing reset", { used_ratio: 1.5 }, "bad_reset"],
   ["long reset", { ...ENTRY, reset_time: `${ENTRY.reset_time}${"x".repeat(64)}` }, "bad_reset"],
   ["reset beyond five hours", { ...ENTRY, reset_time: "2026-12-08T06:00:00Z" }, "bad_reset"],
 ] as const) {

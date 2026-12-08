@@ -77,8 +77,9 @@ function readToken(filePath: string, ctx: FetchCtx, deps: FsDeps): Result<string
   const token = ownField(row, ACCESS_TOKEN);
   if (typeof token !== "string" || token.length < 16 || token.length > 8_192 || !TOKEN.test(token)) return err("bad_token");
   const expires = ownField(row, "expires_at");
-  if (typeof expires !== "number" || !Number.isSafeInteger(expires)) return err("shape");
-  return expires <= ctx.nowMs / 1_000 ? err("expired") : ok(token);
+  if (typeof expires !== "number" || !Number.isSafeInteger(expires) || expires < 0) return err("shape");
+  // Kimi CLI 2.6.3 treats zero as no expiry.
+  return expires > 0 && expires <= ctx.nowMs / 1_000 ? err("expired") : ok(token);
 }
 
 function resetMs(value: unknown): number | null {
@@ -106,9 +107,9 @@ function parseUsage(input: unknown, at: number): Result<ProviderReading, LimitFa
     const row = asRow(raw);
     if (row === null) return err("shape");
     const ratio = readRatio(ownField(row, "used_ratio"));
-    if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) return err("bad_percent");
+    if (!Number.isFinite(ratio) || ratio < 0) return err("bad_percent");
     const point = checkWindowPoint(window, {
-      unit: "percent", pct: ratio * PERCENT_MAX, resets_at: resetMs(ownField(row, "reset_time")),
+      unit: "percent", pct: Math.min(ratio, 1) * PERCENT_MAX, resets_at: resetMs(ownField(row, "reset_time")),
     }, at);
     if (!point.ok) return point;
     windows.push({ ...point.value, pool, window, at });
