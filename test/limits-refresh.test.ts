@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { writeSwitch } from "../src/config.ts";
 import { PROVIDERS_REGISTRY, err, ok, type RefreshableId } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
+import { createKimiAdapter } from "../src/kimi-limits.ts";
 import {
   judgeProvider, LIMIT_OUTCOMES, readLimitsState, readProviderLimits, writeLimitsState,
   type LimitAttempt, type LimitOutcome, type ProviderAdapter, type ProviderReading,
@@ -70,6 +73,31 @@ for (const outcome of ["auth", "expired"] as const) {
     });
   }
 }
+
+test("TP-67: a sign-in that changes during a request ends the hold at the next probe", async (t) => {
+  const s = setup(t, true, "kimi");
+  const dir = join(s.box.home, ".kimi-code", "credentials");
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  const path = join(dir, "kimi-code.json");
+  const put = (target: string) => writeFileSync(target, JSON.stringify({ access_token: randomUUID(),
+    expires_at: (AT + DAY) / 1_000 }), { mode: 0o600 });
+  put(path);
+  let calls = 0;
+  const adapter = createKimiAdapter((_options, respond) => ({ on() {}, destroy() {}, end() {
+    calls += 1;
+    if (calls === 1) {
+      const next = join(dir, "next");
+      put(next);
+      renameSync(next, path);
+    }
+    respond(Object.assign(Readable.from([]), { statusCode: calls === 1 ? 401 : 429, headers: {} }));
+  } }));
+  assert.ok((await s.run(adapter)).ok);
+  assert.equal(s.attempt(AT)?.outcome, "auth");
+  assert.ok((await s.run(adapter, AT + PROBE)).ok);
+  assert.equal(calls, 2);
+  assert.equal(s.attempt(AT + PROBE)?.outcome, "rate");
+});
 
 test("TP-67: Kimi rate waits an hour without a hold key check", async (t) => {
   const s = setup(t, true, "kimi");

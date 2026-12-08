@@ -14,7 +14,8 @@ const adapter = createKimiAdapter((options, respond) => {
   assert.equal(options.path, "/coding/v1/usages");
   assert.equal(/^Bearer CANARY-7f3e\.[a-f0-9-]{36}$/.test(options.headers.Authorization), true);
   return { on() {}, destroy() {}, end() {
-    const body = { usages: { limit_5h: { used_ratio: 0.25, reset_time: new Date(now + 60_000).toISOString() } },
+    const window = { used_ratio: 0.25, reset_time: new Date(now + 60_000).toISOString() };
+    const body = { usages: { limit_5h: window, limit_month_total: window, limit_month_code: window },
       boosterWallet: { balance: "canary-7f3e-child-reply" } };
     respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
       statusCode: 200, headers: { "content-type": "application/json" },
@@ -22,4 +23,4 @@ const adapter = createKimiAdapter((options, respond) => {
   } };
 });
 assert.ok((await refresh(dataDir, { homeDir, env: process.env, adapters: { kimi: adapter } })).ok);
-assert.equal(gets, 1);
+assert.equal(gets, process.env.NODE_DEBUG === "http" ? 0 : 1);

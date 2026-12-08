@@ -189,6 +189,15 @@ test("a transport exception or stream error returns only a fixed code", async ()
   assert.deepEqual(await result, err("error"));
 });
 
+test("a request error or close before the reply returns a fixed error", async () => {
+  for (const event of ["error", "close"]) {
+    const fake = fakeTransport();
+    const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
+    fake.req.emit(event, new Error("transport-canary-not-for-output"));
+    assert.deepEqual(await result, err("error"));
+  }
+});
+
 test("a reply that closes before its end is not parsed", async () => {
   const fake = fakeTransport();
   const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });

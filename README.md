@@ -50,6 +50,8 @@ The first file supplies the access token for `https://api.kimi.com/coding/v1/usa
 The second file supplies the access token for `https://api.kimi.ai/coding/v1/usages`.
 A non-private file or two slot files give unknown limits and no request.
 tokenmeter does not store, log or refresh the token. It does not read Kimi configuration or use Kimi environment overrides.
+Kimi requests do not use `HTTPS_PROXY`. If Node network diagnostics are on, the refresh skips the request.
+The wallet balance does not appear in the output.
 
 `status`, `usage`, `record` and `statusline` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
@@ -1125,7 +1127,7 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   The row does not appear if the last outcome is `missing` and the provider has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
   The Gemini pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other Gemini groups map to `other`.
-  The Kimi pool `main` can have `five_hour`, `week` and `month` windows. The `code` pool can have a `month` window.
+  Kimi requires the `main` five-hour window and the `main` and `code` month windows in each reply.
   If the reply has no Kimi week, the other windows can still be known.
   Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.

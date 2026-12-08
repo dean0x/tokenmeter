@@ -18,10 +18,11 @@ const EXPIRY = NOW / 1_000 + 60;
 const TOKEN = `canary-7f3e.${randomUUID()}`;
 const RESET = NOW + 60_000;
 const ENTRY = { used_ratio: "0.25", reset_time: new Date(RESET).toISOString() };
+const USAGES = { limit_5h: ENTRY, limit_month_total: ENTRY, limit_month_code: ENTRY };
 const DEFAULT_FILE = "kimi-code.json";
 const GLOBAL_FILE = "kimi-code-env-0e4f99c69cc27850.json";
 
-function setup(t: TestContext, usages: unknown = { limit_5h: ENTRY }, statusCode = 200) {
+function setup(t: TestContext, usages: unknown = USAGES, statusCode = 200) {
   const box = makeSandbox(t);
   const dir = join(box.home, ".kimi-code", "credentials");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -54,6 +55,8 @@ for (const [slot, hostname] of [[DEFAULT_FILE, "api.kimi.com"], [GLOBAL_FILE, "a
       KIMI_CODE_OAUTH_HOST: "https://ignore.invalid", KIMI_OAUTH_HOST: "https://ignore.invalid" };
     assert.deepEqual(await s.adapter.readLimits({ ...s.ctx, env }), ok({ plan: "other", windows: [
       { pool: "main", window: "five_hour", pct: 25, resets_at: RESET, at: NOW, over: false, unit: "percent" },
+      { pool: "main", window: "month", pct: 25, resets_at: RESET, at: NOW, over: false, unit: "percent" },
+      { pool: "code", window: "month", pct: 25, resets_at: RESET, at: NOW, over: false, unit: "percent" },
     ] }));
     assert.equal(s.calls.length, 1);
     const { headers, ...request } = s.calls[0] ?? {};
@@ -76,6 +79,33 @@ test("TP-62: refusal or abort prevents access to home, also for a hold key", asy
     assert.deepEqual(await s.adapter.holdKey(ctx), err(code));
     assert.deepEqual(await s.adapter.readLimits(ctx), err(code));
   }
+  assert.equal(s.calls.length, 0);
+});
+
+test("TP-62: an opt-out during parent checks prevents the next metadata probe", async (t) => {
+  const s = setup(t);
+  const stat = t.mock.method(fs, "lstatSync");
+  const real = t.mock.method(fs, "realpathSync");
+  syncBuiltinESMExports();
+  t.after(() => { stat.mock.restore(); real.mock.restore(); syncBuiltinESMExports(); });
+  const ctx = { ...s.ctx, mayContinue: () => stat.mock.callCount() === 0 };
+  assert.deepEqual(await s.adapter.readLimits(ctx), err("off"));
+  assert.equal(stat.mock.callCount(), 1);
+  assert.equal(real.mock.callCount(), 0);
+  assert.equal(s.calls.length, 0);
+});
+
+test("TP-62: an opt-out after the home lookup prevents parent probes", async (t) => {
+  const s = setup(t);
+  let enabled = true;
+  const ctx = { ...s.ctx, mayContinue: () => enabled, get homeDir() { enabled = false; return s.box.home; } };
+  const stat = t.mock.method(fs, "lstatSync");
+  syncBuiltinESMExports();
+  t.after(() => { stat.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(await s.adapter.readLimits(ctx), err("off"));
+  enabled = true;
+  assert.deepEqual(await s.adapter.holdKey(ctx), err("off"));
+  assert.equal(stat.mock.callCount(), 0);
   assert.equal(s.calls.length, 0);
 });
 
@@ -190,6 +220,14 @@ for (const [name, entry, code] of [
     const s = setup(t, { limit_5h: entry });
     s.put();
     assert.deepEqual(await s.adapter.readLimits(s.ctx), err(code));
+  });
+}
+
+for (const missing of Object.keys(USAGES)) {
+  test(`TP-68: a reply without ${missing} is unknown`, async (t) => {
+    const s = setup(t, Object.fromEntries(Object.entries(USAGES).filter(([key]) => key !== missing)));
+    s.put();
+    assert.deepEqual(await s.adapter.readLimits(s.ctx), err("shape"));
   });
 }
 

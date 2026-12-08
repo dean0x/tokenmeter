@@ -2,9 +2,11 @@ import { isUtf8 } from "node:buffer";
 import { request, type RequestOptions } from "node:https";
 import { createRequire } from "node:module";
 import type { Readable } from "node:stream";
+import { debuglog } from "node:util";
 import { asRow, err, parseJson, type Result } from "./core.ts";
 import type { LimitFailure } from "./limits-store.ts";
 
+const NETWORK_LOGS = ["http", "https", "net", "tls"].map((name) => debuglog(name));
 const BODY_CAP = 64 * 1024;
 const DEADLINE_MS = 5_000;
 const HOST = /^[a-z0-9.-]{1,253}$/;
@@ -115,6 +117,8 @@ export async function httpsGetJson(dest: Destination, authHeader: string, ctx: H
     try {
       if (ctx.signal.aborted) return cancel();
       if (!ctx.mayContinue()) return finish(err("off"));
+      // Node can print request options when network diagnostics are on.
+      if (NETWORK_LOGS.some((log) => log.enabled)) return finish(err("error"));
       if (done) return;
       req = transport(options, (res) => readReply(res, finish, () => done));
       req.on("error", fail);

@@ -1,6 +1,7 @@
+import type { Stats } from "node:fs";
 import { join } from "node:path";
 import { PERCENT_MAX, asRow, checkWindowPoint, err, ok, ownField, parseJson, type Result } from "./core.ts";
-import { checkCredentialParents, fileKey, readCredentialFile } from "./credfile.ts";
+import { checkCredentialParents, fileKey, metadataKey, readCredentialFile } from "./credfile.ts";
 import { defaultDeps, isOwnPrivateFile, lstatEntry, type FsDeps } from "./fsafe.ts";
 import { httpsGetJson, type Destination, type HttpsRequest } from "./https.ts";
 import type { FetchCtx, LimitFailure, ProviderAdapter, ProviderReading, ProviderWindow } from "./limits-store.ts";
@@ -29,20 +30,27 @@ function mayContinue(ctx: FetchCtx): boolean {
   return !ctx.signal.aborted && ctx.mayContinue();
 }
 
-function stopped(ctx: FetchCtx): Result<never, "timeout" | "off"> {
-  return err(ctx.signal.aborted ? "timeout" : "off");
+function stopCode(ctx: FetchCtx): "timeout" | "off" {
+  return ctx.signal.aborted ? "timeout" : "off";
 }
 
-function chooseSlot(ctx: FetchCtx, deps: FsDeps): Result<ChosenSlot, LimitFailure> {
-  if (!mayContinue(ctx)) return stopped(ctx);
-  const dir = join(ctx.homeDir, ".kimi-code/credentials");
+function recheck(ctx: FetchCtx): "timeout" | "off" | null {
+  return mayContinue(ctx) ? null : stopCode(ctx);
+}
+
+function chooseSlot(ctx: FetchCtx, captureHoldKey?: (key: string) => void): Result<ChosenSlot & { readonly deps: FsDeps }, LimitFailure> {
+  if (!mayContinue(ctx)) return err(stopCode(ctx));
+  const deps = defaultDeps();
+  const homeDir = ctx.homeDir;
+  const dir = join(homeDir, ".kimi-code/credentials");
   // Both slots share the same parents. Check them before either metadata probe.
-  const parents = checkCredentialParents(join(dir, SLOTS[0].file), ctx.homeDir, deps);
+  if (!mayContinue(ctx)) return err(stopCode(ctx));
+  const parents = checkCredentialParents(join(dir, SLOTS[0].file), homeDir, deps, () => recheck(ctx));
   if (!parents.ok) return parents;
 
-  let chosen: (ChosenSlot & { readonly privateFile: boolean }) | undefined;
+  let chosen: (ChosenSlot & { readonly stat: Stats }) | undefined;
   for (const dest of SLOTS) {
-    if (!mayContinue(ctx)) return stopped(ctx);
+    if (!mayContinue(ctx)) return err(stopCode(ctx));
     const filePath = join(dir, dest.file);
     const stat = lstatEntry(filePath);
     if (!stat.ok) {
@@ -50,15 +58,18 @@ function chooseSlot(ctx: FetchCtx, deps: FsDeps): Result<ChosenSlot, LimitFailur
       return err("unsafe");
     }
     if (chosen !== undefined) return err("unsupported");
-    chosen = { filePath, dest, privateFile: isOwnPrivateFile(stat.value, deps.uid) && stat.value.nlink === 1 };
+    chosen = { filePath, dest, stat: stat.value };
   }
   if (chosen === undefined) return err("missing");
-  return chosen.privateFile ? ok(chosen) : err("unsafe");
+  const { filePath, dest, stat } = chosen;
+  if (!isOwnPrivateFile(stat, deps.uid) || stat.nlink !== 1) return err("unsafe");
+  captureHoldKey?.(metadataKey(stat));
+  return ok({ filePath, dest, deps });
 }
 
 function readToken(filePath: string, ctx: FetchCtx, deps: FsDeps): Result<string, LimitFailure> {
-  if (!mayContinue(ctx)) return stopped(ctx);
-  const text = readCredentialFile(filePath, ctx.homeDir, CREDENTIAL_CAP, deps);
+  if (!mayContinue(ctx)) return err(stopCode(ctx));
+  const text = readCredentialFile(filePath, ctx.homeDir, CREDENTIAL_CAP, deps, () => recheck(ctx));
   if (!text.ok) return text;
   const json = parseJson(text.value);
   const row = json.ok ? asRow(json.value) : null;
@@ -91,7 +102,7 @@ function parseUsage(input: unknown, at: number): Result<ProviderReading, LimitFa
   const windows: ProviderWindow[] = [];
   for (const [key, pool, window] of WINDOWS) {
     const raw = ownField(usages, key);
-    if (raw === undefined) continue;
+    if (raw === undefined && key === "limit_7d") continue;
     const row = asRow(raw);
     if (row === null) return err("shape");
     const ratio = readRatio(ownField(row, "used_ratio"));
@@ -102,28 +113,26 @@ function parseUsage(input: unknown, at: number): Result<ProviderReading, LimitFa
     if (!point.ok) return point;
     windows.push({ ...point.value, pool, window, at });
   }
-  return windows.length > 0 ? ok({ plan: "other", windows }) : err("shape");
+  return ok({ plan: "other", windows });
 }
 
 export function createKimiAdapter(transport?: HttpsRequest): ProviderAdapter {
   return {
     holdKey(ctx) {
-      const deps = defaultDeps();
-      const slot = chooseSlot(ctx, deps);
+      const slot = chooseSlot(ctx);
       if (!slot.ok) return slot;
-      if (!mayContinue(ctx)) return stopped(ctx);
-      return fileKey(slot.value.filePath, deps);
+      if (!mayContinue(ctx)) return err(stopCode(ctx));
+      return fileKey(slot.value.filePath, slot.value.deps);
     },
-    async readLimits(ctx) {
-      const deps = defaultDeps();
-      const slot = chooseSlot(ctx, deps);
+    async readLimits(ctx, captureHoldKey) {
+      const slot = chooseSlot(ctx, captureHoldKey);
       if (!slot.ok) return slot;
-      const token = readToken(slot.value.filePath, ctx, deps);
+      const token = readToken(slot.value.filePath, ctx, slot.value.deps);
       if (!token.ok) return token;
       const reply = await httpsGetJson(slot.value.dest, `Bearer ${token.value}`, {
         signal: ctx.signal, mayContinue: () => mayContinue(ctx), ...(transport === undefined ? {} : { transport }),
       });
-      if (!mayContinue(ctx)) return stopped(ctx);
+      if (!mayContinue(ctx)) return err(stopCode(ctx));
       return reply.ok ? parseUsage(reply.value, ctx.nowMs) : reply;
     },
   };

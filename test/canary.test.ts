@@ -626,7 +626,8 @@ test("TP-65, TP-66: a Kimi reply saves fixed fields and a bad reply preserves th
   kimiCanaryHome(w.sb, Math.floor(NOW / 1_000) + 3_600);
   let ratio: number | string = 0.25;
   const transport: HttpsRequest = (_options, respond) => ({ on() {}, destroy() {}, end() {
-    const body = { usages: { limit_5h: { used_ratio: ratio, reset_time: new Date(NOW + 3_600_000).toISOString() } },
+    const window = { used_ratio: ratio, reset_time: new Date(NOW + 3_600_000).toISOString() };
+    const body = { usages: { limit_5h: window, limit_month_total: window, limit_month_code: window },
       boosterWallet: { balance: "canary-7f3e-reply" } };
     respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
       statusCode: 200, headers: { "content-type": "application/json" },
@@ -649,18 +650,21 @@ test("TP-65, TP-66: a Kimi reply saves fixed fields and a bad reply preserves th
   assertNoCanaryStored("Kimi refresh", w.sb.dataDir);
 });
 
-test("TP-65, TP-66: a guarded child reports Kimi limits without token or reply text", (t) => {
-  const box = makeSandbox(t);
-  kimiCanaryHome(box, Math.floor(Date.now() / 1_000) + 3_600);
-  const preload = new URL("./fixtures/kimi-refresh-preload.mjs", import.meta.url).href;
-  const child = runGuardedBin(["doctor"], { ...box.env, PATH: box.path("no-bin") }, "", [`--import=${preload}`]);
-  assert.ifError(child.error);
-  assert.equal(child.status, 0);
-  const limits = asRow(asRow(jsonObject(child.stdout).data)?.limits);
-  assert.equal(asRow(limits?.kimi)?.outcome, "ok");
-  assertCleanText(child.stdout + child.stderr, "guarded Kimi doctor");
-  assertNoCanaryStored("guarded Kimi refresh", box.dataDir);
-});
+for (const [debug, outcome] of [["", "ok"], ["http", "error"]] as const) {
+  test(`TP-65, TP-66: a guarded Kimi child gives ${outcome} without token or reply text`, (t) => {
+    const box = makeSandbox(t);
+    kimiCanaryHome(box, Math.floor(Date.now() / 1_000) + 3_600);
+    const preload = new URL("./fixtures/kimi-refresh-preload.mjs", import.meta.url).href;
+    const env = { ...box.env, PATH: box.path("no-bin"), NODE_DEBUG: debug };
+    const child = runGuardedBin(["doctor"], env, "", [`--import=${preload}`]);
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+    const limits = asRow(asRow(jsonObject(child.stdout).data)?.limits);
+    assert.equal(asRow(limits?.kimi)?.outcome, outcome);
+    assertCleanText(child.stdout + child.stderr, "guarded Kimi doctor");
+    assertNoCanaryStored("guarded Kimi refresh", box.dataDir);
+  });
+}
 
 const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-code-env-0e4f99c69cc27850.json",
   "api.kimi.com", "api.kimi.ai", "access_token", "expires_at"];

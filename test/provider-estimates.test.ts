@@ -127,6 +127,24 @@ test("TP-92/98: relay history gives token ranges even with provider limits off",
   }
 });
 
+test("Kimi uses the weekly percent unit for both estimates and queue totals without relay history", () => {
+  const history = Array.from({ length: 5 }, (_, i) => task(i));
+  const configured = input(history, []);
+  const week = point(NOW, 35, { pool: "main" });
+  const providers: NonNullable<BuildInput["providers"]> = { switches: { kimi_limits: "on" },
+    state: ok({ kimi: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "ok" } }),
+    good: ok({ kimi: { good_at: NOW, plan: "other", windows: [{ ...week, anchor: week, prev: null }] } }) };
+  const providerSamples = { kimi: brackets(history).map((p) => ({ ...p, pool: "main" })) };
+  for (const openItems of [[item, { ...item, key: "second" }], []]) {
+    const { data } = buildStatus({ ...configured, openItems, providers, providerSamples });
+    const estimates = data.provider_estimates?.filter((row) => row.subscription === "kimi");
+    assert.deepEqual(estimates?.map(({ unit, typical }) => [unit, typical]), openItems.map(() => ["pct", 3]));
+    assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "kimi"), {
+      unit: "pct_window", expected: 3 * openItems.length, stat: "sum_p50", n_items: openItems.length,
+    });
+  }
+});
+
 test("Kimi and Gemini keep their queue units with or without open items", () => {
   const configured = input([], []);
   for (const openItems of [configured.openItems, []]) {
