@@ -259,6 +259,18 @@ A run ID counts once per UTC date. With no run ID, two byte-equal lines in the s
 If you copy a port folder to a different port, lines without run IDs can count twice.
 Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI use are outside this count.
 
+### Direct Kimi use
+
+`collect` reads `~/.kimi-code/sessions/<project>/<session>/agents/main/wire.jsonl`.
+It does not read Kimi credentials or run the Kimi CLI. It ignores `KIMI_CODE_HOME`.
+The sessions root and its parent must be folders that you own. The same rule applies to each folder below the root.
+These folders must not be links or allow group or other writes.
+A wire file must be a private regular file that you own. It must have one hard link and be at most 256 MiB.
+`doctor` shows the root state in `roots.kimi`. Before the first `collect`, make sure that this state is `scanned`.
+
+The reader accepts only the supported `usage.record` shape. Unknown model IDs show as `other`.
+Direct use has no task folder. Task history can retain raw Kimi totals from relay rows with a task folder.
+
 ## Tasks and tags
 
 A task is a window of time in some folders.
@@ -787,13 +799,13 @@ If only `days.json` is damaged, delete that one file. The next `collect` builds 
 ### The backfill
 
 `collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
-A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy` and `cursor` routes get their own marks.
+A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy`, `cursor` and `kimi` routes get their own marks.
 A new route gets history only from logs that still exist. The normal scan handles rows inside the store horizon.
 
 - If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
   For a month before the horizon, an unreadable bucket file cuts the backfill. Inside the horizon, it stops `collect`.
 - The backfill adds older log rows from the last 400 days. It reads the logs for routes that have no mark.
-  If only Cursor has no mark, it reads only Cursor usage logs.
+  If only Kimi has no mark, it reads only Kimi usage logs.
   It uses each route's saved bucket rows to avoid double counts. It skips proxy replies on a date with bucket rows for that route.
   It counts a native Claude message once per UTC day. It skips a Codex key that the recent dedupe files already hold.
 
@@ -981,11 +993,12 @@ Its `routes` map gives the raw token sum for today, the week and the month for e
 `models[].subscription` can now be `claude`, `codex` or `null`. It is `null` if the row's `route` has no subscription.
 The schema stays `tokenmeter.v1`.
 
-The top-level `routes` list has totals for `proxy` and `cursor`, separate from `subscriptions`.
+The top-level `routes` list has totals for `proxy`, `cursor` and direct `kimi` use, separate from `subscriptions`.
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
-Proxy uses the Claude log root. Cursor uses the subswitch usage root.
+Proxy uses the Claude log root. Cursor uses the subswitch usage root. Kimi uses the Kimi sessions root.
+In `status.json`, `routes` contains only Proxy and Cursor. `routes_extra` contains Kimi.
 An older snapshot can have an empty `routes` list until the next `collect`.
-Proxy and Cursor use the last seven days for their status week. Claude and Codex use their quota weeks when available.
+Proxy, Cursor and Kimi use the last seven days for their status week. Claude and Codex use their quota weeks when available.
 The status family week adds each route's own week.
 The `periods` lists use the same local calendar week for all routes.
 
@@ -1001,6 +1014,7 @@ Check `collect.at` for the age of the data. `complete` does not tell you how rec
 `d7` uses whole local dates. `routes[].tokens.week` uses a seven-day span of time slots from the last `collect`.
 `subscriptions[].tokens.week` uses the saved subscription period and can include Codex account totals.
 All `rolling` totals come from log day rows only, including Codex totals.
+The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
 - `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.

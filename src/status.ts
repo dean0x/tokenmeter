@@ -36,6 +36,7 @@ import {
   rawTokens,
   routeRoot,
   sanitizeModel,
+  snapshotRoute,
   statusRouteIds,
   type StatusRouteId,
   transcriptIds,
@@ -1443,12 +1444,23 @@ function isRoute(value: unknown): value is RouteJson {
   return tokens !== null && PERIOD_NAMES.every((period) => isRouteTokens(tokens[period]));
 }
 
-function isRoutes(value: unknown): value is readonly RouteJson[] {
-  return Array.isArray(value) && value.length <= statusRouteIds.length && value.every(isRoute) &&
+const legacyRouteIds = statusRouteIds.filter((id) => snapshotRoute[id] === "legacy");
+const extraRouteIds = statusRouteIds.filter((id) => snapshotRoute[id] === "extra");
+
+function isExtraRoute(row: RouteJson): boolean {
+  return Object.keys(row).length === 4 && Object.keys(row.tokens).length === PERIOD_NAMES.length &&
+    PERIOD_NAMES.every((period) => Object.keys(row.tokens[period]).length === 6);
+}
+
+function isRoutes(value: unknown, ids: readonly StatusRouteId[], extra = false): value is readonly RouteJson[] {
+  return Array.isArray(value) && value.length <= ids.length && value.every((row) => isRoute(row) && ids.includes(row.id) && (!extra || isExtraRoute(row))) &&
     new Set(value.map(({ id }) => id)).size === value.length;
 }
 
-type SavedStatusData = Omit<StatusData, "routes"> & { readonly routes?: readonly RouteJson[] };
+type SavedStatusData = Omit<StatusData, "routes"> & {
+  readonly routes?: readonly RouteJson[];
+  readonly routes_extra?: readonly RouteJson[];
+};
 
 // The parts that the overlay and the reads depend on are checked; the rest is
 // checked for its kind. The file is private to this user and written here.
@@ -1463,9 +1475,10 @@ function isStatusData(value: unknown): value is SavedStatusData {
   const subscriptions = row["subscriptions"];
   if (!Array.isArray(subscriptions) || subscriptions.length !== transcriptIds.length) return false;
   if (!transcriptIds.every((id, index) => isSubscription(subscriptions[index], id))) return false;
-  const { models, tasks, estimates, routes } = row;
+  const { models, tasks, estimates, routes, routes_extra } = row;
   return (
-    (routes === undefined || isRoutes(routes)) &&
+    (routes === undefined || isRoutes(routes, legacyRouteIds)) &&
+    (routes_extra === undefined || isRoutes(routes_extra, extraRouteIds, true)) &&
     Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
@@ -1482,8 +1495,10 @@ function isCounters(value: unknown): value is Counters {
   if (roots === null || !ROOT_STATES.includes(String(roots["claude"])) || !ROOT_STATES.includes(String(roots["codex"]))) {
     return false;
   }
-  const cursor = roots["cursor"];
-  if (cursor !== undefined && (typeof cursor !== "string" || !ROOT_STATES.includes(cursor))) return false;
+  for (const key of ["cursor", "kimi"]) {
+    const root = roots[key];
+    if (root !== undefined && (typeof root !== "string" || !ROOT_STATES.includes(root))) return false;
+  }
   const skipped = asRow(row["skipped"]);
   if (skipped === null) return false;
   const codes = Object.keys(skipped);
@@ -1533,12 +1548,20 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   }
   const counters = readCounters(report);
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
-  const { routes = [], ...rest } = data;
+  const { routes: legacy = [], routes_extra: extra = [], ...rest } = data;
+  const byId = new Map([...legacy, ...extra].map((route) => [route.id, route]));
+  const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []);
   return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, routes }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {
-  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot });
+  const { data } = snapshot;
+  const saved = data === null ? null : {
+    ...data,
+    routes: data.routes.filter(({ id }) => snapshotRoute[id] === "legacy"),
+    routes_extra: data.routes.filter(({ id }) => snapshotRoute[id] === "extra"),
+  };
+  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot, data: saved });
   if (Buffer.byteLength(text, "utf8") > FILE_CAPS.status) return failure("internal_error", STATUS_FILE);
   const wrote = writeAtomic(join(dataDir, STATUS_FILE), text, deps);
   return wrote.ok ? ok(null) : failure("internal_error", STATUS_FILE);

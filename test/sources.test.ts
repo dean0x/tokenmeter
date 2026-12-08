@@ -24,6 +24,7 @@ import {
   parseCursorRow,
   stepCodexRow,
 } from "../src/sources.ts";
+import * as sources from "../src/sources.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
 installSuiteGuard();
@@ -1128,4 +1129,21 @@ test("canary: a canary in a model, id or quota text field never reaches the outp
   assert.ok(!JSON.stringify(context).includes(CANARY));
   const limits = quotaStep({ limit_id: CANARY, primary: windowOf(CANARY, CANARY, CANARY) });
   assert.ok(!JSON.stringify(limits).includes(CANARY));
+});
+
+test("TP-40 / TP-91: Kimi accepts only usage events, counted fields and fixed model IDs", () => {
+  assert.equal(typeof sources.parseKimiRow, "function");
+  const rows = readFileSync(fixture("kimi-wire.jsonl"), "utf8").trim().split("\n").map((line): Row => JSON.parse(line));
+  const [usage, noise] = rows;
+  assert.ok(usage !== undefined && noise !== undefined);
+  const parse = (row: Row) => sources.parseKimiRow(row, NOW);
+  assert.deepEqual(must(parse(usage)), {
+    at: AT_MS, folderKey: "unknown", model: "other", tokens: { input: 12, output: 3, cacheRead: 5, cacheWrite5m: 0, cacheWrite1h: 0 },
+  });
+  assert.deepEqual(parse(noise), { ok: false, error: "ignored_type" });
+  assert.equal(must(parse({ ...usage, model: "KIMI-K3.1-PRO" })).model, "kimi-k3.1-pro");
+  assert.equal(must(parse({ ...usage, model: `kimi-k3.1-pro${"x".repeat(65)}` })).model, "other");
+  assert.deepEqual(parse({ ...usage, timestamp: "CANARY-wire-time" }), { ok: false, error: "bad_time" });
+  assert.deepEqual(parse({ ...usage, usage: { input_tokens: "12", output_tokens: 3 } }), { ok: false, error: "bad_token" });
+  assert.deepEqual(parse({ ...usage, usage: [12, 3] }), { ok: false, error: "no_usage" });
 });

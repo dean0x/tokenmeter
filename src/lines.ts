@@ -24,6 +24,8 @@ export interface LineOptions {
   readonly maxBytes?: number;
   // Require a private file with one link and enforce the strict file size limit.
   readonly strict?: boolean;
+  // Override the default cap for a strict read.
+  readonly strictFileCapBytes?: number;
   // Byte cap before decode. Omitted means LINE_CAP_BYTES.
   readonly lineCap?: number;
   // A line is delivered only if it holds at least one of these substrings.
@@ -192,7 +194,7 @@ export function readLines(
   const { lineCap } = options;
   if (!isCount(options.offset) || !isCount(options.maxBytes)) return err(BAD_INPUT);
   if (lineCap !== undefined && (!isCount(lineCap) || lineCap === 0 || lineCap > LINE_CAP_BYTES)) return err(BAD_INPUT);
-  const opened = options.strict ? openStrictRead(path, deps) : openRegularRead(path, deps);
+  const opened = options.strict ? openStrictRead(path, deps, options.strictFileCapBytes) : openRegularRead(path, deps);
   if (!opened.ok) return opened;
   try {
     const { identity } = options;

@@ -1,0 +1,3 @@
+{"type":"usage.record","timestamp":"2026-11-03T08:01:00.000Z","model":"kimi-CANARY-wire-model","usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":5,"text":"CANARY-wire-usage"},"cwd":"CANARY-wire-folder","content":"CANARY-wire-content","id":"CANARY-wire-id"}
+{"type":"CANARY-wire-event","timestamp":"CANARY-wire-time","model":"CANARY-wire-other-model","content":"CANARY-wire-content","usage":{"input_tokens":99,"output_tokens":99}}
+{"type":"usage.record","timestamp":"CANARY-wire-timestamp","model":"kimi-CANARY-wire-invalid","usage":{"input_tokens":99,"output_tokens":99,"text":"CANARY-wire-usage"},"cwd":"CANARY-wire-folder","content":"CANARY-wire-content","id":"CANARY-wire-id"}

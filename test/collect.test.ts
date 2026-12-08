@@ -7,10 +7,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   appendFileSync,
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -2462,4 +2465,97 @@ test("a ledger that would pass its read cap stops the flush with store_too_large
   const error = mustFail(pass(w, { maxEntriesPerFolder: 2 }));
   assert.deepEqual({ code: error.code, file: error.file }, { code: "store_too_large", file: LEDGER_FILE });
   assert.deepEqual(snapshot(w.data), before, "no file, no temp file and no journal is written");
+});
+
+function kimiWorld(t: TestContext) {
+  const w = makeWorld(t);
+  const kimi = join(w.sb.home, ".kimi-code", "sessions");
+  const session = join(kimi, "project", "session");
+  const wire = join(session, "agents", "main", "wire.jsonl");
+  const patch = { roots: { claude: w.claude, codex: null, cursor: null, kimi } };
+  const text = fixtureText("kimi-wire.jsonl");
+  put(wire, text);
+  chmodSync(wire, 0o600);
+  return { w, kimi, session, wire, patch, text };
+}
+
+test("TP-4 / TP-40 / TP-91: collect keeps only Kimi use and the fixed fallback model with Cursor off", (t) => {
+  const { w, patch } = kimiWorld(t);
+  const report = passOk(w, patch);
+  assert.equal(report.roots.kimi, "scanned");
+  assert.equal(report.rows.counted, 1);
+  const bucket = bucketKey(slotOf(Date.parse("2026-11-03T08:01:00Z")), "kimi", "other", "unknown");
+  assert.deepEqual(totals(w)[bucket], [12, 0, 0, 5, 3]);
+  assert.doesNotMatch(JSON.stringify(report), /CANARY-wire/i);
+  for (const file of snapshot(w.data).values()) assert.doesNotMatch(file.body ?? "", /CANARY-wire/i);
+});
+
+test("TP-41: collect skips and counts unsafe Kimi session folders and links", (t) => {
+  const { w, session, wire, patch, text } = kimiWorld(t);
+  symlinkSync(session, join(dirname(session), "linked"));
+  const writable = join(dirname(session), "writable", "agents", "main", "wire.jsonl");
+  put(writable, text);
+  chmodSync(writable, 0o600);
+  chmodSync(join(dirname(session), "writable"), 0o770);
+  symlinkSync(wire, join(dirname(wire), "unlisted.jsonl"));
+  const report = passOk(w, patch);
+  assert.equal(report.rows.counted, 1);
+  assert.equal(report.skippedLinks, 1);
+  assert.equal(report.unreadable, 1);
+});
+
+test("TP-41: collect refuses a Kimi session with a different owner", (t) => {
+  const { w, session, patch } = kimiWorld(t);
+  const savedLstat = fs.lstatSync;
+  const lookup = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    const stat = savedLstat(...args);
+    return args[0] === session && stat !== undefined ? Object.assign(stat, { uid: DEPS.uid + 1 }) : stat;
+  });
+  syncBuiltinESMExports();
+  try {
+    const report = passOk(w, patch);
+    assert.deepEqual([report.rows.counted, report.unreadable], [0, 1]);
+  } finally {
+    lookup.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("TP-41: collect refuses a linked Kimi root and wire file aliases", (t) => {
+  const { w, kimi, patch, wire } = kimiWorld(t);
+  const alternate = join(dirname(kimi), "alternate");
+  symlinkSync(kimi, alternate);
+  const linked = passOk(w, { roots: { ...patch.roots, kimi: alternate } });
+  assert.deepEqual([linked.roots.kimi, linked.skippedLinks, linked.filesRead], ["unsafe", 1, 0]);
+  linkSync(wire, join(dirname(wire), "copy"));
+  const hardLinked = passOk(w, patch);
+  assert.deepEqual([hardLinked.rows.counted, hardLinked.unreadable], [0, 1]);
+});
+
+test("TP-43: collect resumes a budgeted Kimi wire file at its saved line boundary", (t) => {
+  const { w, wire, patch, text } = kimiWorld(t);
+  const noise = `{"type":"CANARY-wire-${"x".repeat(256)}"}\n`.repeat(4_000);
+  const budget = { ...BIG_BUDGET, bytes: Buffer.byteLength(text + noise) };
+  append(wire, noise.repeat(5));
+  const first = passOk(w, { ...patch, budget });
+  assert.deepEqual([first.bytesRead, first.stoppedBy, first.rows.counted, first.rows.badJson], [budget.bytes, "bytes", 1, 0]);
+  append(wire, text);
+  const second = passOk(w, patch);
+  assert.equal(second.bytesRead, Buffer.byteLength(noise.repeat(4) + text));
+  assert.deepEqual([second.rows.counted, second.rows.repeats], [0, 1]);
+  assert.equal(passOk(w, patch).bytesRead, 0);
+});
+
+test("a bad saved Kimi cursor stops collect without a store write", (t) => {
+  const { w, wire, patch, text } = kimiWorld(t);
+  passOk(w, patch);
+  const path = join(w.data, LEDGER_FILE);
+  const ledger = JSON.parse(readFileSync(path, "utf8"));
+  const key = fileKeyOf(wire);
+  ledger.files[key] = { ...ledger.files[key], provider: "kimi", codex: { metaSeen: false, folderKey: "unknown", model: "other", previous: null } };
+  writeFileSync(path, JSON.stringify(ledger));
+  append(wire, text);
+  const before = snapshot(w.data);
+  assert.deepEqual(mustFail(pass(w, patch)), { code: "store_corrupt", file: LEDGER_FILE });
+  assert.deepEqual(snapshot(w.data), before);
 });

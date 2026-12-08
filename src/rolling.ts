@@ -89,7 +89,11 @@ export function rollingOf({ rows, zone, nowMs, collect }: RollingInput): Rolling
       addProxyDay(proxy, day);
     }
     const providers = PROVIDER_IDS.map((id) => {
-      const counts = totalJson(sum.routes.get(id) ?? proxy.get(id) ?? NO_COLUMNS);
+      const direct = sum.routes.get(id);
+      const relay = proxy.get(id);
+      const columns = [...(direct ?? relay ?? NO_COLUMNS)];
+      if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
+      const counts = totalJson(columns);
       return { id, ...counts, cache_hit_rate: counts.in === 0 ? null : counts.raw.cache_read / counts.in };
     });
     // Route rows keep the full count even when retained model rows omit use.

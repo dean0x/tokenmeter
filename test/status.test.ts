@@ -5,8 +5,8 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
 import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
@@ -48,8 +48,8 @@ import {
   refreshShares,
   writeSnapshot,
 } from "../src/status.ts";
-import { type Provider, slotOf } from "../src/store.ts";
-import { type TaskEntry, attribute, freezeDue } from "../src/tasks.ts";
+import { type Provider, bucketKey, slotOf } from "../src/store.ts";
+import { TASK_HISTORY_FILE, type TaskEntry, attribute, freezeDue, freezeTasks, loadTaskHistory, sync } from "../src/tasks.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -1371,6 +1371,7 @@ test("TP-18: route totals include families below the snapshot model limit", () =
   assert.deepEqual(routes, [
     { id: "proxy", label: "Proxy", root: "ok", tokens: samePeriods((SNAPSHOT_MAX_MODELS + 1) * 2) },
     { id: "cursor", label: "Cursor", root: "skipped", tokens: samePeriods(2) },
+    { id: "kimi", label: "Kimi", root: "skipped", tokens: samePeriods(0) },
   ]);
   assert.deepEqual(subscriptions.map(({ id, tokens }) => [id, tokens]), [["claude", samePeriods(2)], ["codex", samePeriods(2)]]);
   assert.deepEqual(estimates, []);
@@ -1386,6 +1387,7 @@ test("status uses the Claude root for Proxy and the Cursor root for Cursor", () 
     assert.deepEqual(routes.map(({ id, label, root }) => ({ id, label, root })), [
       { id: "proxy", label: "Proxy", root: "root_missing" },
       { id: "cursor", label: "Cursor", root: expected },
+      { id: "kimi", label: "Kimi", root: "skipped" },
     ]);
   }
 });
@@ -1443,6 +1445,11 @@ test("TP-20: a frozen proxy task has period counts while its window stays and un
   assert.partialDeepStrictEqual(gone, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 0 } } });
 });
 
+function legacyStatusFixture(): StatusData {
+  const data = buildUsage([]);
+  return { ...data, routes: data.routes.filter(({ id }) => id === "proxy" || id === "cursor") };
+}
+
 function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   mkdirSync(dataDir, { mode: 0o700 });
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
@@ -1471,7 +1478,7 @@ test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters",
 test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence and refuses bad values", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const save = (saved: Record<string, unknown>) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1504,7 +1511,7 @@ test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence
 test("the snapshot reader requires the legacy subscription IDs in order", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const [claude, codex] = data.subscriptions;
   assert.ok(claude !== undefined && codex !== undefined);
   const save = (subscriptions: readonly unknown[]) => {
@@ -1523,7 +1530,7 @@ test("the snapshot reader requires the legacy subscription IDs in order", (t) =>
 test("the snapshot reader accepts legacy models and rejects damaged family rows", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const save = (model: unknown, version = 2) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version, report, stopped: null, data: { ...data, version, models: [model] } }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1545,7 +1552,7 @@ test("the snapshot reader accepts legacy models and rejects damaged family rows"
 test("the snapshot reader accepts exactly the model limit and refuses one more valid family", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const counts = columns(1);
   const models = Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({
     name: `model-${i}`, subscription: null, route: "proxy", routes: { proxy: { today: 1, week: 1, month: 1 } },
@@ -1909,4 +1916,109 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, under_floor: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
   assert.deepEqual(Object.keys(read.self_check ?? {}), SELF_CHECK_KEYS);
   assert.deepEqual([read.version, read.written_at, read.pool], [1, START + HOUR, { mode: "separate" }]);
+});
+
+function kimiStatusRow(root = "ok") {
+  return { id: "kimi", label: "Kimi", root, tokens: { today: columns(0), week: columns(0), month: columns(0) } };
+}
+
+test("TP-4: the Kimi route uses the Kimi root, not the Cursor root", () => {
+  const input = buildInput([], []);
+  for (const [kimi, expected] of [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"]] as const) {
+    const { routes } = buildStatus({ ...input, roots: { ...input.roots, cursor: "skipped", kimi } }).data;
+    assert.deepEqual(routes.find(({ id }) => id === "kimi"), kimiStatusRow(expected));
+  }
+});
+
+test("TP-90: the snapshot keeps legacy routes and joins only valid extra routes", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = legacyStatusFixture();
+  const kimi = kimiStatusRow();
+  const { routes } = data;
+  const path = join(dataDir, STATUS_FILE);
+  function save(extra: object, legacy: unknown = routes) {
+    writeFileSync(path, JSON.stringify({ version: 2, report, stopped: null, data: { ...data, routes: legacy, ...extra } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  }
+  const old = save({});
+  assert.ok(old.ok);
+  assert.deepEqual(old.value?.data?.routes, routes);
+  const current = save({ routes_extra: [kimi] }, [...routes].reverse());
+  assert.ok(current.ok);
+  assert.deepEqual(current.value?.data?.routes, [...routes, kimi]);
+  assert.notEqual(current.value?.data && Object.hasOwn(current.value.data, "routes_extra"), true);
+  for (const extra of [null, [kimi, kimi], [routes[0]], [{ ...kimi, label: "CANARY-wire-label" }], [{ ...kimi, tokens: {} }], [{ ...kimi, extra: "CANARY-wire-extra" }]]) {
+    const read = save({ routes_extra: extra });
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+  const invalidLegacy = save({}, [...routes, kimi]);
+  assert.equal(invalidLegacy.ok ? null : invalidLegacy.error.code, "store_corrupt");
+});
+
+async function runKimiTestCli(sandbox: ReturnType<typeof makeSandbox>, command: "collect" | "status" | "doctor") {
+  const output = { stdout: "", stderr: "" };
+  const code = await runCli([command], {
+    stdin: Readable.from([]), stdout: { write: (text) => { output.stdout += text; } },
+    stderr: { write: (text) => { output.stderr += text; } }, env: { ...sandbox.env, KIMI_CODE_HOME: sandbox.path("ignored") },
+    platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => Date.parse("2026-11-03T12:00:00Z") },
+    zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
+  });
+  assert.equal(code, 0, output.stdout);
+  assert.doesNotMatch(output.stdout + output.stderr, /CANARY-wire/i);
+  return JSON.parse(output.stdout).data;
+}
+
+test("TP-90: collect stores the two 0.8.0 routes and status joins the Kimi row", async (t) => {
+  const sb = makeSandbox(t);
+  const wire = join(sb.home, ".kimi-code", "sessions", "p", "s", "agents", "main", "wire.jsonl");
+  mkdirSync(dirname(wire), { recursive: true });
+  writeFileSync(wire, readFileSync(join(import.meta.dirname, "fixtures", "kimi-wire.jsonl")), { mode: 0o600 });
+  const relay = join(sb.home, ".claude", "projects", "-work", "relay.jsonl");
+  mkdirSync(dirname(relay), { recursive: true });
+  writeFileSync(relay, `${JSON.stringify({ type: "assistant", cwd: "/work", timestamp: "2026-11-03T08:01:00Z",
+    message: { id: "relay-1", model: "kimi-k3.1-pro", usage: { input_tokens: 6, output_tokens: 2 } } })}\n`, { mode: 0o600 });
+
+  await runKimiTestCli(sb, "collect");
+  const { data: saved } = JSON.parse(readFileSync(join(sb.dataDir, STATUS_FILE), "utf8"));
+  assert.deepEqual(saved.routes.map(({ id, label }: { id: string; label: string }) => [id, label]), [["proxy", "Proxy"], ["cursor", "Cursor"]]);
+  assert.equal(saved.routes[0].tokens.today.input, 6);
+  assert.partialDeepStrictEqual(saved.routes_extra, [{ id: "kimi", label: "Kimi", root: "ok", tokens: { today: { input: 12 } } }]);
+  const live = await runKimiTestCli(sb, "status");
+  assert.deepEqual(live.routes, [...saved.routes, ...saved.routes_extra]);
+  assert.equal(Object.hasOwn(live, "routes_extra"), false);
+  const doctor = await runKimiTestCli(sb, "doctor");
+  assert.equal(doctor.roots.kimi, "scanned");
+  for (const name of readdirSync(sb.dataDir)) assert.doesNotMatch(readFileSync(join(sb.dataDir, name), "utf8"), /CANARY-wire/i);
+});
+
+test("TP-98: five frozen relay tasks keep raw Kimi columns across a fresh history read", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const windows = Array.from({ length: 5 }, (_, i) => ({ label: `K${i}`, start: START - 3 * DAY + i * HOUR, end: START - 3 * DAY + (i + 1) * HOUR }));
+  const payload = { windows: windows.map(({ start, end, ...w }) => ({ ...w, start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(), match: { folders: ["/work"] }, tags: {} })), open: [] };
+  assert.ok(sync(dataDir, JSON.stringify(payload), NOW).ok);
+  const rows = Object.fromEntries(windows.flatMap(({ start }, i) => [
+    [bucketKey(slotOf(start), "proxy", "kimi-k3.1-pro", "-work"), [i + 1, 2, 3, 4, 5]],
+    [bucketKey(slotOf(start), "kimi", "other", "unknown"), [100, 0, 0, 0, 0]],
+  ]));
+  writeFileSync(join(dataDir, "buckets-2026-10.json"), JSON.stringify({ version: 2, rows }), { mode: 0o600 });
+  const path = join(dataDir, TASK_HISTORY_FILE);
+  writeFileSync(path, `${JSON.stringify({ version: 2, label: "old", start: windows[0]?.start, end: windows[0]?.end,
+    shared: false, tags: {}, claude: [0, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] })}\n`, { mode: 0o600 });
+
+  const frozen = freezeTasks(dataDir, NOW, true);
+  assert.deepEqual(frozen, { ok: true, value: { frozen: 5, total: 6 } });
+  const loaded = loadTaskHistory(dataDir);
+  assert.ok(loaded.ok);
+  assert.equal(Object.hasOwn(loaded.value.entries.find(({ label }) => label === "old")?.routes ?? {}, "kimi"), false);
+  for (const [i, { label }] of windows.entries()) {
+    assert.partialDeepStrictEqual(loaded.value.entries.find((row) => row.label === label)?.routes,
+      { kimi: { input: i + 1, cacheWrite5m: 2, cacheWrite1h: 3, cacheRead: 4, output: 5 } });
+  }
+  const body = readFileSync(path, "utf8");
+  writeFileSync(path, body.replace('"kimi":[1,2,3,4,5]', '"kimi":[-1,2,3,4,5]'));
+  const malformed = loadTaskHistory(dataDir);
+  assert.equal(malformed.ok ? null : malformed.error.code, "store_corrupt");
 });

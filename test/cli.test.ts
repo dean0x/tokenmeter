@@ -1574,7 +1574,7 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing", kimi: "missing" });
 });
 
 test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
@@ -3174,7 +3174,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing", kimi: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -3281,6 +3281,7 @@ function seedV1Store(w: World): string {
   };
   assert.equal(saved.version, 2);
   delete saved.data["routes"];
+  delete saved.data["routes_extra"];
   for (const field of ["model_folds", "other_models", "bad_key"]) delete saved.report[field];
   const old = JSON.stringify({ ...saved, version: 1, data: { ...saved.data, version: 1 } });
   writeFileSync(snapshot, old);
@@ -3327,7 +3328,7 @@ test("TP-14 / TP-18: status and usage keep the v1 schema and read the saved rout
   assert.equal(usage.code, 0, usage.text);
   assert.deepEqual([status.env.schema, usage.env.schema], ["tokenmeter.v1", "tokenmeter.v1"]);
   const routes: StatusData["routes"] = status.env.data.routes;
-  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor"]);
+  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor", "kimi"]);
   assert.ok((routes[0]?.tokens.week.output ?? 0) > 0);
   assert.deepEqual(usage.env.data.routes, routes);
 });

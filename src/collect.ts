@@ -18,6 +18,7 @@ import {
   BACKFILL_MAX_KEYS,
   LOCK_REFRESH_MS,
   type Result,
+  type ScanId,
   MAX_ENTRIES_PER_FOLDER,
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
@@ -27,7 +28,7 @@ import {
   scanEnabled,
   scanIds as SCAN_SOURCES,
 } from "./core.ts";
-import { cutoffDateOf } from "./days.ts";
+import { TRANSCRIPT_READ_ROUTES, cutoffDateOf } from "./days.ts";
 import {
   type FsDeps,
   type FsError,
@@ -52,6 +53,7 @@ import {
   type QuotaWindow,
   parseClaudeRow,
   parseCursorRow,
+  parseKimiRow,
   stepCodexRow,
 } from "./sources.ts";
 import {
@@ -82,9 +84,11 @@ export interface CollectRoots {
   readonly codex: string | null;
   // Absolute path of the Cursor usage folder. Omit it for a transcript-only pass.
   readonly cursor?: string | null;
+  // Absolute path of the Kimi sessions folder.
+  readonly kimi?: string | null;
 }
 
-type RootStates = { readonly claude: RootState; readonly codex: RootState; readonly cursor?: RootState };
+type RootStates = Readonly<Record<Provider, RootState> & Partial<Record<Exclude<ScanId, Provider>, RootState>>>;
 
 export interface CollectBudget {
   // Bytes read from source files in one pass. At least 1.
@@ -186,6 +190,9 @@ const LOCK_FILE = "collect.lock";
 const CLAUDE_PREFILTER: readonly string[] = ['"usage"'];
 export const CODEX_PREFILTER: readonly string[] = ["token_count", "session_meta", "turn_context"];
 const CURSOR_PREFILTER: readonly string[] = ['"outcome"'];
+const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
+const KIMI_WALK_MAX_ENTRIES = 100_000;
+const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
 const CURSOR_PORT = /^[1-9][0-9]{0,4}$/;
 const CURSOR_MAX_PORT = 65_535;
 const CURSOR_MAX_PORTS = 64;
@@ -203,7 +210,7 @@ const TWO_DIGITS = /^\d{2}$/;
 // Discovery
 // ---------------------------------------------------------------------------
 
-type Source = { readonly provider: Provider } | { readonly provider: "cursor"; readonly port: number };
+type Source = { readonly provider: Exclude<ScanId, "cursor"> } | { readonly provider: "cursor"; readonly port: number };
 type ScanSource = Source["provider"];
 
 type Candidate = Source & {
@@ -230,16 +237,16 @@ interface Finder {
   readonly uid: number;
   readonly found: Candidate[];
   // Files found for each provider.
-  readonly foundBy: Record<ScanSource, number>;
+  readonly foundBy: Set<ScanSource>;
   skippedLinks: number;
   cappedFolders: number;
   cursorPortsCapped: number;
   invalidCursorPorts: number;
-  cursorUnreadable: number;
+  routeUnreadable: number;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
-  readonly incomplete: Record<ScanSource, boolean>;
+  readonly incomplete: Set<ScanSource>;
   // True when the walk of a provider ended early, at the file cap or at the deadline.
-  readonly halted: Record<ScanSource, boolean>;
+  readonly halted: Set<ScanSource>;
 }
 
 interface OpenedRoot {
@@ -263,24 +270,25 @@ export function rootStateOf(root: string | null): RootState {
   return openRoot(root).state;
 }
 
-function isCursorFolder(info: Stats, uid: number): boolean {
+function isOwnedFolder(info: Stats, uid: number): boolean {
   return info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0;
 }
 
-function cursorFolderState(path: string, uid: number): RootState {
+function ownedFolderState(path: string, uid: number, onLink?: () => void): RootState {
   const info = lstatEntry(path);
   if (!info.ok) return info.error.code === "not_found" ? "missing" : "unsafe";
-  return isCursorFolder(info.value, uid) ? "scanned" : "unsafe";
+  if (info.value.isSymbolicLink()) onLink?.();
+  return isOwnedFolder(info.value, uid) ? "scanned" : "unsafe";
 }
 
-function openCursorRoot(root: string | null, uid: number): OpenedRoot {
+function openOwnedRoot(root: string | null, uid: number, onLink?: () => void): OpenedRoot {
   if (root === null) return { state: "skipped", real: null };
   if (!isAbsolute(root)) return { state: "unsafe", real: null };
   const path = resolve(root);
   const parent = dirname(path);
-  const parentState = cursorFolderState(parent, uid);
+  const parentState = ownedFolderState(parent, uid, onLink);
   if (parentState !== "scanned") return { state: parentState, real: null };
-  const rootState = cursorFolderState(path, uid);
+  const rootState = ownedFolderState(path, uid, onLink);
   if (rootState !== "scanned") return { state: rootState, real: null };
 
   const realParent = attemptFs(() => realpathSync.native(parent));
@@ -291,8 +299,10 @@ function openCursorRoot(root: string | null, uid: number): OpenedRoot {
   return { state: "scanned", real: realRoot.value };
 }
 
-export function cursorRootStateOf(root: string | null, uid: number): RootState {
-  return openCursorRoot(root, uid).state;
+export { localRootStateOf as cursorRootStateOf };
+
+export function localRootStateOf(root: string | null, uid: number): RootState {
+  return openOwnedRoot(root, uid).state;
 }
 
 function isInside(realRoot: string, path: string): boolean {
@@ -301,28 +311,28 @@ function isInside(realRoot: string, path: string): boolean {
 }
 
 function haltWalk(finder: Finder, provider: ScanSource): void {
-  finder.halted[provider] = true;
-  finder.incomplete[provider] = true;
+  finder.halted.add(provider);
+  finder.incomplete.add(provider);
 }
 
 // Collect checks its deadline only after it finds a file for this provider.
 function walkStopped(finder: Finder, provider: ScanSource): boolean {
-  if (!finder.halted[provider] && (!finder.allowFirstFile || finder.foundBy[provider] > 0)
+  if (!finder.halted.has(provider) && (!finder.allowFirstFile || finder.foundBy.has(provider))
     && finder.clock.nowMs() >= finder.clock.deadlineMs) haltWalk(finder, provider);
-  return finder.halted[provider];
+  return finder.halted.has(provider);
 }
 
 function listFolder(finder: Finder, provider: ScanSource, path: string): readonly string[] {
   if (walkStopped(finder, provider)) return [];
   const listing = listDir(path, finder.maxEntries);
   if (!listing.ok) {
-    finder.incomplete[provider] = true;
-    if (provider === "cursor") finder.cursorUnreadable += 1;
+    finder.incomplete.add(provider);
+    if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
     return [];
   }
   if (listing.value.capped) {
     finder.cappedFolders += 1;
-    finder.incomplete[provider] = true;
+    finder.incomplete.add(provider);
   }
   return listing.value.names;
 }
@@ -331,7 +341,7 @@ function listFolder(finder: Finder, provider: ScanSource, path: string): readonl
 function enterFolder(finder: Finder, provider: Provider, realRoot: string, path: string): boolean {
   const info = lstatEntry(path);
   if (!info.ok) {
-    if (info.error.code !== "not_found") finder.incomplete[provider] = true;
+    if (info.error.code !== "not_found") finder.incomplete.add(provider);
     return false;
   }
   if (info.value.isSymbolicLink()) {
@@ -352,8 +362,8 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   const info = lstatEntry(path);
   if (!info.ok) {
     if (info.error.code !== "not_found") {
-      finder.incomplete[provider] = true;
-      if (provider === "cursor") finder.cursorUnreadable += 1;
+      finder.incomplete.add(provider);
+      if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
     }
     return;
   }
@@ -363,24 +373,25 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
     return;
   }
   // Refused files must not spend the one-time backfill budget.
-  if (provider === "cursor" && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1 || stats.size > STRICT_FILE_CAP_BYTES)) {
-    finder.cursorUnreadable += 1;
-    finder.incomplete.cursor = true;
+  const strictCap = provider === "cursor" ? STRICT_FILE_CAP_BYTES : provider === "kimi" ? KIMI_WIRE_CAP_BYTES : null;
+  if (strictCap !== null && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1 || stats.size > strictCap)) {
+    finder.routeUnreadable += 1;
+    finder.incomplete.add(provider);
     return;
   }
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
   if (realRoot !== undefined && !isInside(realRoot, path)) {
-    if (provider === "cursor") finder.cursorUnreadable += 1;
+    if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
     return;
   }
   const { size, mtimeMs, birthtimeMs, dev, ino } = stats;
   finder.found.push({ ...source, path, size, mtimeMs, birthtimeMs, dev, ino });
-  finder.foundBy[provider] += 1;
+  finder.foundBy.add(provider);
 }
 
 function addFolderFiles(finder: Finder, provider: Provider, folder: string, wanted: (name: string) => boolean): void {
   for (const name of listFolder(finder, provider, folder)) {
-    if (finder.halted[provider]) return;
+    if (finder.halted.has(provider)) return;
     if (wanted(name)) addFile(finder, { provider }, join(folder, name), provider === "claude");
   }
 }
@@ -391,11 +402,11 @@ function isClaudeFile(name: string): boolean {
 
 function findClaude(finder: Finder, realRoot: string): void {
   for (const project of listFolder(finder, "claude", realRoot)) {
-    if (finder.halted.claude) return;
+    if (finder.halted.has("claude")) return;
     const projectPath = join(realRoot, project);
     if (!enterFolder(finder, "claude", realRoot, projectPath)) continue;
     for (const name of listFolder(finder, "claude", projectPath)) {
-      if (finder.halted.claude) return;
+      if (finder.halted.has("claude")) return;
       const path = join(projectPath, name);
       if (isClaudeFile(name)) {
         addFile(finder, { provider: "claude" }, path, true);
@@ -420,17 +431,17 @@ function findCodex(finder: Finder, realRoot: string): void {
   const floor = new Date(finder.horizonMs - DAY_MS);
   const floorStamp = floor.getUTCFullYear() * 10_000 + (floor.getUTCMonth() + 1) * 100 + floor.getUTCDate();
   for (const [year, y] of numbered(listFolder(finder, "codex", realRoot), FOUR_DIGITS)) {
-    if (finder.halted.codex) return;
+    if (finder.halted.has("codex")) return;
     if (y * 10_000 + 1231 < floorStamp) continue;
     const yearPath = join(realRoot, year);
     if (!enterFolder(finder, "codex", realRoot, yearPath)) continue;
     for (const [month, m] of numbered(listFolder(finder, "codex", yearPath), TWO_DIGITS)) {
-      if (finder.halted.codex) return;
+      if (finder.halted.has("codex")) return;
       if (y * 10_000 + m * 100 + 31 < floorStamp) continue;
       const monthPath = join(yearPath, month);
       if (!enterFolder(finder, "codex", realRoot, monthPath)) continue;
       for (const [day, d] of numbered(listFolder(finder, "codex", monthPath), TWO_DIGITS)) {
-        if (finder.halted.codex) return;
+        if (finder.halted.has("codex")) return;
         if (y * 10_000 + m * 100 + d < floorStamp) continue;
         const dayPath = join(monthPath, day);
         if (!enterFolder(finder, "codex", realRoot, dayPath)) continue;
@@ -440,16 +451,18 @@ function findCodex(finder: Finder, realRoot: string): void {
   }
 }
 
-function enterCursorPort(finder: Finder, path: string): boolean {
+function enterOwnedFolder(finder: Finder, provider: "cursor" | "kimi", path: string): boolean {
   const info = lstatEntry(path);
   if (info.ok && info.value.isSymbolicLink()) {
     finder.skippedLinks += 1;
     return false;
   }
-  const real = info.ok && isCursorFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
+  const real = info.ok && isOwnedFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
   if (real?.ok && real.value === path) return true;
-  finder.cursorUnreadable += 1;
-  finder.incomplete.cursor = true;
+  if (provider === "cursor" || info.ok || info.error.code !== "not_found") {
+    finder.routeUnreadable += 1;
+    finder.incomplete.add(provider);
+  }
   return false;
 }
 
@@ -464,15 +477,42 @@ function findCursor(finder: Finder, realRoot: string): void {
     ports += 1;
     if (ports > CURSOR_MAX_PORTS) {
       finder.cursorPortsCapped += 1;
-      finder.incomplete.cursor = true;
+      finder.incomplete.add("cursor");
       continue;
     }
     if (walkStopped(finder, "cursor")) continue;
     const path = join(realRoot, name);
-    if (!enterCursorPort(finder, path)) continue;
+    if (!enterOwnedFolder(finder, "cursor", path)) continue;
     for (const file of CURSOR_FILE_NAMES) {
       if (walkStopped(finder, "cursor")) break;
       addFile(finder, { provider: "cursor", port }, join(path, file), true, path);
+    }
+  }
+}
+
+// sessions/<project>/<session>/agents/main/wire.jsonl. Do not walk below main.
+function findKimi(finder: Finder, root: string, checkAge: boolean): void {
+  let remaining = KIMI_WALK_MAX_ENTRIES;
+  const canVisit = (): boolean => {
+    if (remaining === 0) haltWalk(finder, "kimi");
+    if (walkStopped(finder, "kimi")) return false;
+    remaining -= 1;
+    return true;
+  };
+  for (const project of listFolder(finder, "kimi", root)) {
+    if (!canVisit()) return;
+    const path = join(root, project);
+    if (!enterOwnedFolder(finder, "kimi", path)) continue;
+    for (const name of listFolder(finder, "kimi", path)) {
+      if (!canVisit()) return;
+      const session = join(path, name);
+      if (!enterOwnedFolder(finder, "kimi", session)) continue;
+      const agents = join(session, "agents");
+      if (!enterOwnedFolder(finder, "kimi", agents)) continue;
+      const main = join(agents, "main");
+      if (enterOwnedFolder(finder, "kimi", main)) {
+        addFile(finder, { provider: "kimi" }, join(main, "wire.jsonl"), checkAge, main);
+      }
     }
   }
 }
@@ -554,14 +594,14 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     allowFirstFile,
     uid,
     found: [],
-    foundBy: { claude: 0, codex: 0, cursor: 0 },
+    foundBy: new Set(),
     skippedLinks: 0,
     cappedFolders: 0,
     cursorPortsCapped: 0,
     invalidCursorPorts: 0,
-    cursorUnreadable: 0,
-    incomplete: { claude: false, codex: false, cursor: false },
-    halted: { claude: false, codex: false, cursor: false },
+    routeUnreadable: 0,
+    incomplete: new Set(),
+    halted: new Set(),
   };
 }
 
@@ -570,15 +610,23 @@ function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid:
     horizonMs, input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER, input.maxFilesPerPass ?? MAX_FILES_PER_PASS, clock, true, uid,
   );
   // Claude files can hold rows for any transcript route, including Codex.
-  const claude = openRoot(backfill === null || backfill.some((route) => route !== "cursor") ? input.roots.claude : null);
+  const claude = openRoot(backfill === null || TRANSCRIPT_READ_ROUTES.some((route) => backfill.includes(route)) ? input.roots.claude : null);
   const codex = openRoot(backfill === null || backfill.includes("codex") ? input.roots.codex : null);
-  const cursor = openCursorRoot(backfill === null || backfill.includes("cursor") ? input.roots.cursor ?? null : null, uid);
+  const cursor = openOwnedRoot(backfill === null || backfill.includes("cursor") ? input.roots.cursor ?? null : null, uid);
+  const kimi = openOwnedRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
+    finder.skippedLinks += 1;
+  });
   if (claude.real !== null) findClaude(finder, claude.real);
   if (codex.real !== null) findCodex(finder, codex.real);
   if (cursor.real !== null) findCursor(finder, cursor.real);
+  if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
   return {
     candidates: [...finder.found].sort(newestFirst),
-    roots: { claude: claude.state, codex: codex.state, ...(input.roots.cursor === undefined ? {} : { cursor: cursor.state }) },
+    roots: {
+      claude: claude.state, codex: codex.state,
+      ...(input.roots.cursor === undefined ? {} : { cursor: cursor.state }),
+      ...(input.roots.kimi === undefined ? {} : { kimi: kimi.state }),
+    },
     finder,
   };
 }
@@ -833,16 +881,44 @@ function scanCursor(
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
 
+function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number): Result<FileScan, FsError> {
+  const scanned = readRows(file.path, {
+    offset: start, maxBytes, strict: true, strictFileCapBytes: KIMI_WIRE_CAP_BYTES, prefilter: KIMI_PREFILTER, identity: file,
+  }, (row, raw) => {
+    if (pass.failure !== null) return;
+    const parsed = parseKimiRow(row, pass.nowMs);
+    if (!parsed.ok) {
+      noteSkip(pass.tally, parsed.error);
+      return;
+    }
+    const entry = parsed.value;
+    const incoming = entryOf(entry.at, entry.model, entry.folderKey, entry.tokens);
+    if (pass.backfill !== null) {
+      if (entry.at < pass.horizonMs) pass.store.backfillKimi(raw, incoming);
+      return;
+    }
+    if (entry.at < pass.horizonMs) {
+      pass.tally.beforeHorizon += 1;
+      return;
+    }
+    const applied = pass.store.applyKimi(raw, incoming);
+    if (!applied.ok) pass.failure = applied.error;
+    else if (applied.value === "day_full") noteSkip(pass.tally, "kimi_day_full");
+    else noteApplied(pass.tally, applied.value);
+  }, pass.deps);
+  return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
+}
+
 function scanFile(pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState): Result<FileScan, FsError> {
   if (file.provider === "cursor") return scanCursor(pass, file, start, maxBytes);
   if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes);
-  return scanCodex(pass, file, start, maxBytes, codex);
+  return file.provider === "kimi" ? scanKimi(pass, file, start, maxBytes) : scanCodex(pass, file, start, maxBytes, codex);
 }
 
 // A file is read again from 0 after a change in identity or a shrink past the
 // saved offset. A Claude file also restarts after a parser revision increase.
 function startOffset(saved: LedgerEntry | undefined, file: Candidate): number {
-  if (saved === undefined) return 0;
+  if (saved === undefined || saved.provider !== file.provider) return 0;
   if (file.provider === "claude" && (saved.rev ?? 0) < CLAUDE_PARSER_REV) return 0;
   // Rotation can free an inode for a new file of the same size. If the file
   // changed and we cannot confirm its age, replay it through run dedupe.
@@ -870,7 +946,7 @@ function ledgerEntryFor(file: Candidate, at: Position, codex: CodexFileState): L
     mtimeMs: file.mtimeMs,
   };
   if (file.provider === "claude") return { ...position, provider: "claude", rev: CLAUDE_PARSER_REV, codex: null };
-  if (file.provider === "cursor") return { ...position, provider: "cursor", codex: null };
+  if (file.provider === "cursor" || file.provider === "kimi") return { ...position, provider: file.provider, codex: null };
   return { ...position, provider: "codex", codex: snapshotOf(lost ? CODEX_INITIAL_STATE : codex) };
 }
 
@@ -987,7 +1063,7 @@ function runBackfill(
   const backfill = store.pendingBackfillRoutes;
   const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps.uid, backfill);
   const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null };
-  let cut = SCAN_SOURCES.some((source) => found.finder.incomplete[source]);
+  let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source));
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
   let bytesLeft = byteLimit;
   let files = 0;
@@ -1052,19 +1128,21 @@ function runPass(
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
   const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null };
   if (found.finder.invalidCursorPorts > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidCursorPorts;
-  const seen: Record<ScanSource, Set<string>> = { claude: new Set(), codex: new Set(), cursor: new Set() };
+  const seen = new Map(SCAN_SOURCES.map((source) => [source, new Set<string>()]));
 
   let stoppedBy: CollectReport["stoppedBy"] = "none";
   let bytesLeft = input.budget.bytes;
   let bytesRead = 0;
   let filesRead = 0;
-  let unreadable = found.finder.cursorUnreadable + backfill.oldCursorUnreadable;
+  let unreadable = found.finder.routeUnreadable + backfill.oldCursorUnreadable;
   let totalBytes = 0;
   let backlogBytes = 0;
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
-    seen[file.provider].add(fileKey);
+    const keys = seen.get(file.provider);
+    if (keys === undefined) return err({ code: "internal_error", file: null });
+    keys.add(fileKey);
     const saved = file.provider === "cursor" ? store.ledgerGetCursor(file.dev, file.ino) : store.ledgerGet(fileKey);
     const start = startOffset(saved, file);
     const remaining = file.size - start;
@@ -1116,10 +1194,12 @@ function runPass(
   // without end.
   for (const provider of SCAN_SOURCES) {
     if (!scanEnabled(provider, scanFlags)) continue;
-    if (found.roots[provider] === "scanned" && !found.finder.incomplete[provider]) {
-      store.ledgerRetain(provider, seen[provider]);
+    const keys = seen.get(provider);
+    if (keys === undefined) return err({ code: "internal_error", file: null });
+    if (found.roots[provider] === "scanned" && !found.finder.incomplete.has(provider)) {
+      store.ledgerRetain(provider, keys);
     } else {
-      store.ledgerDropOlder(provider, seen[provider], horizonMs);
+      store.ledgerDropOlder(provider, keys, horizonMs);
     }
   }
 

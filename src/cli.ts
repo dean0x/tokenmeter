@@ -45,7 +45,7 @@ import {
   type CollectRoots,
   DEFAULT_BUDGET,
   collect,
-  cursorRootStateOf,
+  localRootStateOf,
   rootStateOf,
 } from "./collect.ts";
 import {
@@ -282,6 +282,7 @@ function rootsOf(ctx: Ctx): CollectRoots {
     claude: resolve(claude ?? join(ctx.io.homeDir, ".claude", "projects")),
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
     cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
+    kimi: resolve(ctx.io.homeDir, ".kimi-code", "sessions"),
   };
 }
 
@@ -661,7 +662,8 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     roots: {
       claude: rootStateOf(roots.claude),
       codex: rootStateOf(roots.codex),
-      cursor: cursorRootStateOf(roots.cursor ?? null, deps.uid),
+      cursor: localRootStateOf(roots.cursor ?? null, deps.uid),
+      kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
     },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },

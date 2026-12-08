@@ -287,7 +287,7 @@ export const PROVIDERS_REGISTRY = {
   },
   kimi: {
     label: "Kimi",
-    roles: { route: false, transcript: false, view: true, scan: false },
+    roles: { route: true, transcript: false, view: true, scan: true },
     limits: null,
     estimateBasis: "tokens",
   },
@@ -361,22 +361,21 @@ export const sampleOrder = {
   codex: "highest",
 } as const satisfies Readonly<Record<TranscriptId, "latest" | "highest">>;
 
-// Fix the Kimi status policy before its route becomes active.
-type StatusRoutePolicyId = StatusRouteId | "kimi";
 export const routeRoot = {
   proxy: "claude",
   cursor: "cursor",
   kimi: "kimi",
-} as const satisfies Readonly<Record<StatusRoutePolicyId, TranscriptId | ScanId | "kimi">>;
+} as const satisfies Readonly<Record<StatusRouteId, ScanId>>;
 export const snapshotRoute = {
   proxy: "legacy",
   cursor: "legacy",
   kimi: "extra",
-} as const satisfies Readonly<Record<StatusRoutePolicyId, "legacy" | "extra">>;
+} as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra">>;
 export const scanFlag = {
   claude: "always",
   codex: "always",
   cursor: "readCursor",
+  kimi: "always",
 } as const satisfies Readonly<Record<ScanId, "always" | "readCursor">>;
 
 type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
@@ -403,6 +402,8 @@ export const ROUTE_MAX_MODELS_PER_MONTH = 32;
 export const CLAUDE_KEY_SEPARATOR = "|";
 export const CODEX_PROXY_KEY_TAG = "codex";
 export const RESERVED_KEY_TAGS = [CODEX_PROXY_KEY_TAG, "proxy"] as const;
+export const KIMI_MODEL_IDS = ["kimi-k3.1-pro"] as const;
+
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
 
 export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {

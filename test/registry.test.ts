@@ -10,10 +10,10 @@ import { parseEstimateInput } from "../src/tasks.ts";
 const registry = core.PROVIDERS_REGISTRY;
 
 test("registry role lists keep the route, subscription, scan and view order", () => {
-  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor"]);
+  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi"]);
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
-  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor"]);
-  assert.deepEqual(core.scanIds, ["claude", "codex", "cursor"]);
+  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi"]);
   assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
@@ -63,7 +63,7 @@ test("status route policies keep the Claude proxy root and the legacy snapshot r
 });
 
 test("the scan policy requires a flag only for Cursor", () => {
-  assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor" });
+  assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always" });
 });
 
 test("only the base limits and their switches are in the registry", () => {

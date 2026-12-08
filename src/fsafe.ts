@@ -339,7 +339,7 @@ export const STRICT_FILE_CAP_BYTES = 4 * 1024 * 1024;
 interface RegularReadOptions {
   readonly privateOnly?: boolean;
   readonly exactMode?: number | undefined;
-  readonly strict?: boolean | undefined;
+  readonly strictCapBytes?: number | undefined;
 }
 
 // Opens read-only without following a link and without blocking on a pipe,
@@ -351,8 +351,11 @@ export function openRegularRead(
   return openRead(path, deps, { privateOnly, exactMode });
 }
 
-export function openStrictRead(path: string, deps: FsDeps = defaultDeps()): Result<OpenedFile, FsError> {
-  return openRead(path, deps, { strict: true });
+export function openStrictRead(
+  path: string, deps: FsDeps = defaultDeps(), capBytes = STRICT_FILE_CAP_BYTES,
+): Result<OpenedFile, FsError> {
+  if (!Number.isSafeInteger(capBytes) || capBytes < 1) return err(BAD_INPUT);
+  return openRead(path, deps, { strictCapBytes: capBytes });
 }
 
 function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Result<OpenedFile, FsError> {
@@ -366,13 +369,14 @@ function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Resu
     return stat;
   }
   const info = stat.value;
-  const { privateOnly, exactMode, strict } = options;
+  const { privateOnly, exactMode, strictCapBytes } = options;
+  const strict = strictCapBytes !== undefined;
   const safe = privateOnly || strict ? isOwnPrivateFile(info, deps.uid) : info.isFile() && info.uid === deps.uid;
   if (!safe || (exactMode !== undefined && (info.mode & 0o7777) !== exactMode) || (strict && info.nlink !== 1)) {
     closeFd(fd);
     return err(UNSAFE_FILE);
   }
-  if (strict && info.size > STRICT_FILE_CAP_BYTES) {
+  if (strictCapBytes !== undefined && info.size > strictCapBytes) {
     closeFd(fd);
     return err({ code: "too_large", sys: null });
   }

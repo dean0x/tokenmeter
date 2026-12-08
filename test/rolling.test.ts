@@ -92,7 +92,7 @@ test("the provider classifier uses proxy name rules in order and keeps other rou
   assert.deepEqual(cases.map(([route, model]) => providerOf(route, model)), cases.map(([, , id]) => id));
   assert.deepEqual(PROVIDER_IDS, IDS);
   const routes = new Set<string>(ROUTES);
-  assert.deepEqual(PROVIDER_IDS.filter((id) => routes.has(id)), ["claude", "codex", "cursor"]);
+  assert.deepEqual(PROVIDER_IDS.filter((id) => routes.has(id)), ["claude", "codex", "cursor", "kimi"]);
 });
 
 test("the proxy residual is per day and per column, and unknown routes are skipped", () => {
@@ -348,4 +348,15 @@ test("TP-39: samples at 10 and 15 minutes both use the 0 minute anchor", (t) => 
   assert.deepEqual(sample(15, 25)?.forecast, {
     burn_pct_per_h: 40, at_reset_pct: 55, runs_out_at: null, at: NOW + 15 * MIN, basis: "two samples",
   });
+});
+
+test("TP-42: rolling adds relay and direct Kimi use once each", () => {
+  const rows = new DayRows();
+  rows.load(TODAY, {
+    routes: new Map([["proxy", [4, 0, 0, 0, 1]], ["kimi", [6, 0, 0, 2, 3]]]),
+    models: new Map([["proxy|kimi-k3.1-pro", [4, 0, 0, 0, 1]], ["kimi|other", [6, 0, 0, 2, 3]]]),
+  });
+  const { providers, total } = rolling(rows).d1;
+  assert.partialDeepStrictEqual(providers.find(({ id }) => id === "kimi"), { in: 12, out: 4, cache_hit_rate: 2 / 12 });
+  assert.deepEqual(total, { ...inOut(12, 4), raw: raw(10, 0, 0, 2, 4, 30.2) });
 });
