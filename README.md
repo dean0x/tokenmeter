@@ -304,6 +304,8 @@ An open item can carry a `stage` tag, the work stage of the item, for example `i
 See "The estimate log and the self-check".
 `tokenmeter estimate` reads `{"items": [{"key": "I-1", "tags": {"type": "feature"}, "features": {"size": 150}}]}` from stdin.
 It uses the type and the features to find similar tasks. See "The estimate".
+Set `subscription` to a registry ID to select a provider. The default is `claude`.
+Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape.
 
 A task or item can have a `project` tag, for example `"tags": {"project": "alpha"}`.
 If it has no `project` tag, tokenmeter uses its `repo` tag. If it has both, `project` wins.
@@ -472,7 +474,7 @@ Then `high_pct` and `raw_high` are `null`, and `low_pct` is the cost so far: rea
 An open range reads rough: its basis word is `wide`, also on a feature fit or a pair fit.
 `basis_name` keeps the name of the basis.
 The estimate log keeps the basis of the fit, so an item that runs past its range writes no new line.
-`tokenmeter estimate` reads no window, so it has no low end rule.
+`tokenmeter estimate` does not use the cost of an open window, so it has no low end rule.
 
 When a running item has used 0.5 percent of the week or more, it takes the `spent` basis instead of any other.
 Its range is the 10th to 90th percentile of the costs of the finished tasks that cost at least as much as the item has used.
@@ -765,7 +767,21 @@ Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
 These fields use the local day and month and the last seven days. Tasks split time that they share in the same way.
 If a finished task used the proxy but has no window, a period that can overlap the task has `null`.
 A period that starts after the task ends has 0. Older snapshots can have `null` until the next `collect`.
-Proxy route totals do not affect quota, `week_pct`, calibration, the pool, estimates or the queue.
+Proxy route totals do not affect quota, `week_pct`, calibration or the Claude and Codex estimates.
+A folder-attributed Kimi relay row also counts for Kimi task estimates. Direct Kimi rows do not count for any task.
+
+`provider_estimates` has up to five rows per open item. The main row comes first.
+Claude and Codex use transcript tokens. Kimi uses the costs of finished relay tasks when at least five have costs.
+For providers with percent estimates, each finished task must have a sample on each side, at most 15 minutes away.
+A bracket that crosses a reset or overlaps another known task gives no delta.
+The estimate uses the 25th, 50th and 90th percentiles of five or more finished tasks.
+It uses tasks with the same `type` tag first, then all tasks if fewer than five match.
+A percent row has no `spent` value for an open task.
+
+`provider_queue` names its unit and statistic. Codex gives the mean in percent of its week.
+Other providers give the sum of medians in weighted tokens or percent of their window.
+`collect` records non-Claude predictions in private `provider-estimates-YYYY-MM.jsonl` files, separate from the Claude log.
+`self_check_by_provider` reports scores by provider and unit. The Claude estimate fields and log format stay the same.
 
 By default the providers are separate.
 Then `pool` is `{"mode":"separate"}`, and `pool_pct` of each task is `null`.
@@ -787,8 +803,9 @@ Each `excluded` entry has the provider `id` and a fixed `reason`.
 If a weighted Claude or Codex subscription has no current week percent, `used_pct` is `null`.
 If no window contributes, `used_pct` is `null` and `pool.reason` is `no_contributors`.
 A current window with zero use contributes zero.
-`pool_pct` of a task adds the weight times `week_pct` for each weighted subscription share.
+`pool_pct` of a task adds the weight times `week_pct` for each weighted transcript share.
 If one of these shares has no `week_pct`, the task pool percent is `null`.
+For each other weighted provider, it adds the weight times the task delta. If the delta is not available, `pool_excluded` gives the reason.
 A combined pool with missing or bad weights is separate.
 `tokenmeter doctor` shows `pool.reason`: `pool_weights_missing`, `pool_weights_bad`, or `pool_mode_bad` for an unknown mode.
 
@@ -879,7 +896,8 @@ Any other value of the flag gives `usage_error`.
 The lists have caps: 410 days, 60 weeks and 15 months, the newest rows.
 The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 900 KiB.
 The other fields of the output take their bytes first. The periods get the bytes that are left.
-The months take them first, then the weeks, then the days. A list that does not fit leaves out its oldest rows.
+If the newest day fits, it gets space first. The months, weeks and other days use the remaining space in that order.
+A list that does not fit leaves out its oldest rows.
 `periods.cut` gives the number of rows that the byte budget left out of each list: `days`, `weeks` and `months`.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
 In the largest cases, the 900 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
