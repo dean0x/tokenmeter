@@ -10,13 +10,23 @@ const MAX_PATH_BYTES = 64 * 1024;
 const MAX_PATH_ENTRIES = 256;
 const SHARED_WRITE = 0o022;
 
-export interface ResolvedCodex {
+interface ResolvedTool {
   readonly path: string;
   readonly binKey: string;
   readonly searchPath: string;
 }
 
-interface CodexPathDeps {
+export interface ResolvedCodex extends ResolvedTool {
+  readonly tool?: "codex";
+}
+
+export interface ResolvedAgy extends ResolvedTool {
+  readonly tool: "agy";
+}
+
+type Tool = "codex" | "agy";
+
+interface PathDeps {
   readonly uid: number;
   readonly stat?: (path: string) => Stats;
 }
@@ -25,7 +35,7 @@ function privateEntry(info: Stats, uid: number): boolean {
   return (info.uid === 0 || info.uid === uid) && (info.mode & SHARED_WRITE) === 0;
 }
 
-function privateFolder(path: string, deps: CodexPathDeps): boolean {
+function privateFolder(path: string, deps: PathDeps): boolean {
   try {
     const info = (deps.stat ?? statSync)(path);
     return info.isDirectory() && privateEntry(info, deps.uid);
@@ -34,26 +44,37 @@ function privateFolder(path: string, deps: CodexPathDeps): boolean {
   }
 }
 
-function pathFolders(path: string, deps: CodexPathDeps): readonly string[] {
-  if (path.length > MAX_PATH_BYTES || Buffer.byteLength(path) > MAX_PATH_BYTES) return [];
+function pathFolders(
+  path: string, deps: PathDeps, mayContinue?: () => boolean,
+): Result<readonly string[], "aborted"> {
+  if (path.length > MAX_PATH_BYTES || Buffer.byteLength(path) > MAX_PATH_BYTES) return ok([]);
   const parts = path.split(delimiter);
-  if (parts.length > MAX_PATH_ENTRIES) return [];
-  return [...new Set(parts.filter(isAbsolute))].filter((folder) => privateFolder(folder, deps));
+  if (parts.length > MAX_PATH_ENTRIES) return ok([]);
+  const folders: string[] = [];
+  for (const part of new Set(parts.filter(isAbsolute))) {
+    if (mayContinue?.() === false) return err("aborted");
+    if (privateFolder(part, deps)) folders.push(part);
+  }
+  return ok(folders);
 }
 
-export function resolveCodex(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  deps: CodexPathDeps = defaultDeps(),
-): Result<ResolvedCodex, "missing"> {
+function resolveTool(
+  name: Tool, env: NodeJS.ProcessEnv, platform: NodeJS.Platform, deps: PathDeps, mayContinue?: () => boolean,
+): Result<ResolvedTool, "missing" | "aborted"> {
   if (platform === "win32") return err("missing");
-  const folders = pathFolders(env["PATH"] ?? "", deps);
-  const searchPath = folders.join(delimiter);
-  for (const folder of folders) {
+  const folders = pathFolders(env["PATH"] ?? "", deps, mayContinue);
+  if (!folders.ok) return folders;
+  const searchPath = folders.value.join(delimiter);
+  for (const folder of folders.value) {
+    if (mayContinue?.() === false) return err("aborted");
     try {
-      const path = realpathSync.native(join(folder, "codex"));
+      const path = realpathSync.native(join(folder, name));
+      if (mayContinue?.() === false) return err("aborted");
       const info = (deps.stat ?? statSync)(path);
-      if (!info.isFile() || !privateEntry(info, deps.uid) || !privateFolder(dirname(path), deps)) continue;
+      if (!info.isFile() || !privateEntry(info, deps.uid)) continue;
+      if (mayContinue?.() === false) return err("aborted");
+      if (!privateFolder(dirname(path), deps)) continue;
+      if (mayContinue?.() === false) return err("aborted");
       accessSync(path, constants.X_OK);
       const binKey = createHash("sha256").update(JSON.stringify([path, info.size, info.mtimeMs])).digest("hex");
       return ok({ path, binKey, searchPath });
@@ -63,12 +84,47 @@ export function resolveCodex(
   }
   return err("missing");
 }
-const ENV_KEYS = [
-  "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL",
+
+export function resolveCodex(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  deps: PathDeps = defaultDeps(),
+): Result<ResolvedCodex, "missing"> {
+  const result = resolveTool("codex", env, platform, deps);
+  return result.ok ? result : err("missing");
+}
+
+interface AgyPathOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly deps?: PathDeps;
+  readonly mayContinue?: () => boolean;
+}
+
+export function resolveAgy(
+  env: NodeJS.ProcessEnv,
+  { platform = process.platform, deps = defaultDeps(), mayContinue }: AgyPathOptions = {},
+): Result<ResolvedAgy, "missing" | "aborted"> {
+  const result = resolveTool("agy", env, platform, deps, mayContinue);
+  return result.ok ? ok({ ...result.value, tool: "agy" }) : result;
+}
+
+const AGY_ENV_KEYS = [
+  "HOME", "TMPDIR", "LANG", "LC_ALL",
   "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
   "http_proxy", "https_proxy", "no_proxy", "all_proxy",
   "SSL_CERT_FILE", "SSL_CERT_DIR",
 ] as const;
+
+const ENV_KEYS = [...AGY_ENV_KEYS, "CODEX_HOME"] as const;
+
+const CODEX_APP_ARGS = ["app-server"] as const;
+const CODEX_VERSION_ARGS = ["--version"] as const;
+export const AGY_USAGE_ARGS = Object.freeze(["usage", "--json"] as const);
+export const AGY_VERSION_ARGS = Object.freeze(["--version"] as const);
+
+type CodexArgs = typeof CODEX_APP_ARGS | typeof CODEX_VERSION_ARGS;
+type AgyArgs = typeof AGY_USAGE_ARGS | typeof AGY_VERSION_ARGS;
+type ToolCommand = { readonly tool: "codex"; readonly args: CodexArgs } | { readonly tool: "agy"; readonly args: AgyArgs };
 
 const APP_TIMEOUT_MS = 5_000;
 const APP_OUTPUT_BYTES = 256 * 1024;
@@ -78,7 +134,7 @@ const VERSION_OUTPUT_BYTES = 4 * 1024;
 const KILL_GRACE_MS = 500;
 const INPUT_BYTES = 64 * 1024;
 
-export interface CodexRunOptions {
+interface ToolRunOptions {
   readonly cwd: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
@@ -86,6 +142,9 @@ export interface CodexRunOptions {
   // Check the caller's current permission immediately before each child start.
   readonly mayStart?: () => boolean;
 }
+
+export type CodexRunOptions = ToolRunOptions;
+export type AgyRunOptions = ToolRunOptions;
 
 type Send = (text: string) => boolean;
 
@@ -97,11 +156,13 @@ export interface CodexExchange<T, E> {
   readonly onStop?: (reason: CodexRunError) => Result<T, E> | undefined;
 }
 
-export type CodexRunError = "missing" | "timeout" | "output_limit" | "aborted" | "error";
+type ToolRunError = "missing" | "timeout" | "output_limit" | "aborted" | "error";
+export type CodexRunError = ToolRunError;
+export type AgyRunError = ToolRunError;
 
-function childEnv(searchPath: string, source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function childEnv(searchPath: string, source: NodeJS.ProcessEnv, tool: Tool): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: searchPath };
-  for (const key of ENV_KEYS) {
+  for (const key of tool === "agy" ? AGY_ENV_KEYS : ENV_KEYS) {
     const value = source[key];
     if (value) env[key] = value;
   }
@@ -118,10 +179,11 @@ export function startRefresh(
     const cwd = dataDirExists ? dataDir : dirname(bin);
     const deps = defaultDeps();
     if (!dataDirExists && !privateFolder(cwd, deps)) return err("error");
-    const searchPath = pathFolders(source["PATH"] ?? "", deps).join(delimiter);
+    const folders = pathFolders(source["PATH"] ?? "", deps);
+    if (!folders.ok) return err("error");
     const child = spawn(process.execPath, [bin, "refresh"], {
       shell: false, detached: true, cwd, stdio: "ignore",
-      env: { ...childEnv(searchPath, source), TOKENMETER_DATA_DIR: dataDir },
+      env: { ...childEnv(folders.value.join(delimiter), source, "codex"), TOKENMETER_DATA_DIR: dataDir },
     });
     // A child start can fail after submission. Do not report that to the HUD.
     child.on("error", () => undefined);
@@ -170,16 +232,30 @@ function lineReceiver(maxBytes: number, accept: (text: string) => void, stopped:
   return { receive, finish: () => { if (length > 0) emit(); } };
 }
 
+// The one-shot command can return JSON with or without line breaks.
+function textReceiver(maxBytes: number, accept: (text: string) => void) {
+  const body = Buffer.allocUnsafe(maxBytes);
+  let length = 0;
+  return {
+    receive(chunk: Buffer): boolean {
+      if (length + chunk.length > maxBytes) return false;
+      length += chunk.copy(body, length);
+      return true;
+    },
+    finish: () => accept(body.toString("utf8", 0, length)),
+  };
+}
+
 // Node supplies pipe capture and POSIX process groups without a runtime dependency.
-export async function runCodex<T, E>(
-  codex: ResolvedCodex,
-  args: readonly ["app-server" | "--version"],
-  options: CodexRunOptions,
+async function runTool<T, E>(
+  bin: ResolvedTool,
+  { tool, args }: ToolCommand,
+  options: ToolRunOptions,
   exchange: CodexExchange<T, E>,
-): Promise<Result<T, E | CodexRunError>> {
+): Promise<Result<T, E | ToolRunError>> {
   if (process.platform === "win32") return err("missing");
   if (options.signal?.aborted) return err("aborted");
-  const version = args[0] === "--version";
+  const version = tool === "codex" && args[0] === "--version";
   const maxTimeout = version ? VERSION_TIMEOUT_MS : APP_TIMEOUT_MS;
   const timeout = options.timeoutMs ?? maxTimeout;
   if (!Number.isInteger(timeout) || timeout <= 0 || timeout > maxTimeout || !isAbsolute(options.cwd)) return err("error");
@@ -188,10 +264,10 @@ export async function runCodex<T, E>(
   return new Promise((resolve) => {
     let child: ChildProcessByStdio<Writable, Readable, null>;
     try {
-      if (options.mayStart?.() === false) { resolve(err("aborted")); return; }
-      child = spawn(codex.path, args, {
-        shell: false, detached: true, cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"],
-        env: childEnv(codex.searchPath, options.env ?? process.env),
+      const env = childEnv(bin.searchPath, options.env ?? process.env, tool);
+      if (options.mayStart?.() === false || options.signal?.aborted) { resolve(err("aborted")); return; }
+      child = spawn(bin.path, args, {
+        shell: false, detached: true, cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"], env,
       });
     } catch {
       resolve(err("error"));
@@ -244,14 +320,15 @@ export async function runCodex<T, E>(
       return true;
     };
 
-    const lines = lineReceiver(maxBytes, (text) => {
+    const accept = (text: string) => {
       const result = exchange.onLine(text, send);
       if (result !== undefined) settle(result);
-    }, () => settled);
+    };
+    const output = tool === "agy" ? textReceiver(maxBytes, accept) : lineReceiver(maxBytes, accept, () => settled);
 
     child.stdout.on("data", (chunk: Buffer) => {
       try {
-        if (!lines.receive(chunk)) stop("output_limit");
+        if (!output.receive(chunk)) stop("output_limit");
       } catch {
         stop("error");
       }
@@ -265,7 +342,7 @@ export async function runCodex<T, E>(
       if (settled) return;
       if (code !== 0) { failed(); return; }
       try {
-        lines.finish();
+        output.finish();
         if (!settled) settle(exchange.onExit());
       } catch {
         failed();
@@ -276,6 +353,26 @@ export async function runCodex<T, E>(
     if (options.signal?.aborted) abort();
     else if (exchange.initialInput === undefined) child.stdin.end();
     else if (!send(exchange.initialInput)) failed();
+  });
+}
+
+export function runCodex<T, E>(
+  codex: ResolvedCodex,
+  args: CodexArgs,
+  options: CodexRunOptions,
+  exchange: CodexExchange<T, E>,
+): Promise<Result<T, E | CodexRunError>> {
+  return runTool(codex, { tool: "codex", args }, options, exchange);
+}
+
+export async function runAgy(agy: ResolvedAgy, args: AgyArgs, options: AgyRunOptions): Promise<Result<string, AgyRunError>> {
+  let fixed: AgyArgs;
+  if (args.length === 1 && args[0] === "--version") fixed = AGY_VERSION_ARGS;
+  else if (args.length === 2 && args[0] === "usage" && args[1] === "--json") fixed = AGY_USAGE_ARGS;
+  else return err("error");
+  return runTool(agy, { tool: "agy", args: fixed }, options, {
+    onLine: (text) => ok(text),
+    onExit: () => err("error"),
   });
 }
 
