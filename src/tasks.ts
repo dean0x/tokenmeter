@@ -51,11 +51,13 @@ import {
   folderKey,
   isFeatureName,
   isLabel,
+  isTranscriptId,
   ok,
   parseJson,
   rawTokens,
   sanitizeFeature,
   sanitizeTime,
+  transcriptIds,
 } from "./core.ts";
 import {
   type BucketRow,
@@ -97,7 +99,6 @@ export const SHARE_NOT_READY_LABEL = "not ready yet";
 // The second share shows from this part of the task's weighted tokens on.
 const SECOND_SHARE_MIN_FRACTION = 0.1;
 
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
 const FOLDER_KEY_PATTERN = /^[A-Za-z0-9-]{1,200}$/;
 
 // ---------------------------------------------------------------------------
@@ -475,7 +476,7 @@ export function parseEstimateInput(text: string): Result<EstimateInput, ErrorRec
   if (!body.ok) return body;
   const subscription = body.value["subscription"] ?? "claude";
   const items = listOf(body.value["items"], SYNC_MAX_OPEN_ITEMS);
-  if ((subscription !== "claude" && subscription !== "codex") || items === null) return usageError();
+  if (!isTranscriptId(subscription) || items === null) return usageError();
   const keptItems = keepValid(items, parseOpenItem, (item) => item.key);
   return ok({
     subscription,
@@ -879,7 +880,7 @@ export function taskShares(
   totals: SubscriptionTotals,
   calibrations: Readonly<Record<Provider, Calibration>>,
 ): readonly TaskShare[] {
-  const used = PROVIDERS.filter((provider) => totals[provider].weighted > 0).sort(
+  const used = transcriptIds.filter((provider) => totals[provider].weighted > 0).sort(
     (a, b) => totals[b].weighted - totals[a].weighted,
   );
   const sum = used.reduce((acc, provider) => acc + totals[provider].weighted, 0);

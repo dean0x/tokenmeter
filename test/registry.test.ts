@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
 import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
+import { PROVIDER_IDS } from "../src/rolling.ts";
 import { isSubscriptionRoute } from "../src/store.ts";
+import { parseEstimateInput } from "../src/tasks.ts";
 
 const registry = core.PROVIDERS_REGISTRY;
 
@@ -15,6 +17,20 @@ test("registry role lists keep the route, subscription, scan and view order", ()
   assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
+});
+
+test("rolling views use the registry view list", () => {
+  assert.equal(PROVIDER_IDS, core.viewIds);
+});
+
+test("estimate input accepts only transcript roles", () => {
+  for (const [subscription, entry] of Object.entries(registry)) {
+    const parsed = parseEstimateInput(JSON.stringify({ subscription, items: [] }));
+    assert.deepEqual(parsed, entry.roles.transcript
+      ? core.ok({ subscription, items: [], refused: 0, featuresRefused: 0 })
+      : core.err(core.errorRecord("usage_error")), subscription);
+  }
+  assert.deepEqual(parseEstimateInput('{"subscription":"constructor","items":[]}'), core.err(core.errorRecord("usage_error")));
 });
 
 test("day read lists keep transcript and proxy routes before optional scans", () => {

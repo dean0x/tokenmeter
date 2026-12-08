@@ -20,6 +20,8 @@ import {
   ok,
   percentile,
   rawTokens,
+  sampleOrder,
+  transcriptIds,
   weighted,
 } from "./core.ts";
 import { type FsDeps, defaultDeps } from "./fsafe.ts";
@@ -152,8 +154,6 @@ export interface AnalysisInput {
 // ---------------------------------------------------------------------------
 // Constants (section 4)
 // ---------------------------------------------------------------------------
-
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
 
 // No burn in the first 3 percent of the week.
 const BURN_FREE_FRACTION = 0.03;
@@ -335,6 +335,7 @@ function lastSeenOrNull(sample: QuotaSample | null, observations: readonly Quota
 // These samples already belong to one period, including reset times within
 // the tolerance. Claude takes the latest; Codex takes the highest percent.
 function latestOf(samples: readonly QuotaSample[], provider: Provider): QuotaSample | null {
+  const order = sampleOrder[provider];
   let best: QuotaSample | null = null;
   for (const sample of samples) {
     if (best === null) {
@@ -343,7 +344,17 @@ function latestOf(samples: readonly QuotaSample[], provider: Provider): QuotaSam
     }
     const time = sample.at - best.at;
     const percent = sample.usedPercent - best.usedPercent;
-    if ((provider === "claude" ? time || percent : percent || time) > 0) best = sample;
+    switch (order) {
+      case "latest":
+        if ((time || percent) > 0) best = sample;
+        break;
+      case "highest":
+        if ((percent || time) > 0) best = sample;
+        break;
+      default:
+        order satisfies never;
+        return null;
+    }
   }
   return best;
 }
@@ -451,7 +462,19 @@ interface CalibrationInput {
 // from the week start to the latest sample, divided by its percent. It needs
 // 5 percent, a finished scan (no backlog), and a latest percent at the week high.
 function calibrate(input: CalibrationInput): Calibration {
-  const levels = input.provider === "claude" ? claudeLevels(input.inPeriod) : codexLevels(input.inPeriod);
+  const order = sampleOrder[input.provider];
+  let levels: Level[];
+  switch (order) {
+    case "latest":
+      levels = claudeLevels(input.inPeriod);
+      break;
+    case "highest":
+      levels = codexLevels(input.inPeriod);
+      break;
+    default:
+      order satisfies never;
+      return NOT_READY;
+  }
   const values = intervalValues(levels, input.sums);
   if (values.length >= MIN_INTERVALS) {
     const sorted = [...values].sort((a, b) => a - b);
@@ -536,7 +559,7 @@ export function analyze(input: AnalysisInput): Analysis {
     }
   }
 
-  const subscriptions = PROVIDERS.map((provider): SubscriptionUsage => {
+  const subscriptions = transcriptIds.map((provider): SubscriptionUsage => {
     const week = weeks[provider];
     const inPeriod = samplesOfPeriod(samples, provider, week);
     const latest = latestOf(inPeriod, provider);

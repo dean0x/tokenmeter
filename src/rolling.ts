@@ -1,14 +1,14 @@
 // Rolling views of the log day rows and the overlaid subscription limits.
 import { type CollectState, forecastFrom } from "./analysis.ts";
-import { FIVE_HOUR_MS, ROUTES, providerOf } from "./core.ts";
+import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type ViewId, isTranscriptId, providerOf, viewIds } from "./core.ts";
 import { type DayRows, type DayTotals, shiftDate, topModels, zeroColumns } from "./days.ts";
 import type { Zone } from "./periods.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
 import { type TotalJson, addDay, addInto, datesInHorizon, newSum, totalJson } from "./rollup.ts";
 import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type SubscriptionJson, forecastJson } from "./status.ts";
 
-export const PROVIDER_IDS = ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"] as const;
-export type ProviderId = (typeof PROVIDER_IDS)[number];
+export const PROVIDER_IDS = viewIds;
+export type ProviderId = ViewId;
 
 export { providerOf };
 
@@ -139,7 +139,7 @@ export function limitsOf(subscriptions: readonly Subscription[], quotas: LatestQ
     const provider = rolling?.d30.providers.find((entry) => entry.id === id);
     const use = provider === undefined ? null : { in: provider.in, out: provider.out };
     const hasUse = use !== null && (use.in > 0 || use.out > 0);
-    if (id !== "claude" && id !== "codex") {
+    if (!isTranscriptId(id)) {
       if (hasUse) limits.push({ id, has_limit: false, use_d30: use });
       continue;
     }
@@ -149,7 +149,9 @@ export function limitsOf(subscriptions: readonly Subscription[], quotas: LatestQ
     const five = limitWindow(sub.quota.five_hour, readings.five_hour);
     const week = limitWindow(sub.quota.seven_day, readings.week);
     if (!hasUse && five === null && week === null) continue;
-    const burn = id === "codex" && readings.five_hour.known ? forecastFrom(readings.five_hour, FIVE_HOUR_MS) : null;
+    const burn = PROVIDERS_REGISTRY[id].limits.source === "codex" && readings.five_hour.known
+      ? forecastFrom(readings.five_hour, FIVE_HOUR_MS)
+      : null;
     limits.push({
       id,
       has_limit: true,

@@ -1368,13 +1368,17 @@ test("TP-18: route totals include families below the snapshot model limit", () =
   assert.deepEqual(estimates, []);
 });
 
-test("TP-39: status maps the last collect's Cursor root state to the route", () => {
+test("status uses the Claude root for Proxy and the Cursor root for Cursor", () => {
   const input = buildInput([], []);
-  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"]] as const;
+  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"],
+    [undefined, "skipped"]] as const;
   for (const [cursor, expected] of states) {
-    const roots = { ...input.roots, cursor };
+    const roots = { ...input.roots, claude: "missing" as const, ...(cursor === undefined ? {} : { cursor }) };
     const { routes } = buildStatus({ ...input, roots }).data;
-    assert.equal(routes?.find(({ id }) => id === "cursor")?.root, expected);
+    assert.deepEqual(routes.map(({ id, label, root }) => ({ id, label, root })), [
+      { id: "proxy", label: "Proxy", root: "root_missing" },
+      { id: "cursor", label: "Cursor", root: expected },
+    ]);
   }
 });
 
@@ -1485,6 +1489,25 @@ test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence
     { ...report, ...CURSOR_COUNTERS, cursor_ports_capped: 0.5 },
   ]) {
     const read = save(saved);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
+
+test("the snapshot reader requires the legacy subscription IDs in order", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = buildUsage([]);
+  const [claude, codex] = data.subscriptions;
+  assert.ok(claude !== undefined && codex !== undefined);
+  const save = (subscriptions: readonly unknown[]) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report, stopped: null,
+      data: { ...data, subscriptions } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  assert.equal(save([claude, codex]).ok, true);
+  for (const rows of [[codex, claude], [claude, claude], [claude, { ...codex, id: "gemini" }]]) {
+    const read = save(rows);
     assert.equal(read.ok ? null : read.error.code, "store_corrupt");
   }
 });

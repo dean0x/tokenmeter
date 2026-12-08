@@ -22,14 +22,16 @@
 // line that the log must keep (`keepTime`).
 
 import type { Calibration, TokenTotals } from "./analysis.ts";
-import { BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, TASK_FREEZE_DELAY_MS, compareText, percentile, rawTokens } from "./core.ts";
+import {
+  BASIS_ALL, BASIS_NONE, BASIS_SPENT, BASIS_TYPE, SYNC_MAX_OPEN_ITEMS, TASK_FREEZE_DELAY_MS,
+  type TranscriptId, compareText, percentile, rawTokens,
+} from "./core.ts";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-// The same names as Provider in store.ts. This module imports no store code.
-export type Subscription = "claude" | "codex";
+export type Subscription = TranscriptId;
 
 // The tag that names the type of a task.
 const TYPE_TAG = "type";

@@ -18,8 +18,8 @@
 import { join } from "node:path";
 import {
   CODEX_UTC_DAYS_MAX,
+  PROVIDERS_REGISTRY,
   type Result,
-  ROUTES,
   ROUTE_TOKEN,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
@@ -31,9 +31,14 @@ import {
   asRow,
   compareText,
   isLabel,
+  isTranscriptId,
   ok,
   rawTokens,
+  routeRoot,
   sanitizeModel,
+  statusRouteIds,
+  type StatusRouteId,
+  transcriptIds,
 } from "./core.ts";
 import {
   type Analysis,
@@ -78,7 +83,7 @@ import {
 } from "./estimator.ts";
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
-import type { CodexLatestQuota, LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
+import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import type { PoolConfig } from "./pool.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
@@ -94,11 +99,14 @@ import {
 
 export const STATUS_FILE = "status.json";
 
-const LABELS: Readonly<Record<Provider, string>> = { claude: "Claude", codex: "Codex" };
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
-type StatusRoute = Exclude<(typeof ROUTES)[number], Provider>;
-const STATUS_ROUTES = ROUTES.filter((route): route is StatusRoute => !isSubscriptionRoute(route));
-const ROUTE_LABELS: Readonly<Record<StatusRoute, string>> = { proxy: "Proxy", cursor: "Cursor" };
+type LegacyLimitSource = (typeof PROVIDERS_REGISTRY)[Provider]["limits"]["source"];
+const QUOTA_SOURCES = {
+  record: { snapshot: "record", live: () => "record" },
+  codex: { snapshot: "rollouts", live: codexQuotaSource },
+} as const satisfies Readonly<Record<LegacyLimitSource, {
+  readonly snapshot: QuotaSource;
+  readonly live: (latest: LatestQuotas[Provider]) => QuotaSource;
+}>>;
 const COLLECT_STATES: readonly string[] = ["ok", "counting", "never", "stopped"];
 const ROOT_STATES: readonly string[] = ["scanned", "missing", "skipped", "unsafe"];
 const STOPPED_BY: readonly string[] = ["none", "bytes", "time"];
@@ -191,7 +199,7 @@ export interface SubscriptionOutputJson extends SubscriptionJson {
 }
 
 export interface RouteJson {
-  readonly id: StatusRoute;
+  readonly id: StatusRouteId;
   readonly label: string;
   readonly root: RootName;
   readonly tokens: PeriodTokensJson;
@@ -433,12 +441,13 @@ function quotaFromSamples(latest: SubscriptionUsage["latest"], source: QuotaSour
 
 function subscriptionJson(usage: SubscriptionUsage, root: RootState): SubscriptionJson {
   const id = usage.provider;
+  const { label, limits } = PROVIDERS_REGISTRY[id];
   return {
     id,
-    label: LABELS[id],
+    label,
     endpoint: null,
     root: rootName(root),
-    quota: quotaFromSamples(usage.latest, id === "claude" ? "record" : "rollouts"),
+    quota: quotaFromSamples(usage.latest, QUOTA_SOURCES[limits.source].snapshot),
     week: { start: usage.week.start, end: usage.week.end, kind: usage.week.kind },
     tokens: {
       today: tokensJson(usage.tokens.today),
@@ -973,7 +982,7 @@ function selfCheckJson(check: SelfCheck): SelfCheckJson {
   };
 }
 
-function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJson {
+function routeJson(analysis: Analysis, id: StatusRouteId, root: RootState): RouteJson {
   const columns = { today: newColumns(), week: newColumns(), month: newColumns() };
   // Sum the uncapped families. The model list in the snapshot can omit some of them.
   for (const model of analysis.models) {
@@ -983,7 +992,7 @@ function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJ
   }
   return {
     id,
-    label: ROUTE_LABELS[id],
+    label: PROVIDERS_REGISTRY[id].label,
     root: rootName(root),
     tokens: {
       today: tokensJson(totalsOf(columns.today)),
@@ -1000,7 +1009,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
   const estimates = estimateFromSignals(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION);
   const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
   const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
-  const subscriptions = PROVIDERS.map((provider) => {
+  const subscriptions = transcriptIds.map((provider) => {
     const usage = analysis.subscriptions.find((s) => s.provider === provider);
     return usage === undefined ? null : subscriptionJson(usage, input.roots[provider]);
   }).filter((entry): entry is SubscriptionJson => entry !== null);
@@ -1037,8 +1046,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
-    // Proxy rows use the Claude root.
-    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : input.roots.cursor ?? "skipped")),
+    routes: statusRouteIds.map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs),
@@ -1076,21 +1084,23 @@ function quotaJson(latest: LatestQuota, source: QuotaSource): QuotaJson {
 }
 
 export function claudeQuotaJson(latest: LatestQuota): QuotaJson {
-  return quotaJson(latest, "record");
+  return quotaJson(latest, PROVIDERS_REGISTRY.claude.limits.source);
 }
 
-function codexQuotaJson(latest: CodexLatestQuota): QuotaJson {
-  const { five_hour: five, week } = latest;
-  const fromAppServer = (five.known && five.src === "appserver") || (week.known && week.src === "appserver");
-  return quotaJson(latest, fromAppServer ? "appserver" : "rollouts");
+function codexQuotaSource({ five_hour: five, week }: LatestQuotas[Provider]): QuotaSource {
+  const fromAppServer = (five.known && "src" in five && five.src === "appserver") ||
+    (week.known && "src" in week && week.src === "appserver");
+  return fromAppServer ? "appserver" : "rollouts";
 }
 
 // Use the latest quotas for both forecasts before the share refresh. The weeks
 // and token counts stay from the snapshot, even if a quota reset moved.
 export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number): StatusData {
   const subscriptions = data.subscriptions.map((sub) => {
-    const quota = sub.id === "claude" ? claudeQuotaJson(quotas.claude) : codexQuotaJson(quotas.codex);
-    const week = quotas[sub.id].week;
+    const latest = quotas[sub.id];
+    const source = QUOTA_SOURCES[PROVIDERS_REGISTRY[sub.id].limits.source].live(latest);
+    const quota = quotaJson(latest, source);
+    const { week } = latest;
     const forecast = week.known ? forecastFrom(week) : null;
     return { ...sub, quota, forecast: forecast === null ? null : forecastJson(forecast) };
   });
@@ -1375,8 +1385,7 @@ function isSubscription(value: unknown, id: Provider): boolean {
 }
 
 function isShare(value: unknown): boolean {
-  const row = asRow(value);
-  return row !== null && PROVIDERS.includes(row["subscription"] as Provider);
+  return isTranscriptId(asRow(value)?.["subscription"]);
 }
 
 function isTaskRoutes(value: unknown): boolean {
@@ -1413,7 +1422,7 @@ function isModel(value: unknown): boolean {
   if (row === null || !PERIOD_NAMES.every((period) => isRouteTokens(row[period]))) return false;
   const { name, subscription, route, routes } = row;
   if (typeof name !== "string" || sanitizeModel(name) !== name) return false;
-  if (route === undefined && routes === undefined) return subscription === "claude" || subscription === "codex";
+  if (route === undefined && routes === undefined) return isTranscriptId(subscription);
   if (typeof route !== "string" || !ROUTE_NAME.test(route) || subscription !== (isSubscriptionRoute(route) ? route : null)) return false;
   const splits = asRow(routes);
   if (splits === null || !Object.hasOwn(splits, route)) return false;
@@ -1427,15 +1436,15 @@ function isRoute(value: unknown): value is RouteJson {
   const row = asRow(value);
   if (row === null) return false;
   const { id, label, root } = row;
-  const route = STATUS_ROUTES.find((candidate) => candidate === id);
-  if (route === undefined || label !== ROUTE_LABELS[route]) return false;
+  const route = statusRouteIds.find((candidate) => candidate === id);
+  if (route === undefined || label !== PROVIDERS_REGISTRY[route].label) return false;
   if (root !== "ok" && root !== "root_missing" && root !== "unsafe" && root !== "skipped") return false;
   const tokens = asRow(row["tokens"]);
   return tokens !== null && PERIOD_NAMES.every((period) => isRouteTokens(tokens[period]));
 }
 
 function isRoutes(value: unknown): value is readonly RouteJson[] {
-  return Array.isArray(value) && value.length <= STATUS_ROUTES.length && value.every(isRoute) &&
+  return Array.isArray(value) && value.length <= statusRouteIds.length && value.every(isRoute) &&
     new Set(value.map(({ id }) => id)).size === value.length;
 }
 
@@ -1452,8 +1461,8 @@ function isStatusData(value: unknown): value is SavedStatusData {
   if (collect === null || !isNumber(collect["at"]) || !isNumber(collect["progress_pct"])) return false;
   if (!COLLECT_STATES.includes(String(collect["state"]))) return false;
   const subscriptions = row["subscriptions"];
-  if (!Array.isArray(subscriptions) || subscriptions.length !== PROVIDERS.length) return false;
-  if (!isSubscription(subscriptions[0], "claude") || !isSubscription(subscriptions[1], "codex")) return false;
+  if (!Array.isArray(subscriptions) || subscriptions.length !== transcriptIds.length) return false;
+  if (!transcriptIds.every((id, index) => isSubscription(subscriptions[index], id))) return false;
   const { models, tasks, estimates, routes } = row;
   return (
     (routes === undefined || isRoutes(routes)) &&

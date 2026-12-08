@@ -44,6 +44,7 @@ import {
   ok,
   parseJson,
   quotaPoint,
+  sampleOrder,
   transcriptIds as OBSERVED_PROVIDERS,
 } from "./core.ts";
 import {
@@ -427,14 +428,25 @@ export function pickLatestSample(
   window: QuotaWindow,
   nowMs: number,
 ): QuotaSample | null {
+  const order = sampleOrder[provider];
   let best: QuotaSample | null = null;
   for (const sample of samples) {
     if (sample.provider !== provider || sample.window !== window || sample.resetsAt <= nowMs) continue;
-    // Claude resets fall on whole hours, so exact matches keep the order transitive.
-    if (best !== null && provider === "claude" && sample.resetsAt === best.resetsAt && sample.at !== best.at) {
-      if (sample.at > best.at) best = sample;
-    } else if (best === null || beats(sample, best)) {
-      best = sample;
+    // Exact reset matches keep the order transitive.
+    if (best === null || sample.resetsAt !== best.resetsAt) {
+      if (best === null || sample.resetsAt > best.resetsAt) best = sample;
+      continue;
+    }
+    switch (order) {
+      case "latest":
+        if (sample.at > best.at || (sample.at === best.at && beats(sample, best))) best = sample;
+        break;
+      case "highest":
+        if (beats(sample, best)) best = sample;
+        break;
+      default:
+        order satisfies never;
+        return null;
     }
   }
   return best;
