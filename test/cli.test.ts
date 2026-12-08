@@ -210,7 +210,7 @@ test("a valid config without app_server keeps it off", async (t) => {
 test("config rejects invalid keys and values without creation of a data folder", async (t) => {
   const w = makeWorld(t);
   const inputs = [
-    ["other", "off"], ["kimi_limits", "on"], ["cursor_limits", "on"], ["app_server"],
+    ["other", "off"], ["app_server"],
     ["app_server", "true"], ["gemini_limits", "enabled"], ["app_server", "off", "on"],
   ];
   for (const args of inputs) {

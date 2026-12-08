@@ -12,24 +12,30 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { ERROR_CODES, asRow, parseJson } from "../src/core.ts";
+import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
-import { writeAppServerSetting } from "../src/config.ts";
+import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
+import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
+import { readHud } from "../src/hud.ts";
+import { readLimitsState } from "../src/limits-store.ts";
+import { refresh } from "../src/refresh.ts";
+import { AGY_USAGE_ARGS, AGY_VERSION_ARGS } from "../src/spawn.ts";
+import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.mjs";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
 import { LEDGER_FILE } from "../src/store.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
-import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
+import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 import { probeStarts } from "./spawn-probe.ts";
 
-installSuiteGuard();
+const verifyNetworkGuard = installSuiteGuard();
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
 const HOUR_MS = 3_600_000;
@@ -61,6 +67,7 @@ function filesUnder(root: string): readonly string[] {
     if (dir === undefined) break;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       visited += 1;
+      assert.ok(visited <= MAX_WALK_ENTRIES, "file walk exceeds its limit");
       const path = join(dir, entry.name);
       if (entry.isDirectory()) {
         pending.push(path);
@@ -69,6 +76,7 @@ function filesUnder(root: string): readonly string[] {
       }
     }
   }
+  assert.equal(pending.length, 0, "file walk did not finish");
   return found.sort();
 }
 
@@ -140,6 +148,11 @@ function overLongLine(type: string): string {
   return `{"type":"${type}","note":"${CANARY}${filler}${CANARY}${filler}${CANARY}"}\n`;
 }
 
+function kimiWirePath(box: Sandbox): string {
+  return join(box.home, ".kimi-code", "sessions", "wd_project_012345abcdef",
+    "session_00000000-0000-0000-0000-000000000001", "agents", "main", "wire.jsonl");
+}
+
 // The Codex day folder and the fixture times are on `date`.
 function plantSources(w: World, mtimeMs: number, date: string = FIXTURE_DATE): void {
   const day = join(w.codex, ...date.split("-"));
@@ -153,6 +166,16 @@ function plantSources(w: World, mtimeMs: number, date: string = FIXTURE_DATE): v
   plant(join(day, "rollout-c-own.jsonl"), fixtureText("codex-child-own-meta.jsonl", date), mtimeMs);
   plant(join(day, "rollout-d-corrupt.jsonl"), CODEX_CORRUPT, mtimeMs);
   plant(join(day, "rollout-e-long.jsonl"), overLongLine("event_msg"), mtimeMs);
+  const kimi = kimiWirePath(w.sb);
+  const stamp = Date.parse(`${date}T08:00:00Z`);
+  const usage = { inputOther: 500, output: 30, inputCacheRead: 0, inputCacheCreation: 0 };
+  const model = `kimi-code/${CANARY}`;
+  assert.equal(sanitizeModel(model), model, "the Kimi model passes general model syntax");
+  const base = { type: "usage.record", agentId: "main", usageScope: "turn", time: stamp, usage, model, text: CANARY };
+  plant(kimi, [base, { ...base, model: "kimi-code/k3.1-pro" }, { ...base, type: CANARY },
+    { ...base, agentId: CANARY }, { ...base, usageScope: CANARY }, { ...base, time: CANARY },
+    { ...base, usage: { ...usage, output: CANARY } }].map((line) => JSON.stringify(line)).join("\n") + "\n", mtimeMs);
+  chmodSync(kimi, 0o600);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,33 +240,24 @@ interface Output {
   readonly stderr: string;
 }
 
-function runChild(args: readonly string[], env: Readonly<Record<string, string>>, input: string): Promise<Output> {
-  return new Promise((resolveRun, reject) => {
-    const out: Buffer[] = [];
-    const errs: Buffer[] = [];
-    const child = spawn(BIN, [...args], { env, stdio: ["pipe", "pipe", "pipe"] });
-    child.on("error", reject);
-    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => errs.push(chunk));
-    child.stdin.on("error", () => undefined);
-    child.on("close", (code) =>
-      resolveRun({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(errs).toString("utf8") }),
-    );
-    child.stdin.end(input);
-  });
+function runChild(args: readonly string[], env: NodeJS.ProcessEnv, input: string, preloads: readonly string[] = []): Output {
+  const child = runGuardedBin(args, env, input, preloads);
+  assert.ifError(child.error);
+  assert.equal(child.signal, null);
+  return { code: child.status, stdout: child.stdout, stderr: child.stderr };
 }
 
-async function runHere(w: World, step: Step): Promise<Output> {
+async function runHere(w: World, step: Step, deps = DEPS, env = w.sb.env): Promise<Output> {
   const out: string[] = [];
   const errs: string[] = [];
   const io: CliIo = {
     stdin: Readable.from(step.stdin === "" ? [] : [Buffer.from(step.stdin, "utf8")]),
     stdout: { write: (text) => out.push(text) },
     stderr: { write: (text) => errs.push(text) },
-    env: w.sb.env,
+    env,
     platform: "linux",
     homeDir: w.sb.home,
-    deps: DEPS,
+    deps,
     zone: UTC,
     budget: DEFAULT_BUDGET,
   };
@@ -275,11 +289,28 @@ function assertBadLinesWereRead(collectStdout: string): void {
   }
 }
 
-// The canary is in no data file of the folder.
+function assertCleanText(text: string, where: string): void {
+  assert.doesNotMatch(text, /fake-agy-canary|canary-7f3e|conversation_id/i, `${where}: unexpected reply text`);
+}
+
 function assertNoCanaryStored(step: string, dataDir: string): void {
   for (const file of filesUnder(dataDir)) {
-    assert.equal(readFileSync(file).includes(CANARY), false, `${step}: ${relative(dataDir, file)} holds the canary`);
+    const name = relative(dataDir, file);
+    assertCleanText(name, `${step}: file name`);
+    assertCleanText(readFileSync(file, "utf8"), `${step}: ${name}`);
   }
+}
+
+function assertKimiRows(stdout: string): void {
+  const models = asRow(jsonObject(stdout).data)?.models;
+  assert.ok(Array.isArray(models));
+  const rows = models.flatMap((value: unknown) => {
+    const row = asRow(value);
+    const tokens = asRow(asRow(row?.routes)?.kimi)?.week;
+    return typeof tokens === "number" && tokens > 0 ? [{ model: row?.name, tokens }] : [];
+  });
+  assert.deepEqual(rows.map(({ tokens }) => tokens), [530, 530]);
+  assert.equal(rows.find(({ model }) => model === "other")?.tokens, 530);
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +362,7 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
   for (const step of jsonSteps(w)) {
     const run = await runHere(w, step);
     assert.equal(run.code, 0, `${step.name}: ${run.stdout.slice(0, 200)}`);
-    assert.equal(run.stdout.includes(CANARY), false, `${step.name}: stdout`);
+    assertCleanText(run.stdout, `${step.name}: stdout`);
     assert.equal(run.stdout.split("\n").length, 2, `${step.name}: one line of JSON`);
     assert.equal(run.stderr, "", `${step.name}: stderr`);
     assertNoCanaryStored(step.name, dataDir);
@@ -339,8 +370,9 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
       assertBadLinesWereRead(run.stdout);
       const counters = countersOf(run.stdout);
       assert.equal(counters.cursor_estimates, 1);
-      assert.equal(asRow(counters.skipped)?.bad_field, 2);
+      assert.equal(asRow(counters.skipped)?.bad_field, 4);
     }
+    if (step.name === "status" || step.name === "usage") assertKimiRows(run.stdout);
   }
   assert.ok(filesUnder(dataDir).length >= 3, "the data folder holds files");
 });
@@ -382,7 +414,7 @@ test("proxy collection and parser re-read keep reply text out of output and the 
   assert.equal((await collectWithoutText("next collect")).repeats, 0);
 });
 
-test("TP-10: in child processes, no command prints a canary to stdout or stderr or stores one, record and statusline included", async (t) => {
+test("TP-10: in child processes, no command prints a canary to stdout or stderr or stores one, record and statusline included", (t) => {
   const w = makeWorld(t);
   // The children use the real clock, so the sources are planted shortly before the real now.
   const date = realFixtureDate();
@@ -391,9 +423,9 @@ test("TP-10: in child processes, no command prints a canary to stdout or stderr 
   const env = w.sb.env;
 
   for (const step of jsonSteps(w, date)) {
-    const run = await runChild(step.args, env, step.stdin);
+    const run = runChild(step.args, env, step.stdin);
     assert.equal(run.code, 0, `${step.name}: ${run.stdout.slice(0, 200)}`);
-    assert.equal(run.stdout.includes(CANARY), false, `${step.name}: stdout`);
+    assertCleanText(run.stdout, `${step.name}: stdout`);
     assert.equal(run.stderr, "", `${step.name}: stderr`);
     assertNoCanaryStored(step.name, dataDir);
     if (step.name === "collect") assertBadLinesWereRead(run.stdout);
@@ -401,7 +433,7 @@ test("TP-10: in child processes, no command prints a canary to stdout or stderr 
 
   // record: with a clean input, its output is that input and nothing else.
   const clean = statuslineJson(false);
-  const plain = await runChild(["record"], env, clean);
+  const plain = runChild(["record"], env, clean);
   assert.equal(plain.code, 0);
   assert.equal(plain.stdout, clean);
   assert.equal(plain.stderr, "");
@@ -409,14 +441,14 @@ test("TP-10: in child processes, no command prints a canary to stdout or stderr 
 
   // record: the canary of the input is on stdout only as the copy of the input.
   const marked = statuslineJson(true);
-  const copy = await runChild(["record"], env, marked);
+  const copy = runChild(["record"], env, marked);
   assert.equal(copy.code, 0);
   assert.equal(copy.stdout, marked);
   assert.equal(copy.stderr, "");
   assertNoCanaryStored("record (canary input)", dataDir);
 
   // statusline: the line holds numbers and fixed words only.
-  const line = await runChild(["statusline"], env, marked);
+  const line = runChild(["statusline"], env, marked);
   assert.equal(line.code, 0);
   assert.match(line.stdout, /^Claude wk 40% /);
   assert.equal(line.stdout.includes(CANARY), false, "statusline: stdout");
@@ -426,13 +458,85 @@ test("TP-10: in child processes, no command prints a canary to stdout or stderr 
   // The commands after record and statusline.
   for (const name of ["status", "usage", "doctor"]) {
     const args = name === "doctor" ? [name, "--claude-root", w.claude, "--codex-root", w.codex] : [name];
-    const run = await runChild(args, env, "");
+    const run = runChild(args, env, "");
     assert.equal(run.code, 0, name);
     assert.equal(run.stdout.includes(CANARY), false, `${name}: stdout`);
     assert.equal(run.stderr, "", `${name}: stderr`);
   }
-  assert.deepEqual(filesUnder(w.sb.home), [], "nothing is written under the sandbox home");
+  assert.deepEqual(filesUnder(w.sb.home), [kimiWirePath(w.sb)], "nothing is written under the sandbox home");
 });
+
+const SIX_MINUTES = 360_000;
+const BUCKET = { id: AGY_CANARY, name: AGY_CANARY, window: "weekly", remaining_fraction: 0.75,
+  reset_time: new Date(NOW + DAY_MS).toISOString().replace(".000Z", "Z") };
+const AGY_SUCCESS = { ...AGY_CANARY_REPLY, status: "SUCCESS", duration_seconds: AGY_CANARY, command: { name: "usage", data: {
+  description: AGY_CANARY, groups: [{ name: AGY_CANARY, description: AGY_CANARY, buckets: [BUCKET] }],
+} } };
+
+function clockAt(at: number): string {
+  return `--import=data:text/javascript,${encodeURIComponent(`Date.now = () => ${at};`)}`;
+}
+
+for (const inChild of [false, true]) {
+  for (const [label, reply, exitCode, expected] of [
+    ["unrecognized text", AGY_CANARY_REPLY, 0, "shape"],
+    ["token use", { ...AGY_SUCCESS, usage: { ...AGY_SUCCESS.usage, output_tokens: 1 } }, 0, "shape"],
+    ["agent turn", { ...AGY_SUCCESS, num_turns: 1 }, 0, "shape"],
+    ["process error", AGY_SUCCESS, 1, "error"],
+  ] as const) {
+    test(`TP-58: ${label} never exposes agy reply text (${inChild ? "child" : "in process"})`,
+      { skip: process.platform === "win32" }, async (t) => {
+        const w = makeWorld(t);
+        const { sb: box } = w;
+        const env = { ...box.env, PATH: box.path("bin") };
+        const replies = box.path("agy-replies.json");
+        writeFakeAgy(env.PATH, "reply", "parent");
+        const step = async (args: readonly string[], at: number): Promise<Output> =>
+          inChild ? runChild(args, env, "", [clockAt(at)])
+            : runHere(w, { name: args.join(" "), args, stdin: "" }, { ...DEPS, nowMs: () => at }, env);
+        assert.equal((await step(["collect", "--claude-root", w.claude, "--codex-root", w.codex], NOW)).code, 0);
+        assert.ok(writeAppServerSetting(box.dataDir, "off").ok);
+        assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+        const log = readProviderEstimateLog(box.dataDir, NOW, DEPS);
+        assert.equal(appendProviderEstimateLines(box.dataDir, [{ at: NOW, key: "I-1", subscription: "gemini",
+          unit: "pct", basis: "pct_delta", low: 1, typical: 2, high: 3 }], log, DEPS).appended, 1);
+
+        for (const [at, body, code, outcome] of [
+          [NOW, AGY_SUCCESS, 0, "ok"], [NOW + SIX_MINUTES, reply, exitCode, expected],
+        ] as const) {
+          const deps = { ...DEPS, nowMs: () => at };
+          plant(replies, JSON.stringify({ version: `agy 1.5.22 ${AGY_CANARY}\n`, usage: JSON.stringify(body),
+            stderr: AGY_CANARY, exitCode: code }), at);
+          if (inChild) {
+            const out = await step(["refresh"], at);
+            assert.deepEqual(out, { code: 0, stdout: "", stderr: "" });
+          } else {
+            assert.ok((await refresh(box.dataDir, { homeDir: box.home, env }, deps)).ok);
+          }
+          const state = readLimitsState(box.dataDir, deps);
+          assert.ok(state.ok);
+          assert.equal(state.value.gemini?.outcome, outcome);
+          const current = jsonObject(readFileSync(box.path("data", "provider-limits.json"), "utf8"));
+          assert.equal(asRow(asRow(current.providers)?.gemini)?.good_at, NOW);
+          for (const name of ["status", "usage", "doctor"]) {
+            const out = await step([name], at);
+            assert.equal(out.code, 0, name);
+            assertCleanText(out.stdout + out.stderr, name);
+          }
+          const hud = readHud(BIN, () => ok(null), { env, deps });
+          assert.equal(hud.providers.find(({ id }) => id === "gemini")?.state, outcome === "ok" ? "known" : "unknown");
+          assertCleanText(JSON.stringify(hud), "hud");
+          const line = runChild(["statusline"], env, "", [clockAt(at)]);
+          assert.equal(line.code, 0);
+          assertCleanText(line.stdout + line.stderr, "statusline");
+          assertNoCanaryStored(label, box.dataDir);
+        }
+        for (const file of ["agy-version.json", "config.json", "limits-state.json", "limits-gemini-2026-11.jsonl",
+          "provider-estimates-2026-11.jsonl"]) assert.ok(existsSync(box.path("data", file)), file);
+        assert.equal(readFileSync(box.path("data", "agy-usage-calls"), "utf8").trim().split("\n").length, 2);
+      });
+  }
+}
 
 // Two windows whose paths give one key, with the canary in both paths and so in the key.
 function collisionBody(date: string): string {
@@ -462,7 +566,7 @@ test("TP-10: the folder collision warning of tasks sync holds no path, no folder
   const w = makeWorld(t);
   const here = await runHere(w, { name: "tasks sync (collision)", args: ["tasks", "sync"], stdin: collisionBody(FIXTURE_DATE) });
   assertCleanWarning("in process", here);
-  const child = await runChild(["tasks", "sync"], w.sb.env, collisionBody(realFixtureDate()));
+  const child = runChild(["tasks", "sync"], w.sb.env, collisionBody(realFixtureDate()));
   assertCleanWarning("child process", child);
 });
 
@@ -519,6 +623,113 @@ test("static: only spawn.ts can use child_process, and no source names network c
   }
 });
 
+test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetch ban stays in force", () => {
+  assert.deepEqual(AGY_VERSION_ARGS, ["--version"]);
+  assert.deepEqual(AGY_USAGE_ARGS, ["usage", "--json"]);
+  const adapter = readFileSync(join(REPO, "src", "gemini-limits.ts"), "utf8");
+  assert.match(adapter, /\breadLimits\s*\(/);
+  for (const [name, text] of readAll(sourceFiles())) {
+    assert.doesNotMatch(text, /\.gemini\b|googleapis\.com|(?:accounts|antigravity)\.google\.com|refresh_token|grant_type/i, name);
+    if (name.endsWith("spawn.ts") || name.endsWith("gemini-limits.ts")) {
+      assert.doesNotMatch(text, /["'](?:--prompt(?:-mode)?|-p)["']/, name);
+    }
+  }
+});
+
+const READ_ONLY_ENTRIES = {
+  status: "cli", usage: "cli", hud: "hud", statusline: "statusline", record: "record",
+} as const;
+
+test("TP-57: read commands do not import provider refresh, network or credential modules", () => {
+  const dist = join(REPO, "dist");
+  const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
+    Array.from(readFileSync(file, "utf8").matchAll(/\b(?:from\s+|(?:import|require)\s*(?:\(\s*)?)["']([^"']+)["']/g),
+      (match) => match[1] ?? ""),
+  ]));
+  const forbidden = /(?:^|\/)(?:limits-refresh|providers|gemini-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
+  for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {
+    const pending = new Set([join(dist, `${entry}.js`)]);
+    const seen = new Set<string>();
+    for (let i = 0; i < shipped.size && pending.size > 0; i += 1) {
+      const file = pending.values().next().value;
+      assert.ok(file !== undefined);
+      pending.delete(file);
+      seen.add(file);
+      assert.doesNotMatch(file, forbidden, command);
+      const imports = shipped.get(file);
+      assert.ok(imports !== undefined, `${command}: module missing from build`);
+      for (const specifier of imports) {
+        assert.doesNotMatch(specifier, /^(?:node:)?(?:https?|tls|net|dns|dgram)$/, command);
+        if (!specifier.startsWith(".")) continue;
+        const target = resolve(dirname(file), specifier);
+        if (!seen.has(target)) pending.add(target);
+      }
+    }
+    assert.equal(pending.size, 0, `${command}: import graph exceeds the build`);
+  }
+});
+
+const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;
+
+function unsafeTestChild(text: string): boolean {
+  const namesCredentialSwitch = /\b(?:kimi|cursor)_limits\b/.test(text);
+  return namesCredentialSwitch && /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/.test(text);
+}
+
+test("TP-59: a test with a credential switch uses only the guarded runner for child commands", () => {
+  const key = `${CREDENTIAL_PROVIDERS[0]}_limits`;
+  assert.equal(unsafeTestChild(`writeSwitch(dir, '${key}', 'on'); import { spawn } from 'node:child_process';`), true);
+  assert.equal(unsafeTestChild(`writeSwitch(dir, '${key}', 'on'); runGuardedBin(['refresh'], env);`), false);
+  for (const [name, text] of readAll(filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts")))) {
+    assert.equal(unsafeTestChild(text), false, name);
+  }
+});
+
+test("TP-79: use-only providers have no limit switch, module or destination", (t) => {
+  const w = makeWorld(t);
+  const src = sourceFiles();
+  for (const id of CREDENTIAL_PROVIDERS) {
+    if (PROVIDERS_REGISTRY[id].limits !== null) continue;
+    const key = `${id}_limits`;
+    assert.ok(!switchKeys.some((entry) => entry === key));
+    const run = runChild(["config", key, "on"], w.sb.env, "");
+    assert.equal(run.code, 2);
+    assert.equal(asRow(jsonObject(run.stdout).error)?.code, "usage_error");
+    assert.equal(existsSync(w.sb.dataDir), false);
+    assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
+    const destination = id === "kimi" ? /api\.kimi\.com|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
+    for (const [name, text] of readAll(src)) assert.doesNotMatch(text, destination, name);
+  }
+  if (CREDENTIAL_PROVIDERS.every((id) => PROVIDERS_REGISTRY[id].limits === null)) {
+    for (const name of ["https", "credfile"]) assert.equal(existsSync(join(REPO, "src", `${name}.ts`)), false);
+  }
+});
+
+// Give the real functions invalid inputs as a second barrier against network I/O.
+const NETWORK_PROBE = `
+  import assert from 'node:assert/strict';
+  import { request as httpRequest } from 'node:http';
+  import { request as httpsRequest } from 'node:https';
+  import { connect } from 'node:tls';
+  assert.throws(() => httpRequest('http://['), /Network is disabled in tests/);
+  assert.throws(() => httpsRequest('https://['), /Network is disabled in tests/);
+  assert.throws(() => connect({port: -1}), /Network is disabled in tests/);
+  assert.throws(() => fetch('net-guard:probe'), /Network is disabled in tests/);
+`;
+
+test("TP-59: the suite guard blocks Node network entry points", async () => {
+  await verifyNetworkGuard(4, () => import(`data:text/javascript,${encodeURIComponent(NETWORK_PROBE)}`));
+});
+
+test("TP-59: the guarded child fails even when code catches a network attempt", (t) => {
+  const box = makeSandbox(t);
+  const probe = `--import=data:text/javascript,${encodeURIComponent(NETWORK_PROBE)}`;
+  const child = runGuardedBin(["config"], box.env, "", [probe]);
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.equal(child.stderr, "Network is disabled in tests\n");
+});
+
 test("record and statusline start no process", (t) => {
   const box = makeSandbox(t);
   const env = { ...box.env, PATH: box.path("bin") };
@@ -528,7 +739,7 @@ test("record and statusline start no process", (t) => {
   }
 });
 
-test("status and usage start no process when a Codex refresh is due", async (t) => {
+test("status and usage start no process or write state when Codex and Gemini refreshes are due", async (t) => {
   const w = makeWorld(t);
   const { sb: box } = w;
   const collected = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
@@ -536,6 +747,7 @@ test("status and usage start no process when a Codex refresh is due", async (t) 
   const env = { ...box.env, PATH: box.path("bin") };
   writeFakeCodex(env.PATH, "rpc");
   assert.ok(writeAppServerSetting(box.dataDir, "on").ok);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
   const now = Date.now();
   const stored = storeAppServerReading(box.dataDir, [
     { window: "five_hour", at: now - 120_000, usedPercent: 24, resetsAt: now + HOUR_MS, reached: false },
@@ -546,7 +758,9 @@ test("status and usage start no process when a Codex refresh is due", async (t) 
     const { stdout, starts } = probeStarts(box, command, env);
     assert.deepEqual(starts, [], command);
     assert.equal(jsonObject(stdout).ok, true, command);
-    assert.equal(existsSync(join(box.dataDir, "app-server-calls")), false, command);
+    for (const file of ["app-server-calls", "provider-limits.json", "limits-state.json"]) {
+      assert.equal(existsSync(join(box.dataDir, file)), false, `${command}: ${file}`);
+    }
   }
 });
 
@@ -558,7 +772,7 @@ test("hud starts one detached refresh with a filtered PATH and only the allowed 
   mkdirSync(folder, { mode: 0o700 });
   mkdirSync(shared);
   chmodSync(shared, 0o770);
-  const env = { ...box.env, PATH: [shared, folder].join(delimiter), LANG: "C", CANARY_ONLY: "canary" };
+  const env = { ...box.env, PATH: [shared, folder].join(delimiter), LANG: "C", CANARY_ONLY: "canary", NODE_OPTIONS: "--no-warnings" };
   const bin = realpathSync.native(BIN);
   assert.deepEqual(probeStarts(box, "hud", env).starts, [
     ["spawn", process.execPath, [bin, "refresh"], box.dataDir, true, "ignore", folder,

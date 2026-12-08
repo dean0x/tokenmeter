@@ -28,10 +28,10 @@ export const AGY_CANARY_REPLY = {
   },
 };
 
-export function writeFakeAgy(folder, mode = "reply") {
+export function writeFakeAgy(folder, mode = "reply", repliesScope = "cwd") {
   mkdirSync(folder, { mode: 0o700 });
   const bin = join(folder, "agy");
-  const command = [process.execPath, script, mode].map(quote).join(" ");
+  const command = [process.execPath, script, mode, repliesScope].map(quote).join(" ");
   writeFileSync(bin, `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700, flag: "wx" });
   return bin;
 }
@@ -45,7 +45,7 @@ function descendant() {
   });
 }
 
-function main(mode, args) {
+function main(mode, repliesScope, args) {
   if (mode === "descendant") { descendant(); return; }
   const isVersion = args.length === 1 && args[0] === "--version";
   const isUsage = args.length === 2 && args[0] === "usage" && args[1] === "--json";
@@ -56,10 +56,11 @@ function main(mode, args) {
     if (mode === "env") {
       process.stdout.write(JSON.stringify({ env: process.env, cwd: process.cwd() }));
     } else if (mode === "hang") {
-      const child = spawn(process.execPath, [script, "descendant"], { stdio: ["ignore", "inherit", "ignore"] });
+      const child = spawn(process.execPath, [script, "descendant", repliesScope], { stdio: ["ignore", "inherit", "ignore"] });
       child.once("close", (code) => { process.exitCode = code ?? 1; });
     } else {
-      const replies = JSON.parse(readFileSync("agy-replies.json", "utf8"));
+      const path = repliesScope === "parent" ? "../agy-replies.json" : "agy-replies.json";
+      const replies = JSON.parse(readFileSync(path, "utf8"));
       process.stdout.write(replies[command] ?? "");
       process.stderr.write(replies.stderr ?? "");
       process.exitCode = replies.exitCode ?? 0;
@@ -68,4 +69,4 @@ function main(mode, args) {
   process.stdin.resume();
 }
 
-if (process.argv[1] === script) main(process.argv[2], process.argv.slice(3));
+if (process.argv[1] === script) main(process.argv[2], process.argv[3], process.argv.slice(4));

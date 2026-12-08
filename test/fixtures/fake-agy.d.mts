@@ -25,4 +25,4 @@ export const AGY_CANARY_REPLY: {
   };
 };
 export type FakeAgyMode = "reply" | "env" | "hang";
-export function writeFakeAgy(folder: string, mode?: FakeAgyMode): string;
+export function writeFakeAgy(folder: string, mode?: FakeAgyMode, repliesScope?: "cwd" | "parent"): string;

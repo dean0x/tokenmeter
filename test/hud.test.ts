@@ -213,7 +213,8 @@ test("TP-36 and TP-96: hud requests one detached refresh for a due hold and uses
     outside.push(path);
     assert.fail("Unexpected HUD file access");
   };
-  const { openSync, lstatSync, statSync: stat } = fs;
+  const { accessSync, openSync, lstatSync, statSync: stat } = fs;
+  t.mock.method(fs, "accessSync", (...args: Parameters<typeof accessSync>) => { checked(args[0]); return accessSync(...args); });
   t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => { checked(args[0]); return openSync(...args); });
   t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstatSync>) => { checked(args[0]); return lstatSync(...args); });
   t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
