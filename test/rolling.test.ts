@@ -256,8 +256,28 @@ function attempt(at = NOW, outcome: LimitOutcome = "ok") {
 const ON = { ...EMPTY_LIMITS, switches: { gemini_limits: "on" } } as const;
 const MATCH = { ...ON, state: attempt(), good: ok({ gemini: SAVED }) };
 
-function gemini(input: Parameters<typeof limitsOf>[3]) {
-  return limitsOf(SUBS, QUOTAS, null, input).find(({ id }) => id === "gemini");
+function gemini(input: Parameters<typeof limitsOf>[3], usage: ReturnType<typeof rolling> | null = null) {
+  return limitsOf(SUBS, QUOTAS, usage, input).find(({ id }) => id === "gemini");
+}
+
+for (const [setting, switches] of [["off", { gemini_limits: "off" }], ["absent", {}]] as const) {
+  test(`Gemini reports only use when its switch is ${setting}`, () => {
+    const rows = new DayRows();
+    rows.add(TODAY, "proxy", "gemini-pro", [1, 0, 0, 0, 2], 1);
+    assert.deepEqual(gemini({ ...EMPTY_LIMITS, switches }, rolling(rows)), {
+      id: "gemini", has_limit: false, use_d30: inOut(1, 2),
+    });
+  });
+
+  test(`Gemini reports no row with zero or null use when its switch is ${setting}`, () => {
+    const input = { ...EMPTY_LIMITS, switches };
+    assert.equal(gemini(input, rolling(new DayRows())), undefined);
+    assert.equal(gemini(input), undefined);
+  });
+
+  test(`a saved reading does not keep an unused Gemini row when its switch is ${setting}`, () => {
+    assert.equal(gemini({ ...MATCH, switches }, rolling(new DayRows())), undefined);
+  });
 }
 
 function providerWindow(reason: "few_samples" | "reset_between", point = GEMINI_POINT) {
@@ -272,6 +292,13 @@ test("TP-6: a matched enabled provider reports its known windows and no legacy f
   assert.deepEqual(result.map(({ id }) => id), ["codex", "gemini", "kimi"]);
   assert.deepEqual(result[1], {
     id: "gemini", has_limit: true, use_d30: inOut(1, 2), state: "known", reason: null, last_good_at: NOW,
+    plan: "other", windows: [providerWindow("few_samples")],
+  });
+});
+
+test("Gemini with its switch on reports a saved limit even with zero use", () => {
+  assert.deepEqual(gemini(MATCH, rolling(new DayRows())), {
+    id: "gemini", has_limit: true, use_d30: inOut(0), state: "known", reason: null, last_good_at: NOW,
     plan: "other", windows: [providerWindow("few_samples")],
   });
 });
@@ -326,6 +353,20 @@ test("TP-38: the delta gives burn, percent at reset and the run-out time", (t) =
   assert.partialDeepStrictEqual(sample(0, 75), { forecast: null, forecast_reason: "few_samples" });
   assert.deepEqual(sample(10, 85)?.forecast, {
     burn_pct_per_h: 60, at_reset_pct: 135, runs_out_at: NOW + 25 * MIN, at: NOW + 10 * MIN, basis: "two samples",
+  });
+});
+
+test("a percent decrease in one reset period gives no delta forecast", (t) => {
+  const sample = forecastWorld(t);
+  sample(0, 20);
+  assert.partialDeepStrictEqual(sample(10, 15), { forecast: null, forecast_reason: "negative" });
+});
+
+test("equal percent samples give a zero-burn forecast", (t) => {
+  const sample = forecastWorld(t);
+  sample(0, 20);
+  assert.deepEqual(sample(10, 20)?.forecast, {
+    burn_pct_per_h: 0, at_reset_pct: 20, runs_out_at: null, at: NOW + 10 * MIN, basis: "two samples",
   });
 });
 

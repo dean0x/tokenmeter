@@ -127,7 +127,7 @@ type LegacyWindowJson = LimitPointJson & {
 
 type DeltaForecastJson =
   | { readonly forecast: ForecastJson; readonly forecast_reason?: never }
-  | { readonly forecast: null; readonly forecast_reason: "few_samples" | "reset_between" };
+  | { readonly forecast: null; readonly forecast_reason: "few_samples" | "reset_between" | "negative" };
 type ProviderWindowJson = ProviderWindow & DeltaForecastJson & { readonly source: "provider" };
 
 type Availability = ReturnType<typeof judgeProvider>;
@@ -152,7 +152,7 @@ export type LimitJson =
   }
   | ProviderLimitJson
   | {
-    readonly id: Exclude<ProviderId, LimitId>;
+    readonly id: Exclude<ProviderId, LimitId> | RefreshableId;
     readonly has_limit: false;
     readonly use_d30: UseJson;
   };
@@ -174,6 +174,7 @@ function deltaForecast(point: StoredProviderWindow): DeltaForecastJson {
   if (prev === null) return { forecast: null, forecast_reason: point.reset_between ? "reset_between" : "few_samples" };
   if (!sameLimitPeriod(prev, point)) return { forecast: null, forecast_reason: "reset_between" };
   const burn = (point.pct - prev.pct) / ((point.at - prev.at) / HOUR_MS);
+  if (burn < 0) return { forecast: null, forecast_reason: "negative" };
   return { forecast: forecastJson(projectForecast({ usedPercent: point.pct, resetsAt: point.resets_at, at: point.at }, burn, "two samples")) };
 }
 
@@ -186,10 +187,9 @@ function providerWindow(point: StoredProviderWindow): ProviderWindowJson {
 }
 
 function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, input: ProviderLimitInput): ProviderLimitJson | null {
-  const setting = input.switches[PROVIDERS_REGISTRY[id].limits.switchKey] ?? "off";
-  const { outcome, last_attempt_at: _attempt, windows, ...availability } = judgeProvider(input.state, input.good, { id, setting }, input.nowMs);
+  const { outcome, last_attempt_at: _attempt, windows, ...availability } = judgeProvider(input.state, input.good, { id, setting: "on" }, input.nowMs);
   // Omit an unused, absent tool unless it has a last-good window.
-  if (!hasUse && availability.last_good_at === null && (setting === "off" || outcome === "missing")) return null;
+  if (!hasUse && availability.last_good_at === null && outcome === "missing") return null;
   const saved = input.good.ok ? input.good.value[id] : undefined;
   return {
     id, has_limit: true, use_d30: use, ...availability, plan: saved?.plan ?? "other",
@@ -209,7 +209,7 @@ export function limitsOf(
     const provider = rolling?.d30.providers.find((entry) => entry.id === id);
     const use = provider === undefined ? null : { in: provider.in, out: provider.out };
     const hasUse = use !== null && (use.in > 0 || use.out > 0);
-    if (!hasLimit(id)) {
+    if (!hasLimit(id) || (!isTranscriptId(id) && providers.switches[PROVIDERS_REGISTRY[id].limits.switchKey] !== "on")) {
       if (hasUse) limits.push({ id, has_limit: false, use_d30: use });
       continue;
     }

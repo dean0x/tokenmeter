@@ -79,7 +79,13 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 The table lists public commands. `refresh` is an internal command with no output.
 With no `config.json`, `app_server` is on by default and `gemini_limits` is off.
 If a valid file omits a switch, that switch is off. If the file is invalid, both switches are off.
-A config write keeps the other switch value. If another process holds `config.lock`, the command reports `lock_held` and makes no change.
+A config write keeps the other switch value. It keeps the first 16 unknown keys that meet both conditions:
+
+- The name matches `^[a-z][a-z0-9_]{0,31}$`.
+- The value is `on` or `off`.
+
+The write drops all other unknown keys. It replaces an invalid private config file, including one with an unsupported version.
+If another process holds `config.lock`, the command reports `lock_held` and makes no change.
 
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
@@ -183,7 +189,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | Damaged store file | `store_corrupt` | `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program | `store_newer` | A newer tokenmeter wrote the data. Nothing is written. Update tokenmeter. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window and new providers with limits that are active or have a saved value. It sets their `use_d30` to `null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window. With `gemini_limits` on, it also keeps Gemini, unless the last outcome is `missing` and there is no saved value. These rows have `use_d30: null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See the section about the data folder. |
 | No usable Claude quota | ok, `quota.source: none` | Neither saved window has a usable value. Run `record` or `statusline` from the Claude Code status line. |
 | No usable Codex quota window | ok, `quota.unknown` | The window is `null`. `missing` means no saved window. `bad_shape` means invalid data. A window whose reset time has passed is `stale`. An invalid time or percent gives `out_of_range`. |
@@ -1105,14 +1111,17 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
   `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
-- Gemini has `has_limit: true`. Its row can appear with `d30` use, a saved value or an active switch.
-  If Gemini has no use or saved value, the row does not appear when the switch is off or the last outcome is `missing`.
+- If `gemini_limits` is off or absent, Gemini appears only with nonzero `d30` use, even if a saved value exists.
+  Its row has only `id`, `has_limit: false` and `use_d30`.
+- If `gemini_limits` is on, Gemini has `has_limit: true`.
+  The row does not appear if the last outcome is `missing` and Gemini has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
   The pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other group names map to `other`.
   Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
-  `windows` omits expired windows. If the switch is off or the last attempt failed, the list is empty.
-  A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"` or `"reset_between"`.
+  `windows` omits expired windows. If the last attempt failed, the list is empty.
+  A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
+  The reason is `"negative"` if the used percent falls in the same reset period.
 - Providers without a limit source appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
   Kimi, Cursor, Together and other proxy use have no limit source.
 

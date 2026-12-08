@@ -671,7 +671,7 @@ test("TP-7: status and usage report matched limits from the saved files and no i
   });
 });
 
-test("TP-7: a missing tool with no use is omitted, but switch off retains the last good stamp", async (t) => {
+test("TP-7: status omits Gemini with no use when the tool is missing or its switch is off", async (t) => {
   const w = await providerStatusWorld(t);
   assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "missing", last_good_at: null });
   providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "missing" });
@@ -679,7 +679,7 @@ test("TP-7: a missing tool with no use is omitted, but switch off retains the la
   providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [PROVIDER_WINDOW] });
   const config = await cli(w, ["config", "gemini_limits", "off"]);
   assert.equal(config.code, 0, config.text);
-  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "off", last_good_at: NOW });
+  assert.equal(await geminiLimit(w), undefined);
   assert.deepEqual((await dataOf(w, "doctor")).limits, {
     gemini: { switch: "off", last_attempt_at: NOW, outcome: "missing", state: "unknown" },
   });
