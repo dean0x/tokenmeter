@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
 import { ok } from "../src/core.ts";
 import type { ProviderWindow } from "../src/limits-store.ts";
+import { newProviderLogLines, type ProviderEstimate } from "../src/provider-estimates.ts";
 import { buildStatus, type BuildInput } from "../src/status.ts";
 import { attribute, type TaskEntry } from "../src/tasks.ts";
 import { installSuiteGuard } from "./helpers.ts";
@@ -55,6 +56,27 @@ test("TP-47/49/50/93: five isolated tasks give quartiles, no open spent, and a s
   });
 });
 
+test("four valid percent costs do not give a range", () => {
+  const history = Array.from({ length: 4 }, (_, i) => task(i));
+  const { data } = buildStatus(input(history, brackets(history)));
+  assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "gemini"), {
+    basis: "none", reason: "few_tasks", n: 4, low: null, typical: null, high: null,
+  });
+});
+
+test("a percent range uses the matching type only if at least five costs match", () => {
+  const history = Array.from({ length: 9 }, (_, i) => ({
+    ...task(i, START + i * 30 * MIN), tags: { type: i < 4 ? "review" : "fix" },
+  }));
+  const openItems = [item, { ...item, key: "review-item", tags: { type: "review" } }];
+  const { data } = buildStatus({ ...input(history, brackets(history)), openItems });
+  const gemini = data.provider_estimates?.filter(({ subscription }) => subscription === "gemini");
+  assert.partialDeepStrictEqual(gemini, [
+    { key: item.key, basis: "pct_delta", n: 5, low: 6, typical: 7, high: 8.6 },
+    { key: "review-item", basis: "pct_delta", n: 9, low: 3, typical: 5, high: 8.2 },
+  ]);
+});
+
 test("TP-99/46: adjacent tasks in the same bracket are excluded, but an isolated task adds its delta", () => {
   const history = [task(0, START, START + 5 * MIN), task(1, START + 5 * MIN, START + 10 * MIN), task(2)];
   const samples = [point(START, 10), point(START + 10 * MIN, 20), ...brackets(history.slice(2))];
@@ -105,6 +127,19 @@ test("TP-92/98: relay history gives token ranges even with provider limits off",
   }
 });
 
+test("Kimi and Gemini keep their queue units with or without open items", () => {
+  const configured = input([], []);
+  for (const openItems of [configured.openItems, []]) {
+    const { data } = buildStatus({ ...configured, openItems });
+    assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "kimi"), {
+      unit: "weighted_tokens", n_items: openItems.length,
+    });
+    assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "gemini"), {
+      unit: "pct_window", n_items: openItems.length,
+    });
+  }
+});
+
 test("TP-50: Codex spent uses the open Codex window, not the Claude window", () => {
   const configured = input([], []);
   const [window] = attribute([{ ...task(0), label: item.key, end: null, folderKeys: [] }], []);
@@ -113,6 +148,23 @@ test("TP-50: Codex spent uses the open Codex window, not the Claude window", () 
   assert.equal(data.provider_estimates?.[0]?.subscription, "codex");
   assert.equal(data.provider_estimates?.[0]?.spent, 456);
   assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "codex"), { unit: "pct_week", stat: "mean" });
+});
+
+test("the provider log records only new or changed rows with a closed range, except Claude", () => {
+  const tokens = { key: item.key, subscription: "kimi", unit: "weighted_tokens", basis: "tokens",
+    low: 100, typical: 200, high: 300 } as const;
+  const percent = { key: item.key, subscription: "gemini", unit: "pct", basis: "pct_delta", low: 1, typical: 2, high: 3 } as const;
+  const metadata = { main: false, reason: null, spent: null, n: 5 };
+  const rows: readonly ProviderEstimate[] = [
+    { ...tokens, ...metadata }, { ...percent, ...metadata },
+    { ...tokens, ...metadata, subscription: "claude" }, { ...tokens, ...metadata, subscription: "codex", high: null },
+  ];
+
+  const first = newProviderLogLines(rows, [], NOW);
+  assert.deepEqual(first, [{ ...tokens, at: NOW }, { ...percent, at: NOW }]);
+  assert.deepEqual(newProviderLogLines(rows, first, NOW + MIN), []);
+  const changed = rows.map((row) => row.subscription === "kimi" ? { ...row, typical: 250 } : row);
+  assert.deepEqual(newProviderLogLines(changed, first, NOW + MIN), [{ ...tokens, typical: 250, at: NOW + MIN }]);
 });
 
 test("TP-51: scores use the item key, provider and unit", () => {

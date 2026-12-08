@@ -815,7 +815,8 @@ For unit `pct`, each of `low`, `typical` and `high` is a percent of the provider
 For Gemini, this is pool `gemini`, window `week`.
 
 `provider_queue` names its `unit` and `stat`. Codex gives the mean in percent of its week.
-Other non-Claude rows give the sum of medians in weighted tokens or percent of their window when all items have a range.
+Other non-Claude rows give the sum of medians when all items have a range.
+Their unit is `weighted_tokens` for a token basis and `pct_window` otherwise, even if the queue is empty.
 `collect` records non-Claude predictions in private `provider-estimates-YYYY-MM.jsonl` files, separate from the Claude log.
 `self_check_by_provider` reports scores by provider and unit. The Claude estimate fields and log format stay the same.
 

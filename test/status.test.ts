@@ -22,7 +22,7 @@ import {
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
 import { runCli } from "../src/cli.ts";
-import { SLOT_MS, SNAPSHOT_MAX_MODELS, asRow, parseJson } from "../src/core.ts";
+import { SLOT_MS, SNAPSHOT_MAX_MODELS, SYNC_MAX_OPEN_ITEMS, asRow, parseJson, refreshableIds } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
@@ -1691,6 +1691,85 @@ test("the snapshot reader accepts exactly the model limit and refuses one more v
 
   const refused = save(models);
   assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
+const SAVED_PROVIDER_FIELDS = {
+  provider_estimates: [{ key: "next", subscription: "kimi", main: true, reason: null, basis: "tokens",
+    unit: "weighted_tokens", low: 100, typical: 200, high: 300, spent: null, n: 5 }],
+  provider_queue: [{ subscription: "kimi", unit: "weighted_tokens", stat: "sum_p50", expected: 200,
+    low: 100, high: 300, n_items: 1, reason: null }],
+  self_check_by_provider: [{ subscription: "gemini", unit: "pct", n: 5, hit_rate: 0.8 }],
+} as const;
+const SAVED_DELTA = { id: "gemini", pct: 12, reason: null } as const;
+const SAVED_TASK = { ...task("finished", []), open: false, end: NOW, pool_deltas: [SAVED_DELTA] };
+const SNAPSHOT_CANARY = "CANARY-provider-snapshot";
+
+function statusFromEditedSnapshot(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  const report = emptyReport(sandbox.dataDir);
+  const data = { ...legacyStatusFixture(), ...SAVED_PROVIDER_FIELDS, tasks: [SAVED_TASK] };
+  assert.ok(writeSnapshot(sandbox.dataDir, { stopped: null, report, data }).ok);
+  const path = join(sandbox.dataDir, STATUS_FILE);
+  const parsed = parseJson(readFileSync(path, "utf8"));
+  assert.ok(parsed.ok);
+  const snapshot = asRow(parsed.value);
+  const savedData = asRow(snapshot?.["data"]);
+  assert.ok(snapshot !== null && savedData !== null);
+
+  return async (overrides: object) => {
+    writeFileSync(path, JSON.stringify({ ...snapshot, data: { ...savedData, ...overrides } }), { mode: 0o600 });
+    const output = { stdout: "", stderr: "" };
+    const exit = await runCli(["status"], {
+      stdin: Readable.from([]), stdout: { write: (text) => { output.stdout += text; } },
+      stderr: { write: (text) => { output.stderr += text; } }, env: sandbox.env, homeDir: sandbox.home,
+      platform: process.platform, deps: { ...defaultDeps(), nowMs: () => NOW }, zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
+    });
+    assert.equal(exit, 0);
+    assert.ok(!(output.stdout + output.stderr).includes(SNAPSHOT_CANARY), "The snapshot canary reached the output");
+    const reply = parseJson(output.stdout);
+    assert.ok(reply.ok);
+    const live = asRow(asRow(reply.value)?.["data"]);
+    assert.ok(live !== null);
+    return live;
+  };
+}
+
+test("status drops bad saved provider rows but keeps the valid rows", async (t) => {
+  const status = statusFromEditedSnapshot(t);
+  const { provider_estimates: [estimate], provider_queue: [queue], self_check_by_provider: [check] } = SAVED_PROVIDER_FIELDS;
+  const live = await status({
+    provider_estimates: [{ ...estimate, key: "bad key" }, estimate, { ...estimate, reason: SNAPSHOT_CANARY }],
+    provider_queue: [queue, { ...queue, low: 400 }],
+    self_check_by_provider: [{ ...check, subscription: "unknown" }, check, { ...check, hit_rate: 1.01 }],
+    // Each task has room for only one delta in the current registry.
+    tasks: [SAVED_TASK, { ...SAVED_TASK, label: "bad-pct", pool_deltas: [{ ...SAVED_DELTA, pct: 101 }] },
+      { ...SAVED_TASK, label: "bad-reason", pool_deltas: [{ ...SAVED_DELTA, pct: null, reason: SNAPSHOT_CANARY }] }],
+  });
+  assert.deepEqual(live["provider_estimates"], [estimate]);
+  assert.deepEqual(live["provider_queue"], [queue]);
+  assert.deepEqual(live["self_check_by_provider"], [check]);
+  const tasks = live["tasks"];
+  assert.ok(Array.isArray(tasks));
+  assert.deepEqual(tasks.map((value: unknown) => [asRow(value)?.["label"], asRow(value)?.["pool_deltas"]]),
+    [[SAVED_TASK.label, [SAVED_DELTA]], ["bad-pct", undefined], ["bad-reason", undefined]]);
+});
+
+test("status drops each saved provider list that exceeds its row cap", async (t) => {
+  const status = statusFromEditedSnapshot(t);
+  const { provider_estimates: [estimate], provider_queue: [queue], self_check_by_provider: [check] } = SAVED_PROVIDER_FIELDS;
+  const live = await status({
+    provider_estimates: Array.from({ length: 5 * SYNC_MAX_OPEN_ITEMS + 1 }, (_, i) => ({ ...estimate, key: `open-${i}` })),
+    provider_queue: Array.from({ length: 6 }, () => queue),
+    self_check_by_provider: Array.from({ length: 6 }, () => check),
+    tasks: [{ ...SAVED_TASK, pool_deltas: Array.from({ length: refreshableIds.length + 1 }, () => SAVED_DELTA) }],
+  });
+  assert.deepEqual(live["provider_estimates"], []);
+  assert.deepEqual(live["provider_queue"], []);
+  assert.deepEqual(live["self_check_by_provider"], []);
+  const tasks = live["tasks"];
+  assert.ok(Array.isArray(tasks));
+  assert.partialDeepStrictEqual(tasks, [{ label: SAVED_TASK.label }]);
+  assert.equal(asRow(tasks[0])?.["pool_deltas"], undefined);
 });
 
 test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {

@@ -191,7 +191,7 @@
         "high": 0,
         "n_items": 0,
         "reason": null,
-        "unit": "pct_window",
+        "unit": "weighted_tokens",
         "stat": "sum_p50"
       }
     ],

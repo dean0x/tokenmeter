@@ -208,7 +208,7 @@ export function otherEstimates(subscription: Exclude<RegistryId, TranscriptId>, 
 type Calibrations = Readonly<Record<TranscriptId, Calibration>>;
 
 function queueOf(subscription: Exclude<RegistryId, TranscriptId>, rows: readonly ProviderEstimate[]): ProviderQueue {
-  const unit = rows.some((row) => row.unit === "weighted_tokens") ? "weighted_tokens" : "pct_window";
+  const unit = PROVIDERS_REGISTRY[subscription].estimateBasis === "tokens" ? "weighted_tokens" : "pct_window";
   let expected = 0;
   let low = 0;
   let high = 0;
