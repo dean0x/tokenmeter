@@ -801,22 +801,21 @@ test("TP-59: a test with a credential switch uses only the guarded runner for ch
 test("TP-79: use-only providers have no limit switch, module or destination", (t) => {
   const w = makeWorld(t);
   const src = sourceFiles();
-  for (const id of CREDENTIAL_PROVIDERS) {
-    if (PROVIDERS_REGISTRY[id].limits !== null) continue;
+  const useOnly = CREDENTIAL_PROVIDERS.filter((id) => PROVIDERS_REGISTRY[id].limits === null);
+  assert.ok(useOnly.includes("cursor"), "Cursor stays use-only");
+  for (const id of useOnly) {
     const key = `${id}_limits`;
     assert.ok(!switchKeys.some((entry) => entry === key));
-    const run = runChild(["config", key, "on"], w.sb.env, "");
-    assert.equal(run.code, 2);
+    const run = runGuardedBin(["config", key, "on"], w.sb.env);
+    assert.ifError(run.error);
+    assert.equal(run.signal, null);
+    assert.equal(run.status, 2);
     assert.equal(asRow(jsonObject(run.stdout).error)?.code, "usage_error");
     assert.equal(existsSync(w.sb.dataDir), false);
     assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
     assert.equal(SOURCE_GUARD_EXCEPTIONS.has(join("src", `${id}-limits.ts`)), false);
-    const destination = id === "kimi" ? /api\.kimi\.(?:com|ai)|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
-    for (const [name, text] of readAll(src)) assert.doesNotMatch(text, destination, name);
   }
-  if (CREDENTIAL_PROVIDERS.every((id) => PROVIDERS_REGISTRY[id].limits === null)) {
-    for (const name of ["https", "credfile"]) assert.equal(existsSync(join(REPO, "src", `${name}.ts`)), false);
-  }
+  for (const [name, text] of readAll(src)) assert.doesNotMatch(text, /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i, name);
 });
 
 // Use invalid arguments so the real APIs cannot reach a host.
