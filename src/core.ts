@@ -402,7 +402,7 @@ export const ROUTE_MAX_MODELS_PER_MONTH = 32;
 export const CLAUDE_KEY_SEPARATOR = "|";
 export const CODEX_PROXY_KEY_TAG = "codex";
 export const RESERVED_KEY_TAGS = [CODEX_PROXY_KEY_TAG, "proxy"] as const;
-export const KIMI_MODEL_IDS = ["kimi-k3.1-pro"] as const;
+export const KIMI_MODEL_IDS = ["kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"] as const;
 
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
 
@@ -464,9 +464,13 @@ export function sanitizeTokens(value: unknown): Result<number, "bad_token"> {
 export function sanitizeTime(value: unknown, nowMs: number): Result<number, "bad_time"> {
   if (typeof value !== "string" || value.length > ISO_TIME_MAX_CHARS) return err("bad_time");
   if (!ISO_TIME_PATTERN.test(value)) return err("bad_time");
-  const ms = Date.parse(value);
-  if (!(ms >= EARLIEST_TIME_MS && ms <= nowMs + FUTURE_SLACK_MS)) return err("bad_time");
-  return ok(ms);
+  return sanitizeEpochMs(Date.parse(value), nowMs);
+}
+
+export function sanitizeEpochMs(value: unknown, nowMs: number): Result<number, "bad_time"> {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return err("bad_time");
+  if (!(value >= EARLIEST_TIME_MS && value <= nowMs + FUTURE_SLACK_MS)) return err("bad_time");
+  return ok(value);
 }
 
 // The UTC month of an epoch time as "YYYY-MM", or null for a time that a date

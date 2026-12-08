@@ -191,6 +191,8 @@ const CLAUDE_PREFILTER: readonly string[] = ['"usage"'];
 export const CODEX_PREFILTER: readonly string[] = ["token_count", "session_meta", "turn_context"];
 const CURSOR_PREFILTER: readonly string[] = ['"outcome"'];
 const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
+const KIMI_WORK_DIR = /^wd_.+_[0-9a-f]{12}$/s;
+const KIMI_SESSION_DIR = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KIMI_WALK_MAX_ENTRIES = 100_000;
 const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
 const CURSOR_PORT = /^[1-9][0-9]{0,4}$/;
@@ -490,7 +492,7 @@ function findCursor(finder: Finder, realRoot: string): void {
   }
 }
 
-// sessions/<project>/<session>/agents/main/wire.jsonl. Do not walk below main.
+// sessions/wd_<dirname>_<hash>/session_<uuid>/agents/main/wire.jsonl.
 function findKimi(finder: Finder, root: string, checkAge: boolean): void {
   let remaining = KIMI_WALK_MAX_ENTRIES;
   const canVisit = (): boolean => {
@@ -501,10 +503,12 @@ function findKimi(finder: Finder, root: string, checkAge: boolean): void {
   };
   for (const project of listFolder(finder, "kimi", root)) {
     if (!canVisit()) return;
+    if (!KIMI_WORK_DIR.test(project)) continue;
     const path = join(root, project);
     if (!enterOwnedFolder(finder, "kimi", path)) continue;
     for (const name of listFolder(finder, "kimi", path)) {
       if (!canVisit()) return;
+      if (!KIMI_SESSION_DIR.test(name)) continue;
       const session = join(path, name);
       if (!enterOwnedFolder(finder, "kimi", session)) continue;
       const agents = join(session, "agents");

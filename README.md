@@ -261,14 +261,18 @@ Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI us
 
 ### Direct Kimi use
 
-`collect` reads `~/.kimi-code/sessions/<project>/<session>/agents/main/wire.jsonl`.
+`collect` reads `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`.
+It skips the session index files and agents other than `main`.
 It does not read Kimi credentials or run the Kimi CLI. It ignores `KIMI_CODE_HOME`.
 The sessions root and its parent must be folders that you own. The same rule applies to each folder below the root.
 These folders must not be links or allow group or other writes.
 A wire file must be a private regular file that you own. It must have one hard link and be at most 256 MiB.
 `doctor` shows the root state in `roots.kimi`. Before the first `collect`, make sure that this state is `scanned`.
 
-The reader accepts only the supported `usage.record` shape. Unknown model IDs show as `other`.
+The reader counts only `usage.record` events for the main agent with `usageScope` set to `turn`.
+The `time` field holds epoch milliseconds. Total input is the sum of `inputOther`, `inputCacheRead` and `inputCacheCreation`.
+The reader records cache reads and writes separately. The `output` field holds the output count.
+The known model IDs are `kimi-code/k3.1-pro` and `kimi-code/kimi-for-coding`. Other model IDs show as `other`.
 Direct use has no task folder. Task history can retain raw Kimi totals from relay rows with a task folder.
 
 ## Tasks and tags

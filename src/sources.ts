@@ -11,6 +11,7 @@ import {
   CODEX_PROXY_KEY_TAG,
   CURSOR_ROUTE_ID_PREFIX,
   KIMI_MODEL_IDS,
+  MODEL_NAME_MAX,
   RESERVED_KEY_TAGS,
   type Result,
   type TokenRecord,
@@ -20,6 +21,7 @@ import {
   ok,
   quotaPoint,
   rawTokens,
+  sanitizeEpochMs,
   sanitizeModel,
   sanitizeTime,
   sanitizeTokens,
@@ -247,21 +249,24 @@ export interface KimiEntry {
 
 export function parseKimiRow(row: Row, nowMs: number): Result<KimiEntry, SkipReason> {
   if (row["type"] !== "usage.record") return err("ignored_type");
+  if (row["agentId"] !== "main" || row["usageScope"] !== "turn") return err("bad_field");
+  const at = sanitizeEpochMs(row["time"], nowMs);
+  if (!at.ok) return at;
   const usage = asRow(row["usage"]);
   if (usage === null) return err("no_usage");
-  const at = sanitizeTime(row["timestamp"], nowMs);
-  if (!at.ok) return at;
-  const input = sanitizeTokens(usage["input_tokens"]);
+  const input = sanitizeTokens(usage["inputOther"]);
   if (!input.ok) return input;
-  const output = sanitizeTokens(usage["output_tokens"]);
+  const output = sanitizeTokens(usage["output"]);
   if (!output.ok) return output;
-  const cacheRead = optionalCount(usage["cached_input_tokens"], sanitizeTokens);
+  const cacheRead = sanitizeTokens(usage["inputCacheRead"]);
   if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = sanitizeTokens(usage["inputCacheCreation"]);
+  if (!cacheWrite.ok) return cacheWrite;
   const rawModel = row["model"];
-  const candidate = typeof rawModel === "string" && rawModel.length <= 64 ? rawModel.toLowerCase() : "";
+  const candidate = typeof rawModel === "string" && rawModel.length <= MODEL_NAME_MAX ? rawModel.toLowerCase() : "";
   const model = KIMI_MODEL_IDS.find((id) => id === candidate) ?? "other";
   return ok({ at: at.value, model, folderKey: UNKNOWN_FOLDER,
-    tokens: { input: input.value, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: 0, cacheWrite1h: 0 } });
+    tokens: { input: input.value, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 } });
 }
 
 // ---------------------------------------------------------------------------

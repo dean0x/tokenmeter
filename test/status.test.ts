@@ -2082,7 +2082,7 @@ async function runKimiTestCli(sandbox: ReturnType<typeof makeSandbox>, command: 
   const code = await runCli([command], {
     stdin: Readable.from([]), stdout: { write: (text) => { output.stdout += text; } },
     stderr: { write: (text) => { output.stderr += text; } }, env: { ...sandbox.env, KIMI_CODE_HOME: sandbox.path("ignored") },
-    platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => Date.parse("2026-11-03T12:00:00Z") },
+    platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => Date.parse("2026-11-20T20:00:00Z") },
     zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
   });
   assert.equal(code, 0, output.stdout);
@@ -2092,19 +2092,21 @@ async function runKimiTestCli(sandbox: ReturnType<typeof makeSandbox>, command: 
 
 test("TP-90: collect stores the two 0.8.0 routes and status joins the Kimi row", async (t) => {
   const sb = makeSandbox(t);
-  const wire = join(sb.home, ".kimi-code", "sessions", "p", "s", "agents", "main", "wire.jsonl");
+  const wire = join(sb.home, ".kimi-code", "sessions", "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
   mkdirSync(dirname(wire), { recursive: true });
   writeFileSync(wire, readFileSync(join(import.meta.dirname, "fixtures", "kimi-wire.jsonl")), { mode: 0o600 });
   const relay = join(sb.home, ".claude", "projects", "-work", "relay.jsonl");
   mkdirSync(dirname(relay), { recursive: true });
-  writeFileSync(relay, `${JSON.stringify({ type: "assistant", cwd: "/work", timestamp: "2026-11-03T08:01:00Z",
+  writeFileSync(relay, `${JSON.stringify({ type: "assistant", cwd: "/work", timestamp: "2026-11-20T19:00:00Z",
     message: { id: "relay-1", model: "kimi-k3.1-pro", usage: { input_tokens: 6, output_tokens: 2 } } })}\n`, { mode: 0o600 });
 
   await runKimiTestCli(sb, "collect");
   const { data: saved } = JSON.parse(readFileSync(join(sb.dataDir, STATUS_FILE), "utf8"));
   assert.deepEqual(saved.routes.map(({ id, label }: { id: string; label: string }) => [id, label]), [["proxy", "Proxy"], ["cursor", "Cursor"]]);
   assert.equal(saved.routes[0].tokens.today.input, 6);
-  assert.partialDeepStrictEqual(saved.routes_extra, [{ id: "kimi", label: "Kimi", root: "ok", tokens: { today: { input: 12 } } }]);
+  assert.partialDeepStrictEqual(saved.routes_extra, [{ id: "kimi", label: "Kimi", root: "ok", tokens: {
+    today: { input: 13470, cache_read: 24576, cache_write: 71, cache_write_1h: 0, output: 142 },
+  } }]);
   const live = await runKimiTestCli(sb, "status");
   assert.deepEqual(live.routes, [...saved.routes, ...saved.routes_extra]);
   assert.equal(Object.hasOwn(live, "routes_extra"), false);

@@ -980,13 +980,14 @@ for (const [name, body] of BAD_BODIES) {
 test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cursor off", (t) => {
   const w = makeWorld(t);
   const kimi = join(w.sb.home, ".kimi-code", "sessions");
-  const path = join(kimi, "project", "session", "agents", "main", "wire.jsonl");
-  const line = (timestamp: string) => JSON.stringify({ type: "usage.record", timestamp, model: "kimi-k3.1-pro", usage: { input_tokens: 9, output_tokens: 2 } });
+  const path = join(kimi, "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
+  const line = (iso: string) => JSON.stringify({ type: "usage.record", agentId: "main", model: "kimi-code/kimi-for-coding",
+    usage: { inputOther: 6735, output: 71, inputCacheRead: 12288, inputCacheCreation: 71 }, usageScope: "turn", time: Date.parse(iso) });
   put(path, `${line("2026-11-03T08:00:00Z")}\n${line("2026-10-10T08:00:00Z")}\n`);
   chmodSync(path, 0o600);
   passOk(w, { roots: { claude: null, codex: null, cursor: null, kimi } });
   const rows = dayRows(w);
   for (const date of ["2026-10-10", "2026-11-03"]) {
-    assert.deepEqual(rows.get(date)?.routes.get("kimi"), [9, 0, 0, 0, 2]);
+    assert.deepEqual(rows.get(date)?.routes.get("kimi"), [6735, 71, 0, 12288, 71]);
   }
 });
