@@ -16,7 +16,7 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 | Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect`. `refresh` uses only the tails of recent logs at the default root. |
 | Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
 | Direct Kimi use | `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`. The reader skips lines without the literal `"usage.record"` before it parses JSON. It keeps timestamps, token counts and fixed model IDs, not session text. |
-| Kimi limits | `refresh` reads exactly one of `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`, if `kimi_limits` is on. |
+| Kimi limits | If `kimi_limits` is on, `refresh` reads the contents of at most one slot file. It can check metadata for both `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`. |
 | Gemini | No local Gemini or `agy` files. `refresh` reads the reply from `agy usage --json` and keeps numbers and fixed IDs, not reply text. |
 | Tasks | `tasks sync` and `estimate` read JSON from stdin. |
 

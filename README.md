@@ -813,8 +813,10 @@ A folder-attributed Kimi relay row also counts for Kimi task estimates. Direct K
 `spent` is the cost so far in the open window for the item. Rows with unit `pct` have `spent: null`.
 The row with the largest `spent` has `main: true` and comes first. For this choice, `null` counts as zero.
 
-Claude and Codex use transcript tokens. Kimi uses the costs of finished relay tasks when at least five have costs.
-Cursor has no task estimate basis. Kimi can use percent deltas when it has too few relay tasks.
+Claude and Codex use transcript tokens. Cursor has no task estimate basis.
+Read `unit` on every estimate and queue row. Kimi can change units between reads.
+Kimi uses percent if it has a current, usable `main`/`week` limit and fewer than five finished relay tasks with costs.
+Then its estimates use `pct` and its queue uses `pct_window`. Otherwise both use `weighted_tokens`.
 For a Gemini or Kimi percent estimate, a finished task must last at least five minutes.
 It needs a sample on each side, at most 15 minutes away.
 A bracket that crosses a reset or overlaps another known task gives no delta.
@@ -1148,7 +1150,8 @@ Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. Th
 
 Read `data.providers` for the current Codex, Gemini and Kimi limits. This list excludes Claude and omits expired windows.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
-Each window adds `window_minutes`. It has no `source` or `forecast` field.
+Each window adds `window_minutes`. This value is `null` for a `month` window.
+Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
 `doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini` and `data.limits.kimi`.
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
 

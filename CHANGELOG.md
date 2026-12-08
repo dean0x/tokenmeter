@@ -6,9 +6,13 @@
 - Add `providers` to `hud` for Codex and Gemini. Keep `hud: 1` and the legacy `codex` field. Add `limits.gemini` to `doctor`.
 - Add the `gemini_limits` switch, off by default. Keep the `app_server` default when no config file exists.
 - Count direct Kimi session use. Add `roots.kimi` to `doctor`. Store the Kimi route in `routes_extra` and show it in `routes` in the reply.
-- Add Kimi account limits to `status`, `usage`, `hud` and `doctor` with the `kimi_limits` switch, off by default.
+- Add Kimi account limits to `status`, `usage`, `hud` and `doctor`. The `config` output shows `kimi_limits`, off by default.
 - Add `provider_estimates`, `provider_queue` and `self_check_by_provider`. Keep non-Claude predictions in `provider-estimates-YYYY-MM.jsonl`.
-- Accept Gemini weights in the combined pool. Add `included_weight` and `excluded` to that pool, and `pool_excluded` to tasks with unavailable provider costs.
+- Kimi can use `pct` estimates and the `pct_window` queue unit.
+- `self_check_by_provider` adds a Kimi `pct` row even when `kimi_limits` is off. Rows are unique by provider and unit (`subscription`, `unit`).
+- `TOKENMETER_POOL_WEIGHTS` accepts `gemini` and `kimi` in the combined pool. If Kimi has a weight but no usable limit, the pool lists it in `excluded`. This includes the case when `kimi_limits` is off.
+- Add `included_weight` and `excluded` to the combined pool, and `pool_excluded` to tasks with unavailable provider costs.
+- Show 100 percent when a Kimi window is over its limit. Accept Kimi sign-ins with no expiry time (`expires_at: 0`).
 - Keep the newest day row in `status` and `usage` if it fits. Omit older days first, then weeks, then months.
 - If the Gemini used percent falls in one reset period, omit the delta forecast and report `forecast_reason: "negative"`.
 
