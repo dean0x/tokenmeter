@@ -609,14 +609,40 @@ test("static: no .jsonl file on disk in src or bin", () => {
   assert.deepEqual(files.filter((file) => file.endsWith(".jsonl")).map((file) => relative(REPO, file)), []);
 });
 
+const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
+
+function moduleSpecifiers(text: string): readonly string[] {
+  return Array.from(text.matchAll(/\b(?:from|import|require)\s*(?:\(\s*)?(["'`])([^"'`]+)\1/g), (match) => match[2] ?? "");
+}
+
+function assertNoNetworkModule(text: string, name: string): void {
+  for (const module of NETWORK_MODULES) {
+    const specifier = `node:${module}`;
+    assert.equal(text.includes(specifier), false, `${name} holds ${specifier}`);
+  }
+  for (const specifier of moduleSpecifiers(text)) {
+    assert.equal(NETWORK_MODULES.includes(specifier), false, `${name} holds ${specifier}`);
+  }
+}
+
+test("static: the network module ban rejects bare and node: specifiers", () => {
+  for (const source of [
+    'import https from "https";',
+    "const net = require('net');",
+    'import "http2";',
+    'const http2 = await import("node:http2");',
+  ]) {
+    assert.throws(() => assertNoNetworkModule(source, "probe"), /probe holds /, source);
+  }
+  assert.doesNotThrow(() => assertNoNetworkModule('type ProviderKind = "agy" | "https";', "probe"));
+});
+
 test("static: only spawn.ts can use child_process, and no source names network code or credential files", () => {
-  const banned = [
-    "node:http", "node:https", "node:net", "node:dns", "node:tls", "node:dgram", "WebSocket",
-    "auth.json", "credentials.json", ".netrc",
-  ];
+  const banned = ["WebSocket", "auth.json", "credentials.json", ".netrc"];
   const files = readAll(sourceFiles());
   assert.ok(files.length >= 14, "the source files are found");
   for (const [name, text] of files) {
+    assertNoNetworkModule(text, name);
     for (const word of banned) assert.equal(text.includes(word), false, `${name} holds ${word}`);
     assert.equal(/fetch\s*\(/.test(text), false, `${name} uses fetch`);
     if (name !== join("src", "spawn.ts")) assert.equal(text.includes("child_process"), false, `${name} holds child_process`);
@@ -643,8 +669,7 @@ const READ_ONLY_ENTRIES = {
 test("TP-57: read commands do not import provider refresh, network or credential modules", () => {
   const dist = join(REPO, "dist");
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
-    Array.from(readFileSync(file, "utf8").matchAll(/\b(?:from\s+|(?:import|require)\s*(?:\(\s*)?)["']([^"']+)["']/g),
-      (match) => match[1] ?? ""),
+    moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
   const forbidden = /(?:^|\/)(?:limits-refresh|providers|gemini-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
   for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {
@@ -659,7 +684,7 @@ test("TP-57: read commands do not import provider refresh, network or credential
       const imports = shipped.get(file);
       assert.ok(imports !== undefined, `${command}: module missing from build`);
       for (const specifier of imports) {
-        assert.doesNotMatch(specifier, /^(?:node:)?(?:https?|tls|net|dns|dgram)$/, command);
+        assert.equal(NETWORK_MODULES.includes(specifier.replace(/^node:/, "")), false, `${command}: ${specifier}`);
         if (!specifier.startsWith(".")) continue;
         const target = resolve(dirname(file), specifier);
         if (!seen.has(target)) pending.add(target);
@@ -705,20 +730,45 @@ test("TP-79: use-only providers have no limit switch, module or destination", (t
   }
 });
 
-// Give the real functions invalid inputs as a second barrier against network I/O.
+// Use invalid arguments so the real APIs cannot reach a host.
 const NETWORK_PROBE = `
   import assert from 'node:assert/strict';
-  import { request as httpRequest } from 'node:http';
-  import { request as httpsRequest } from 'node:https';
-  import { connect } from 'node:tls';
-  assert.throws(() => httpRequest('http://['), /Network is disabled in tests/);
-  assert.throws(() => httpsRequest('https://['), /Network is disabled in tests/);
-  assert.throws(() => connect({port: -1}), /Network is disabled in tests/);
-  assert.throws(() => fetch('net-guard:probe'), /Network is disabled in tests/);
+  import { request as httpRequest, get as httpGet } from 'node:http';
+  import { request as httpsRequest, get as httpsGet } from 'node:https';
+  import { connect as http2Connect } from 'node:http2';
+  import { connect as netConnect, createConnection } from 'node:net';
+  import { connect as tlsConnect } from 'node:tls';
+
+  const endpoint = { host: '127.0.0.1', port: -1 };
+  const calls = [
+    ['http.request', () => httpRequest('http://[')],
+    ['http.get', () => httpGet('http://[')],
+    ['https.request', () => httpsRequest('https://[')],
+    ['https.get', () => httpsGet('https://[')],
+    ['http2.connect', () => http2Connect('http://[')],
+    ['net.connect', () => netConnect(endpoint)],
+    ['net.createConnection', () => createConnection(endpoint)],
+    ['tls.connect', () => tlsConnect(endpoint)],
+    ['fetch', () => fetch('net-guard:probe')],
+  ];
+  if (typeof globalThis.WebSocket === 'function') {
+    calls.push(['WebSocket', () => new globalThis.WebSocket('ws://[')]);
+  }
+  const unguarded = [];
+  for (const [name, call] of calls) {
+    try {
+      await call();
+    } catch (error) {
+      if (error?.message === 'Network is disabled in tests') continue;
+    }
+    unguarded.push(name);
+  }
+  assert.deepEqual(unguarded, [], 'Unguarded network entry points: ' + unguarded.join(', '));
 `;
 
 test("TP-59: the suite guard blocks Node network entry points", async () => {
-  await verifyNetworkGuard(4, () => import(`data:text/javascript,${encodeURIComponent(NETWORK_PROBE)}`));
+  const expected = typeof globalThis.WebSocket === "function" ? 10 : 9;
+  await verifyNetworkGuard(expected, () => import(`data:text/javascript,${encodeURIComponent(NETWORK_PROBE)}`));
 });
 
 test("TP-59: the guarded child fails even when code catches a network attempt", (t) => {

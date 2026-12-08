@@ -1,19 +1,27 @@
 import http from "node:http";
+import http2 from "node:http2";
 import https from "node:https";
-import tls from "node:tls";
 import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
+import tls from "node:tls";
 
 const MESSAGE = "Network is disabled in tests";
 
 export function installNetworkGuard(onAttempt = () => {}) {
-  const deny = () => {
+  function deny() {
     onAttempt();
     throw new Error(MESSAGE);
-  };
+  }
   http.request = deny;
+  http.get = deny;
   https.request = deny;
+  https.get = deny;
+  http2.connect = deny;
+  net.connect = deny;
+  net.createConnection = deny;
   tls.connect = deny;
   globalThis.fetch = deny;
+  if (typeof globalThis.WebSocket === "function") globalThis.WebSocket = deny;
   syncBuiltinESMExports();
 }
 
