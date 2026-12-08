@@ -6,8 +6,8 @@
 // and statusline included. The one place where the canary of the input is on
 // stdout is the pass-through of record: record copies its stdin, byte for byte.
 //
-// The static checks forbid network code, credential file names and debug output.
-// Only the spawn module can use `child_process`. The command checks verify which commands start a process.
+// The static checks limit network and child process modules to exact source files.
+// They also check credential file names and debug output.
 // The package has no `.jsonl` files outside the fixtures and names no tool that uses it.
 
 import { test, type TestContext } from "node:test";
@@ -610,19 +610,30 @@ test("static: no .jsonl file on disk in src or bin", () => {
 });
 
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process"];
+const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+  [join("src", "https.ts"), ["node:https", "node:tls"]],
+  [join("src", "spawn.ts"), ["child_process"]],
+]);
 
 function moduleSpecifiers(text: string): readonly string[] {
   return Array.from(text.matchAll(/\b(?:from|import|require)\s*(?:\(\s*)?(["'`])([^"'`]+)\1/g), (match) => match[2] ?? "");
 }
 
-function assertNoNetworkModule(text: string, name: string): void {
-  for (const module of NETWORK_MODULES) {
-    const specifier = `node:${module}`;
-    assert.equal(text.includes(specifier), false, `${name} holds ${specifier}`);
+function assertSourceBoundary(text: string, name: string): void {
+  const allowed = SOURCE_GUARD_EXCEPTIONS.get(name) ?? [];
+  for (const word of BANNED_SOURCE_WORDS) {
+    if (!allowed.includes(word)) assert.equal(text.includes(word), false, `${name} holds ${word}`);
+  }
+  for (const specifier of text.match(/node:[a-z0-9_]+/g) ?? []) {
+    if (!allowed.includes(specifier)) {
+      assert.equal(NETWORK_MODULES.includes(specifier.slice("node:".length)), false, `${name} holds ${specifier}`);
+    }
   }
   for (const specifier of moduleSpecifiers(text)) {
     assert.equal(NETWORK_MODULES.includes(specifier), false, `${name} holds ${specifier}`);
   }
+  assert.equal(/fetch\s*\(/.test(text), false, `${name} uses fetch`);
 }
 
 test("static: the network module ban rejects bare and node: specifiers", () => {
@@ -632,21 +643,27 @@ test("static: the network module ban rejects bare and node: specifiers", () => {
     'import "http2";',
     'const http2 = await import("node:http2");',
   ]) {
-    assert.throws(() => assertNoNetworkModule(source, "probe"), /probe holds /, source);
+    assert.throws(() => assertSourceBoundary(source, "probe"), /probe holds /, source);
   }
-  assert.doesNotThrow(() => assertNoNetworkModule('type ProviderKind = "agy" | "https";', "probe"));
+  assert.doesNotThrow(() => assertSourceBoundary('type ProviderKind = "agy" | "https";', "probe"));
 });
 
-test("static: only spawn.ts can use child_process, and no source names network code or credential files", () => {
-  const banned = ["WebSocket", "auth.json", "credentials.json", ".netrc"];
+test("TP-78: the transport has only the exact HTTPS and TLS exceptions", () => {
+  const transport = join("src", "https.ts");
+  const credfile = join("src", "credfile.ts");
+  const allowed = 'import "node:https"; import "node:tls";';
+  assert.doesNotThrow(() => assertSourceBoundary(allowed, transport));
+  assert.throws(() => assertSourceBoundary(allowed, credfile), /holds node:https/);
+  assert.throws(() => assertSourceBoundary('import "https";', transport), /holds https/);
+  assert.throws(() => assertSourceBoundary('import "node:http";', transport), /holds node:http/);
+  assert.throws(() => assertSourceBoundary('const name = "auth.json";', credfile), /holds auth\.json/);
+  assert.throws(() => assertSourceBoundary('fetch("/");', transport), /uses fetch/);
+});
+
+test("TP-78: source files use only their own guard exceptions", () => {
   const files = readAll(sourceFiles());
   assert.ok(files.length >= 14, "the source files are found");
-  for (const [name, text] of files) {
-    assertNoNetworkModule(text, name);
-    for (const word of banned) assert.equal(text.includes(word), false, `${name} holds ${word}`);
-    assert.equal(/fetch\s*\(/.test(text), false, `${name} uses fetch`);
-    if (name !== join("src", "spawn.ts")) assert.equal(text.includes("child_process"), false, `${name} holds child_process`);
-  }
+  for (const [name, text] of files) assertSourceBoundary(text, name);
 });
 
 test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetch ban stays in force", () => {
@@ -722,6 +739,7 @@ test("TP-79: use-only providers have no limit switch, module or destination", (t
     assert.equal(asRow(jsonObject(run.stdout).error)?.code, "usage_error");
     assert.equal(existsSync(w.sb.dataDir), false);
     assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
+    assert.equal(SOURCE_GUARD_EXCEPTIONS.has(join("src", `${id}-limits.ts`)), false);
     const destination = id === "kimi" ? /api\.kimi\.com|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
     for (const [name, text] of readAll(src)) assert.doesNotMatch(text, destination, name);
   }
