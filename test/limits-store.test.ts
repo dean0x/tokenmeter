@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { chmodSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import type { Result } from "../src/core.ts";
+import { defaultDeps, prepareDataDir } from "../src/fsafe.ts";
+import * as store from "../src/limits-store.ts";
+import { readLatestQuotas } from "../src/quota.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+
+installSuiteGuard();
+
+const NOW = Date.parse("2026-11-03T12:00:00Z");
+const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
+const STATE = "limits-state.json";
+const GOOD = "provider-limits.json";
+const LOG = "limits-gemini-2026-11.jsonl";
+const LOST = ["off", "missing", "unsafe", "too_large", "bad_token", "expired", "auth", "rate", "timeout",
+  "moved", "shape", "old", "unsupported", "zero_limit", "bad_percent", "bad_reset", "error", "stale"] as const;
+
+function value<T, E>(result: Result<T, E>): T {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
+
+function failure<T, E>(result: Result<T, E>): E {
+  assert.ok(!result.ok);
+  return result.error;
+}
+
+function world(t: TestContext) {
+  const { dataDir } = makeSandbox(t);
+  value(prepareDataDir(dataDir));
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const path = (name: string) => join(dataDir, name);
+  return { dataDir, deps, path };
+}
+
+function point(at = NOW, pct = 12) {
+  return { pool: "gemini", window: "week", unit: "percent", over: false, pct, at, resets_at: NOW + DAY } as const;
+}
+
+function update(at = NOW, windows: readonly unknown[] = [point(at)]) {
+  return { gemini: { good_at: at, plan: "other", windows } };
+}
+
+function attempt(outcome: (typeof LOST)[number] | "ok" = "ok", at = NOW) {
+  return { gemini: { attempt_at: at, outcome, next_at: at + 5 * MIN } };
+}
+
+const on = { id: "gemini", setting: "on" } as const;
+
+function file(providers: unknown) {
+  return JSON.stringify({ version: 1, providers });
+}
+
+test("TP-8: a failed attempt gives its fixed code without a write to the last good file", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
+  const { dataDir, deps, path } = world(t);
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(), deps)), { gemini: "ok" });
+  const before = readFileSync(path(GOOD));
+  for (const outcome of LOST) {
+    value(writeLimitsState(dataDir, attempt(outcome, NOW + MIN), deps));
+    const judged = judgeProvider(readLimitsState(dataDir, deps), readProviderLimits(dataDir, deps), on, NOW + MIN);
+    assert.deepEqual(judged, {
+      state: "unknown", reason: outcome, outcome, last_good_at: NOW, last_attempt_at: NOW + MIN, windows: [],
+    });
+    assert.deepEqual(readFileSync(path(GOOD)), before);
+  }
+});
+
+test("TP-9 and TP-55: stamp mismatch, age and switch each make an ok attempt unknown", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
+  const { dataDir, deps } = world(t);
+  value(writeProviderLimits(dataDir, update(), deps));
+  value(writeLimitsState(dataDir, attempt(), deps));
+  const good = readProviderLimits(dataDir, deps);
+  const state = readLimitsState(dataDir, deps);
+  assert.equal(judgeProvider(state, good, on, NOW + 10 * MIN - 1).state, "known");
+  assert.equal(judgeProvider(state, good, on, NOW + 10 * MIN).reason, "stale");
+  assert.equal(judgeProvider(state, good, { ...on, setting: "off" }, NOW).reason, "off");
+  value(writeLimitsState(dataDir, attempt("ok", NOW + 1), deps));
+  assert.deepEqual(judgeProvider(readLimitsState(dataDir, deps), good, on, NOW + 1), {
+    state: "unknown", reason: "error", outcome: "ok", last_good_at: NOW, last_attempt_at: NOW + 1, windows: [],
+  });
+});
+
+test("TP-100: each window expires at its own reset without a new attempt", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
+  const { dataDir, deps } = world(t);
+  const early = { ...point(), resets_at: NOW + MIN };
+  const late = { ...point(), pool: "claude_gpt", resets_at: NOW + 3 * MIN };
+  value(writeProviderLimits(dataDir, update(NOW, [early, late]), deps));
+  value(writeLimitsState(dataDir, attempt(), deps));
+  const state = readLimitsState(dataDir, deps);
+  const good = readProviderLimits(dataDir, deps);
+  const mixed = judgeProvider(state, good, on, NOW + MIN);
+  assert.equal(mixed.state, "known");
+  assert.deepEqual(mixed.windows[0], { state: "unknown", pool: "gemini", window: "week", reason: "reset" });
+  assert.equal(mixed.windows[1]?.state, "known");
+  const ended = judgeProvider(state, good, on, NOW + 3 * MIN);
+  assert.equal(ended.state, "unknown");
+  assert.equal(ended.reason, "reset");
+});
+
+test("TP-25: invalid state times and codes are refused on read and write", (t) => {
+  const { writeLimitsState, readLimitsState } = store;
+  const { dataDir, deps, path } = world(t);
+  const base = attempt().gemini;
+  const invalid = [
+    { ...base, attempt_at: NOW + MIN + 1 }, { ...base, next_at: NOW + DAY + 1 },
+    { ...base, hold_until: NOW + DAY + 1 }, { ...base, next_at: NOW + 5 * MIN - 1 },
+    { ...base, outcome: "sample-text" }, { ...base, key: "sample-text" },
+  ];
+  for (const gemini of invalid) {
+    writeFileSync(path(STATE), file({ gemini }), { mode: 0o600 });
+    assert.equal(failure(readLimitsState(dataDir, deps)), "shape");
+    assert.equal(failure(writeLimitsState(dataDir, { gemini }, deps)), "shape");
+    assert.equal(readFileSync(path(STATE), "utf8"), file({ gemini }));
+  }
+  writeFileSync(path(STATE), "x".repeat(4097));
+  assert.equal(failure(readLimitsState(dataDir, deps)), "too_large");
+  const valid = { ...base, hold_until: NOW + DAY, key: "a".repeat(64) };
+  value(writeLimitsState(dataDir, { gemini: valid }, deps));
+  assert.deepEqual(value(readLimitsState(dataDir, deps)), { gemini: valid });
+});
+
+test("TP-29 and TP-81: a provider write leaves the legacy quota file byte equal", (t) => {
+  const { writeProviderLimits, writeLimitsState } = store;
+  const { dataDir, deps, path } = world(t);
+  const quota = { usedPercent: 12, resetsAt: NOW + DAY, at: NOW };
+  const legacy = JSON.stringify({ version: 1, claude: { week: quota }, codex: { week: quota } });
+  writeFileSync(path("quota-latest.json"), legacy, { mode: 0o600 });
+  const before = readLatestQuotas(dataDir, NOW, deps);
+  value(writeLimitsState(dataDir, attempt("error"), deps));
+  value(writeProviderLimits(dataDir, update(), deps));
+  value(writeLimitsState(dataDir, attempt(), deps));
+  assert.equal(readFileSync(path("quota-latest.json"), "utf8"), legacy);
+  assert.equal(before.claude.week.known && before.codex.week.known, true);
+  assert.deepEqual(readLatestQuotas(dataDir, NOW, deps), before);
+});
+
+test("TP-31: a file above 16 KiB stays byte equal and does not affect legacy quotas", (t) => {
+  const { writeProviderLimits, readProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  const full = `{"version":1,"providers":{}}${" ".repeat(16 * 1024)}`;
+  writeFileSync(path(GOOD), full, { mode: 0o600 });
+  writeFileSync(path("quota-latest.json"), JSON.stringify({ version: 1, claude: {
+    week: { usedPercent: 10, at: NOW, resetsAt: NOW + DAY },
+  } }), { mode: 0o600 });
+  assert.equal(failure(readProviderLimits(dataDir, deps)), "too_large");
+  assert.equal(failure(writeProviderLimits(dataDir, update(), deps)), "too_large");
+  assert.equal(readFileSync(path(GOOD), "utf8"), full);
+  assert.equal(readLatestQuotas(dataDir, NOW, deps).claude.week.known, true);
+});
+
+test("TP-32: a repeat does not add a log line, and growth past 1 MiB keeps both files unchanged", (t) => {
+  const { writeProviderLimits, readProviderSamples } = store;
+  const { dataDir, deps, path } = world(t);
+  value(writeProviderLimits(dataDir, update(), deps));
+  const log = readFileSync(path(LOG), "utf8");
+  const later = NOW + 5 * MIN;
+  value(writeProviderLimits(dataDir, update(later), { ...deps, nowMs: () => later }));
+  assert.equal(readFileSync(path(LOG), "utf8"), log);
+  const before = readFileSync(path(GOOD), "utf8");
+  const almostFull = log.padEnd(1024 * 1024 - 2, " ");
+  writeFileSync(path(LOG), almostFull);
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(later + 1, [point(later + 1, 15)]), { ...deps, nowMs: () => later })),
+    { gemini: "too_large" });
+  assert.equal(readFileSync(path(LOG), "utf8"), almostFull);
+  assert.equal(readFileSync(path(GOOD), "utf8"), before);
+  assert.deepEqual(readProviderSamples(dataDir, "gemini", ["2026-11", "../outside"], deps), [point()]);
+});
+
+test("TP-32: a full log for an inactive provider does not block the Gemini log", (t) => {
+  const { writeProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  const full = " ".repeat(1024 * 1024);
+  writeFileSync(path("limits-kimi-2026-11.jsonl"), full, { mode: 0o600 });
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(), deps)), { gemini: "ok" });
+  assert.equal(readFileSync(path("limits-kimi-2026-11.jsonl"), "utf8"), full);
+});
+
+test("TP-33: the store files have mode 0600 and reject an unsafe owner, mode or link", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits, readProviderSamples } = store;
+  const { dataDir, deps, path } = world(t);
+  value(writeLimitsState(dataDir, attempt(), deps));
+  value(writeProviderLimits(dataDir, update(), deps));
+  for (const name of [STATE, GOOD, LOG]) assert.equal(statSync(path(name)).mode & 0o777, 0o600);
+  const foreign = { ...deps, uid: deps.uid + 1 };
+  assert.equal(failure(readLimitsState(dataDir, foreign)), "unsafe");
+  assert.equal(failure(readProviderLimits(dataDir, foreign)), "unsafe");
+  assert.deepEqual(readProviderSamples(dataDir, "gemini", ["2026-11"], foreign), []);
+  chmodSync(path(STATE), 0o620);
+  chmodSync(path(LOG), 0o620);
+  assert.equal(failure(readLimitsState(dataDir, deps)), "unsafe");
+  assert.equal(failure(writeLimitsState(dataDir, attempt(), deps)), "unsafe");
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(NOW + 1), deps)), { gemini: "unsafe" });
+  const other = makeSandbox(t);
+  value(prepareDataDir(other.dataDir));
+  symlinkSync(path(GOOD), join(other.dataDir, GOOD));
+  assert.equal(failure(readProviderLimits(other.dataDir, deps)), "unsafe");
+  assert.equal(failure(writeProviderLimits(other.dataDir, update(), deps)), "unsafe");
+});
+
+test("TP-39: the anchor advances at ten minutes and a new reset drops the previous point", (t) => {
+  const { writeProviderLimits, readProviderLimits } = store;
+  const { dataDir, deps } = world(t);
+  for (const offset of [0, 5, 10, 15, 20]) {
+    const at = NOW + offset * MIN;
+    const clock = { ...deps, nowMs: () => at };
+    const next = { ...point(at, 10 + offset), resets_at: NOW + DAY + (offset === 20 ? MIN + 1 : 0) };
+    assert.deepEqual(value(writeProviderLimits(dataDir, update(at, [next]), clock)), { gemini: "ok" });
+    const latest = value(readProviderLimits(dataDir, clock)).gemini?.windows[0];
+    assert.equal(latest?.pct, next.pct);
+    assert.equal(latest?.anchor.at, NOW + (offset === 20 ? 20 : offset >= 10 ? 10 : 0) * MIN);
+    assert.equal(latest?.prev?.at ?? null, offset >= 10 && offset < 20 ? NOW : null);
+  }
+});
+
+test("TP-56: the store copies fixed fields and refuses invalid points without replacing the last good", (t) => {
+  const { writeProviderLimits, readProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  const input: unknown = JSON.parse('{"gemini":{"good_at":' + NOW + ',"plan":"sample-text","windows":[' +
+    JSON.stringify(point()).replace(/}$/, ',"__proto__":{"sample-text":1}}') + ']}}');
+  value(writeProviderLimits(dataDir, input, deps));
+  const before = readFileSync(path(GOOD), "utf8");
+  assert.ok(!before.includes("sample-text"));
+  const at = NOW + 1;
+  for (const [windows, reason] of [
+    [[{ ...point(at), pct: Infinity }], "bad_percent"], [[{ ...point(at), pct: 101 }], "bad_percent"],
+    [[{ ...point(at), pool: "x".repeat(65) }], "shape"], [[{ ...point(at), pool: "x\n" }], "shape"],
+    [Array.from({ length: 9 }, () => point(at)), "shape"], [[Object.create(point(at))], "shape"],
+    [[{ ...point(at), resets_at: at + 8 * DAY + 1 }], "bad_reset"],
+  ] as const) {
+    assert.deepEqual(value(writeProviderLimits(dataDir, update(at, windows), deps)), { gemini: reason });
+    assert.equal(readFileSync(path(GOOD), "utf8"), before);
+  }
+  assert.equal(value(readProviderLimits(dataDir, deps)).gemini?.plan, "other");
+});

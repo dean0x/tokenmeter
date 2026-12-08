@@ -116,6 +116,7 @@ const KIB = 1024;
 const MIB = 1024 * KIB;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
+export const RESET_TOLERANCE_MS = MINUTE_MS;
 
 // Line reader (3.3)
 export const CHUNK_BYTES = 64 * KIB;
@@ -204,6 +205,7 @@ export const HORIZON_DAYS = 7;
 export const FIVE_HOUR_MS = 5 * HOUR_MS;
 export const RESET_SLACK_MS = 5 * MINUTE_MS;
 export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
+export const MONTH_MAX_AHEAD_MS = 31 * 24 * HOUR_MS + RESET_SLACK_MS;
 
 interface ProviderRoles {
   readonly route: boolean;
@@ -572,10 +574,66 @@ export function checkQuotaPoint(
   resetsAtMs: number | null,
   atMs: number,
 ): Result<QuotaPoint, "bad_percent" | "bad_reset"> {
-  if (typeof percent !== "number" || !(percent >= 0 && percent <= PERCENT_MAX)) return err("bad_percent");
+  return checkQuotaBounds(percent, resetsAtMs, atMs, QUOTA_MAX_AHEAD_MS);
+}
+
+function checkQuotaBounds(
+  percent: unknown, resetsAtMs: number | null, atMs: number, maxAheadMs: number,
+): Result<QuotaPoint, "bad_percent" | "bad_reset"> {
+  if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > PERCENT_MAX) return err("bad_percent");
   if (resetsAtMs === null || !Number.isFinite(resetsAtMs)) return err("bad_reset");
-  if (resetsAtMs <= atMs || resetsAtMs > atMs + QUOTA_MAX_AHEAD_MS) return err("bad_reset");
+  if (resetsAtMs <= atMs || resetsAtMs > atMs + maxAheadMs) return err("bad_reset");
   return ok({ usedPercent: percent, resetsAt: resetsAtMs });
+}
+
+export type LimitWindow = "five_hour" | "week" | "month";
+export type WindowPoint = { readonly pct: number; readonly resets_at: number } & (
+  | { readonly unit: "percent"; readonly over: false }
+  | { readonly unit: "usd"; readonly used_cents: number; readonly limit_cents: number; readonly over: boolean }
+);
+
+export function ownField(row: Readonly<Record<string, unknown>> | null, key: string): unknown {
+  return row !== null && Object.hasOwn(row, key) ? row[key] : undefined;
+}
+
+function isCents(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1e9;
+}
+
+export function checkWindowPoint(
+  window: LimitWindow, input: unknown, atMs: number,
+): Result<WindowPoint, "shape" | "zero_limit" | "bad_percent" | "bad_reset"> {
+  if (!Number.isFinite(atMs)) return err("bad_reset");
+  const row = asRow(input);
+  const unit = ownField(row, "unit");
+  const reset = ownField(row, "resets_at");
+  const resetsAt = typeof reset === "number" ? reset : null;
+  const bound = (pct: unknown) => {
+    switch (window) {
+      case "month": return checkQuotaBounds(pct, resetsAt, atMs, MONTH_MAX_AHEAD_MS);
+      case "week": return checkQuotaPoint(pct, resetsAt, atMs);
+      case "five_hour": {
+        const checked = checkQuotaPoint(pct, resetsAt, atMs);
+        if (checked.ok && !fitsFiveHour(atMs, checked.value.resetsAt)) return err("bad_reset" as const);
+        return checked;
+      }
+      default:
+        window satisfies never;
+        return err("shape" as const);
+    }
+  };
+  if (unit === "percent") {
+    const point = bound(ownField(row, "pct"));
+    return point.ok ? ok({ unit, pct: point.value.usedPercent, resets_at: point.value.resetsAt, over: false }) : point;
+  }
+  if (unit !== "usd") return err("shape");
+  const used = ownField(row, "used_cents");
+  const limit = ownField(row, "limit_cents");
+  if (!isCents(used) || !isCents(limit)) return err("shape");
+  if (limit === 0) return err("zero_limit");
+  const point = bound(Math.min(PERCENT_MAX, used / limit * PERCENT_MAX));
+  if (!point.ok) return point;
+  return ok({ unit, pct: point.value.usedPercent, resets_at: point.value.resetsAt, used_cents: used, limit_cents: limit, over: used > limit });
 }
 
 // Same rule for a reading whose reset time is in epoch seconds or milliseconds.

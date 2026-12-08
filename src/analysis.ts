@@ -11,6 +11,7 @@
 import {
   CODEX_UTC_DAYS_MAX,
   PERCENT_MAX,
+  RESET_TOLERANCE_MS,
   ROUTES,
   type Result,
   TOKEN_BUCKETS,
@@ -158,7 +159,7 @@ export interface AnalysisInput {
 // No burn in the first 3 percent of the week.
 const BURN_FREE_FRACTION = 0.03;
 // Two reset times this close are the same reset period.
-export const RESET_TOLERANCE_MS = 60_000;
+export { RESET_TOLERANCE_MS } from "./core.ts";
 
 const MIN_INTERVAL_MS = HOUR_MS;
 const MIN_INTERVAL_POINTS = 5;

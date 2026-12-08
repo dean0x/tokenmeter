@@ -563,7 +563,7 @@ export function removeOldTemps(dir: string, nowMs: number, minAgeMs: number, cap
 // A private log may end with a complete or partial record but no newline.
 // Keep that record separate from the next one. Read at most one byte.
 function privateLogPrefix(fd: number, info: Stats, uid: number, cap: number): Result<string, FsError> {
-  if (!isOwnPrivateFile(info, uid)) return err(UNSAFE_FILE);
+  if (!isOwnPrivateFile(info, uid) || info.nlink !== 1) return err(UNSAFE_FILE);
   if (info.size >= cap) return err({ code: "too_large", sys: null });
   if (info.size === 0) return ok("");
   const last = Buffer.alloc(1);
@@ -598,6 +598,10 @@ export function appendLine(path: string, line: string, deps: FsDeps = defaultDep
     return prefix;
   }
   const data = Buffer.from(`${prefix.value}${line}\n`, "utf8");
+  if (privateLogCap !== undefined && stat.value.size + data.length > privateLogCap) {
+    closeFd(fd);
+    return err({ code: "too_large", sys: null });
+  }
   const wrote = attemptFs(() => writeSync(fd, data));
   const closed = attemptFs(() => closeSync(fd));
   if (!wrote.ok) return wrote;
