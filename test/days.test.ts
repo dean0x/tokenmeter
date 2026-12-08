@@ -453,6 +453,15 @@ test("TP-5, TP-47: on an existing days file, only a pending route gets a backfil
   assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null } });
 });
 
+test("only an enabled Cursor scan adds Cursor to the pending backfill routes", (t) => {
+  const w = makeWorld(t);
+  const setup = { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 };
+  const base = ["claude", "codex", "proxy"];
+  assert.deepEqual(must(Store.open(w.data, setup, DEPS)).pendingBackfillRoutes, base);
+  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: false }, DEPS)).pendingBackfillRoutes, base);
+  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: true }, DEPS)).pendingBackfillRoutes, [...base, "cursor"]);
+});
+
 test("TP-5: when days.json is absent, open rebuilds the proxy day totals from buckets", (t) => {
   const w = makeWorld(t);
   const date = "2026-09-10";

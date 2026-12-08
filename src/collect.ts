@@ -24,6 +24,8 @@ import {
   err,
   ok,
   routeOfClaudeKey,
+  scanEnabled,
+  scanIds as SCAN_SOURCES,
 } from "./core.ts";
 import { cutoffDateOf } from "./days.ts";
 import {
@@ -190,7 +192,6 @@ const CURSOR_MAX_PORTS = 64;
 const CURSOR_FILE_NAMES = [
   "cursor-usage.jsonl", ...Array.from({ length: 7 }, (_, i) => `cursor-usage.${i + 1}.jsonl`),
 ];
-const SCAN_SOURCES = ["claude", "codex", "cursor"] as const;
 const MAX_FILES_PER_PASS = 100_000;
 const SUBAGENTS_FOLDER = "subagents";
 const JSONL_SUFFIX = ".jsonl";
@@ -1030,9 +1031,9 @@ function runPass(
   hold: LockHold,
 ): Result<CollectReport, CollectError> {
   const zone = input.zone ?? localZone();
-  const readCursor = typeof input.roots.cursor === "string";
+  const scanFlags = { readCursor: typeof input.roots.cursor === "string" };
   const opened = Store.open(input.dataDir, {
-    zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, readCursor,
+    zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, ...scanFlags,
   }, deps);
   if (!opened.ok) return err(toCollectError(opened.error));
   const store = opened.value;
@@ -1114,7 +1115,7 @@ function runPass(
   // horizon, so that a listing which stays incomplete cannot grow the ledger
   // without end.
   for (const provider of SCAN_SOURCES) {
-    if (provider === "cursor" && !readCursor) continue;
+    if (!scanEnabled(provider, scanFlags)) continue;
     if (found.roots[provider] === "scanned" && !found.finder.incomplete[provider]) {
       store.ledgerRetain(provider, seen[provider]);
     } else {

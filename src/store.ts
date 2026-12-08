@@ -43,19 +43,21 @@ import {
   HORIZON_DAYS,
   LOCK_STALE_MS,
   MODEL_TOKEN,
+  type Provider,
   type Result,
   ROUTE_MAX_MODELS_PER_MONTH,
   ROUTE_TOKEN,
   SLOT_MS,
   STORE_VERSION,
-  SUBSCRIPTIONS,
+  type ScanFlags,
   TOKEN_BUCKETS,
   err,
   isProxyKey,
+  isTranscriptId as isSubscriptionRoute,
   ok,
   routeOfClaudeKey,
 } from "./core.ts";
-import { DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES, TRANSCRIPT_READ_ROUTES, cutoffDateOf, isDateName, localDateOf } from "./days.ts";
+import { DAYS_FILE, type DayMark, DayRows, type DayTotals, type READ_ROUTES, cutoffDateOf, isDateName, localDateOf, readRoutesFor } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
 import { type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
@@ -64,11 +66,7 @@ import { type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
 // Names, caps and time
 // ---------------------------------------------------------------------------
 
-export type Provider = (typeof SUBSCRIPTIONS)[number];
-
-export function isSubscriptionRoute(route: string): route is Provider {
-  return route === "claude" || route === "codex";
-}
+export { type Provider, isSubscriptionRoute };
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -676,12 +674,10 @@ interface ClaudeLookup {
 
 // What open needs besides the folder: the zone of the local days, the time of the
 // pass, and the most message keys that the backfill holds in memory.
-export interface StoreSetup {
+export interface StoreSetup extends ScanFlags {
   readonly zone: Zone;
   readonly nowMs: number;
   readonly backfillKeys: number;
-  // Enable only for a caller that scans Cursor files during backfill.
-  readonly readCursor?: boolean;
 }
 
 export class Store {
@@ -748,7 +744,7 @@ export class Store {
       const saved = this.#savedCursor.get(key);
       if (saved === undefined || entry.offset < saved.offset) this.#savedCursor.set(key, entry);
     }
-    this.#readRoutes = setup.readCursor === true ? READ_ROUTES : TRANSCRIPT_READ_ROUTES;
+    this.#readRoutes = readRoutesFor(setup);
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;

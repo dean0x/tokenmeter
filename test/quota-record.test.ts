@@ -383,7 +383,8 @@ test("read samples: bad lines and out of range lines are skipped, good ones kept
     sampleLine({ provider: "claude", window: "week", at: NOW - HOUR_MS, usedPercent: 10, resetsAt: NOW - 2 * HOUR_MS }),
     sampleLine({ provider: "claude", window: "week", at: NOW + HOUR_MS, usedPercent: 10, resetsAt: WEEK_RESET_MS }),
     sampleLine({ provider: "claude", window: "week", at: NOW - HOUR_MS, usedPercent: 10, resetsAt: NOW + 20 * DAY_MS }),
-    JSON.stringify({ p: "other", w: "week", at: NOW - HOUR_MS, pct: 10, reset: WEEK_RESET_MS }),
+    ...["other", "cursor", "gemini", "kimi", "proxy", "constructor", null].map((p) =>
+      JSON.stringify({ p, w: "week", at: NOW - HOUR_MS, pct: 10, reset: WEEK_RESET_MS })),
     JSON.stringify({ p: "claude", w: "month", at: NOW - HOUR_MS, pct: 10, reset: WEEK_RESET_MS }),
   ];
   writeFileSync(join(w.dir, quotaMonthFile(NOW)), `${lines.join("\n")}\n`, { mode: 0o600 });

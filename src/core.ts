@@ -197,9 +197,6 @@ export const TASK_HISTORY_MAX = 5000;
 export const SLOT_MS = 15 * MINUTE_MS;
 export const HORIZON_DAYS = 7;
 
-export const ROUTES = ["claude", "codex", "proxy", "cursor"] as const;
-export const SUBSCRIPTIONS = ["claude", "codex"] as const;
-
 // ---------------------------------------------------------------------------
 // Provider registry
 // ---------------------------------------------------------------------------
@@ -336,6 +333,15 @@ function idsWithRole<Role extends keyof ProviderRoles>(role: Role): readonly Ids
 
 export const routeIds = idsWithRole("route");
 export const transcriptIds = idsWithRole("transcript");
+export const ROUTES = routeIds;
+export const SUBSCRIPTIONS = transcriptIds;
+
+const transcriptIdSet: ReadonlySet<unknown> = new Set(transcriptIds);
+
+export function isTranscriptId(id: unknown): id is TranscriptId {
+  return transcriptIdSet.has(id);
+}
+
 export const viewIds = idsWithRole("view");
 export const scanIds = idsWithRole("scan");
 export const statusRouteIds: readonly StatusRouteId[] =
@@ -370,6 +376,14 @@ export const scanFlag = {
   codex: "always",
   cursor: "readCursor",
 } as const satisfies Readonly<Record<ScanId, "always" | "readCursor">>;
+
+type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
+export type ScanFlags = Readonly<Partial<Record<ScanSwitch, boolean>>>;
+
+export function scanEnabled(id: ScanId, flags: ScanFlags): boolean {
+  const flag = scanFlag[id];
+  return flag === "always" || flags[flag] === true;
+}
 
 export function providerOf(route: RouteId, rawModel: string): ViewId {
   if (route !== "proxy") return route;

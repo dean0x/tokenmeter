@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
+import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
+import { isSubscriptionRoute } from "../src/store.ts";
 
 const registry = core.PROVIDERS_REGISTRY;
 
@@ -11,8 +13,20 @@ test("registry role lists keep the route, subscription, scan and view order", ()
   assert.deepEqual(core.statusRouteIds, ["proxy", "cursor"]);
   assert.deepEqual(core.scanIds, ["claude", "codex", "cursor"]);
   assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"]);
-  assert.deepEqual(core.ROUTES, core.routeIds);
-  assert.deepEqual(core.SUBSCRIPTIONS, core.transcriptIds);
+  assert.equal(core.ROUTES, core.routeIds);
+  assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
+});
+
+test("day read lists keep transcript and proxy routes before optional scans", () => {
+  assert.deepEqual(TRANSCRIPT_READ_ROUTES, ["claude", "codex", "proxy"]);
+  assert.deepEqual(READ_ROUTES, core.routeIds);
+});
+
+test("the subscription check accepts only transcript roles", () => {
+  for (const [id, entry] of Object.entries(registry)) {
+    assert.equal(isSubscriptionRoute(id), entry.roles.transcript, id);
+  }
+  assert.equal(isSubscriptionRoute("constructor"), false);
 });
 
 test("registry labels cover all routes and views", () => {
@@ -32,10 +46,8 @@ test("status route policies keep the Claude proxy root and the legacy snapshot r
   assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra" });
 });
 
-test("the route list excludes Cursor reads unless its flag is set", () => {
+test("the scan policy requires a flag only for Cursor", () => {
   assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor" });
-  const withoutCursor = core.routeIds.filter((id) => id === "proxy" || core.scanFlag[id] === "always");
-  assert.deepEqual(withoutCursor, ["claude", "codex", "proxy"]);
 });
 
 test("only the base limits and their switches are in the registry", () => {
