@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
+import { writeSwitch } from "../src/config.ts";
 import { ok } from "../src/core.ts";
+import { writeLimitsState } from "../src/limits-store.ts";
 import { defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { acquireRefreshLock, appServerGate, backoffMs, readRefreshState, refreshGate, writeRefreshState, type RefreshOutcome, type RefreshState } from "../src/gate.ts";
 import { resolveCodex } from "../src/spawn.ts";
@@ -41,6 +43,17 @@ test("the refresh gate waits for the reading and refresh time but ignores config
   assert.equal(refreshGate(dir, AT, stored, NO_BINARY_CHECK, depsAt(AT + MINUTE)), true);
   assert.equal(refreshGate(dir, null, ok(null), NO_BINARY_CHECK, depsAt(AT)), true);
   assert.equal(existsSync(box.path("data", "refresh.lock")), false);
+});
+
+test("an enabled provider opens the gate even with fresh Codex data or unreadable Codex state", (t) => {
+  const { dir } = setup(t);
+  const deps = depsAt(AT);
+  assert.ok(writeSwitch(dir, "gemini_limits", "on", deps).ok);
+  assert.equal(refreshGate(dir, AT, ok(state()), NO_BINARY_CHECK, deps), true);
+  assert.equal(refreshGate(dir, AT, { ok: false, error: "unsafe" }, NO_BINARY_CHECK, deps), true);
+
+  assert.ok(writeLimitsState(dir, { gemini: { attempt_at: AT, next_at: AT + 5 * MINUTE, outcome: "error" } }, deps).ok);
+  assert.equal(refreshGate(dir, AT, ok(state()), NO_BINARY_CHECK, deps), false);
 });
 
 test("the app-server gate reads the config again before it admits an attempt", (t) => {

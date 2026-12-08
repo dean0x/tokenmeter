@@ -8,11 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, USAGE_INTERVAL_MS, readAccountFile, writeAccountFile, type AccountFile,
 } from "../src/account-usage.ts";
-import { writeAppServerSetting } from "../src/config.ts";
+import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import { defaultDeps } from "../src/fsafe.ts";
-import { readRefreshState, REFRESH_INTERVAL_MS, writeRefreshState } from "../src/gate.ts";
-import { readCodexLatest } from "../src/quota.ts";
+import { readRefreshState, REFRESH_INTERVAL_MS, writeRefreshState, type RefreshOutcome } from "../src/gate.ts";
+import { readLimitsState, type ProviderAdapter } from "../src/limits-store.ts";
+import { readCodexLatest, storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
 import { resolveCodex } from "../src/spawn.ts";
 import type { StatusOutputData } from "../src/status.ts";
@@ -467,6 +468,70 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     assert.equal(defaultDeps().isAlive(pid), false);
     assert.equal(state(box)?.outcome, "error");
     assert.equal(existsSync(join(box.dataDir, "refresh.lock")), false);
+  });
+}
+
+test("the provider branch starts before the Codex branch completes and both finish under the lock", posix, async (t) => {
+  const { box, env } = setup(t, "rpc");
+  replies(box, LIMITS, [USAGE_OK]);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  let codexAtStart: RefreshOutcome | undefined;
+  let locked = false;
+  const adapter: ProviderAdapter = {
+    holdKey: () => assert.fail("unexpected key check"),
+    async readLimits() {
+      codexAtStart = state(box, NOW)?.outcome;
+      locked = existsSync(join(box.dataDir, "refresh.lock"));
+      return { ok: false, error: "missing" };
+    },
+  };
+  assert.ok((await refresh(box.dataDir, { homeDir: box.home, env, adapters: { gemini: adapter } }, depsAt(NOW))).ok);
+  assert.equal(codexAtStart, "error");
+  assert.equal(locked, true);
+  assert.equal(state(box, NOW)?.outcome, "ok");
+  const limits = readLimitsState(box.dataDir, depsAt(NOW));
+  assert.ok(limits.ok);
+  assert.equal(limits.value.gemini?.outcome, "missing");
+  assert.equal(existsSync(join(box.dataDir, "refresh.lock")), false);
+});
+
+const PROVIDER_ERROR: ProviderAdapter = {
+  holdKey: () => assert.fail("unexpected key check"),
+  async readLimits() { return { ok: false, error: "error" }; },
+};
+
+for (const badCodex of [false, true]) {
+  test(`a provider-only pass preserves ${badCodex ? "unreadable" : "valid"} Codex state`, posix, async (t) => {
+    const { box, env } = setup(t);
+    assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+    assert.ok(storeCodexQuota(box.dataDir, [{ at: NOW, window: "five_hour", usedPercent: 12, reached: false,
+      resetsAt: NOW + REFRESH_INTERVAL_MS }], depsAt(NOW)).ok);
+    const file = join(box.dataDir, "refresh-state.json");
+    writeFileSync(file, '{"sentinel":true}', { mode: badCodex ? 0o644 : 0o600 });
+    const before = readFileSync(file, "utf8");
+    await refresh(box.dataDir, { homeDir: box.home, env, adapters: { gemini: PROVIDER_ERROR } }, depsAt(NOW));
+    assert.equal(readFileSync(file, "utf8"), before);
+    const state = readLimitsState(box.dataDir, depsAt(NOW));
+    assert.ok(state.ok);
+    assert.equal(state.value.gemini?.attempt_at, NOW);
+  });
+}
+
+for (const enabled of [false, true]) {
+  test(`bad provider state does not block Codex when the provider is ${enabled ? "on" : "off"}`, posix, async (t) => {
+    const { box, env } = setup(t);
+    if (enabled) assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+    const file = join(box.dataDir, "limits-state.json");
+    writeFileSync(file, "{", { mode: 0o600 });
+    rollout(box, NOW, 18);
+    await pass(box, env);
+    assert.equal(readCodexLatest(box.dataDir, NOW)[0]?.usedPercent, 18);
+    if (!enabled) assert.equal(readFileSync(file, "utf8"), "{");
+    else {
+      const repaired = readLimitsState(box.dataDir, depsAt(NOW));
+      assert.ok(repaired.ok);
+      assert.deepEqual(repaired.value.gemini, { attempt_at: NOW, outcome: "error", next_at: NOW + 300_000 });
+    }
   });
 }
 

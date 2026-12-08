@@ -6,11 +6,13 @@ import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { USAGE_INTERVAL_MS, writeAccountFile } from "../src/account-usage.ts";
-import { writeAppServerSetting } from "../src/config.ts";
+import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
-import { SCHEMA_ID, asRow, parseJson } from "../src/core.ts";
+import { SCHEMA_ID, asRow, ok, parseJson } from "../src/core.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { readRefreshState, writeRefreshState, type RefreshOutcome } from "../src/gate.ts";
 import { storeAppServerReading, storeCodexQuota } from "../src/quota.ts";
+import { refresh } from "../src/refresh.ts";
 import { resolveCodex } from "../src/spawn.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { installSuiteGuard, makeSandbox, type Sandbox } from "./helpers.ts";
@@ -87,6 +89,40 @@ function finished(box: Sandbox, outcome: RefreshOutcome): boolean {
   const state = readRefreshState(box.dataDir);
   return state.ok && state.value?.outcome === outcome && !existsSync(join(box.dataDir, "refresh.lock"));
 }
+
+test("hud requests one detached refresh for a due hold and shares the direct refresh schedule", POSIX, async (t) => {
+  const { box, env } = setup(t);
+  storeRollout(box, NOW);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  writeFileSync(join(box.dataDir, "limits-state.json"), JSON.stringify({ version: 1, providers: {
+    gemini: { attempt_at: NOW - 30 * MINUTE, outcome: "old", next_at: NOW, hold_until: NOW + DAY - 30 * MINUTE, key: "a".repeat(64) },
+  } }), { mode: 0o600 });
+  const guard = preload(`
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const lstat = fs.lstatSync;
+    fs.lstatSync = (path, ...args) => {
+      if (path === ${JSON.stringify(env.PATH)} || String(path).endsWith('/agy')) throw new Error('Unexpected provider lookup');
+      return lstat(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `);
+  const { result, starts } = observeStarts(box, "hud", (observer) =>
+    spawnSync(process.execPath, [observer, CLOCK, guard, BIN, "hud"], { env, encoding: "utf8", timeout: 2_000 }));
+  assert.equal(result.status, 0);
+  assert.deepEqual(envelope(result.stdout), expectedRollout(NOW));
+  assert.equal(starts.length, 1);
+
+  const refreshed = await refresh(box.dataDir, { homeDir: box.home, env, adapters: { gemini: {
+    holdKey: () => ok("a".repeat(64)),
+    readLimits: async () => assert.fail("the hold key did not change"),
+  } } }, { ...defaultDeps(), nowMs: () => NOW });
+  assert.ok(refreshed.ok);
+  const after = observeStarts(box, "hud-after-refresh", (observer) =>
+    spawnSync(process.execPath, [observer, CLOCK, guard, BIN, "hud"], { env, encoding: "utf8", timeout: 2_000 }));
+  assert.equal(after.result.status, 0);
+  assert.deepEqual(after.starts, []);
+});
 
 test("hud starts one refresher but does not create the missing data folder itself", (t) => {
   const box = makeSandbox(t);

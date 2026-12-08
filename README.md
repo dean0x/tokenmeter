@@ -37,6 +37,7 @@ tokenmeter needs no credentials. It does not read credential files or make HTTP 
 The optional Codex refresh runs the installed Codex CLI, which may contact its service.
 It requests account rate limits and can make a second request for daily account token totals.
 The account totals include use from other machines and clients.
+If `gemini_limits` is on, the refresh can run the installed `agy` CLI to read Gemini limits.
 `record` and `statusline` start no other program.
 
 tokenmeter never prints or stores text from your sessions.
@@ -1041,9 +1042,11 @@ Read `data.hud` for the format version (1). Read `data.codex` for the quota, or 
 The `windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-If the newest reading is missing or at least 60 seconds old, a HUD call can start a detached refresh.
-The first refresh creates the data folder if necessary. The refresh reads only the tails of recent Codex session logs.
-It normally runs at most once per minute per data folder, and only in response to a HUD call.
+If the newest Codex reading is missing or at least 60 seconds old, a HUD call can start a detached refresh.
+The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
+The Gemini refresh is off by default. If enabled, it can start a refresh on its own schedule.
+The Gemini refresh uses `agy` 1.5.22 or later and waits at least five minutes between attempts per data folder.
+Enable `gemini_limits` in only one data folder per machine.
 A full disk or simultaneous HUD calls before the first refresh takes its lock can cause extra starts.
 
 The Codex limits read is on by default. It needs Codex 0.56.0 or newer on `PATH` and does not run on Windows.
