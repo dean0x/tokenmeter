@@ -174,18 +174,33 @@ test("TP-100: hud omits only the expired window between two resets without a new
   assert.deepEqual([before.starts, after.starts], [[], []]);
 });
 
-test("hud hides values from an unsafe state file or an invalid pool and leaves the good file intact", POSIX, (t) => {
+test("hud hides values from an invalid pool", (t) => {
   const { box, env } = setup(t);
   assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
-  const state = geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
-  const good = geminiFile(box, GOOD, { good_at: NOW, windows: [{ ...WEEK_POINT, pool: CANARY }] });
+  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+  geminiFile(box, GOOD, { good_at: NOW, windows: [{ ...WEEK_POINT, pool: CANARY }] });
   assert.deepEqual(readInProcess(env).data.providers[1], { ...GEMINI_EMPTY, reason: "shape" });
-  geminiFile(box, GOOD, { good_at: NOW, windows: [WEEK_POINT] });
-  const before = readFileSync(good, "utf8");
-  chmodSync(state, 0o644);
-  assert.deepEqual(readInProcess(env).data.providers[1], { ...GEMINI_EMPTY, reason: "unsafe", last_good_at: NOW });
-  assert.equal(readFileSync(good, "utf8"), before);
 });
+
+for (const kind of ["symlink", "0644 file"]) {
+  test(`repeated HUD calls do not start a refresh when the provider state is a ${kind}`, POSIX, (t) => {
+    const { box, env } = setup(t);
+    deferRefresh(box, "missing", false);
+    assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+    const state = geminiFile(box, kind === "symlink" ? `${STATE}.target` : STATE,
+      { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+    if (kind === "symlink") symlinkSync(state, join(box.dataDir, STATE));
+    else chmodSync(state, 0o644);
+    const good = geminiFile(box, GOOD, { good_at: NOW, windows: [WEEK_POINT] });
+    const before = readFileSync(good, "utf8");
+    const calls = [readInProcess(env), readInProcess(env)];
+    assert.deepEqual(calls.map(({ starts }) => starts.length), [0, 0]);
+    for (const { data } of calls) {
+      assert.deepEqual(data.providers[1], { ...GEMINI_EMPTY, reason: "unsafe", last_good_at: NOW });
+    }
+    assert.equal(readFileSync(good, "utf8"), before);
+  });
+}
 
 test("TP-37: hud fits below 8 KiB with every supported window", (t) => {
   const { box, env } = setup(t);

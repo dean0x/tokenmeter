@@ -5,7 +5,9 @@ import {
   asRow, checkWindowPoint, err, ok, ownField, parseJson, refreshableIds, utcMonthOf,
   type LimitWindow, type RefreshableId, type Result, type WindowPoint,
 } from "./core.ts";
-import { appendLine, defaultDeps, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError } from "./fsafe.ts";
+import {
+  appendLine, checkOwnFileReplacement, defaultDeps, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
+} from "./fsafe.ts";
 
 const VERSION = 1;
 const STATE_FILE = "limits-state.json";
@@ -207,6 +209,10 @@ function readProviders<T>(
 export function readLimitsState(dataDir: string, deps: FsDeps = defaultDeps()): ReadFile<LimitAttempt> {
   const now = deps.nowMs();
   return readProviders(join(dataDir, STATE_FILE), STATE_CAP, deps, (id, input) => parseAttempt(id, input, now));
+}
+
+export function canRepairLimitsState(dataDir: string, deps: FsDeps): boolean {
+  return checkOwnFileReplacement(join(dataDir, STATE_FILE), deps).ok;
 }
 
 export function readProviderLimits(dataDir: string, deps: FsDeps = defaultDeps()): ReadFile<ProviderGood> {

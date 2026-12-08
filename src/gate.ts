@@ -6,7 +6,7 @@ import {
   acquireLock, defaultDeps, lockAvailable, readOwnFile, writeOwnFile,
   type FsDeps, type FsError, type Lock,
 } from "./fsafe.ts";
-import { readLimitsState, type LimitAttempt } from "./limits-store.ts";
+import { canRepairLimitsState, readLimitsState, type LimitAttempt } from "./limits-store.ts";
 
 const REFRESH_STATE_FILE = "refresh-state.json";
 const REFRESH_LOCK_FILE = "refresh.lock";
@@ -117,7 +117,8 @@ export function refreshDue(
   const enabled = enabledLimitIds(dataDir, deps);
   if (enabled.length === 0) return false;
   const limits = readLimitsState(dataDir, deps);
-  return !limits.ok || enabled.some((id) => limitAttemptDue(limits.value[id], now));
+  if (!limits.ok) return canRepairLimitsState(dataDir, deps);
+  return enabled.some((id) => limitAttemptDue(limits.value[id], now));
 }
 
 export function refreshGate(

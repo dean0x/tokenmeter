@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
-import { writeSwitch } from "../src/config.ts";
+import { readSwitch, writeSwitch } from "../src/config.ts";
 import { ok } from "../src/core.ts";
 import { writeLimitsState } from "../src/limits-store.ts";
 import { defaultDeps, releaseLock } from "../src/fsafe.ts";
@@ -55,6 +56,47 @@ test("an enabled provider opens the gate even with fresh Codex data or unreadabl
   assert.ok(writeLimitsState(dir, { gemini: { attempt_at: AT, next_at: AT + 5 * MINUTE, outcome: "error" } }, deps).ok);
   assert.equal(refreshGate(dir, AT, ok(state()), NO_BINARY_CHECK, deps), false);
 });
+
+const pendingLimits = JSON.stringify({
+  version: 1, providers: { gemini: { attempt_at: AT, next_at: AT + 5 * MINUTE, outcome: "ok" } },
+});
+const providerStateFile = (path: string, text = pendingLimits) => writeFileSync(path, text, { mode: 0o600 });
+
+function setConfigOwner(t: TestContext, path: string, uid: number): void {
+  // Match config to the injected UID without changing the owner of the state file.
+  const config = statSync(path);
+  const { fstatSync } = fs;
+  const mock = t.mock.method(fs, "fstatSync", (fd: number) => {
+    const info = fstatSync(fd);
+    if (info.ino === config.ino && info.dev === config.dev) info.uid = uid;
+    return info;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+
+for (const [kind, opens, arrange] of [
+  ["a missing file", true, null],
+  ["malformed JSON", true, (path: string) => providerStateFile(path, "{")],
+  ["an oversized file", true, (path: string) => providerStateFile(path, pendingLimits + " ".repeat(4 * 1024))],
+  ["a file at 0400", true, (path: string) => { providerStateFile(path); chmodSync(path, 0o400); }],
+  ["a file at 0644", false, (path: string) => { providerStateFile(path); chmodSync(path, 0o644); }],
+  ["a symlink", false, (path: string) => { providerStateFile(`${path}.target`); symlinkSync(`${path}.target`, path); }],
+  ["a file of another owner", false, providerStateFile],
+  ["a folder", false, (path: string) => mkdirSync(path, { mode: 0o700 })],
+] as const) {
+  test(`the provider gate stays ${opens ? "open" : "closed"} for ${kind} when Codex is not due`, posix, (t) => {
+    const { box, dir } = setup(t);
+    const deps = depsAt(AT);
+    assert.ok(writeSwitch(dir, "gemini_limits", "on", deps).ok);
+    arrange?.(box.path("data", "limits-state.json"));
+    const reader = { ...deps, uid: kind === "a file of another owner" ? deps.uid + 1 : deps.uid };
+    if (reader.uid !== deps.uid) setConfigOwner(t, box.path("data", "config.json"), reader.uid);
+    assert.equal(readSwitch(dir, "gemini_limits", reader), "on");
+    assert.equal(refreshGate(dir, AT, ok(state()), NO_BINARY_CHECK, reader), opens);
+    assert.equal(refreshGate(dir, null, ok(null), NO_BINARY_CHECK, reader), true, "Codex is due");
+  });
+}
 
 test("the app-server gate reads the config again before it admits an attempt", (t) => {
   const { box, dir } = setup(t);

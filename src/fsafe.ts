@@ -520,12 +520,16 @@ export function writeAtomic(path: string, text: string, deps: FsDeps = defaultDe
   return renamed;
 }
 
-// Replace only a missing or private file in the caller's checked data folder.
-export function writeOwnFile(path: string, text: string, deps: FsDeps): Result<null, FsError> {
+// Permit replacement only for a missing or private file in a checked data folder.
+export function checkOwnFileReplacement(path: string, deps: FsDeps): Result<null, FsError> {
   const stat = lstatEntry(path);
-  if (stat.ok && !isOwnPrivateFile(stat.value, deps.uid)) return err(UNSAFE_FILE);
-  if (!stat.ok && stat.error.sys !== "ENOENT") return stat;
-  return writeAtomic(path, text, deps);
+  if (!stat.ok) return stat.error.sys === "ENOENT" ? ok(null) : stat;
+  return isOwnPrivateFile(stat.value, deps.uid) ? ok(null) : err(UNSAFE_FILE);
+}
+
+export function writeOwnFile(path: string, text: string, deps: FsDeps): Result<null, FsError> {
+  const checked = checkOwnFileReplacement(path, deps);
+  return checked.ok ? writeAtomic(path, text, deps) : checked;
 }
 
 // Makes the renames and removals in a folder durable. A file system that cannot
