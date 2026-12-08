@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Result } from "../src/core.ts";
@@ -30,11 +30,11 @@ function failure<T, E>(result: Result<T, E>): E {
 }
 
 function world(t: TestContext) {
-  const { dataDir } = makeSandbox(t);
+  const { dataDir, tmp } = makeSandbox(t);
   value(prepareDataDir(dataDir));
   const deps = { ...defaultDeps(), nowMs: () => NOW };
   const path = (name: string) => join(dataDir, name);
-  return { dataDir, deps, path };
+  return { dataDir, deps, path, tmp };
 }
 
 function point(at = NOW, pct = 12) {
@@ -84,6 +84,40 @@ test("TP-9 and TP-55: stamp mismatch, age and switch each make an ok attempt unk
   assert.deepEqual(judgeProvider(readLimitsState(dataDir, deps), good, on, NOW + 1), {
     state: "unknown", reason: "error", outcome: "ok", last_good_at: NOW, last_attempt_at: NOW + 1, windows: [],
   });
+});
+
+test("a malformed stored anchor, previous point or reset marker makes the provider unknown", (t) => {
+  const { writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
+  const { dataDir, deps, path } = world(t);
+  const anchor = { at: NOW, pct: 12, resets_at: NOW + DAY, unit: "percent", over: false };
+  // Include valid cents so the unit case changes only the unit field.
+  const prev = { ...anchor, at: NOW - 10 * MIN, pct: 10, used_cents: 10, limit_cents: 100 };
+  const withPrev = { ...point(), anchor, prev };
+  const withReset = { ...withPrev, pool: "claude_gpt", prev: null, reset_between: true };
+  const save = (windows: readonly unknown[]) => writeFileSync(path(GOOD), file(update(NOW, windows)), { mode: 0o600 });
+  value(writeLimitsState(dataDir, attempt(), deps));
+  const state = readLimitsState(dataDir, deps);
+  save([withPrev, withReset]);
+  const base = readProviderLimits(dataDir, deps);
+  assert.ok(base.ok);
+  assert.equal(judgeProvider(state, base, on, NOW).state, "known");
+
+  const cases = [
+    ["previous point too close", [{ ...withPrev, prev: { ...prev, at: prev.at + 1 } }, withReset]],
+    ["previous point from another reset period", [{ ...withPrev, prev: { ...prev, resets_at: prev.resets_at - MIN - 1 } }, withReset]],
+    ["previous point with another unit", [{ ...withPrev, prev: { ...prev, unit: "usd" } }, withReset]],
+    ["false reset marker", [withPrev, { ...withReset, reset_between: false }]],
+    ["reset marker with a previous point", [{ ...withPrev, reset_between: true }, withReset]],
+    ["anchor after the latest point", [{ ...withPrev, anchor: { ...anchor, at: NOW + 1 } }, withReset]],
+  ] as const;
+  for (const [name, windows] of cases) {
+    save(windows);
+    const good = readProviderLimits(dataDir, deps);
+    assert.deepEqual(good, { ok: false, error: "shape" }, name);
+    assert.deepEqual(judgeProvider(state, good, on, NOW), {
+      state: "unknown", reason: "shape", outcome: "ok", last_good_at: null, last_attempt_at: NOW, windows: [],
+    }, name);
+  }
 });
 
 test("TP-100: each window expires at its own reset without a new attempt", (t) => {
@@ -173,6 +207,19 @@ test("TP-32: a repeat does not add a log line, and growth past 1 MiB keeps both 
   assert.deepEqual(readProviderSamples(dataDir, "gemini", ["2026-11", "../outside"], deps), [point()]);
 });
 
+test("an older good write leaves the good file and month log unchanged", (t) => {
+  const { writeProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(), deps)), { gemini: "ok" });
+  const good = readFileSync(path(GOOD));
+  const log = readFileSync(path(LOG));
+  const older = NOW - MIN;
+
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(older, [point(older, 15)]), deps)), { gemini: "error" });
+  assert.deepEqual(readFileSync(path(GOOD)), good);
+  assert.deepEqual(readFileSync(path(LOG)), log);
+});
+
 test("a change back to an earlier percent keeps its new sample time", (t) => {
   const { dataDir, deps, path } = world(t);
   const expected = [12, 25, 12].map((pct, index) => point(NOW + index * 5 * MIN, pct));
@@ -215,6 +262,21 @@ test("TP-33: the store files have mode 0600 and reject an unsafe owner, mode or 
   symlinkSync(path(GOOD), join(other.dataDir, GOOD));
   assert.equal(failure(readProviderLimits(other.dataDir, deps)), "unsafe");
   assert.equal(failure(writeProviderLimits(other.dataDir, update(), deps)), "unsafe");
+});
+
+test("a linked month log rejects writes and gives no samples", (t) => {
+  const { writeProviderLimits, readProviderSamples } = store;
+  const { dataDir, deps, path, tmp } = world(t);
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(), deps)), { gemini: "ok" });
+  const before = readFileSync(path(LOG));
+  const target = join(tmp, LOG);
+  renameSync(path(LOG), target);
+  symlinkSync(target, path(LOG));
+  const later = NOW + 1;
+
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(later, [point(later, 15)]), deps)), { gemini: "unsafe" });
+  assert.deepEqual(readFileSync(target), before);
+  assert.deepEqual(readProviderSamples(dataDir, "gemini", ["2026-11"], deps), []);
 });
 
 test("TP-39: the anchor advances at ten minutes and a new reset drops the previous point", (t) => {
