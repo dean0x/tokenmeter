@@ -93,6 +93,7 @@ function deltaOf(
 ): TaskDelta {
   const none = (reason: Reason): TaskDelta => ({ id, pct: null, reason });
   if (ambiguous) return none("ambiguous_pool");
+  if (task.end - task.start < PROVIDERS_REGISTRY[id].limits.intervalMs) return none("sample_gap");
   const before = samples[boundary(samples, ({ at }) => at <= task.start) - 1];
   const after = samples[boundary(samples, ({ at }) => at < task.end)];
   if (before === undefined || after === undefined || task.start - before.at > MAX_SAMPLE_GAP_MS ||

@@ -251,7 +251,7 @@ function appendOne(dataDir: string, line: EstimateLogLine, access: MonthAccess, 
 function appendMonth(dataDir: string, file: string, fileFor: (month: string) => string,
   text: string, access: MonthAccess, deps: FsDeps): keyof AppendReport {
   if (!access.listingComplete || access.unreadMonths.some((month) => fileFor(month) === file)) return "failed";
-  const result = appendLine(join(dataDir, file), text, deps, ESTIMATE_LOG_CAP_BYTES);
+  const result = appendLine(join(dataDir, file), text, deps, ESTIMATE_LOG_CAP_BYTES, "before_append");
   if (result.ok) return "appended";
   return result.error.code === "too_large" ? "full" : "failed";
 }

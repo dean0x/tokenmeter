@@ -129,8 +129,11 @@ export function sameLimitPeriod(earlier: LimitSample, later: LimitSample): boole
     Math.abs(earlier.resets_at - later.resets_at) <= RESET_TOLERANCE_MS;
 }
 
-function sampleOf({ pool: _pool, window: _window, ...sample }: ProviderWindow): LimitSample {
-  return sample;
+function sampleOf(point: ProviderWindow): LimitSample {
+  const { at, pct, resets_at } = point;
+  return point.unit === "usd"
+    ? { at, pct, resets_at, unit: point.unit, over: point.over, used_cents: point.used_cents, limit_cents: point.limit_cents }
+    : { at, pct, resets_at, unit: point.unit, over: point.over };
 }
 
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
@@ -294,8 +297,10 @@ function planMonth(
   const text = readOwnFile(path, MONTH_CAP, deps, MODE);
   if (!text.ok && text.error !== "missing") return err(text.error);
   const existing = text.ok ? text.value : "";
-  const seen = new Set(samplesOf(id, existing, now + FUTURE_SLACK_MS, month).map(sampleKey));
-  const lines = points.filter((point) => !seen.has(sampleKey(point))).map((point) => JSON.stringify(point));
+  // A return to an earlier value is a change, not a repeat of the latest sample.
+  const series = (point: ProviderWindow) => `${point.pool}:${point.window}`;
+  const last = new Map(samplesOf(id, existing, now + FUTURE_SLACK_MS, month).map((point) => [series(point), sampleKey(point)]));
+  const lines = points.filter((point) => last.get(series(point)) !== sampleKey(point)).map((point) => JSON.stringify(point));
   if (lines.length > 0 && text.ok) {
     const size = lstatEntry(path);
     if (!size.ok) return err(writeFailure(size.error));
@@ -306,11 +311,13 @@ function planMonth(
   return ok({ path, missing: !text.ok, lines });
 }
 
+type WriteRefusal = (id: RefreshableId) => "off" | "timeout" | null;
+
 function appendSamples(
-  dataDir: string, id: RefreshableId, snapshot: ProviderGood, now: number, deps: FsDeps,
-): Result<null, LimitsStoreFailure> {
+  dataDir: string, id: RefreshableId, snapshot: ProviderGood, now: number, deps: FsDeps, refusal: WriteRefusal,
+): Result<null, LimitFailure> {
   const months = new Map<string, ProviderWindow[]>();
-  for (const { anchor: _anchor, prev: _prev, ...point } of snapshot.windows) {
+  for (const { anchor: _anchor, prev: _prev, reset_between: _reset, ...point } of snapshot.windows) {
     const month = utcMonthOf(point.at);
     if (month === null || !MONTH_NAME.test(month)) return err("shape");
     const points = months.get(month);
@@ -326,11 +333,15 @@ function appendSamples(
   for (const { path, missing, lines } of appends) {
     if (lines.length === 0) continue;
     if (missing) {
+      const stopped = refusal(id);
+      if (stopped !== null) return err(stopped);
       const wrote = writeOwnFile(path, `${lines.join("\n")}\n`, deps);
       if (!wrote.ok) return err(writeFailure(wrote.error));
       continue;
     }
     for (const line of lines) {
+      const stopped = refusal(id);
+      if (stopped !== null) return err(stopped);
       const wrote = appendLine(path, line, deps, MONTH_CAP);
       if (!wrote.ok) return err(writeFailure(wrote.error));
     }
@@ -341,7 +352,7 @@ function appendSamples(
 // Only the refresh lock holder writes good data. Supply successes only, stamped
 // with their reservation times. The caller records outcomes after this returns.
 export function writeProviderLimits(
-  dataDir: string, updates: unknown, deps: FsDeps = defaultDeps(),
+  dataDir: string, updates: unknown, deps: FsDeps = defaultDeps(), refusal: WriteRefusal = () => null,
 ): Result<ProviderWriteOutcomes, LimitsStoreFailure> {
   const row = asRow(updates);
   if (row === null) return err("shape");
@@ -371,17 +382,30 @@ export function writeProviderLimits(
   }
   if (!fileBody(next, GOOD_CAP).ok) return err("too_large");
 
-  let changed = false;
-  const accepted = { ...old.value };
   for (const id of refreshableIds) {
     const candidate = candidates[id];
     if (candidate === undefined) continue;
-    const logged = appendSamples(dataDir, id, candidate, now, deps);
-    if (logged.ok) {
+    const logged = appendSamples(dataDir, id, candidate, now, deps, refusal);
+    results[id] = logged.ok ? "ok" : logged.error;
+  }
+  return saveAccepted(dataDir, old.value, candidates, results, deps, refusal);
+}
+
+function saveAccepted(
+  dataDir: string, prior: ProviderLimits, candidates: ProviderLimits, outcomes: ProviderWriteOutcomes, deps: FsDeps, refusal: WriteRefusal,
+): Result<ProviderWriteOutcomes, LimitsStoreFailure> {
+  const results = { ...outcomes };
+  const accepted = { ...prior };
+  let changed = false;
+  for (const id of refreshableIds) {
+    const candidate = candidates[id];
+    if (candidate === undefined || results[id] !== "ok") continue;
+    const stopped = refusal(id);
+    if (stopped !== null) results[id] = stopped;
+    else {
       accepted[id] = candidate;
       changed = true;
     }
-    results[id] = logged.ok ? "ok" : logged.error;
   }
   if (!changed) return ok(results);
   const body = fileBody(accepted, GOOD_CAP);

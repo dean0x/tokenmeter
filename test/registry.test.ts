@@ -6,7 +6,9 @@ import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
 import { PROVIDER_IDS } from "../src/rolling.ts";
 import { isSubscriptionRoute } from "../src/store.ts";
 import { parseEstimateInput } from "../src/tasks.ts";
+import { installSuiteGuard } from "./helpers.ts";
 
+installSuiteGuard();
 const registry = core.PROVIDERS_REGISTRY;
 
 test("registry role lists keep the route, subscription, scan and view order", () => {
@@ -23,12 +25,10 @@ test("rolling views use the registry view list", () => {
   assert.equal(PROVIDER_IDS, core.viewIds);
 });
 
-test("estimate input accepts only transcript roles", () => {
-  for (const [subscription, entry] of Object.entries(registry)) {
+test("estimate input accepts every registry ID and rejects an inherited key", () => {
+  for (const subscription of Object.keys(registry)) {
     const parsed = parseEstimateInput(JSON.stringify({ subscription, items: [] }));
-    assert.deepEqual(parsed, entry.roles.transcript
-      ? core.ok({ subscription, items: [], refused: 0, featuresRefused: 0 })
-      : core.err(core.errorRecord("usage_error")), subscription);
+    assert.deepEqual(parsed, core.ok({ subscription, items: [], refused: 0, featuresRefused: 0 }), subscription);
   }
   assert.deepEqual(parseEstimateInput('{"subscription":"constructor","items":[]}'), core.err(core.errorRecord("usage_error")));
 });

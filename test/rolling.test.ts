@@ -8,7 +8,9 @@ import { zoneNamed } from "../src/periods.ts";
 import type { LatestQuotas } from "../src/quota.ts";
 import { PROVIDER_IDS, limitsOf, providerOf, rollingOf } from "../src/rolling.ts";
 import type { StatusData } from "../src/status.ts";
-import { makeSandbox } from "./helpers.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+
+installSuiteGuard();
 
 const NOW = Date.parse("2026-12-02T02:00:00Z");
 const TODAY = "2026-12-01";

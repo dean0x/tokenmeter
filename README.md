@@ -287,7 +287,7 @@ It does not read Kimi credentials or run the Kimi CLI. It ignores `KIMI_CODE_HOM
 The sessions root and its parent must be folders that you own. The same rule applies to each folder below the root.
 These folders must not be links or allow group or other writes.
 A wire file must be a private regular file that you own. It must have one hard link and be at most 256 MiB.
-`doctor` shows the root state in `roots.kimi`. Before the first `collect`, make sure that this state is `scanned`.
+After `collect`, run `doctor` to check the root state in `roots.kimi`. A value of `scanned` means the root is available.
 
 Before it parses JSON, the reader skips lines without the literal `"usage.record"`.
 It counts only `usage.record` events with `agentId: "main"` and `usageScope: "turn"`.
@@ -800,7 +800,8 @@ The row with the largest `spent` has `main: true` and comes first. For this choi
 
 Claude and Codex use transcript tokens. Kimi uses the costs of finished relay tasks when at least five have costs.
 Cursor has no task estimate basis. Kimi has no percent estimate because it has no limit source.
-For a Gemini percent estimate, each finished task needs a sample on each side, at most 15 minutes away.
+For a Gemini percent estimate, a finished task must last at least five minutes.
+It needs a sample on each side, at most 15 minutes away.
 A bracket that crosses a reset or overlaps another known task gives no delta.
 Gemini and Kimi use the 25th, 50th and 90th percentiles of five or more finished tasks for `low`, `typical` and `high`.
 They use tasks with the same `type` tag first. If fewer than five match, they use all tasks with usable costs.

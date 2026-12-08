@@ -7,7 +7,9 @@ import { geminiAdapter } from "../src/gemini-limits.ts";
 import { readProviderLimits, writeProviderLimits, type FetchCtx, type ProviderAdapter } from "../src/limits-store.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.mjs";
+import { installSuiteGuard } from "./helpers.ts";
 
+installSuiteGuard();
 const posix = { skip: process.platform === "win32" };
 const NOW = Date.parse("2026-12-08T13:20:00Z");
 const WEEK_RESET = "2026-12-15T13:20:00Z";
@@ -218,10 +220,10 @@ for (const name of [AGY_CANARY, "a".repeat(65), "Gemini Models\u0000", "__proto_
   });
 }
 
-test("the adapter accepts empty group and bucket lists without inventing a reading", posix, async (t) => {
+test("the adapter reports a shape failure when no group has a window", posix, async (t) => {
   const { ctx, setReplies } = world(t);
   for (const groups of [[], [group("Gemini Models", [])]]) {
     setReplies(JSON.stringify(reply(groups)));
-    assert.deepEqual(await geminiAdapter.readLimits(ctx), reading());
+    assert.deepEqual(await geminiAdapter.readLimits(ctx), failure("shape"));
   }
 });

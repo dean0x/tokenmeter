@@ -173,7 +173,7 @@ async function runReserved(pass: Pass, steps: readonly ReadStep[], at: number, p
     }
   }
   if (Object.keys(good).length > 0) {
-    const saved = writeProviderLimits(pass.dataDir, good, pass.deps);
+    const saved = writeProviderLimits(pass.dataDir, good, pass.deps, (id) => refusal(pass, id));
     for (const step of steps) {
       if (good[step.id] === undefined) continue;
       attempts[step.id] = finishedAttempt(step, at, goodOutcome(saved, step.id));

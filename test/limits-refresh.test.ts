@@ -211,6 +211,26 @@ test("a switch change during the read prevents more adapter work and the good wr
   assert.equal(s.attempt(AT)?.outcome, "off");
 });
 
+test("a switch change at the sample write stops the good snapshot write", async (t) => {
+  const s = setup(t);
+  const deps = s.depsAt(AT);
+  let sampleWrite = false;
+  const adapter: ProviderAdapter = { ...SUCCESS, async readLimits(ctx) {
+    sampleWrite = true;
+    return SUCCESS.readLimits(ctx);
+  } };
+  // The first atomic write after the read creates the sample log.
+  await s.run(adapter, AT, { ...deps, suffix: () => {
+    if (sampleWrite) {
+      sampleWrite = false;
+      s.switchTo("off");
+    }
+    return deps.suffix();
+  } });
+  assert.equal(existsSync(s.path("provider-limits.json")), false);
+  assert.equal(s.attempt(AT)?.outcome, "off");
+});
+
 const GEMINI_DELAYS: Record<LimitOutcome, number> = {
   ok: FLOOR, off: FLOOR, timeout: 15 * MINUTE, error: 15 * MINUTE, missing: 60 * MINUTE,
   rate: 60 * MINUTE, auth: 6 * 60 * MINUTE, shape: PROBE, old: PROBE, bad_percent: PROBE, bad_reset: PROBE,

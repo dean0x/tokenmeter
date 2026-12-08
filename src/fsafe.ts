@@ -579,7 +579,10 @@ function privateLogPrefix(fd: number, info: Stats, uid: number, cap: number): Re
 
 // Append one record in a single write. A private log checks its byte cap and
 // last separator on the same descriptor as the write.
-export function appendLine(path: string, line: string, deps: FsDeps = defaultDeps(), privateLogCap?: number): Result<null, FsError> {
+export function appendLine(
+  path: string, line: string, deps: FsDeps = defaultDeps(), privateLogCap?: number,
+  capCheck: "including_line" | "before_append" = "including_line",
+): Result<null, FsError> {
   if (!isValidFilePath(path) || /[\r\n]/.test(line)) return err(BAD_INPUT);
   if (privateLogCap !== undefined && !(Number.isSafeInteger(privateLogCap) && privateLogCap > 0)) return err(BAD_INPUT);
   const access = privateLogCap === undefined ? constants.O_WRONLY : constants.O_RDWR;
@@ -602,7 +605,7 @@ export function appendLine(path: string, line: string, deps: FsDeps = defaultDep
     return prefix;
   }
   const data = Buffer.from(`${prefix.value}${line}\n`, "utf8");
-  if (privateLogCap !== undefined && stat.value.size + data.length > privateLogCap) {
+  if (privateLogCap !== undefined && capCheck === "including_line" && stat.value.size + data.length > privateLogCap) {
     closeFd(fd);
     return err({ code: "too_large", sys: null });
   }

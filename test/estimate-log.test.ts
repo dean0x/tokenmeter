@@ -404,7 +404,7 @@ test("TP-25: an append to a month file at or above the cap is refused, and the f
   assert.equal(appendEstimateLines(dir, [logged("A", NOW)], ALL_READ, DEPS).full, 1, "over the cap");
 });
 
-test("TP-25 and TP-133: a maximum-size scoped line fits when it ends at the cap", (t) => {
+test("TP-25 and TP-133: a file below the cap takes one maximum-size scoped line and still reads it", (t) => {
   const { dir } = folder(t);
   const file = join(dir, fileOf(NOW));
   const features = featureNames(16).map((name) => name.padEnd(16, "a"));
@@ -412,7 +412,7 @@ test("TP-25 and TP-133: a maximum-size scoped line fits when it ends at the cap"
     basis: "similar", basisName: features.slice(0, 2).join("+"), features,
     stage: "b".repeat(64), basisProject: "c".repeat(64), low: 1.0000000000000002e-307, high: Number.MAX_VALUE,
   });
-  const before = ESTIMATE_LOG_CAP_BYTES - Buffer.byteLength(linesText(line));
+  const before = ESTIMATE_LOG_CAP_BYTES - 1;
   put(dir, fileOf(NOW), `${"x".repeat(before - 1)}\n`);
   assert.deepEqual(appendEstimateLines(dir, [line, logged("B", NOW)], ALL_READ, DEPS), { appended: 1, full: 1, failed: 0 });
   assert.equal(statSync(file).size, before + Buffer.byteLength(linesText(line)));

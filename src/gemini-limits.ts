@@ -74,7 +74,7 @@ function parseUsage(text: string, at: number): Result<ProviderReading, LimitFail
       windows.push(point.value);
     }
   }
-  return ok({ plan: "other", windows });
+  return windows.length === 0 ? err("shape") : ok({ plan: "other", windows });
 }
 
 const VERSION_CACHE = "agy-version.json";

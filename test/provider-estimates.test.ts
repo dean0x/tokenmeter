@@ -78,6 +78,16 @@ for (const [reason, points] of [
   });
 }
 
+test("a task shorter than one sample interval has no percent cost", () => {
+  const short = task(0, START, START + 5 * MIN - 1);
+  const full = task(1, START + 60 * MIN, START + 65 * MIN);
+  const history = [short, full];
+  const { data } = buildStatus(input(history, [point(short.start, 10), point(short.start + 5 * MIN, 20),
+    point(full.start, 20), point(full.end, 30)]));
+  assert.deepEqual(data.tasks.find(({ label }) => label === short.label)?.pool_excluded, [{ id: "gemini", reason: "sample_gap" }]);
+  assert.equal(data.tasks.find(({ label }) => label === full.label)?.pool_pct, 2.5);
+});
+
 test("TP-92/98: relay history gives token ranges even with provider limits off", () => {
   const history = Array.from({ length: 5 }, (_, i) => {
     const entry = task(i);

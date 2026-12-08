@@ -173,6 +173,19 @@ test("TP-32: a repeat does not add a log line, and growth past 1 MiB keeps both 
   assert.deepEqual(readProviderSamples(dataDir, "gemini", ["2026-11", "../outside"], deps), [point()]);
 });
 
+test("a change back to an earlier percent keeps its new sample time", (t) => {
+  const { dataDir, deps, path } = world(t);
+  const expected = [12, 25, 12].map((pct, index) => point(NOW + index * 5 * MIN, pct));
+  for (const sample of expected) {
+    const clock = { ...deps, nowMs: () => sample.at };
+    value(store.writeProviderLimits(dataDir, update(sample.at, [sample]), clock));
+  }
+  const clock = { ...deps, nowMs: () => NOW + 10 * MIN };
+  assert.deepEqual(store.readProviderSamples(dataDir, "gemini", ["2026-11"], clock), expected);
+  const { anchor } = JSON.parse(readFileSync(path(GOOD), "utf8")).providers.gemini.windows[0];
+  assert.deepEqual(anchor, { at: NOW + 10 * MIN, pct: 12, resets_at: NOW + DAY, unit: "percent", over: false });
+});
+
 test("TP-32: a full log for an inactive provider does not block the Gemini log", (t) => {
   const { writeProviderLimits } = store;
   const { dataDir, deps, path } = world(t);
