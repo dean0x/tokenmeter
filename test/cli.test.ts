@@ -631,6 +631,67 @@ test("TP-1: status shows the Claude and Codex week and 5 hour percent with the r
   });
 });
 
+const PROVIDER_STATE_FILE = "limits-state.json";
+const PROVIDER_GOOD_FILE = "provider-limits.json";
+const PROVIDER_WINDOW = { pool: "gemini", window: "week", unit: "percent", over: false, pct: 100, at: NOW, resets_at: FIVE_RESET };
+
+function providerFile(w: World, file: string, gemini: object): void {
+  writeFileSync(join(dataDir(w), file), JSON.stringify({ version: 1, providers: { gemini } }), { mode: 0o600 });
+}
+
+async function geminiLimit(w: World, command = "status") {
+  const data = await dataOf(w, command);
+  assert.equal(data.version, 2);
+  const limits: readonly LimitJson[] = data.limits;
+  return limits.find(({ id }) => id === "gemini");
+}
+
+const GEMINI_UNKNOWN = { id: "gemini", has_limit: true, use_d30: { in: 0, out: 0 }, state: "unknown", plan: "other", windows: [] };
+
+async function providerStatusWorld(t: TestContext) {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const config = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(config.code, 0, config.text);
+  return w;
+}
+
+test("TP-7: status and usage report matched limits from the saved files and no input text", async (t) => {
+  const w = await providerStatusWorld(t);
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, plan: CANARY, windows: [{ ...PROVIDER_WINDOW, extra: CANARY }] });
+  const expected = {
+    ...GEMINI_UNKNOWN, state: "known", reason: null, last_good_at: NOW,
+    windows: [{ ...PROVIDER_WINDOW, source: "provider", forecast: null, forecast_reason: "few_samples" }],
+  };
+  assert.deepEqual(await geminiLimit(w), expected);
+  assert.deepEqual(await geminiLimit(w, "usage"), expected);
+});
+
+test("TP-7: a missing tool with no use is omitted, but switch off retains the last good stamp", async (t) => {
+  const w = await providerStatusWorld(t);
+  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "missing", last_good_at: null });
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "missing" });
+  assert.equal(await geminiLimit(w), undefined);
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [PROVIDER_WINDOW] });
+  const config = await cli(w, ["config", "gemini_limits", "off"]);
+  assert.equal(config.code, 0, config.text);
+  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "off", last_good_at: NOW });
+});
+
+test("limits omit values from a malformed good file or unsafe attempt file without changing the saved files", async (t) => {
+  const w = await providerStatusWorld(t);
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [{ ...PROVIDER_WINDOW, pool: CANARY }] });
+  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "shape", last_good_at: null });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [PROVIDER_WINDOW] });
+  const path = join(dataDir(w), PROVIDER_GOOD_FILE);
+  const before = readFileSync(path, "utf8");
+  chmodSync(join(dataDir(w), PROVIDER_STATE_FILE), 0o644);
+  assert.deepEqual(await geminiLimit(w, "usage"), { ...GEMINI_UNKNOWN, reason: "unsafe", last_good_at: NOW });
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
 test("Codex: the same percent seen in a later pass moves the time of the quota and the forecast, and adds no sample line", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);
@@ -699,7 +760,7 @@ test("TP-1: a damaged, over-size or foreign quota file shows as unknown, not as 
     for (const sub of subscriptions) {
       assert.deepEqual(sub.quota.unknown, { five_hour: reason, seven_day: reason }, sub.id);
     }
-    assert.deepEqual(limits?.filter((limit) => limit.has_limit).map(({ unknown }) => unknown),
+    assert.deepEqual(limits.filter((limit) => "unknown" in limit).map(({ unknown }) => unknown),
       subscriptions.map(({ quota }) => quota.unknown));
   };
   writeFileSync(path, "{not json", { mode: 0o600 });
@@ -1248,7 +1309,7 @@ for (const [name, text, code] of DAYS_FAULTS) {
       const { periods, periods_error, rolling, rolling_error, limits } = run.env.data;
       assert.deepEqual([periods, periods_error, rolling, rolling_error], [null, code, null, code], command);
       const healthy: readonly LimitJson[] = whole[command].limits;
-      const known = healthy.filter((limit) => limit.has_limit && (limit.five_hour !== null || limit.seven_day !== null));
+      const known = healthy.filter((limit) => "five_hour" in limit && (limit.five_hour !== null || limit.seven_day !== null));
       assert.deepEqual(known.map(({ id }) => id), ["claude", "codex"]);
       assert.deepEqual(limits, known.map((limit) => ({ ...limit, use_d30: null })), command);
       assert.deepEqual(withoutDayRowFields(run.env.data), withoutDayRowFields(whole[command]), `${command} keeps all its other fields`);

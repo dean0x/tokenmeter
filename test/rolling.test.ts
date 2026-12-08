@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { ROUTES } from "../src/core.ts";
+import { test, type TestContext } from "node:test";
+import { ROUTES, ok } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
+import { defaultDeps, prepareDataDir } from "../src/fsafe.ts";
+import { type LimitOutcome, readProviderLimits, writeProviderLimits } from "../src/limits-store.ts";
 import { zoneNamed } from "../src/periods.ts";
 import type { LatestQuotas } from "../src/quota.ts";
 import { PROVIDER_IDS, limitsOf, providerOf, rollingOf } from "../src/rolling.ts";
 import type { StatusData } from "../src/status.ts";
+import { makeSandbox } from "./helpers.ts";
 
 const NOW = Date.parse("2026-12-02T02:00:00Z");
 const TODAY = "2026-12-01";
@@ -194,6 +197,8 @@ const SUBS = [
   { id: "claude", quota: { five_hour: null, seven_day: null, unknown: { five_hour: "absent", seven_day: "bad_shape" }, source: "none" }, forecast: null },
 ] as const satisfies readonly Pick<StatusData["subscriptions"][number], "id" | "quota" | "forecast">[];
 
+const EMPTY_LIMITS = { state: ok({}), good: ok({}), switches: {}, nowMs: NOW };
+
 const CODEX_LIMIT = {
   id: "codex", has_limit: true, use_d30: inOut(0),
   five_hour: { ...FIVE_POINT, source: "appserver" }, seven_day: { ...WEEK_POINT, source: "rollouts" },
@@ -202,6 +207,11 @@ const CODEX_LIMIT = {
     five_hour: { burn_pct_per_h: 10, at_reset_pct: 50, runs_out_at: null, at: NOW, basis: "latest sample" },
     seven_day: WEEK_FORECAST,
   },
+  windows: [
+    { pool: "main", window: "five_hour", unit: "percent", over: false, ...FIVE_POINT, source: "appserver",
+      forecast: { burn_pct_per_h: 10, at_reset_pct: 50, runs_out_at: null, at: NOW, basis: "latest sample" } },
+    { pool: "main", window: "week", unit: "percent", over: false, ...WEEK_POINT, source: "rollouts", forecast: WEEK_FORECAST },
+  ],
 };
 
 test("limits keep d30 use or a known quota in provider order, with the source of each window", () => {
@@ -209,9 +219,9 @@ test("limits keep d30 use or a known quota in provider order, with the source of
   rows.add("2026-11-03", "claude", "haiku", [3, 0, 0, 0, 7], 1);
   rows.add(TODAY, "proxy", "kimi-k3", [0, 0, 0, 0, 6], 1);
   rows.add("2026-10-31", "cursor", "other", [10, 0, 0, 0, 0], 1);
-  assert.deepEqual(limitsOf(SUBS, QUOTAS, rolling(rows)), [
+  assert.deepEqual(limitsOf(SUBS, QUOTAS, rolling(rows), EMPTY_LIMITS), [
     { id: "claude", has_limit: true, use_d30: inOut(3, 7), five_hour: null, seven_day: null,
-      unknown: { five_hour: "absent", seven_day: "bad_shape" }, forecast: { five_hour: null, seven_day: null } },
+      unknown: { five_hour: "absent", seven_day: "bad_shape" }, forecast: { five_hour: null, seven_day: null }, windows: [] },
     CODEX_LIMIT,
     { id: "kimi", has_limit: false, use_d30: inOut(0, 6) },
   ]);
@@ -223,10 +233,119 @@ test("limits with no day rows result keep known subscriptions with null use", ()
     ...QUOTAS,
     claude: { five_hour: { known: true, usedPercent: 20, resetsAt: FIVE_RESET, at: NOW }, week: { known: false, reason: "stale" } },
   };
-  assert.deepEqual(limitsOf([SUBS[0], claude], quotas, null), [
+  assert.deepEqual(limitsOf([SUBS[0], claude], quotas, null, EMPTY_LIMITS), [
     { id: "claude", has_limit: true, use_d30: null, five_hour: { ...FIVE_POINT, source: "record" }, seven_day: null,
-      unknown: { five_hour: null, seven_day: "stale" }, forecast: { five_hour: null, seven_day: null } },
+      unknown: { five_hour: null, seven_day: "stale" }, forecast: { five_hour: null, seven_day: null },
+      windows: [{ pool: "main", window: "five_hour", unit: "percent", over: false, ...FIVE_POINT, source: "record", forecast: null }] },
     { ...CODEX_LIMIT, use_d30: null },
   ]);
-  assert.deepEqual(limitsOf(SUBS, QUOTAS, null), [{ ...CODEX_LIMIT, use_d30: null }]);
+  assert.deepEqual(limitsOf(SUBS, QUOTAS, null, EMPTY_LIMITS), [{ ...CODEX_LIMIT, use_d30: null }]);
+});
+
+const MIN = 60_000;
+const STEP = 5 * MIN;
+const GEMINI_POINT = { pool: "gemini", window: "week", unit: "percent", over: false, pct: 20, at: NOW, resets_at: NOW + HOUR_MS } as const;
+const SAVED = { good_at: NOW, plan: "other", windows: [{ ...GEMINI_POINT, anchor: GEMINI_POINT, prev: null }] } as const;
+
+function attempt(at = NOW, outcome: LimitOutcome = "ok") {
+  return ok({ gemini: { attempt_at: at, outcome, next_at: at + STEP } });
+}
+
+const ON = { ...EMPTY_LIMITS, switches: { gemini_limits: "on" } } as const;
+const MATCH = { ...ON, state: attempt(), good: ok({ gemini: SAVED }) };
+
+function gemini(input: Parameters<typeof limitsOf>[3]) {
+  return limitsOf(SUBS, QUOTAS, null, input).find(({ id }) => id === "gemini");
+}
+
+function providerWindow(reason: "few_samples" | "reset_between", point = GEMINI_POINT) {
+  return { ...point, source: "provider", forecast: null, forecast_reason: reason };
+}
+
+test("TP-6: a matched enabled provider reports its known windows and no legacy fields", () => {
+  const rows = new DayRows();
+  rows.add(TODAY, "proxy", "gemini-pro", [1, 0, 0, 0, 2], 1);
+  rows.add(TODAY, "proxy", "kimi-k3", [1, 0, 0, 0, 2], 1);
+  const result = limitsOf(SUBS, QUOTAS, rolling(rows), MATCH);
+  assert.deepEqual(result.map(({ id }) => id), ["codex", "gemini", "kimi"]);
+  assert.deepEqual(result[1], {
+    id: "gemini", has_limit: true, use_d30: inOut(1, 2), state: "known", reason: null, last_good_at: NOW,
+    plan: "other", windows: [providerWindow("few_samples")],
+  });
+});
+
+test("TP-7: status omits an absent unused tool and retains an enabled tool before its first attempt", () => {
+  assert.equal(gemini({ ...ON, state: attempt(NOW, "missing") }), undefined);
+  assert.partialDeepStrictEqual(gemini(ON), {
+    id: "gemini", has_limit: true, state: "unknown", reason: "missing", last_good_at: null, windows: [],
+  });
+});
+
+test("TP-9: the last good stamp survives a failure, stamp mismatch, age limit or reset", () => {
+  for (const [input, reason] of [
+    [{ ...MATCH, state: attempt(NOW, "timeout") }, "timeout"],
+    [{ ...MATCH, state: attempt(NOW - 1) }, "error"],
+    [{ ...MATCH, nowMs: NOW + 2 * STEP }, "stale"],
+    [{ ...MATCH, good: ok({ gemini: { ...SAVED, windows: [{ ...GEMINI_POINT, resets_at: NOW + MIN, anchor: GEMINI_POINT, prev: null }] } }), nowMs: NOW + MIN }, "reset"],
+  ] as const) {
+    assert.partialDeepStrictEqual(gemini(input), { state: "unknown", reason, last_good_at: NOW, windows: [] });
+  }
+});
+
+test("TP-100: an early reset hides only that window until the other window also resets", () => {
+  const early = { ...GEMINI_POINT, resets_at: NOW + MIN };
+  const late = { ...GEMINI_POINT, pool: "claude_gpt", resets_at: NOW + 3 * MIN };
+  const windows = [early, late].map((point) => ({ ...point, anchor: point, prev: null }));
+  const good = ok({ gemini: { ...SAVED, windows } });
+  assert.partialDeepStrictEqual(gemini({ ...MATCH, good, nowMs: NOW + 2 * MIN }), {
+    state: "known", reason: null, windows: [{ ...late, source: "provider", forecast: null, forecast_reason: "few_samples" }],
+  });
+  assert.partialDeepStrictEqual(gemini({ ...MATCH, good, nowMs: NOW + 3 * MIN }), { state: "unknown", reason: "reset", windows: [] });
+  assert.partialDeepStrictEqual(gemini({ ...MATCH, good, state: attempt(NOW, "timeout") }), {
+    state: "unknown", reason: "timeout", windows: [],
+  });
+});
+
+function forecastWorld(t: TestContext) {
+  const { dataDir } = makeSandbox(t);
+  assert.ok(prepareDataDir(dataDir).ok);
+  return (minutes: number, pct: number, resets_at = GEMINI_POINT.resets_at) => {
+    const at = NOW + minutes * MIN;
+    const deps = { ...defaultDeps(), nowMs: () => at };
+    const windows = [{ ...GEMINI_POINT, pct, at, resets_at }];
+    assert.deepEqual(writeProviderLimits(dataDir, { gemini: { good_at: at, windows } }, deps), ok({ gemini: "ok" }));
+    const row = gemini({ ...ON, good: readProviderLimits(dataDir, deps), state: attempt(at), nowMs: at });
+    return row?.has_limit ? row.windows?.[0] : undefined;
+  };
+}
+
+test("TP-38: the delta gives burn, percent at reset and the run-out time", (t) => {
+  const sample = forecastWorld(t);
+  assert.partialDeepStrictEqual(sample(0, 75), { forecast: null, forecast_reason: "few_samples" });
+  assert.deepEqual(sample(10, 85)?.forecast, {
+    burn_pct_per_h: 60, at_reset_pct: 135, runs_out_at: NOW + 25 * MIN, at: NOW + 10 * MIN, basis: "two samples",
+  });
+});
+
+test("TP-38: a reset clears the old forecast until enough samples exist in the new window", (t) => {
+  const sample = forecastWorld(t);
+  const newReset = GEMINI_POINT.resets_at + HOUR_MS;
+  sample(0, 20);
+  assert.partialDeepStrictEqual(sample(5, 15, newReset), { forecast: null, forecast_reason: "reset_between" });
+  assert.partialDeepStrictEqual(sample(10, 19, newReset), { forecast: null, forecast_reason: "reset_between" });
+  assert.deepEqual(sample(15, 25, newReset)?.forecast, {
+    burn_pct_per_h: 60, at_reset_pct: 130, runs_out_at: NOW + 90 * MIN, at: NOW + 15 * MIN, basis: "two samples",
+  });
+});
+
+test("TP-39: samples at 10 and 15 minutes both use the 0 minute anchor", (t) => {
+  const sample = forecastWorld(t);
+  assert.partialDeepStrictEqual(sample(0, 15), { forecast: null, forecast_reason: "few_samples" });
+  assert.partialDeepStrictEqual(sample(5, 17), { forecast: null, forecast_reason: "few_samples" });
+  assert.deepEqual(sample(10, 20)?.forecast, {
+    burn_pct_per_h: 30, at_reset_pct: 45, runs_out_at: null, at: NOW + 10 * MIN, basis: "two samples",
+  });
+  assert.deepEqual(sample(15, 25)?.forecast, {
+    burn_pct_per_h: 40, at_reset_pct: 55, runs_out_at: null, at: NOW + 15 * MIN, basis: "two samples",
+  });
 });

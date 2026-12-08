@@ -200,6 +200,14 @@ test("status uses both saved quotas for the forecast and combined shares", async
         forecast: { burn_pct_per_h: 1, at_reset_pct: 168, runs_out_at: START + 100 * HOUR, at: QUOTA_NOW, basis: "latest sample" },
       },
     ],
+    limits: [
+      { id: "claude", windows: [{ pool: "main", window: "week", unit: "percent", pct: 20, source: "record" }] },
+      { id: "codex", windows: [
+        { pool: "main", window: "five_hour", unit: "percent", pct: 12, source: "appserver" },
+        { pool: "main", window: "week", unit: "percent", pct: 24, source: "rollouts",
+          forecast: { burn_pct_per_h: 1, at_reset_pct: 168, runs_out_at: START + 100 * HOUR, at: QUOTA_NOW, basis: "latest sample" } },
+      ] },
+    ],
     pool: { used_pct: 34 },
     tasks: [{ shares: [{ subscription: "claude", week_pct: 5 }, { subscription: "codex", week_pct: 6 }], pool_pct: 8.5 }],
   });

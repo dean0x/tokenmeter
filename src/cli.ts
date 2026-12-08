@@ -61,6 +61,7 @@ import {
   prepareDataDir,
   resolveDataDirPath,
 } from "./fsafe.ts";
+import { readLimitsState, readProviderLimits } from "./limits-store.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
@@ -545,7 +546,10 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   const rolling_error = rows.ok ? null : rows.error.code;
   if (rolling_error === "internal_error") return fail(rolling_error);
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect }) : null;
-  const shaped = { ...shape(data), rolling, rolling_error, limits: limitsOf(data.subscriptions, quotas, rolling) };
+  const providers = {
+    state: readLimitsState(dataDir, deps), good: readProviderLimits(dataDir, deps), switches: readSwitches(dataDir, deps), nowMs,
+  };
+  const shaped = { ...shape(data), rolling, rolling_error, limits: limitsOf(data.subscriptions, quotas, rolling, providers) };
   return ok({ ...shaped, ...periodsPart(ctx, current.value, rows, shaped, weekStart.value) });
 }
 

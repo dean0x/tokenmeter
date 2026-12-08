@@ -157,7 +157,7 @@ export interface ForecastJson {
   readonly at_reset_pct: number;
   readonly runs_out_at: number | null;
   readonly at: number;
-  readonly basis: "latest sample";
+  readonly basis: Forecast["basis"];
 }
 
 export interface CalibrationJson {

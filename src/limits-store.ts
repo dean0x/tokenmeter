@@ -60,7 +60,10 @@ export interface ProviderReading {
   readonly windows: readonly ProviderWindow[];
 }
 
-export type StoredProviderWindow = ProviderWindow & { readonly anchor: LimitSample; readonly prev: LimitSample | null };
+export type StoredProviderWindow = ProviderWindow & { readonly anchor: LimitSample } & (
+  | { readonly prev: LimitSample; readonly reset_between?: never }
+  | { readonly prev: null; readonly reset_between?: true }
+);
 export interface ProviderGood {
   readonly good_at: number;
   readonly plan: ProviderReading["plan"];
@@ -121,7 +124,7 @@ function parseWindow(id: RefreshableId, input: unknown, maxAt: number): Result<P
   return sample.ok ? ok({ pool, window, ...sample.value }) : sample;
 }
 
-function samePeriod(earlier: LimitSample, later: LimitSample): boolean {
+export function sameLimitPeriod(earlier: LimitSample, later: LimitSample): boolean {
   return later.at >= earlier.at && later.at < earlier.resets_at &&
     Math.abs(earlier.resets_at - later.resets_at) <= RESET_TOLERANCE_MS;
 }
@@ -132,7 +135,7 @@ function sampleOf({ pool: _pool, window: _window, ...sample }: ProviderWindow): 
 
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
   const sample = parseSample(window, input, latest.at);
-  if (!sample.ok || sample.value.unit !== latest.unit || !samePeriod(sample.value, latest)) return null;
+  if (!sample.ok || sample.value.unit !== latest.unit || !sameLimitPeriod(sample.value, latest)) return null;
   return sample.value;
 }
 
@@ -158,9 +161,15 @@ function parseSnapshot(
     const prevField = stored ? ownField(fields, "prev") : undefined;
     const anchor = anchorField === undefined ? sampleOf(latest) : storedSample(latest.window, anchorField, latest);
     if (anchor === null) return err("shape");
-    const prev = prevField === undefined || prevField === null ? null : storedSample(latest.window, prevField, anchor);
-    if (prevField !== undefined && prevField !== null && (prev === null || anchor.at - prev.at < ANCHOR_STEP_MS)) return err("shape");
-    windows.push({ ...latest, anchor, prev });
+    const reset = stored ? ownField(fields, "reset_between") : undefined;
+    if (prevField === undefined || prevField === null) {
+      if (reset !== undefined && reset !== true) return err("shape");
+      windows.push({ ...latest, anchor, prev: null, ...(reset === true ? { reset_between: true } : {}) });
+    } else {
+      const prev = storedSample(latest.window, prevField, anchor);
+      if (prev === null || anchor.at - prev.at < ANCHOR_STEP_MS || reset !== undefined) return err("shape");
+      windows.push({ ...latest, anchor, prev });
+    }
   }
   // This build has no provider plan labels. Do not store input text in their place.
   return ok({ good_at, plan: "other", windows });
@@ -229,10 +238,13 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
   return wrote.ok ? wrote : err(writeFailure(wrote.error));
 }
 
-function withAnchor(point: StoredProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
-  if (before === undefined || before.unit !== point.unit || !samePeriod(before.anchor, point) || point.at < before.at) return point;
-  if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, prev: before.anchor };
-  return { ...point, anchor: before.anchor, prev: before.prev };
+function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
+  const anchor = sampleOf(point);
+  if (before === undefined || before.unit !== point.unit || point.at < before.at) return { ...point, anchor, prev: null };
+  if (!sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
+  if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, anchor, prev: before.anchor };
+  if (before.prev !== null) return { ...point, anchor: before.anchor, prev: before.prev };
+  return { ...point, anchor: before.anchor, prev: null, ...(before.reset_between ? { reset_between: true } : {}) };
 }
 
 function monthPath(dataDir: string, id: RefreshableId, month: string): string {

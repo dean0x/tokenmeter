@@ -117,7 +117,7 @@ export interface Forecast {
   readonly runsOutAt: number | null;
   // Epoch milliseconds: the time of the reading that the burn and the run-out time use.
   readonly at: number;
-  readonly basis: "latest sample";
+  readonly basis: "latest sample" | "two samples";
 }
 
 export interface SubscriptionUsage {
@@ -284,7 +284,10 @@ function modelUsage(name: string, family: FamilyAcc): ModelUsage {
 export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast | null {
   const elapsedMs = point.at - (point.resetsAt - windowMs);
   if (!(elapsedMs >= BURN_FREE_FRACTION * windowMs)) return null;
-  const burn = point.usedPercent / (elapsedMs / HOUR_MS);
+  return projectForecast(point, point.usedPercent / (elapsedMs / HOUR_MS), "latest sample");
+}
+
+export function projectForecast(point: ForecastPoint, burn: number, basis: Forecast["basis"]): Forecast {
   const atResetPct = point.usedPercent + burn * ((point.resetsAt - point.at) / HOUR_MS);
   const runsOut = burn > 0 ? point.at + ((PERCENT_MAX - point.usedPercent) / burn) * HOUR_MS : Number.POSITIVE_INFINITY;
   return {
@@ -292,7 +295,7 @@ export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast
     atResetPct,
     runsOutAt: runsOut <= point.resetsAt ? Math.round(runsOut) : null,
     at: point.at,
-    basis: "latest sample",
+    basis,
   };
 }
 

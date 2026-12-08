@@ -60,7 +60,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints the last result of `collect`, saved quotas for Claude and Codex, available Codex account totals, calendar periods and rolling windows. It never reads the logs or starts a process. |
+| `tokenmeter status` | Prints the last result of `collect`, saved provider limits, available Codex account totals, calendar periods and rolling windows. It never reads the logs or starts a process. |
 | `tokenmeter usage` | The same as `status`, with up to 200 families in the top-level `models` list. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
@@ -164,7 +164,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | Damaged store file | `store_corrupt` | `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program | `store_newer` | A newer tokenmeter wrote the data. Nothing is written. Update tokenmeter. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window and sets their `use_d30` to `null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window and new providers with limits that are active or have a saved value. It sets their `use_d30` to `null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See the section about the data folder. |
 | No usable Claude quota | ok, `quota.source: none` | Neither saved window has a usable value. Run `record` or `statusline` from the Claude Code status line. |
 | No usable Codex quota window | ok, `quota.unknown` | The window is `null`. `missing` means no saved window. `bad_shape` means invalid data. A window whose reset time has passed is `stale`. An invalid time or percent gives `out_of_range`. |
@@ -1030,8 +1030,14 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   Each known window (`five_hour` or `seven_day`) has `pct`, `resets_at`, `at` and `source` (`record`, `rollouts` or `appserver`).
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
-- Other providers appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
-  `has_limit: false` means tokenmeter has no quota source for that provider.
+  `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
+- Gemini has `has_limit: true`. It appears if it has `d30` use, a saved value, or an enabled switch unless the tool is absent.
+  Its row also has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
+  Each window has `pool`, `window`, `unit`, `pct`, `over`, `resets_at`, `at`, `source: "provider"` and `forecast`.
+  A dollar window has `used_cents` and `limit_cents`. `pct` stays between 0 and 100 for both units.
+  `windows` omits each expired window. If the switch is off or the last attempt failed, the list is empty.
+  A delta forecast has `basis: "two samples"`. A null delta forecast has a `forecast_reason` next to it: `few_samples` or `reset_between`.
+- Providers without a limit source appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
 
 ### Codex quota for a HUD
 
