@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import fs, { chmodSync, lstatSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { err, ok } from "../src/core.ts";
 import { checkCredentialParents, fileKey, readCredentialFile } from "../src/credfile.ts";
@@ -28,6 +29,24 @@ test("TP-63: reads an exact-cap private file under parents with no group or worl
   const { path, home } = fixture(t);
   assert.deepEqual(readCredentialFile(path, home, FIXTURE.length, DEPS), ok(FIXTURE));
 });
+
+for (const [index, point] of [
+  "home stat", "home realpath", "outer stat", "outer realpath", "inner stat", "inner realpath", "file open",
+].entries()) {
+  test(`an opt-out before the ${point} stops the credential read`, (t) => {
+    const { path, home } = fixture(t);
+    const stat = t.mock.method(fs, "lstatSync");
+    const real = t.mock.method(fs, "realpathSync");
+    const open = t.mock.method(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => { stat.mock.restore(); real.mock.restore(); open.mock.restore(); syncBuiltinESMExports(); });
+    let checks = 0;
+    assert.deepEqual(readCredentialFile(path, home, CAP, DEPS, () => checks++ >= index ? "off" : null), err("off"));
+    assert.equal(stat.mock.callCount(), Math.ceil(index / 2));
+    assert.equal(real.mock.callCount(), Math.floor(index / 2));
+    assert.equal(open.mock.callCount(), 0);
+  });
+}
 
 for (const mode of [0o640, 0o604, 0o644]) {
   test(`TP-63, TP-71: refuses a credential file with mode ${mode.toString(8)}`, (t) => {
@@ -69,6 +88,30 @@ test("TP-63: refuses a symlink in the parent path even inside the same home", (t
   symlinkSync(moved, parent);
   assert.deepEqual(checkCredentialParents(path, home, DEPS), err("unsafe"));
   assert.deepEqual(readCredentialFile(path, home, CAP, DEPS), err("unsafe"));
+});
+
+test("the parent check refuses a symlink above home even when home is a directory", (t) => {
+  const { root } = fixture(t);
+  const alias = join(root, "alias");
+  symlinkSync(root, alias);
+  const home = join(alias, "home");
+  assert.ok(lstatSync(home).isDirectory());
+  assert.deepEqual(checkCredentialParents(join(home, "outer", "inner", "fixture"), home, DEPS), err("unsafe"));
+});
+
+test("the parent check refuses a relative home", (t) => {
+  const { path, home } = fixture(t);
+  assert.deepEqual(checkCredentialParents(path, relative(process.cwd(), home), DEPS), err("unsafe"));
+});
+
+test("the parent check refuses a home that ends in /..", (t) => {
+  const { path, parent } = fixture(t);
+  assert.deepEqual(checkCredentialParents(path, `${parent}/..`, DEPS), err("unsafe"));
+});
+
+test("the parent check refuses a path equal to home", (t) => {
+  const { home } = fixture(t);
+  assert.deepEqual(checkCredentialParents(home, home, DEPS), err("unsafe"));
 });
 
 test("the parent check refuses a path outside the exact home", (t) => {
