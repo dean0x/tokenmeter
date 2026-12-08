@@ -8,6 +8,7 @@
 - Count direct Kimi session use. Add `roots.kimi` to `doctor`. Store the Kimi route in `routes_extra` and show it in `routes` in the reply.
 - Add `provider_estimates`, `provider_queue` and `self_check_by_provider`. Keep non-Claude predictions in `provider-estimates-YYYY-MM.jsonl`.
 - Accept Gemini weights in the combined pool. Add `included_weight` and `excluded` to that pool, and `pool_excluded` to tasks with unavailable provider costs.
+- Keep the newest day row in `status` and `usage` if it fits. Omit older days first, then weeks, then months.
 
 ## 0.8.0
 

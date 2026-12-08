@@ -428,19 +428,21 @@ function fullHorizon(modelsPerDay: number): DayRows {
   return rows;
 }
 
+const FOUR_ROUTES = ["claude", "codex", "proxy", "cursor"] as const;
+
 // Each day has 40 route-model pairs. Alternate pairs so that every full week
 // and month has 20 families with a split of four routes each.
 function fourRouteHorizon(): DayRows {
   const rows = new DayRows(true);
   const first = cutoffDateOf(NEW_YORK, NOW);
-  const perModel = Math.floor(Number.MAX_SAFE_INTEGER / (DAYS_MAX_MODELS / ROUTES.length));
+  const perModel = Math.floor(Number.MAX_SAFE_INTEGER / (DAYS_MAX_MODELS / FOUR_ROUTES.length));
   const columns = [perModel, perModel, perModel, perModel, perModel];
   for (let offset = 0; offset < DAYS_HORIZON_DAYS; offset += 1) {
     const date = shiftDate(first, offset);
     for (let model = 0; model < DAYS_MAX_MODELS / 2; model += 1) {
       const name = `model-number-${model}`.padEnd(MODEL_NAME_MAX, "x");
       const pair = 2 * ((offset + model) % 2);
-      for (const route of ROUTES.slice(pair, pair + 2)) rows.add(date, route, name, columns, 1);
+      for (const route of FOUR_ROUTES.slice(pair, pair + 2)) rows.add(date, route, name, columns, 1);
     }
   }
   return rows;
@@ -474,7 +476,7 @@ test("TP-24: worst-case usage output fits its cap and counts omitted weeks", asy
   const largestMonth = whole.months.at(-2);
   assert.ok(largestMonth !== undefined);
   assert.equal(Object.keys(largestMonth.models).length, PERIODS_LONG_ROW_MODELS);
-  for (const model of Object.values(largestMonth.models)) assert.equal(Object.keys(model.routes ?? {}).length, ROUTES.length);
+  for (const model of Object.values(largestMonth.models)) assert.equal(Object.keys(model.routes ?? {}).length, FOUR_ROUTES.length);
 
   const { dataDir, io, output } = await wideUsageSnapshot(t);
   writeFileSync(join(dataDir, DAYS_FILE), JSON.stringify(rows.toJson()));
@@ -544,7 +546,7 @@ function wideUsageFields() {
   return { models, estimates };
 }
 
-test("the lists drop their oldest rows when the budget is short, the days first, then the weeks, then the months", () => {
+test("the newest day stays if it fits, and older days drop first, then weeks, then months", () => {
   const rows = fullHorizon(DAYS_MAX_MODELS);
   const whole = periodsOf(inputOf(rows, { maxBytes: Number.MAX_SAFE_INTEGER }));
   assert.equal(whole.days.length, DAYS_HORIZON_DAYS, "with no limit nothing is dropped");
@@ -558,16 +560,16 @@ test("the lists drop their oldest rows when the budget is short, the days first,
   assert.ok(days.days.length > 0 && days.days.length < DAYS_HORIZON_DAYS, `${days.days.length} days`);
   assert.equal(days.days[days.days.length - 1]?.start, "2026-11-11", "the newest day stays");
 
-  // Room for the months and half of the weeks: no day, the oldest weeks cut.
+  // The newest day and all months stay. Omit the oldest weeks.
   const weeks = periodsOf(inputOf(rows, { maxBytes: monthsBytes + weeksBytes / 2 }));
-  assert.equal(weeks.days.length, 0);
+  assert.deepEqual(starts(weeks.days), starts(whole.days.slice(-1)));
   assert.equal(weeks.months.length, whole.months.length);
   assert.ok(weeks.weeks.length > 0 && weeks.weeks.length < whole.weeks.length, `${weeks.weeks.length} weeks`);
   assert.equal(weeks.weeks[weeks.weeks.length - 1]?.start, whole.weeks[whole.weeks.length - 1]?.start);
 
-  // Room for half of the months: the newest months stay and no day fits.
+  // The newest day and the newest months stay. No week fits.
   const months = periodsOf(inputOf(rows, { maxBytes: monthsBytes / 2 }));
-  assert.equal(months.days.length, 0);
+  assert.deepEqual(starts(months.days), starts(whole.days.slice(-1)));
   assert.ok(months.months.length > 0 && months.months.length < whole.months.length, `${months.months.length} months`);
   assert.equal(months.months[months.months.length - 1]?.start, whole.months[whole.months.length - 1]?.start);
 
