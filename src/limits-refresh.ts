@@ -41,6 +41,7 @@ const POLICIES: Readonly<Record<ProviderKind, {
 function providerKind(id: RefreshableId): ProviderKind | null {
   switch (id) {
     case "gemini": return "agy";
+    case "kimi": return "https";
     default: id satisfies never; return null;
   }
 }

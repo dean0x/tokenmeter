@@ -26,7 +26,7 @@ interface RefreshOptions {
   readonly homeDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal | undefined;
-  readonly adapters?: ProviderAdapters;
+  readonly adapters?: Partial<ProviderAdapters>;
   readonly monotonicNow?: (() => number) | undefined;
 }
 
@@ -132,7 +132,7 @@ async function refreshLocked(
 ): Promise<Result<null, RefreshError>> {
   const results = await Promise.allSettled([
     refreshCodex(dataDir, options, () => timeLeft() > 0, deps),
-    refreshLimits({ ...options, dataDir, timeLeft, deps, adapters: options.adapters ?? providerAdapters }),
+    refreshLimits({ ...options, dataDir, timeLeft, deps, adapters: { ...providerAdapters, ...options.adapters } }),
   ]);
   for (const result of results) {
     if (result.status === "rejected") return err("error");

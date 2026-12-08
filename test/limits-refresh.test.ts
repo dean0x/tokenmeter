@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { writeSwitch } from "../src/config.ts";
-import { err, ok } from "../src/core.ts";
+import { PROVIDERS_REGISTRY, err, ok, type RefreshableId } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
 import {
   judgeProvider, LIMIT_OUTCOMES, readLimitsState, readProviderLimits, writeLimitsState,
@@ -30,23 +30,58 @@ const DEFERRED: ProviderAdapter = {
 };
 const SUCCESS: ProviderAdapter = { ...DEFERRED, readLimits: async (ctx) => ok(READING(ctx.nowMs)) };
 
-function setup(t: TestContext, enabled = true) {
+function setup(t: TestContext, enabled = true, id: RefreshableId = "gemini") {
   const box = makeSandbox(t);
   mkdirSync(box.dataDir, { mode: 0o700 });
   const depsAt = (now: number) => ({ ...defaultDeps(), nowMs: () => now });
   const path = (name: string) => join(box.dataDir, name);
   const attempt = (now: number) => {
     const stored = readLimitsState(box.dataDir, depsAt(now));
-    return stored.ok ? stored.value.gemini : undefined;
+    return stored.ok ? stored.value[id] : undefined;
   };
   const run = (adapter: ProviderAdapter, now = AT, deps: FsDeps = depsAt(now), monotonicNow?: () => number,
     signal?: AbortSignal) => refresh(box.dataDir, {
-    homeDir: box.home, env: { ...box.env, PATH: box.path("empty") }, adapters: { gemini: adapter }, monotonicNow, signal,
+    homeDir: box.home, env: { ...box.env, PATH: box.path("empty") }, adapters: { [id]: adapter }, monotonicNow, signal,
   }, deps);
-  const switchTo = (value: "on" | "off") => assert.ok(writeSwitch(box.dataDir, "gemini_limits", value).ok);
+  const switchTo = (value: "on" | "off") => assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY[id].limits.switchKey, value).ok);
   if (enabled) switchTo("on");
   return { box, depsAt, path, attempt, run, switchTo };
 }
+
+for (const outcome of ["auth", "expired"] as const) {
+  for (const end of ["new key", "six hours"] as const) {
+    test(`TP-67: Kimi ${outcome} holds until ${end}`, async (t) => {
+      const s = setup(t, true, "kimi");
+      const until = AT + 6 * 60 * MINUTE;
+      let key = KEY;
+      const reads: number[] = [];
+      const adapter: ProviderAdapter = {
+        readLimits: async (ctx) => { reads.push(ctx.nowMs); return err(outcome); },
+        holdKey: () => ok(key),
+      };
+      await s.run(adapter);
+      assert.deepEqual(s.attempt(AT), { attempt_at: AT, outcome, hold_until: until, key, next_at: AT + PROBE });
+      await s.run(adapter, AT + PROBE);
+      assert.deepEqual(reads, [AT]);
+      if (end === "new key") key = NEXT_KEY;
+      const due = end === "new key" ? AT + 2 * PROBE : until;
+      await s.run(adapter, due);
+      assert.deepEqual(reads, [AT, due]);
+    });
+  }
+}
+
+test("TP-67: Kimi rate waits an hour without a hold key check", async (t) => {
+  const s = setup(t, true, "kimi");
+  const reads: number[] = [];
+  const adapter: ProviderAdapter = { ...DEFERRED, readLimits: async (ctx) => { reads.push(ctx.nowMs); return err("rate"); } };
+  await s.run(adapter);
+  assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + 60 * MINUTE, outcome: "rate" });
+  await s.run(adapter, AT + 60 * MINUTE - 1);
+  assert.deepEqual(reads, [AT]);
+  await s.run(adapter, AT + 60 * MINUTE);
+  assert.deepEqual(reads, [AT, AT + 60 * MINUTE]);
+});
 
 function successAttempt(at: number): LimitAttempt {
   return { attempt_at: at, next_at: at + FLOOR, outcome: "ok" };

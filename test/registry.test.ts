@@ -66,12 +66,26 @@ test("the scan policy requires a flag only for Cursor", () => {
   assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always" });
 });
 
-test("only the base limits and their switches are in the registry", () => {
-  assert.deepEqual(core.limitIds, ["claude", "codex", "gemini"]);
-  assert.deepEqual(core.switchKeys, ["app_server", "gemini_limits"]);
-  assert.deepEqual(core.refreshableIds, ["gemini"]);
-  assert.equal(registry.kimi.limits, null);
+test("Kimi joins the limit registry and Cursor stays use-only", () => {
+  assert.deepEqual(core.limitIds, ["claude", "codex", "gemini", "kimi"]);
+  assert.deepEqual(core.switchKeys, ["app_server", "gemini_limits", "kimi_limits"]);
+  assert.deepEqual(core.refreshableIds, ["gemini", "kimi"]);
   assert.equal(registry.cursor.limits, null);
+});
+
+test("Kimi limits offer percent windows and use the main week for the pool", () => {
+  const month = { key: "month", maxAheadMs: 31 * 24 * 60 * 60_000 + 300_000, unit: "percent" };
+  assert.deepEqual(registry.kimi.limits, {
+    source: "provider", switchKey: "kimi_limits", intervalMs: 300_000, staleAfterMs: 600_000,
+    pools: [
+      { id: "main", windows: [
+        { key: "five_hour", maxAheadMs: 305 * 60_000, unit: "percent" },
+        { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" }, month,
+      ] },
+      { id: "code", windows: [month] },
+    ],
+    poolWindow: { pool: "main", window: "week" },
+  });
 });
 
 test("legacy limits keep their sources, week pools and reset bounds", () => {

@@ -13,7 +13,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -23,6 +23,8 @@ import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
 import { readHud } from "../src/hud.ts";
+import type { HttpsRequest } from "../src/https.ts";
+import { createKimiAdapter } from "../src/kimi-limits.ts";
 import { readLimitsState } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
 import { AGY_USAGE_ARGS, AGY_VERSION_ARGS } from "../src/spawn.ts";
@@ -609,10 +611,65 @@ test("static: no .jsonl file on disk in src or bin", () => {
   assert.deepEqual(files.filter((file) => file.endsWith(".jsonl")).map((file) => relative(REPO, file)), []);
 });
 
+function kimiCanaryHome(box: Sandbox, expiresAt: number): void {
+  const dir = join(box.home, ".kimi-code", "credentials");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "kimi-code.json"), JSON.stringify({ access_token: `${CANARY}.${randomUUID()}`,
+    refresh_token: `${CANARY}.${randomUUID()}`, expires_at: expiresAt }), { mode: 0o600 });
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  assert.ok(writeAppServerSetting(box.dataDir, "off").ok);
+  assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY.kimi.limits.switchKey, "on").ok);
+}
+
+test("TP-65, TP-66: a Kimi reply saves fixed fields and a bad reply preserves the last good sample", async (t) => {
+  const w = makeWorld(t);
+  kimiCanaryHome(w.sb, Math.floor(NOW / 1_000) + 3_600);
+  let ratio: number | string = 0.25;
+  const transport: HttpsRequest = (_options, respond) => ({ on() {}, destroy() {}, end() {
+    const body = { usages: { limit_5h: { used_ratio: ratio, reset_time: new Date(NOW + 3_600_000).toISOString() } },
+      boosterWallet: { balance: "canary-7f3e-reply" } };
+    respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      statusCode: 200, headers: { "content-type": "application/json" },
+    }));
+  } });
+  const options = { homeDir: w.sb.home, env: { ...w.sb.env, PATH: w.sb.path("no-bin") }, adapters: { kimi: createKimiAdapter(transport) } };
+  const step = { name: "doctor", args: ["doctor"], stdin: "" } as const;
+  assert.ok((await refresh(w.sb.dataDir, options, DEPS)).ok);
+  const saved = join(w.sb.dataDir, "provider-limits.json");
+  const good = readFileSync(saved, "utf8");
+  assert.equal(asRow(asRow(jsonObject(good).providers)?.kimi)?.good_at, NOW);
+  ratio = "canary-7f3e-bad-ratio";
+  const later = { ...DEPS, nowMs: () => NOW + 300_000 };
+  assert.ok((await refresh(w.sb.dataDir, options, later)).ok);
+  assert.equal(readFileSync(saved, "utf8"), good);
+  const run = await runHere(w, step, later);
+  const limits = asRow(asRow(jsonObject(run.stdout).data)?.limits);
+  assert.deepEqual(limits?.kimi, { switch: "on", last_attempt_at: later.nowMs(), outcome: "bad_percent", state: "unknown" });
+  assertCleanText(run.stdout + run.stderr, "Kimi doctor");
+  assertNoCanaryStored("Kimi refresh", w.sb.dataDir);
+});
+
+test("TP-65, TP-66: a guarded child reports Kimi limits without token or reply text", (t) => {
+  const box = makeSandbox(t);
+  kimiCanaryHome(box, Math.floor(Date.now() / 1_000) + 3_600);
+  const preload = new URL("./fixtures/kimi-refresh-preload.mjs", import.meta.url).href;
+  const child = runGuardedBin(["doctor"], { ...box.env, PATH: box.path("no-bin") }, "", [`--import=${preload}`]);
+  assert.ifError(child.error);
+  assert.equal(child.status, 0);
+  const limits = asRow(asRow(jsonObject(child.stdout).data)?.limits);
+  assert.equal(asRow(limits?.kimi)?.outcome, "ok");
+  assertCleanText(child.stdout + child.stderr, "guarded Kimi doctor");
+  assertNoCanaryStored("guarded Kimi refresh", box.dataDir);
+});
+
+const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-code-env-0e4f99c69cc27850.json",
+  "api.kimi.com", "api.kimi.ai", "access_token", "expires_at"];
+
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
-const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process"];
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process", ...KIMI_SOURCE_WORDS];
 const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
   [join("src", "https.ts"), ["node:https", "node:tls"]],
+  [join("src", "kimi-limits.ts"), KIMI_SOURCE_WORDS],
   [join("src", "spawn.ts"), ["child_process"]],
 ]);
 
@@ -658,6 +715,16 @@ test("TP-78: the transport has only the exact HTTPS and TLS exceptions", () => {
   assert.throws(() => assertSourceBoundary('import "node:http";', transport), /holds node:http/);
   assert.throws(() => assertSourceBoundary('const name = "auth.json";', credfile), /holds auth\.json/);
   assert.throws(() => assertSourceBoundary('fetch("/");', transport), /uses fetch/);
+});
+
+test("TP-78: only the Kimi adapter can name its credential fields, slots and hosts", () => {
+  const adapter = join("src", "kimi-limits.ts");
+  for (const word of KIMI_SOURCE_WORDS) {
+    const probe = JSON.stringify(word);
+    assert.doesNotThrow(() => assertSourceBoundary(probe, adapter));
+    assert.throws(() => assertSourceBoundary(probe, join("src", "https.ts")), /holds /);
+  }
+  assert.throws(() => assertSourceBoundary('import "node:https";', adapter), /holds node:https/);
 });
 
 test("TP-78: source files use only their own guard exceptions", () => {
@@ -740,7 +807,7 @@ test("TP-79: use-only providers have no limit switch, module or destination", (t
     assert.equal(existsSync(w.sb.dataDir), false);
     assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
     assert.equal(SOURCE_GUARD_EXCEPTIONS.has(join("src", `${id}-limits.ts`)), false);
-    const destination = id === "kimi" ? /api\.kimi\.com|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
+    const destination = id === "kimi" ? /api\.kimi\.(?:com|ai)|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
     for (const [name, text] of readAll(src)) assert.doesNotMatch(text, destination, name);
   }
   if (CREDENTIAL_PROVIDERS.every((id) => PROVIDERS_REGISTRY[id].limits === null)) {
