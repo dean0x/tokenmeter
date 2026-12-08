@@ -6,6 +6,7 @@
 - Add `providers` to `hud` for Codex and Gemini. Keep `hud: 1` and the legacy `codex` field. Add `limits.gemini` to `doctor`.
 - Add the `gemini_limits` switch, off by default. Keep the `app_server` default when no config file exists.
 - Count direct Kimi session use. Add `roots.kimi` to `doctor`. Store the Kimi route in `routes_extra` and show it in `routes` in the reply.
+- Add Kimi account limits to `status`, `usage`, `hud` and `doctor` with the `kimi_limits` switch, off by default.
 - Add `provider_estimates`, `provider_queue` and `self_check_by_provider`. Keep non-Claude predictions in `provider-estimates-YYYY-MM.jsonl`.
 - Accept Gemini weights in the combined pool. Add `included_weight` and `excluded` to that pool, and `pool_excluded` to tasks with unavailable provider costs.
 - Keep the newest day row in `status` and `usage` if it fits. Omit older days first, then weeks, then months.
