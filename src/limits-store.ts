@@ -15,7 +15,7 @@ const STATE_CAP = 4 * 1024;
 const GOOD_CAP = 16 * 1024;
 const MONTH_CAP = 1024 * 1024;
 const MAX_READ_MONTHS = 24;
-const MAX_WINDOWS = 8;
+export const MAX_PROVIDER_WINDOWS = 8;
 const DAY_MS = 24 * 60 * 60_000;
 const ANCHOR_STEP_MS = 10 * 60_000;
 const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
@@ -26,9 +26,24 @@ export const LIMIT_OUTCOMES = [
   "moved", "shape", "old", "unsupported", "zero_limit", "bad_percent", "bad_reset", "error", "stale",
 ] as const;
 export type LimitOutcome = (typeof LIMIT_OUTCOMES)[number];
-type LimitFailure = Exclude<LimitOutcome, "ok">;
+export type LimitFailure = Exclude<LimitOutcome, "ok">;
 export type LimitsStoreFailure = "shape" | "unsafe" | "too_large" | "error";
 const outcomes: ReadonlySet<unknown> = new Set(LIMIT_OUTCOMES);
+
+export interface FetchCtx {
+  readonly homeDir: string;
+  readonly dataDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly nowMs: number;
+  readonly signal: AbortSignal;
+  readonly mayContinue: () => boolean;
+  readonly transport?: unknown;
+}
+
+export interface ProviderAdapter {
+  readonly readLimits: (ctx: FetchCtx) => Promise<Result<ProviderReading, LimitFailure>>;
+  readonly holdKey: (ctx: FetchCtx) => Result<string, LimitFailure> | Promise<Result<string, LimitFailure>>;
+}
 
 export interface LimitAttempt {
   readonly attempt_at: number;
@@ -127,7 +142,7 @@ function parseSnapshot(
   const row = asRow(input);
   const good_at = ownField(row, "good_at");
   const entries = ownField(row, "windows");
-  if (!isTime(good_at, now + FUTURE_SLACK_MS) || !Array.isArray(entries) || entries.length === 0 || entries.length > MAX_WINDOWS) {
+  if (!isTime(good_at, now + FUTURE_SLACK_MS) || !Array.isArray(entries) || entries.length === 0 || entries.length > MAX_PROVIDER_WINDOWS) {
     return err("shape");
   }
   const windows: StoredProviderWindow[] = [];
