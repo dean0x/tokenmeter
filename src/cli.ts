@@ -9,7 +9,7 @@
 //   tasks         the tasks of the snapshot
 //   estimate      estimates for the open items on stdin
 //   doctor        counters only: no text from a source reaches the output
-//   config        reads or sets the Codex app-server switch
+//   config        reads or sets provider switches
 //   record        the statusline filter (the bin runs it without this module)
 //   statusline    stores the rate limits as record does, then prints one short
 //                 line (the bin runs it without this module)
@@ -29,13 +29,14 @@ import {
   SCHEMA_ID,
   STATUS_OUTPUT_MAX_BYTES,
   SYNC_MAX_BYTES,
+  type SwitchKey,
   err,
   errorRecord,
   ok,
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
 import { type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
-import { DEFAULT_APP_SERVER, isAppServerSetting, readAppServerSetting, writeAppServerSetting, type AppServerSetting } from "./config.ts";
+import { isSwitchKey, isSwitchSetting, readSwitches, writeSwitch, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
   type CollectError,
@@ -206,17 +207,22 @@ const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
 };
 const MAX_ARGS = 16;
 
+interface SwitchUpdate {
+  readonly key: SwitchKey;
+  readonly setting: SwitchSetting;
+}
+
 type Command =
-  | { readonly command: "config"; readonly setting: AppServerSetting | null }
+  | { readonly command: "config"; readonly update: SwitchUpdate | null }
   | { readonly command: Exclude<CommandName, "config"> };
 type Parsed = Command & { readonly flags: ReadonlyMap<string, string> };
 
 function commandOf(words: readonly string[]): Command | null {
   const [first, second, value] = words;
   if (first === "config") {
-    if (words.length === 1) return { command: "config", setting: null };
-    if (words.length !== 3 || second !== "app_server" || !isAppServerSetting(value)) return null;
-    return { command: "config", setting: value };
+    if (words.length === 1) return { command: "config", update: null };
+    if (words.length !== 3 || !isSwitchKey(second) || !isSwitchSetting(value)) return null;
+    return { command: "config", update: { key: second, setting: value } };
   }
   if (first === undefined || words.length > 2) return null;
   if (first === "tasks") {
@@ -647,16 +653,18 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   });
 }
 
-function configCommand(ctx: Ctx, setting: AppServerSetting | null): Result<unknown, ErrorRecord> {
-  const dir = dataDirOf(ctx, setting !== null);
+function configCommand(ctx: Ctx, update: SwitchUpdate | null): Result<unknown, ErrorRecord> {
+  const dir = dataDirOf(ctx, update !== null);
+  const { deps } = ctx.io;
   if (!dir.ok) {
-    if (setting === null && dir.error.code === "not_collected") return ok({ app_server: DEFAULT_APP_SERVER });
+    if (update === null && dir.error.code === "not_collected") return ok(readSwitches(null, deps));
     return dir;
   }
-  const { deps } = ctx.io;
-  if (setting === null) return ok({ app_server: readAppServerSetting(dir.value, deps) });
-  const wrote = writeAppServerSetting(dir.value, setting, deps);
-  return wrote.ok ? ok({ app_server: setting, data_dir: dir.value }) : fail("internal_error");
+  if (update === null) return ok(readSwitches(dir.value, deps));
+  const { key, setting } = update;
+  const wrote = writeSwitch(dir.value, key, setting, deps);
+  if (!wrote.ok) return fail(wrote.error.code === "lock_held" ? "lock_held" : "internal_error");
+  return ok({ [key]: setting, data_dir: dir.value });
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +698,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       await statuslineMain();
       return 0;
     }
-    if (command === "config") return emit(io.stdout, configCommand({ io, flags }, parsed.value.setting));
+    if (command === "config") return emit(io.stdout, configCommand({ io, flags }, parsed.value.update));
     return emit(io.stdout, await HANDLERS[command]({ io, flags }));
   } catch {
     return emit(io.stdout, fail("internal_error"));

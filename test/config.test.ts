@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DEFAULT_APP_SERVER, readAppServerSetting, writeAppServerSetting } from "../src/config.ts";
-import { defaultDeps } from "../src/fsafe.ts";
+import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -24,8 +25,31 @@ test("the setter writes the schema at mode 0600 and can repair malformed private
   writeFileSync(path, "{", { mode: 0o600 });
   assert.equal(writeAppServerSetting(dir, "on", deps).ok, true);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on" });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "off" });
   assert.equal(readAppServerSetting(dir, deps), "on");
+});
+
+test("the setter keeps another switch and only bounded, valid unknown settings", (t) => {
+  const { dir, path } = setup(t);
+  const future = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`future_${i}`, i % 2 === 0 ? "on" : "off"]));
+  writeFileSync(path, JSON.stringify({
+    version: 1, app_server: "off", gemini_limits: "on",
+    "Upper": "on", ["a".repeat(33)]: "on", ["__proto__"]: "on", invalid: true,
+    ...future, overflow: "on",
+  }), { mode: 0o600 });
+  assert.ok(writeAppServerSetting(dir, "on", deps).ok);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "on", ...future });
+});
+
+test("the setter refuses a held lock and leaves the config intact", (t) => {
+  const { dir, path } = setup(t);
+  const text = '{"version":1,"app_server":"on"}';
+  writeFileSync(path, text, { mode: 0o600 });
+  const lock = acquireLock(join(dir, "config.lock"), deps);
+  assert.ok(lock.ok);
+  t.after(() => { releaseLock(lock.value, deps); });
+  assert.deepEqual(writeAppServerSetting(dir, "off", deps), { ok: false, error: { code: "lock_held", sys: null } });
+  assert.equal(readFileSync(path, "utf8"), text);
 });
 
 for (const text of ["{", '{"version":2,"app_server":"on"}', '{"version":1,"app_server":true}',
@@ -51,5 +75,6 @@ for (const kind of ["symlink", "0644"]) {
     assert.equal(readAppServerSetting(dir, deps), "off");
     assert.equal(writeAppServerSetting(dir, "off", deps).ok, false);
     assert.equal(readFileSync(path, "utf8"), text);
+    assert.equal(existsSync(join(dir, "config.lock")), false);
   });
 }

@@ -152,11 +152,11 @@ async function cli(w: World, args: readonly string[], options: CliOptions = {}):
   return { code, text, stderr: errs.join(""), env: JSON.parse(text) as Envelope };
 }
 
-test("config reports the default without creating a data folder", async (t) => {
+test("config reports all defaults without creation of a data folder", async (t) => {
   const w = makeWorld(t);
   const run = await cli(w, ["config"]);
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER });
+  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off" });
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
@@ -168,18 +168,87 @@ test("config writes to the selected folder, reports it, and reads the saved valu
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { app_server, data_dir: dataDir });
     const read = await cli(w, ["config", "--data-dir", dataDir]);
-    assert.deepEqual(read.env.data, { app_server });
+    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off" });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
-test("config rejects invalid keys and values without creating a data folder", async (t) => {
+test("a Gemini write to a missing config keeps app_server on", async (t) => {
   const w = makeWorld(t);
-  for (const args of [["other", "off"], ["app_server"], ["app_server", "true"], ["app_server", "off", "on"]]) {
+  const set = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(set.code, 0, set.text);
+  assert.deepEqual(set.env.data, { gemini_limits: "on", data_dir: w.sb.dataDir });
+  assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8")), {
+    version: 1, app_server: "on", gemini_limits: "on",
+  });
+});
+
+test("a Gemini write keeps app_server off in an old config", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  writeFileSync(path, '{"version":1,"app_server":"off"}', { mode: 0o600 });
+  const set = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(set.code, 0, set.text);
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config reports Gemini off when an old writer omits its key", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"app_server":"on"}', { mode: 0o600 });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off" });
+});
+
+test("a valid config without app_server keeps it off", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"gemini_limits":"on"}', { mode: 0o600 });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config rejects invalid keys and values without creation of a data folder", async (t) => {
+  const w = makeWorld(t);
+  const inputs = [
+    ["other", "off"], ["kimi_limits", "on"], ["cursor_limits", "on"], ["app_server"],
+    ["app_server", "true"], ["gemini_limits", "enabled"], ["app_server", "off", "on"],
+  ];
+  for (const args of inputs) {
     const run = await cli(w, ["config", ...args]);
+    assert.equal(run.code, 2, run.text);
     assert.equal(run.env.error?.code, "usage_error", run.text);
   }
   assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("config rejects a held write lock but still reads all saved switches", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  const text = '{"version":1,"app_server":"off","gemini_limits":"on"}';
+  writeFileSync(path, text, { mode: 0o600 });
+  const lock = acquireLock(join(w.sb.dataDir, "config.lock"), DEPS);
+  assert.ok(lock.ok);
+  t.after(() => { releaseLock(lock.value, DEPS); });
+  const set = await cli(w, ["config", "app_server", "on"]);
+  assert.equal(set.code, 1, set.text);
+  assert.deepEqual(set.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
+  assert.equal(readFileSync(path, "utf8"), text);
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config reports all switches off for an invalid version or setting", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  for (const text of [
+    '{"version":2,"app_server":"on","gemini_limits":"on"}',
+    '{"version":1,"app_server":true,"gemini_limits":"on"}',
+    '{"version":1,"app_server":"on","gemini_limits":true}',
+  ]) {
+    writeFileSync(path, text, { mode: 0o600 });
+    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off" });
+  }
 });
 
 test("config reports off for a damaged, group-readable, or linked file", async (t) => {
@@ -190,7 +259,7 @@ test("config reports off for a damaged, group-readable, or linked file", async (
   const expectOff = async () => {
     const run = await cli(w, ["config"]);
     assert.equal(run.code, 0, run.text);
-    assert.deepEqual(run.env.data, { app_server: "off" });
+    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off" });
   };
   await expectOff();
   writeFileSync(config, '{"version":1,"app_server":"on"}');

@@ -68,7 +68,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter record` | A filter for a status line. It copies stdin to stdout and stores the rate limits. |
 | `tokenmeter statusline` | A status line. It stores the rate limits and prints one short line. |
 | `tokenmeter hud` | Prints the stored Codex quota. It can start a background refresh. |
-| `tokenmeter config` | Prints the effective `app_server` setting. Add `app_server on` or `app_server off` to set it. |
+| `tokenmeter config` | Prints the effective `app_server` and `gemini_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
@@ -175,7 +175,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | No estimate basis | ok, `basis: none` | Fewer than 3 finished tasks have a cost, the calibration is not ready, or the costs are too equal to score a range. |
 | Estimate log damaged | ok, `estimate_log_damaged` above 0 | `collect` did not read a month file of the estimate log, or did not list the data folder in full. See the section about the estimate log for the steps that clear it. |
 | Estimate log at the cap | ok, `estimate_log_at_cap` above 0 | A month file of the estimate log holds 1 MiB and takes no new line. See the section about the estimate log. |
-| Another `collect` runs, or took the lock over | `lock_held` | Nothing was changed. Try again later. |
+| Another tokenmeter process holds the lock | `lock_held` | No data changed. Try again later. |
 | Bad command, flag or input | `usage_error` | The exit code is 2. |
 | Node older than 22.0 | `node_too_old` | Install a newer Node. |
 | Unexpected failure | `internal_error` | No text of the failure is printed. |
