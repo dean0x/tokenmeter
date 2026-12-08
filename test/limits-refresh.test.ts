@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { writeSwitch } from "../src/config.ts";
 import { PROVIDERS_REGISTRY, err, ok, type RefreshableId } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
+import type { HttpsRequest } from "../src/https.ts";
 import { createKimiAdapter } from "../src/kimi-limits.ts";
 import {
   judgeProvider, LIMIT_OUTCOMES, readLimitsState, readProviderLimits, writeLimitsState,
@@ -97,6 +98,28 @@ test("TP-67: a sign-in that changes during a request ends the hold at the next p
   assert.ok((await s.run(adapter, AT + PROBE)).ok);
   assert.equal(calls, 2);
   assert.equal(s.attempt(AT + PROBE)?.outcome, "rate");
+});
+
+test("TP-67: an unchanged sign-in stays on hold at the next probe", async (t) => {
+  const s = setup(t, true, "kimi");
+  const dir = s.box.path("home", ".kimi-code", "credentials");
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  writeFileSync(join(dir, "kimi-code.json"), JSON.stringify({ access_token: randomUUID(),
+    expires_at: (AT + DAY) / 1_000 }), { mode: 0o600 });
+  const transport = t.mock.fn<HttpsRequest>((_options, respond) => ({ on() {}, destroy() {}, end() {
+    respond(Object.assign(Readable.from([]), { statusCode: 401, headers: {} }));
+  } }));
+  const adapter = createKimiAdapter(transport);
+
+  assert.ok((await s.run(adapter)).ok);
+  const held = s.attempt(AT);
+  assert.equal(held?.outcome, "auth");
+  assert.equal(held.hold_until, AT + 6 * 60 * MINUTE);
+  assert.equal(held.next_at, AT + PROBE);
+
+  assert.ok((await s.run(adapter, AT + PROBE)).ok);
+  assert.equal(transport.mock.callCount(), 1);
+  assert.deepEqual(s.attempt(AT + PROBE), { ...held, next_at: AT + 2 * PROBE });
 });
 
 test("TP-67: Kimi rate waits an hour without a hold key check", async (t) => {
