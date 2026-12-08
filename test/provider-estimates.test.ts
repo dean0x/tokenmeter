@@ -43,6 +43,24 @@ function brackets(tasks: readonly TaskEntry[]): ProviderWindow[] {
   return tasks.flatMap(({ start, end }, i) => [point(start, 10), point(end, 11 + i)]).reverse();
 }
 
+function kimiInput(history: readonly TaskEntry[]): BuildInput {
+  const week = point(NOW, 35, { pool: "main" });
+  return {
+    ...input(history, []),
+    providers: { switches: { kimi_limits: "on" },
+      state: ok({ kimi: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "ok" } }),
+      good: ok({ kimi: { good_at: NOW, plan: "other", windows: [{ ...week, anchor: week, prev: null }] } }) },
+    providerSamples: { kimi: brackets(history).map((p) => ({ ...p, pool: "main" })) },
+  };
+}
+
+function kimiRelayHistory(): readonly TaskEntry[] {
+  return Array.from({ length: 5 }, (_, i) => {
+    const entry = task(i);
+    return { ...entry, routes: { ...entry.routes, kimi: totalsOf([(i + 1) * 100]) } };
+  });
+}
+
 test("TP-47/49/50/93: five isolated tasks give quartiles, no open spent, and a sum of medians", () => {
   const history = Array.from({ length: 5 }, (_, i) => task(i));
   const { data } = buildStatus(input(history, brackets(history)));
@@ -111,11 +129,7 @@ test("a task shorter than one sample interval has no percent cost", () => {
 });
 
 test("TP-92/98: relay history gives token ranges even with provider limits off", () => {
-  const history = Array.from({ length: 5 }, (_, i) => {
-    const entry = task(i);
-    return { ...entry, routes: { ...entry.routes, kimi: totalsOf([(i + 1) * 100]) } };
-  });
-  const configured = input(history, []);
+  const configured = input(kimiRelayHistory(), []);
   for (const switches of [configured.providers.switches, {}]) {
     const { data } = buildStatus({ ...configured, providers: { ...configured.providers, switches } });
     assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
@@ -127,16 +141,20 @@ test("TP-92/98: relay history gives token ranges even with provider limits off",
   }
 });
 
+test("Kimi prefers relay tokens for both estimates and queue totals when weekly limits are known", () => {
+  const { data } = buildStatus(kimiInput(kimiRelayHistory()));
+  assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
+    unit: "weighted_tokens", typical: 300,
+  });
+  assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "kimi"), {
+    unit: "weighted_tokens", expected: 300,
+  });
+});
+
 test("Kimi uses the weekly percent unit for both estimates and queue totals without relay history", () => {
-  const history = Array.from({ length: 5 }, (_, i) => task(i));
-  const configured = input(history, []);
-  const week = point(NOW, 35, { pool: "main" });
-  const providers: NonNullable<BuildInput["providers"]> = { switches: { kimi_limits: "on" },
-    state: ok({ kimi: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "ok" } }),
-    good: ok({ kimi: { good_at: NOW, plan: "other", windows: [{ ...week, anchor: week, prev: null }] } }) };
-  const providerSamples = { kimi: brackets(history).map((p) => ({ ...p, pool: "main" })) };
+  const configured = kimiInput(Array.from({ length: 5 }, (_, i) => task(i)));
   for (const openItems of [[item, { ...item, key: "second" }], []]) {
-    const { data } = buildStatus({ ...configured, openItems, providers, providerSamples });
+    const { data } = buildStatus({ ...configured, openItems });
     const estimates = data.provider_estimates?.filter((row) => row.subscription === "kimi");
     assert.deepEqual(estimates?.map(({ unit, typical }) => [unit, typical]), openItems.map(() => ["pct", 3]));
     assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "kimi"), {
@@ -147,10 +165,15 @@ test("Kimi uses the weekly percent unit for both estimates and queue totals with
 
 test("Kimi and Gemini keep their queue units with or without open items", () => {
   const configured = input([], []);
-  for (const openItems of [configured.openItems, []]) {
+  for (const [openItems, reason] of [[configured.openItems, "no_limits"], [[], null]] as const) {
     const { data } = buildStatus({ ...configured, openItems });
+    if (openItems.length > 0) {
+      assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
+        unit: "weighted_tokens", reason: "no_limits",
+      });
+    }
     assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "kimi"), {
-      unit: "weighted_tokens", n_items: openItems.length,
+      unit: "weighted_tokens", n_items: openItems.length, reason,
     });
     assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "gemini"), {
       unit: "pct_window", n_items: openItems.length,

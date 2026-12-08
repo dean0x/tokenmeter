@@ -204,7 +204,7 @@ export function otherEstimates(subscription: Exclude<RegistryId, TranscriptId>, 
   const percent = context.percent.get(subscription);
   const unit = estimateUnit(subscription, context);
   if (unit === "weighted_tokens") {
-    const reason = context.kimi.all.length === 0 ? percent?.reason ?? "no_limits" : "few_tasks";
+    const reason = context.kimi.all.length === 0 ? "no_limits" : "few_tasks";
     return items.map((item) => percentileRange(item, subscription, context.kimi, unit, reason));
   }
   return items.map((item) => percent === undefined ? none(item, subscription, unit, "no_limits", null)
