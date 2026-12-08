@@ -11,6 +11,7 @@
 import {
   CODEX_UTC_DAYS_MAX,
   PERCENT_MAX,
+  RESET_TOLERANCE_MS,
   ROUTES,
   type Result,
   TOKEN_BUCKETS,
@@ -20,6 +21,8 @@ import {
   ok,
   percentile,
   rawTokens,
+  sampleOrder,
+  transcriptIds,
   weighted,
 } from "./core.ts";
 import { type FsDeps, defaultDeps } from "./fsafe.ts";
@@ -114,7 +117,7 @@ export interface Forecast {
   readonly runsOutAt: number | null;
   // Epoch milliseconds: the time of the reading that the burn and the run-out time use.
   readonly at: number;
-  readonly basis: "latest sample";
+  readonly basis: "latest sample" | "two samples";
 }
 
 export interface SubscriptionUsage {
@@ -153,12 +156,10 @@ export interface AnalysisInput {
 // Constants (section 4)
 // ---------------------------------------------------------------------------
 
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
-
 // No burn in the first 3 percent of the week.
 const BURN_FREE_FRACTION = 0.03;
 // Two reset times this close are the same reset period.
-export const RESET_TOLERANCE_MS = 60_000;
+export { RESET_TOLERANCE_MS } from "./core.ts";
 
 const MIN_INTERVAL_MS = HOUR_MS;
 const MIN_INTERVAL_POINTS = 5;
@@ -283,7 +284,10 @@ function modelUsage(name: string, family: FamilyAcc): ModelUsage {
 export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast | null {
   const elapsedMs = point.at - (point.resetsAt - windowMs);
   if (!(elapsedMs >= BURN_FREE_FRACTION * windowMs)) return null;
-  const burn = point.usedPercent / (elapsedMs / HOUR_MS);
+  return projectForecast(point, point.usedPercent / (elapsedMs / HOUR_MS), "latest sample");
+}
+
+export function projectForecast(point: ForecastPoint, burn: number, basis: Forecast["basis"]): Forecast {
   const atResetPct = point.usedPercent + burn * ((point.resetsAt - point.at) / HOUR_MS);
   const runsOut = burn > 0 ? point.at + ((PERCENT_MAX - point.usedPercent) / burn) * HOUR_MS : Number.POSITIVE_INFINITY;
   return {
@@ -291,7 +295,7 @@ export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast
     atResetPct,
     runsOutAt: runsOut <= point.resetsAt ? Math.round(runsOut) : null,
     at: point.at,
-    basis: "latest sample",
+    basis,
   };
 }
 
@@ -335,6 +339,7 @@ function lastSeenOrNull(sample: QuotaSample | null, observations: readonly Quota
 // These samples already belong to one period, including reset times within
 // the tolerance. Claude takes the latest; Codex takes the highest percent.
 function latestOf(samples: readonly QuotaSample[], provider: Provider): QuotaSample | null {
+  const order = sampleOrder[provider];
   let best: QuotaSample | null = null;
   for (const sample of samples) {
     if (best === null) {
@@ -343,7 +348,17 @@ function latestOf(samples: readonly QuotaSample[], provider: Provider): QuotaSam
     }
     const time = sample.at - best.at;
     const percent = sample.usedPercent - best.usedPercent;
-    if ((provider === "claude" ? time || percent : percent || time) > 0) best = sample;
+    switch (order) {
+      case "latest":
+        if ((time || percent) > 0) best = sample;
+        break;
+      case "highest":
+        if ((percent || time) > 0) best = sample;
+        break;
+      default:
+        order satisfies never;
+        return null;
+    }
   }
   return best;
 }
@@ -451,7 +466,19 @@ interface CalibrationInput {
 // from the week start to the latest sample, divided by its percent. It needs
 // 5 percent, a finished scan (no backlog), and a latest percent at the week high.
 function calibrate(input: CalibrationInput): Calibration {
-  const levels = input.provider === "claude" ? claudeLevels(input.inPeriod) : codexLevels(input.inPeriod);
+  const order = sampleOrder[input.provider];
+  let levels: Level[];
+  switch (order) {
+    case "latest":
+      levels = claudeLevels(input.inPeriod);
+      break;
+    case "highest":
+      levels = codexLevels(input.inPeriod);
+      break;
+    default:
+      order satisfies never;
+      return NOT_READY;
+  }
   const values = intervalValues(levels, input.sums);
   if (values.length >= MIN_INTERVALS) {
     const sorted = [...values].sort((a, b) => a - b);
@@ -536,7 +563,7 @@ export function analyze(input: AnalysisInput): Analysis {
     }
   }
 
-  const subscriptions = PROVIDERS.map((provider): SubscriptionUsage => {
+  const subscriptions = transcriptIds.map((provider): SubscriptionUsage => {
     const week = weeks[provider];
     const inPeriod = samplesOfPeriod(samples, provider, week);
     const latest = latestOf(inPeriod, provider);

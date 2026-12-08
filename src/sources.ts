@@ -1,4 +1,4 @@
-// Row parsers for Claude transcripts, Codex rollouts and Cursor usage.
+// Row parsers for Claude transcripts, Codex rollouts and local usage.
 //
 // Each parser takes one parsed row and returns a fixed record, or a skip reason
 // code. Only named fields are copied into new records. The parsed row, and every
@@ -10,6 +10,8 @@ import {
   CLAUDE_KEY_SEPARATOR,
   CODEX_PROXY_KEY_TAG,
   CURSOR_ROUTE_ID_PREFIX,
+  KIMI_MODEL_IDS,
+  MODEL_NAME_MAX,
   RESERVED_KEY_TAGS,
   type Result,
   type TokenRecord,
@@ -19,6 +21,7 @@ import {
   ok,
   quotaPoint,
   rawTokens,
+  sanitizeEpochMs,
   sanitizeModel,
   sanitizeTime,
   sanitizeTokens,
@@ -231,6 +234,39 @@ export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, Ski
     outcome,
     tokens: tokens.value,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Kimi
+// ---------------------------------------------------------------------------
+
+export interface KimiEntry {
+  readonly at: number;
+  readonly model: (typeof KIMI_MODEL_IDS)[number] | "other";
+  readonly folderKey: typeof UNKNOWN_FOLDER;
+  readonly tokens: TokenRecord;
+}
+
+export function parseKimiRow(row: Row, nowMs: number): Result<KimiEntry, SkipReason> {
+  if (row["type"] !== "usage.record") return err("ignored_type");
+  if (row["agentId"] !== "main" || row["usageScope"] !== "turn") return err("bad_field");
+  const at = sanitizeEpochMs(row["time"], nowMs);
+  if (!at.ok) return at;
+  const usage = asRow(row["usage"]);
+  if (usage === null) return err("no_usage");
+  const input = sanitizeTokens(usage["inputOther"]);
+  if (!input.ok) return input;
+  const output = sanitizeTokens(usage["output"]);
+  if (!output.ok) return output;
+  const cacheRead = sanitizeTokens(usage["inputCacheRead"]);
+  if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = sanitizeTokens(usage["inputCacheCreation"]);
+  if (!cacheWrite.ok) return cacheWrite;
+  const rawModel = row["model"];
+  const candidate = typeof rawModel === "string" && rawModel.length <= MODEL_NAME_MAX ? rawModel.toLowerCase() : "";
+  const model = KIMI_MODEL_IDS.find((id) => id === candidate) ?? "other";
+  return ok({ at: at.value, model, folderKey: UNKNOWN_FOLDER,
+    tokens: { input: input.value, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 } });
 }
 
 // ---------------------------------------------------------------------------

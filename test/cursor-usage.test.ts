@@ -499,17 +499,19 @@ test("TP-42: old rows add once to local days and live rows also add to buckets",
   assert.equal(must(loadBucketMonth(w.dataDir, "2026-11")).size, 1);
 });
 
-test("TP-43: a version 2 store with PR 1 marks needs only one Cursor backfill", (t) => {
+test("TP-43: a version 2 store with PR 1 marks backfills Cursor once", (t) => {
   const w = world(t);
   const marks = { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } };
   put(w.path("data", DAYS_FILE), JSON.stringify({ version: 2, marks, days: {} }));
 
   const store = w.open();
-  assert.deepEqual(store.pendingBackfillRoutes, ["cursor"]);
+  assert.deepEqual(store.pendingBackfillRoutes, ["cursor", "kimi"]);
   assert.deepEqual(must(store.finishBackfill(false)), { rows: 0, cut: false });
   must(store.flush());
   assert.equal(w.open().needsBackfill, false);
-  assert.equal(must(loadDayRows(w.dataDir)).hasMark("cursor"), true);
+  const days = must(loadDayRows(w.dataDir));
+  assert.equal(days.hasMark("cursor"), true);
+  assert.equal(days.hasMark("kimi"), true);
 });
 
 function fillCursorDay(store: Store): void {

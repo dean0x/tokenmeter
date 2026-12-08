@@ -35,13 +35,17 @@ import {
   FUTURE_SLACK_MS,
   type QuotaPoint,
   type Result,
+  type TranscriptId,
   asRow,
   checkQuotaPoint,
   err,
   fitsFiveHour,
+  isTranscriptId,
   ok,
   parseJson,
   quotaPoint,
+  sampleOrder,
+  transcriptIds as OBSERVED_PROVIDERS,
 } from "./core.ts";
 import {
   type FsDeps,
@@ -79,7 +83,7 @@ const MAX_READ_MONTHS = 24;
 const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const CODEX_LATEST_MAX_AGE_MS = 8 * 24 * 60 * 60 * 1_000;
 
-export type QuotaProvider = "claude" | "codex";
+export type QuotaProvider = TranscriptId;
 type CodexSource = "appserver" | "rollouts";
 type RolloutQuotaSample = Omit<CodexQuotaSample, "reached"> & { readonly reached?: boolean };
 
@@ -188,7 +192,7 @@ function parseSampleLine(line: string, nowMs: number): QuotaSample | null {
   if (row === null) return null;
   const provider = row["p"];
   const window = row["w"];
-  if (provider !== "claude" && provider !== "codex") return null;
+  if (!isTranscriptId(provider)) return null;
   if (window !== "five_hour" && window !== "week") return null;
   const at = row["at"];
   if (typeof at !== "number" || !(at >= EARLIEST_TIME_MS && at <= nowMs + FUTURE_SLACK_MS)) return null;
@@ -367,8 +371,6 @@ export function readCodexLatest(dataDir: string, nowMs: number, deps: FsDeps = d
   return windows;
 }
 
-const OBSERVED_PROVIDERS: readonly QuotaProvider[] = ["claude", "codex"];
-
 // The windows of the latest file, Claude first and then Codex, as samples whose
 // time is the last time the numbers were seen. A window with no value, a reason,
 // a damaged shape or a value out of range gives none. Never fails.
@@ -426,14 +428,25 @@ export function pickLatestSample(
   window: QuotaWindow,
   nowMs: number,
 ): QuotaSample | null {
+  const order = sampleOrder[provider];
   let best: QuotaSample | null = null;
   for (const sample of samples) {
     if (sample.provider !== provider || sample.window !== window || sample.resetsAt <= nowMs) continue;
-    // Claude resets fall on whole hours, so exact matches keep the order transitive.
-    if (best !== null && provider === "claude" && sample.resetsAt === best.resetsAt && sample.at !== best.at) {
-      if (sample.at > best.at) best = sample;
-    } else if (best === null || beats(sample, best)) {
-      best = sample;
+    // Exact reset matches keep the order transitive.
+    if (best === null || sample.resetsAt !== best.resetsAt) {
+      if (best === null || sample.resetsAt > best.resetsAt) best = sample;
+      continue;
+    }
+    switch (order) {
+      case "latest":
+        if (sample.at > best.at || (sample.at === best.at && beats(sample, best))) best = sample;
+        break;
+      case "highest":
+        if (beats(sample, best)) best = sample;
+        break;
+      default:
+        order satisfies never;
+        return null;
     }
   }
   return best;

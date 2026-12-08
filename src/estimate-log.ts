@@ -32,6 +32,9 @@ import {
   asRow,
   isFeatureName,
   isLabel,
+  isRegistryId,
+  isTranscriptId,
+  type RegistryId,
   parseJson,
   utcMonthOf,
 } from "./core.ts";
@@ -161,10 +164,8 @@ export function parseLogLine(text: string, nowMs: number): EstimateLogLine | nul
 // Read
 // ---------------------------------------------------------------------------
 
-export interface EstimateLogRead {
-  // The valid lines of the newest 24 month files, in time order, with each repeat
-  // of the latest state of a key left out.
-  readonly lines: readonly EstimateLogLine[];
+export interface EstimateLogRead<T = EstimateLogLine> {
+  readonly lines: readonly T[];
   // Month files that were not read because they are not safe or too large, and
   // a folder listing that was cut short or failed.
   readonly damaged: number;
@@ -185,18 +186,26 @@ export type MonthAccess = Pick<EstimateLogRead, "unreadMonths" | "listingComplet
 // file that is missing between the listing and the read is not damage either.
 // `nowMs` is the time of the pass: a line later than it is not valid.
 export function readEstimateLog(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): EstimateLogRead {
+  const read = readLog(dataDir, nowMs, deps, FILE_NAME, fileOfMonth, parseLogLine);
+  return { ...read, lines: settledLines(read.lines) };
+}
+
+function readLog<T>(
+  dataDir: string, nowMs: number, deps: FsDeps, fileName: RegExp,
+  fileFor: (month: string) => string, parse: (text: string, nowMs: number) => T | null,
+): EstimateLogRead<T> {
   const listing = listDir(dataDir, MAX_LISTED_NAMES);
   if (!listing.ok) {
     const missing = listing.error.code === "not_found";
     return { lines: [], damaged: missing ? 0 : 1, atCap: 0, unreadMonths: [], listingComplete: missing };
   }
-  const listed = listing.value.names.flatMap((name) => monthOfFile(name) ?? []).sort();
+  const listed = listing.value.names.flatMap((name) => fileName.exec(name)?.[1] ?? []).sort();
   const unreadMonths = listed.slice(0, -MAX_READ_MONTHS);
-  const lines: EstimateLogLine[] = [];
+  const lines: T[] = [];
   let damaged = listing.value.capped ? 1 : 0;
   let atCap = 0;
   for (const month of listed.slice(-MAX_READ_MONTHS)) {
-    const path = join(dataDir, fileOfMonth(month));
+    const path = join(dataDir, fileFor(month));
     const stat = lstatEntry(path);
     if (stat.ok && stat.value.isFile() && stat.value.size >= ESTIMATE_LOG_CAP_BYTES) atCap += 1;
     const text = readOwnFile(path, READ_CAP_BYTES, deps);
@@ -208,11 +217,11 @@ export function readEstimateLog(dataDir: string, nowMs: number, deps: FsDeps = d
       continue;
     }
     for (const raw of text.value.split("\n")) {
-      const line = parseLogLine(raw, nowMs);
+      const line = parse(raw, nowMs);
       if (line !== null) lines.push(line);
     }
   }
-  return { lines: settledLines(lines), damaged, atCap, unreadMonths, listingComplete: !listing.value.capped };
+  return { lines, damaged, atCap, unreadMonths, listingComplete: !listing.value.capped };
 }
 
 // ---------------------------------------------------------------------------
@@ -230,13 +239,19 @@ export interface AppendReport {
 
 function appendOne(dataDir: string, line: EstimateLogLine, access: MonthAccess, deps: FsDeps): keyof AppendReport {
   const file = estimateLogFile(line.at);
-  if (file === null || !access.listingComplete || access.unreadMonths.some((month) => fileOfMonth(month) === file)) return "failed";
+  if (file === null) return "failed";
   const text = logLineText(line);
   const back = parseLogLine(text, line.at);
   if (back === null || logLineText(back) !== text) return "failed";
   // JSON writes a non-finite number as null. Keep null distinct from an invalid value.
   if (back.estimator !== (line.estimator ?? null) || back.typical !== (line.typical ?? null)) return "failed";
-  const result = appendLine(join(dataDir, file), text, deps, ESTIMATE_LOG_CAP_BYTES);
+  return appendMonth(dataDir, file, fileOfMonth, text, access, deps);
+}
+
+function appendMonth(dataDir: string, file: string, fileFor: (month: string) => string,
+  text: string, access: MonthAccess, deps: FsDeps): keyof AppendReport {
+  if (!access.listingComplete || access.unreadMonths.some((month) => fileFor(month) === file)) return "failed";
+  const result = appendLine(join(dataDir, file), text, deps, ESTIMATE_LOG_CAP_BYTES, "before_append");
   if (result.ok) return "appended";
   return result.error.code === "too_large" ? "full" : "failed";
 }
@@ -289,4 +304,69 @@ export function pruneEstimateLog(dataDir: string, keepAtMs: number | null): Prun
     }
   }
   return { removed, failed };
+}
+
+const PROVIDER_FILE_NAME = /^provider-estimates-(\d{4}-(?:0[1-9]|1[0-2]))\.jsonl$/;
+const providerFileOf = (month: string): string => `provider-estimates-${month}.jsonl`;
+
+export interface Prediction {
+  readonly subscription: RegistryId;
+  readonly unit: "weighted_tokens" | "pct";
+  readonly basis: "tokens" | "pct_delta" | "none";
+  readonly low: number | null;
+  readonly typical: number | null;
+  readonly high: number | null;
+}
+
+export interface ProviderLogLine extends Prediction {
+  readonly at: number;
+  readonly key: string;
+}
+
+// Only fixed providers, units and basis names pass. Percent costs can be zero.
+export function predictionOf(row: Readonly<Record<string, unknown>>, allowOpen = false): Prediction | null {
+  const { subscription, unit, basis, low, typical, high } = row;
+  if (!isRegistryId(subscription) || (unit !== "weighted_tokens" && unit !== "pct")) return null;
+  if ((isTranscriptId(subscription) && unit !== "weighted_tokens") ||
+    (unit === "weighted_tokens" && !isTranscriptId(subscription) && subscription !== "kimi")) return null;
+  if (basis === "none") return low === null && typical === null && high === null ? { subscription, unit, basis, low, typical, high } : null;
+  if ((unit === "pct" ? basis !== "pct_delta" : basis !== "tokens") ||
+    (basis !== "tokens" && basis !== "pct_delta") || typeof low !== "number" || !Number.isFinite(low) || low < 0) return null;
+  if (basis === "tokens" && high === null && allowOpen && typical === null) return { subscription, unit, basis, low, typical, high };
+  if (typeof high !== "number" || !Number.isFinite(high) || high < low || (unit === "pct" && high > 100)) return null;
+  if (typical === null && basis !== "tokens") return null;
+  if (typical !== null && !isLogTypical(typical, low, high)) return null;
+  return { subscription, unit, basis, low, typical, high };
+}
+
+function parseProviderLine(text: string, nowMs: number): ProviderLogLine | null {
+  const parsed = parseJson(text);
+  const row = parsed.ok ? asRow(parsed.value) : null;
+  if (row === null) return null;
+  const { at, key } = row;
+  const prediction = predictionOf(row);
+  if (typeof at !== "number" || !Number.isSafeInteger(at) || !(at >= EARLIEST_TIME_MS && at <= nowMs + FUTURE_SLACK_MS) ||
+    !isLabel(key) || prediction === null || prediction.subscription === "claude") return null;
+  return { at, key, ...prediction };
+}
+
+export function readProviderEstimateLog(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): EstimateLogRead<ProviderLogLine> {
+  return readLog(dataDir, nowMs, deps, PROVIDER_FILE_NAME, providerFileOf, parseProviderLine);
+}
+
+export function appendProviderEstimateLines(dataDir: string, lines: readonly ProviderLogLine[], access: MonthAccess,
+  deps: FsDeps = defaultDeps()): AppendReport {
+  const counts = { appended: 0, full: 0, failed: 0 };
+  for (const { at, key, subscription, unit, basis, low, typical, high } of lines) {
+    const month = utcMonthOf(at);
+    const file = month === null ? null : providerFileOf(month);
+    const text = JSON.stringify({ at, key, subscription, unit, basis, low, typical, high });
+    const back = parseProviderLine(text, deps.nowMs());
+    if (file === null || !PROVIDER_FILE_NAME.test(file) || back === null || back.low !== low || back.high !== high || back.typical !== typical) {
+      counts.failed += 1;
+    } else {
+      counts[appendMonth(dataDir, file, providerFileOf, text, access, deps)] += 1;
+    }
+  }
+  return counts;
 }

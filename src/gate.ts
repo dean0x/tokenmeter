@@ -1,11 +1,12 @@
 import { join } from "node:path";
 import type { AppServerError } from "./appserver.ts";
-import { readAppServerSetting } from "./config.ts";
-import { FUTURE_SLACK_MS, asRow, err, ok, parseJson, type Result } from "./core.ts";
+import { readAppServerSetting, readSwitch, readSwitches } from "./config.ts";
+import { FUTURE_SLACK_MS, PROVIDERS_REGISTRY, asRow, err, ok, parseJson, refreshableIds, type RefreshableId, type Result } from "./core.ts";
 import {
   acquireLock, defaultDeps, lockAvailable, readOwnFile, writeOwnFile,
   type FsDeps, type FsError, type Lock,
 } from "./fsafe.ts";
+import { canRepairLimitsState, readLimitsState, type LimitAttempt } from "./limits-store.ts";
 
 const REFRESH_STATE_FILE = "refresh-state.json";
 const REFRESH_LOCK_FILE = "refresh.lock";
@@ -88,17 +89,42 @@ function binaryRetryDue(state: RefreshState, now: number, resolveKey: () => stri
 }
 
 // Reuse this check under the lock with a fresh state read and before any state write.
-export function refreshDue(readingAt: number | null, state: RefreshState | null, now: number, resolveBinKey: () => string | null): boolean {
+export function codexRefreshDue(readingAt: number | null, state: RefreshState | null, now: number, resolveBinKey: () => string | null): boolean {
   if (readingAt !== null && readingAt <= now + FUTURE_SLACK_MS && now - readingAt < REFRESH_INTERVAL_MS) return false;
   if (state === null) return true;
   return now >= state.nextRefreshAt || binaryRetryDue(state, now, resolveBinKey);
 }
 
+export function enabledLimitIds(dataDir: string, deps: FsDeps): readonly RefreshableId[] {
+  const settings = readSwitches(dataDir, deps);
+  return refreshableIds.filter((id) => settings[PROVIDERS_REGISTRY[id].limits.switchKey] === "on");
+}
+
+export function limitEnabled(dataDir: string, id: RefreshableId, deps: FsDeps): boolean {
+  const limits = PROVIDERS_REGISTRY[id].limits;
+  return limits !== null && limits.source === "provider" && readSwitch(dataDir, limits.switchKey, deps) === "on";
+}
+
+export function limitAttemptDue(attempt: LimitAttempt | undefined, now: number): boolean {
+  return attempt === undefined || now >= attempt.next_at;
+}
+
+export function refreshDue(
+  dataDir: string, readingAt: number | null, state: StoredState, resolveBinKey: () => string | null, deps: FsDeps,
+): boolean {
+  const now = deps.nowMs();
+  if (state.ok && codexRefreshDue(readingAt, state.value, now, resolveBinKey)) return true;
+  const enabled = enabledLimitIds(dataDir, deps);
+  if (enabled.length === 0) return false;
+  const limits = readLimitsState(dataDir, deps);
+  if (!limits.ok) return canRepairLimitsState(dataDir, deps);
+  return enabled.some((id) => limitAttemptDue(limits.value[id], now));
+}
+
 export function refreshGate(
   dataDir: string, readingAt: number | null, state: StoredState, resolveBinKey: () => string | null, deps: FsDeps = defaultDeps(),
 ): boolean {
-  return state.ok && lockAvailable(join(dataDir, REFRESH_LOCK_FILE), deps)
-    && refreshDue(readingAt, state.value, deps.nowMs(), resolveBinKey);
+  return lockAvailable(join(dataDir, REFRESH_LOCK_FILE), deps) && refreshDue(dataDir, readingAt, state, resolveBinKey, deps);
 }
 
 // Call under the lock with the prior snapshot, before the attempt record changes.

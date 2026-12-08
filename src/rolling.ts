@@ -1,29 +1,23 @@
-// Rolling views of the log day rows and the overlaid subscription limits.
-import { type CollectState, forecastFrom } from "./analysis.ts";
-import { FIVE_HOUR_MS, ROUTES } from "./core.ts";
+// Rolling views of the log day rows and the saved provider limits.
+import { type CollectState, forecastFrom, projectForecast } from "./analysis.ts";
+import type { SwitchSetting } from "./config.ts";
+import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type LimitId, type LimitWindow, type RefreshableId, type ViewId, isTranscriptId, providerOf, viewIds } from "./core.ts";
 import { type DayRows, type DayTotals, shiftDate, topModels, zeroColumns } from "./days.ts";
-import type { Zone } from "./periods.ts";
+import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
+import { HOUR_MS, type Zone } from "./periods.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
 import { type TotalJson, addDay, addInto, datesInHorizon, newSum, totalJson } from "./rollup.ts";
 import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type SubscriptionJson, forecastJson } from "./status.ts";
 
-export const PROVIDER_IDS = ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"] as const;
-export type ProviderId = (typeof PROVIDER_IDS)[number];
+export const PROVIDER_IDS = viewIds;
+export type ProviderId = ViewId;
 
-type Route = (typeof ROUTES)[number];
+export { providerOf };
+
 const KNOWN_ROUTES: ReadonlySet<string> = new Set(ROUTES);
 const PROXY_PREFIX = "proxy|";
 const MODEL_LIMIT = 16;
 const NO_COLUMNS: readonly number[] = [];
-
-export function providerOf(route: Route, rawModel: string): ProviderId {
-  if (route !== "proxy") return route;
-  const name = rawModel.toLowerCase();
-  if (name.includes("gemini")) return "gemini";
-  const hasVendor = name.includes("/");
-  if (!hasVendor && (name.startsWith("kimi") || name.startsWith("k3") || name.startsWith("moonshot"))) return "kimi";
-  return hasVendor ? "together" : "proxy_other";
-}
 
 interface ProviderJson extends TotalJson {
   readonly id: ProviderId;
@@ -95,7 +89,11 @@ export function rollingOf({ rows, zone, nowMs, collect }: RollingInput): Rolling
       addProxyDay(proxy, day);
     }
     const providers = PROVIDER_IDS.map((id) => {
-      const counts = totalJson(sum.routes.get(id) ?? proxy.get(id) ?? NO_COLUMNS);
+      const direct = sum.routes.get(id);
+      const relay = proxy.get(id);
+      const columns = [...(direct ?? relay ?? NO_COLUMNS)];
+      if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
+      const counts = totalJson(columns);
       return { id, ...counts, cache_hit_rate: counts.in === 0 ? null : counts.raw.cache_read / counts.in };
     });
     // Route rows keep the full count even when retained model rows omit use.
@@ -118,55 +116,122 @@ export function rollingOf({ rows, zone, nowMs, collect }: RollingInput): Rolling
 
 type Subscription = Pick<SubscriptionJson, "id" | "quota" | "forecast">;
 type UseJson = Pick<TotalJson, "in" | "out">;
-type LimitWindowJson = QuotaPointJson & { readonly source: Exclude<QuotaSource, "none"> };
+type LimitPointJson = QuotaPointJson & { readonly source: Exclude<QuotaSource, "none"> };
+type LegacyWindowJson = LimitPointJson & {
+  readonly pool: string;
+  readonly window: LimitWindow;
+  readonly unit: "percent";
+  readonly over: false;
+  readonly forecast: ForecastJson | null;
+};
+
+type DeltaForecastJson =
+  | { readonly forecast: ForecastJson; readonly forecast_reason?: never }
+  | { readonly forecast: null; readonly forecast_reason: "few_samples" | "reset_between" | "negative" };
+type ProviderWindowJson = ProviderWindow & DeltaForecastJson & { readonly source: "provider" };
+
+type Availability = ReturnType<typeof judgeProvider>;
+type ProviderLimitJson = Pick<Availability, "last_good_at"> & {
+  readonly id: RefreshableId;
+  readonly has_limit: true;
+  readonly use_d30: UseJson | null;
+  readonly plan: ProviderGood["plan"];
+  readonly windows: readonly ProviderWindowJson[];
+} & ({ readonly state: "known"; readonly reason: null } | { readonly state: "unknown"; readonly reason: NonNullable<Availability["reason"]> });
 
 export type LimitJson =
   | {
     readonly id: Subscription["id"];
     readonly has_limit: true;
     readonly use_d30: UseJson | null;
-    readonly five_hour: LimitWindowJson | null;
-    readonly seven_day: LimitWindowJson | null;
+    readonly five_hour: LimitPointJson | null;
+    readonly seven_day: LimitPointJson | null;
     readonly unknown: QuotaJson["unknown"];
     readonly forecast: { readonly five_hour: ForecastJson | null; readonly seven_day: ForecastJson | null };
+    readonly windows: readonly LegacyWindowJson[];
   }
+  | ProviderLimitJson
   | {
-    readonly id: Exclude<ProviderId, Subscription["id"]>;
+    readonly id: Exclude<ProviderId, LimitId> | RefreshableId;
     readonly has_limit: false;
     readonly use_d30: UseJson;
   };
 
-function limitWindow(point: QuotaPointJson | null, reading: QuotaReading | CodexQuotaReading): LimitWindowJson | null {
+interface ProviderLimitInput {
+  readonly state: Parameters<typeof judgeProvider>[0];
+  readonly good: Parameters<typeof judgeProvider>[1];
+  readonly switches: Readonly<Partial<Record<string, SwitchSetting>>>;
+  readonly nowMs: number;
+}
+
+function limitPoint(point: QuotaPointJson | null, reading: QuotaReading | CodexQuotaReading): LimitPointJson | null {
   if (point === null || !reading.known) return null;
   return { ...point, source: "src" in reading ? reading.src : "record" };
 }
 
-export function limitsOf(subscriptions: readonly Subscription[], quotas: LatestQuotas, rolling: RollingJson | null): readonly LimitJson[] {
+function deltaForecast(point: StoredProviderWindow): DeltaForecastJson {
+  const prev = point.prev;
+  if (prev === null) return { forecast: null, forecast_reason: point.reset_between ? "reset_between" : "few_samples" };
+  if (!sameLimitPeriod(prev, point)) return { forecast: null, forecast_reason: "reset_between" };
+  const burn = (point.pct - prev.pct) / ((point.at - prev.at) / HOUR_MS);
+  if (burn < 0) return { forecast: null, forecast_reason: "negative" };
+  return { forecast: forecastJson(projectForecast({ usedPercent: point.pct, resetsAt: point.resets_at, at: point.at }, burn, "two samples")) };
+}
+
+function providerWindow(point: StoredProviderWindow): ProviderWindowJson {
+  const { pool, window, pct, resets_at, at } = point;
+  const base = { pool, window, pct, resets_at, at, source: "provider", ...deltaForecast(point) } as const;
+  return point.unit === "usd"
+    ? { ...base, unit: point.unit, over: point.over, used_cents: point.used_cents, limit_cents: point.limit_cents }
+    : { ...base, unit: point.unit, over: point.over };
+}
+
+function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, input: ProviderLimitInput): ProviderLimitJson | null {
+  const { outcome, last_attempt_at: _attempt, windows, ...availability } = judgeProvider(input.state, input.good, { id, setting: "on" }, input.nowMs);
+  // Omit an unused, absent tool unless it has a last-good window.
+  if (!hasUse && availability.last_good_at === null && outcome === "missing") return null;
+  const saved = input.good.ok ? input.good.value[id] : undefined;
+  return {
+    id, has_limit: true, use_d30: use, ...availability, plan: saved?.plan ?? "other",
+    windows: windows.flatMap((window) => window.state === "known" ? [providerWindow(window)] : []),
+  };
+}
+
+function hasLimit(id: ProviderId): id is Extract<ProviderId, LimitId> {
+  return PROVIDERS_REGISTRY[id].limits !== null;
+}
+
+export function limitsOf(
+  subscriptions: readonly Subscription[], quotas: LatestQuotas, rolling: RollingJson | null, providers: ProviderLimitInput,
+): readonly LimitJson[] {
   const limits: LimitJson[] = [];
   for (const id of PROVIDER_IDS) {
     const provider = rolling?.d30.providers.find((entry) => entry.id === id);
     const use = provider === undefined ? null : { in: provider.in, out: provider.out };
     const hasUse = use !== null && (use.in > 0 || use.out > 0);
-    if (id !== "claude" && id !== "codex") {
+    if (!hasLimit(id) || (!isTranscriptId(id) && providers.switches[PROVIDERS_REGISTRY[id].limits.switchKey] !== "on")) {
       if (hasUse) limits.push({ id, has_limit: false, use_d30: use });
+      continue;
+    }
+    if (!isTranscriptId(id)) {
+      const row = providerLimit(id, use, hasUse, providers);
+      if (row !== null) limits.push(row);
       continue;
     }
     const sub = subscriptions.find((entry) => entry.id === id);
     if (sub === undefined) continue;
     const readings = quotas[id];
-    const five = limitWindow(sub.quota.five_hour, readings.five_hour);
-    const week = limitWindow(sub.quota.seven_day, readings.week);
+    const five = limitPoint(sub.quota.five_hour, readings.five_hour);
+    const week = limitPoint(sub.quota.seven_day, readings.week);
     if (!hasUse && five === null && week === null) continue;
-    const burn = id === "codex" && readings.five_hour.known ? forecastFrom(readings.five_hour, FIVE_HOUR_MS) : null;
-    limits.push({
-      id,
-      has_limit: true,
-      use_d30: use,
-      five_hour: five,
-      seven_day: week,
-      unknown: sub.quota.unknown,
-      forecast: { five_hour: burn === null ? null : forecastJson(burn), seven_day: sub.forecast },
-    });
+    const { source, poolWindow } = PROVIDERS_REGISTRY[id].limits;
+    const burn = source === "codex" && readings.five_hour.known ? forecastFrom(readings.five_hour, FIVE_HOUR_MS) : null;
+    const forecast = { five_hour: burn === null ? null : forecastJson(burn), seven_day: sub.forecast };
+    const windows: LegacyWindowJson[] = [];
+    const base = { pool: poolWindow.pool, unit: "percent", over: false } as const;
+    if (five !== null) windows.push({ ...five, ...base, window: "five_hour", forecast: forecast.five_hour });
+    if (week !== null) windows.push({ ...week, ...base, window: poolWindow.window, forecast: forecast.seven_day });
+    limits.push({ id, has_limit: true, use_d30: use, five_hour: five, seven_day: week, unknown: sub.quota.unknown, forecast, windows });
   }
   return limits;
 }

@@ -4,8 +4,9 @@ import { delimiter, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as afterIo, setTimeout as wait } from "node:timers/promises";
 import { asRow, err, ok } from "../src/core.ts";
-import { checkCodexVersion, resolveCodex, runCodex, startRefresh } from "../src/spawn.ts";
+import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, checkCodexVersion, resolveAgy, resolveCodex, runAgy, runCodex, startRefresh } from "../src/spawn.ts";
 import { writeFakeCodex, type FakeMode } from "./fixtures/fake-codex.mjs";
+import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy, type FakeAgyMode } from "./fixtures/fake-agy.mjs";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -306,3 +307,104 @@ for (const [mode, error] of [["old", "old"], ["bad", "shape"], ["large", "output
     assert.deepEqual(await checkCodexVersion(codex, { cwd, env }), err(error));
   });
 }
+
+function fakeAgy(t: TestContext, mode?: FakeAgyMode) {
+  const box = makeSandbox(t);
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  const folder = box.path("fake agy ' ; bin");
+  const path = writeFakeAgy(folder, mode);
+  const env = { ...box.env, PATH: folder };
+  const resolved = resolveAgy(env);
+  assert.ok(resolved.ok, "the runner resolves the sandbox executable");
+  assert.equal(resolved.value.path, path);
+  return { box, folder, path, env, agy: resolved.value, cwd: box.dataDir };
+}
+
+test("agy accepts a root-owned executable but not a file that another user owns", posix, (t) => {
+  const { env, path } = fakeAgy(t);
+  const deps = { uid: 125, stat: (name: string) => Object.assign(statSync(name), { uid: 0 }) };
+  assert.ok(resolveAgy(env, { deps }).ok);
+  const stat = (name: string) => Object.assign(statSync(name), { uid: name === path ? 126 : 0 });
+  assert.deepEqual(resolveAgy(env, { deps: { ...deps, stat } }), err("missing"));
+});
+
+test("agy resolves a private executable through a link but refuses shared and non-executable targets", posix, (t) => {
+  const { box, folder, path, env, agy } = fakeAgy(t);
+  const links = box.path("links");
+  mkdirSync(links, { mode: 0o700 });
+  symlinkSync(path, box.path("links", "agy"));
+  assert.deepEqual(resolveAgy({ PATH: links }), ok({ ...agy, searchPath: links }));
+  chmodSync(path, 0o600);
+  assert.deepEqual(resolveAgy(env), err("missing"));
+  chmodSync(path, 0o700);
+  chmodSync(folder, 0o770);
+  assert.deepEqual(resolveAgy(env), err("missing"));
+  assert.deepEqual(resolveAgy({ PATH: links }), err("missing"));
+});
+
+test("agy lookup makes no further probe after permission changes", posix, (t) => {
+  const { folder, env } = fakeAgy(t);
+  const probes: string[] = [];
+  const stat = (path: string) => { probes.push(path); return statSync(path); };
+  const result = resolveAgy(env, { deps: { stat, uid: statSync(folder).uid }, mayContinue: () => probes.length === 0 });
+  assert.deepEqual({ result, probes }, { result: err("aborted"), probes: [folder] });
+});
+
+test("agy uses only its allowed environment in the data folder and gets EOF on stdin", posix, async (t) => {
+  const { box, agy, env, cwd, folder } = fakeAgy(t, "env");
+  const allowed = {
+    PATH: folder, HOME: box.home, TMPDIR: box.tmp, LANG: "C", LC_ALL: "C",
+    HTTP_PROXY: "http://proxy.invalid", HTTPS_PROXY: "http://proxy.invalid", NO_PROXY: "localhost",
+    ALL_PROXY: "http://proxy.invalid", http_proxy: "http://proxy.invalid", https_proxy: "http://proxy.invalid",
+    no_proxy: "localhost", all_proxy: "http://proxy.invalid", SSL_CERT_FILE: box.path("ca"), SSL_CERT_DIR: box.root,
+  };
+  const result = await runAgy(agy, AGY_USAGE_ARGS, {
+    cwd,
+    env: { ...env, ...allowed, PATH: process.cwd(), CODEX_HOME: box.home, NODE_OPTIONS: "ignored", GEMINI_API_KEY: AGY_CANARY },
+  });
+  assert.ok(result.ok);
+  assertChildEnv(result.value, allowed, cwd);
+  assert.equal(readFileSync(box.path("data", "agy-usage-calls"), "utf8"), '["usage","--json"]\n');
+});
+
+test("agy returns only stdout on success", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t);
+  const usage = JSON.stringify(AGY_CANARY_REPLY, null, 2) + "\n";
+  writeFileSync(box.path("data", "agy-replies.json"), JSON.stringify({ usage, stderr: AGY_CANARY + "-stderr" }));
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd }), ok(usage));
+});
+
+test("an agy failure returns a fixed code and no reply text", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t);
+  writeFileSync(box.path("data", "agy-replies.json"), JSON.stringify({ usage: AGY_CANARY, stderr: AGY_CANARY, exitCode: 1 }));
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd }), err("error"));
+});
+
+test("agy does not start after a refusal or a pre-abort", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t);
+  for (const args of [AGY_USAGE_ARGS, AGY_VERSION_ARGS]) {
+    assert.deepEqual(await runAgy(agy, args, { env, cwd, mayStart: () => false }), err("aborted"));
+    assert.deepEqual(await runAgy(agy, args, { env, cwd, signal: AbortSignal.abort() }), err("aborted"));
+  }
+  assert.equal(existsSync(box.path("data", "agy-usage-calls")), false);
+  assert.equal(existsSync(box.path("data", "agy-version-calls")), false);
+});
+
+test("agy accepts 256 KiB of stdout on one line and refuses one extra byte", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t);
+  const capped = "é".repeat(128 * 1024);
+  const replies = box.path("data", "agy-replies.json");
+  writeFileSync(replies, JSON.stringify({ usage: capped }));
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd }), ok(capped));
+  writeFileSync(replies, JSON.stringify({ usage: capped + "x" }));
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd }), err("output_limit"));
+});
+
+test("the default agy timeout stops descendants that ignore SIGTERM", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t, "hang");
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd, timeoutMs: 5_001 }), err("error"));
+  assert.deepEqual(await runAgy(agy, AGY_USAGE_ARGS, { env, cwd }), err("timeout"));
+  assert.equal(existsSync(box.path("data", "agy-term")), true);
+  await wait(350);
+  assert.equal(existsSync(box.path("data", "agy-survivor")), false);
+});

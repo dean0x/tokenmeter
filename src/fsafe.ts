@@ -339,7 +339,7 @@ export const STRICT_FILE_CAP_BYTES = 4 * 1024 * 1024;
 interface RegularReadOptions {
   readonly privateOnly?: boolean;
   readonly exactMode?: number | undefined;
-  readonly strict?: boolean | undefined;
+  readonly strictCapBytes?: number | undefined;
 }
 
 // Opens read-only without following a link and without blocking on a pipe,
@@ -351,8 +351,11 @@ export function openRegularRead(
   return openRead(path, deps, { privateOnly, exactMode });
 }
 
-export function openStrictRead(path: string, deps: FsDeps = defaultDeps()): Result<OpenedFile, FsError> {
-  return openRead(path, deps, { strict: true });
+export function openStrictRead(
+  path: string, deps: FsDeps = defaultDeps(), capBytes = STRICT_FILE_CAP_BYTES,
+): Result<OpenedFile, FsError> {
+  if (!Number.isSafeInteger(capBytes) || capBytes < 1) return err(BAD_INPUT);
+  return openRead(path, deps, { strictCapBytes: capBytes });
 }
 
 function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Result<OpenedFile, FsError> {
@@ -366,13 +369,14 @@ function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Resu
     return stat;
   }
   const info = stat.value;
-  const { privateOnly, exactMode, strict } = options;
+  const { privateOnly, exactMode, strictCapBytes } = options;
+  const strict = strictCapBytes !== undefined;
   const safe = privateOnly || strict ? isOwnPrivateFile(info, deps.uid) : info.isFile() && info.uid === deps.uid;
   if (!safe || (exactMode !== undefined && (info.mode & 0o7777) !== exactMode) || (strict && info.nlink !== 1)) {
     closeFd(fd);
     return err(UNSAFE_FILE);
   }
-  if (strict && info.size > STRICT_FILE_CAP_BYTES) {
+  if (strictCapBytes !== undefined && info.size > strictCapBytes) {
     closeFd(fd);
     return err({ code: "too_large", sys: null });
   }
@@ -516,12 +520,16 @@ export function writeAtomic(path: string, text: string, deps: FsDeps = defaultDe
   return renamed;
 }
 
-// Replace only a missing or private file in the caller's checked data folder.
-export function writeOwnFile(path: string, text: string, deps: FsDeps): Result<null, FsError> {
+// Permit replacement only for a missing or private file in a checked data folder.
+export function checkOwnFileReplacement(path: string, deps: FsDeps): Result<null, FsError> {
   const stat = lstatEntry(path);
-  if (stat.ok && !isOwnPrivateFile(stat.value, deps.uid)) return err(UNSAFE_FILE);
-  if (!stat.ok && stat.error.sys !== "ENOENT") return stat;
-  return writeAtomic(path, text, deps);
+  if (!stat.ok) return stat.error.sys === "ENOENT" ? ok(null) : stat;
+  return isOwnPrivateFile(stat.value, deps.uid) ? ok(null) : err(UNSAFE_FILE);
+}
+
+export function writeOwnFile(path: string, text: string, deps: FsDeps): Result<null, FsError> {
+  const checked = checkOwnFileReplacement(path, deps);
+  return checked.ok ? writeAtomic(path, text, deps) : checked;
 }
 
 // Makes the renames and removals in a folder durable. A file system that cannot
@@ -563,7 +571,7 @@ export function removeOldTemps(dir: string, nowMs: number, minAgeMs: number, cap
 // A private log may end with a complete or partial record but no newline.
 // Keep that record separate from the next one. Read at most one byte.
 function privateLogPrefix(fd: number, info: Stats, uid: number, cap: number): Result<string, FsError> {
-  if (!isOwnPrivateFile(info, uid)) return err(UNSAFE_FILE);
+  if (!isOwnPrivateFile(info, uid) || info.nlink !== 1) return err(UNSAFE_FILE);
   if (info.size >= cap) return err({ code: "too_large", sys: null });
   if (info.size === 0) return ok("");
   const last = Buffer.alloc(1);
@@ -575,7 +583,10 @@ function privateLogPrefix(fd: number, info: Stats, uid: number, cap: number): Re
 
 // Append one record in a single write. A private log checks its byte cap and
 // last separator on the same descriptor as the write.
-export function appendLine(path: string, line: string, deps: FsDeps = defaultDeps(), privateLogCap?: number): Result<null, FsError> {
+export function appendLine(
+  path: string, line: string, deps: FsDeps = defaultDeps(), privateLogCap?: number,
+  capCheck: "including_line" | "before_append" = "including_line",
+): Result<null, FsError> {
   if (!isValidFilePath(path) || /[\r\n]/.test(line)) return err(BAD_INPUT);
   if (privateLogCap !== undefined && !(Number.isSafeInteger(privateLogCap) && privateLogCap > 0)) return err(BAD_INPUT);
   const access = privateLogCap === undefined ? constants.O_WRONLY : constants.O_RDWR;
@@ -598,6 +609,10 @@ export function appendLine(path: string, line: string, deps: FsDeps = defaultDep
     return prefix;
   }
   const data = Buffer.from(`${prefix.value}${line}\n`, "utf8");
+  if (privateLogCap !== undefined && capCheck === "including_line" && stat.value.size + data.length > privateLogCap) {
+    closeFd(fd);
+    return err({ code: "too_large", sys: null });
+  }
   const wrote = attemptFs(() => writeSync(fd, data));
   const closed = attemptFs(() => closeSync(fd));
   if (!wrote.ok) return wrote;

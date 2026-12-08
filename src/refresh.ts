@@ -4,12 +4,15 @@ import { ACCOUNT_USAGE_VERSION, readAccountFile, usageDue, writeAccountFile, typ
 import { readAppServerLimits } from "./appserver.ts";
 import { readCodexTail } from "./codex-tail.ts";
 import { readAppServerSetting } from "./config.ts";
-import { ok, type Result } from "./core.ts";
+import { err, ok, type Result } from "./core.ts";
 import { defaultDeps, prepareDataDir, releaseLock, resolveDataDirPath, type FsDeps, type FsError } from "./fsafe.ts";
 import {
-  acquireRefreshLock, appServerGate, backoffMs, readRefreshState, refreshDue, REFRESH_INTERVAL_MS,
+  acquireRefreshLock, appServerGate, backoffMs, codexRefreshDue, readRefreshState, REFRESH_INTERVAL_MS,
   writeRefreshState, type RefreshOutcome, type RefreshState,
 } from "./gate.ts";
+import { refreshLimits, type ProviderAdapters } from "./limits-refresh.ts";
+import type { LimitsStoreFailure } from "./limits-store.ts";
+import { providerAdapters } from "./providers.ts";
 import { readCodexLatest, storeAppServerReading, storeCodexQuota } from "./quota.ts";
 import { resolveCodex, type ResolvedCodex } from "./spawn.ts";
 
@@ -17,12 +20,14 @@ import { resolveCodex, type ResolvedCodex } from "./spawn.ts";
 // A stuck pass delays refreshes for at most LOCK_STALE_MS, by the stale break of refresh.lock.
 const DEADLINE_MS = 15_000;
 
-type RefreshError = FsError | "unsafe" | "too_large";
+type RefreshError = FsError | LimitsStoreFailure;
 
 interface RefreshOptions {
   readonly homeDir: string;
   readonly env: NodeJS.ProcessEnv;
-  readonly signal?: AbortSignal;
+  readonly signal?: AbortSignal | undefined;
+  readonly adapters?: ProviderAdapters;
+  readonly monotonicNow?: (() => number) | undefined;
 }
 
 type ActiveOptions = RefreshOptions & { readonly signal: AbortSignal };
@@ -94,7 +99,7 @@ async function refreshAppServer(
   return stored;
 }
 
-async function refreshLocked(
+async function refreshCodex(
   dataDir: string, options: ActiveOptions, timeLeft: () => boolean, deps: FsDeps,
 ): Promise<Result<null, RefreshError>> {
   const prior = readRefreshState(dataDir, deps);
@@ -107,7 +112,7 @@ async function refreshLocked(
     binary ??= resolveCodex(options.env);
     return binary.ok ? binary.value : null;
   };
-  if (!timeLeft() || !refreshDue(readingAt, prior.value, now, () => resolveOnce()?.binKey ?? null)) return ok(null);
+  if (!timeLeft() || !codexRefreshDue(readingAt, prior.value, now, () => resolveOnce()?.binKey ?? null)) return ok(null);
 
   const started = startRecord(prior.value, now);
   const marked = writeRefreshState(dataDir, started, deps);
@@ -122,14 +127,29 @@ async function refreshLocked(
   return logs.ok ? server : logs;
 }
 
+async function refreshLocked(
+  dataDir: string, options: ActiveOptions, timeLeft: () => number, deps: FsDeps,
+): Promise<Result<null, RefreshError>> {
+  const results = await Promise.allSettled([
+    refreshCodex(dataDir, options, () => timeLeft() > 0, deps),
+    refreshLimits({ ...options, dataDir, timeLeft, deps, adapters: options.adapters ?? providerAdapters }),
+  ]);
+  for (const result of results) {
+    if (result.status === "rejected") return err("error");
+    if (!result.value.ok) return result.value;
+  }
+  return ok(null);
+}
+
 export async function refresh(
   path: string, options: RefreshOptions, deps: FsDeps = defaultDeps(),
 ): Promise<Result<null, RefreshError>> {
-  const deadline = performance.now() + DEADLINE_MS;
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const deadline = monotonicNow() + DEADLINE_MS;
   const timeout = AbortSignal.timeout(DEADLINE_MS);
   const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
-  const timeLeft = () => !signal.aborted && performance.now() < deadline;
-  if (!timeLeft()) return ok(null);
+  const timeLeft = () => signal.aborted ? 0 : deadline - monotonicNow();
+  if (timeLeft() <= 0) return ok(null);
   const dir = prepareDataDir(path, deps);
   if (!dir.ok) return dir;
   const lock = acquireRefreshLock(dir.value, deps);

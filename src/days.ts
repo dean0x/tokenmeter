@@ -18,12 +18,21 @@
 // This module holds the data and its text form only. It imports nothing from the
 // store (the store imports it) and nothing at run time from periods.ts.
 
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS, compareText, weighted } from "./core.ts";
+import {
+  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
+  compareText, scanEnabled, scanIds, weighted,
+} from "./core.ts";
 import type { Zone } from "./periods.ts";
 
 export const DAYS_FILE = "days.json";
 export const TRANSCRIPT_READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
-export const READ_ROUTES = [...TRANSCRIPT_READ_ROUTES, "cursor"] as const;
+const baseReadRoutes: ReadonlySet<RouteId> = new Set(TRANSCRIPT_READ_ROUTES);
+const additionalScanRoutes = scanIds.filter((id) => !baseReadRoutes.has(id));
+export const READ_ROUTES = [...TRANSCRIPT_READ_ROUTES, ...additionalScanRoutes] as const;
+
+export function readRoutesFor(flags: ScanFlags): readonly (typeof READ_ROUTES)[number][] {
+  return [...TRANSCRIPT_READ_ROUTES, ...additionalScanRoutes.filter((id) => scanEnabled(id, flags))];
+}
 
 const DAY_MS = 86_400_000;
 const DATE_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;

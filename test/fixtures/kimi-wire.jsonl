@@ -1,0 +1,5 @@
+{"type":"usage.record","agentId":"main","model":"kimi-code/k3.1-pro","usage":{"inputOther":6735,"output":71,"inputCacheRead":12288,"inputCacheCreation":0},"usageScope":"turn","time":1795202084220}
+{"type":"usage.record","agentId":"main","model":"kimi-code/CANARY-wire-model","usage":{"inputOther":6735,"output":71,"inputCacheRead":12288,"inputCacheCreation":71},"usageScope":"turn","time":1795202084220}
+{"type":"token_counting.turn_recorded","agentId":"main","turnId":"CANARY-wire-turn","length":71,"tokens":12288,"time":1795202084220}
+{"type":"CANARY-wire-event","agentId":"main","model":"kimi-code/kimi-for-coding","usage":{"inputOther":6735,"output":71,"inputCacheRead":12288,"inputCacheCreation":0},"usageScope":"turn","time":1795202084220}
+{"type":"usage.record","agentId":"main","model":"kimi-code/kimi-for-coding","usage":{"inputOther":6735,"output":71,"inputCacheRead":12288,"inputCacheCreation":0},"usageScope":"turn","time":"CANARY-wire-time"}

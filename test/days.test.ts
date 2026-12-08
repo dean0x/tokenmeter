@@ -7,7 +7,7 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
@@ -450,7 +450,16 @@ test("TP-5, TP-47: on an existing days file, only a pending route gets a backfil
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.days[date].routes, { claude: cols, codex: cols, proxy: cols });
   assert.deepEqual(saved.days[next].routes, { proxy: cols });
-  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null } });
+  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
+});
+
+test("only an enabled Cursor scan adds Cursor to the pending backfill routes", (t) => {
+  const w = makeWorld(t);
+  const setup = { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 };
+  const base = ["claude", "codex", "proxy"];
+  assert.deepEqual(must(Store.open(w.data, setup, DEPS)).pendingBackfillRoutes, [...base, "kimi"]);
+  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: false }, DEPS)).pendingBackfillRoutes, [...base, "kimi"]);
+  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: true }, DEPS)).pendingBackfillRoutes, [...base, "cursor", "kimi"]);
 });
 
 test("TP-5: when days.json is absent, open rebuilds the proxy day totals from buckets", (t) => {
@@ -516,7 +525,7 @@ test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new su
     routes: { claude: row.claude, codex: row.codex, proxy: [100, 0, 0, 30, 3] },
     models: { "proxy|k3.1-pro": [100, 0, 0, 30, 3] },
   } });
-  assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } });
+  assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
 });
 
 test("a folder with no source file gets an empty days file and the backfill is marked done", (t) => {
@@ -524,7 +533,7 @@ test("a folder with no source file gets an empty days file and the backfill is m
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 0, rows: 0, cut: false });
   const body = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8")) as unknown;
-  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null } }, days: {} });
+  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } }, days: {} });
   assert.equal(passOk(w).backfill.ran, false);
 });
 
@@ -577,7 +586,7 @@ test("TP-6: a timed backfill marks the pending proxy route and does not run twic
   assert.deepEqual(report.backfill, { ran: true, files: 1, rows: 1, cut: true });
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.marks, {
-    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" },
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" }, kimi: { cutThrough: "2026-10-24" },
   });
   put(claudeFile(w, "new"), claudeLine({ id: "new", at: "2026-11-03T08:00:00Z", output: 6 }));
   const next = passOk(w);
@@ -967,3 +976,18 @@ for (const [name, body] of BAD_BODIES) {
     assert.deepEqual(error, { code: "store_corrupt", file: DAYS_FILE });
   });
 }
+
+test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cursor off", (t) => {
+  const w = makeWorld(t);
+  const kimi = join(w.sb.home, ".kimi-code", "sessions");
+  const path = join(kimi, "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
+  const line = (iso: string) => JSON.stringify({ type: "usage.record", agentId: "main", model: "kimi-code/kimi-for-coding",
+    usage: { inputOther: 6735, output: 71, inputCacheRead: 12288, inputCacheCreation: 71 }, usageScope: "turn", time: Date.parse(iso) });
+  put(path, `${line("2026-11-03T08:00:00Z")}\n${line("2026-10-10T08:00:00Z")}\n`);
+  chmodSync(path, 0o600);
+  passOk(w, { roots: { claude: null, codex: null, cursor: null, kimi } });
+  const rows = dayRows(w);
+  for (const date of ["2026-10-10", "2026-11-03"]) {
+    assert.deepEqual(rows.get(date)?.routes.get("kimi"), [6735, 71, 0, 12288, 71]);
+  }
+});

@@ -152,11 +152,11 @@ async function cli(w: World, args: readonly string[], options: CliOptions = {}):
   return { code, text, stderr: errs.join(""), env: JSON.parse(text) as Envelope };
 }
 
-test("config reports the default without creating a data folder", async (t) => {
+test("config reports all defaults without creation of a data folder", async (t) => {
   const w = makeWorld(t);
   const run = await cli(w, ["config"]);
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER });
+  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off" });
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
@@ -168,18 +168,87 @@ test("config writes to the selected folder, reports it, and reads the saved valu
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { app_server, data_dir: dataDir });
     const read = await cli(w, ["config", "--data-dir", dataDir]);
-    assert.deepEqual(read.env.data, { app_server });
+    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off" });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
-test("config rejects invalid keys and values without creating a data folder", async (t) => {
+test("a Gemini write to a missing config keeps app_server on", async (t) => {
   const w = makeWorld(t);
-  for (const args of [["other", "off"], ["app_server"], ["app_server", "true"], ["app_server", "off", "on"]]) {
+  const set = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(set.code, 0, set.text);
+  assert.deepEqual(set.env.data, { gemini_limits: "on", data_dir: w.sb.dataDir });
+  assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8")), {
+    version: 1, app_server: "on", gemini_limits: "on",
+  });
+});
+
+test("a Gemini write keeps app_server off in an old config", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  writeFileSync(path, '{"version":1,"app_server":"off"}', { mode: 0o600 });
+  const set = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(set.code, 0, set.text);
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config reports Gemini off when an old writer omits its key", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"app_server":"on"}', { mode: 0o600 });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off" });
+});
+
+test("a valid config without app_server keeps it off", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"gemini_limits":"on"}', { mode: 0o600 });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config rejects invalid keys and values without creation of a data folder", async (t) => {
+  const w = makeWorld(t);
+  const inputs = [
+    ["other", "off"], ["app_server"],
+    ["app_server", "true"], ["gemini_limits", "enabled"], ["app_server", "off", "on"],
+  ];
+  for (const args of inputs) {
     const run = await cli(w, ["config", ...args]);
+    assert.equal(run.code, 2, run.text);
     assert.equal(run.env.error?.code, "usage_error", run.text);
   }
   assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("config rejects a held write lock but still reads all saved switches", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  const text = '{"version":1,"app_server":"off","gemini_limits":"on"}';
+  writeFileSync(path, text, { mode: 0o600 });
+  const lock = acquireLock(join(w.sb.dataDir, "config.lock"), DEPS);
+  assert.ok(lock.ok);
+  t.after(() => { releaseLock(lock.value, DEPS); });
+  const set = await cli(w, ["config", "app_server", "on"]);
+  assert.equal(set.code, 1, set.text);
+  assert.deepEqual(set.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
+  assert.equal(readFileSync(path, "utf8"), text);
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on" });
+});
+
+test("config reports all switches off for an invalid version or setting", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  const path = join(w.sb.dataDir, "config.json");
+  for (const text of [
+    '{"version":2,"app_server":"on","gemini_limits":"on"}',
+    '{"version":1,"app_server":true,"gemini_limits":"on"}',
+    '{"version":1,"app_server":"on","gemini_limits":true}',
+  ]) {
+    writeFileSync(path, text, { mode: 0o600 });
+    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off" });
+  }
 });
 
 test("config reports off for a damaged, group-readable, or linked file", async (t) => {
@@ -190,7 +259,7 @@ test("config reports off for a damaged, group-readable, or linked file", async (
   const expectOff = async () => {
     const run = await cli(w, ["config"]);
     assert.equal(run.code, 0, run.text);
-    assert.deepEqual(run.env.data, { app_server: "off" });
+    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off" });
   };
   await expectOff();
   writeFileSync(config, '{"version":1,"app_server":"on"}');
@@ -562,6 +631,93 @@ test("TP-1: status shows the Claude and Codex week and 5 hour percent with the r
   });
 });
 
+const PROVIDER_STATE_FILE = "limits-state.json";
+const PROVIDER_GOOD_FILE = "provider-limits.json";
+const PROVIDER_WINDOW = { pool: "gemini", window: "week", unit: "percent", over: false, pct: 100, at: NOW, resets_at: FIVE_RESET };
+
+function providerFile(w: World, file: string, gemini: object): void {
+  writeFileSync(join(dataDir(w), file), JSON.stringify({ version: 1, providers: { gemini } }), { mode: 0o600 });
+}
+
+async function geminiLimit(w: World, command = "status") {
+  const data = await dataOf(w, command);
+  assert.equal(data.version, 2);
+  const limits: readonly LimitJson[] = data.limits;
+  return limits.find(({ id }) => id === "gemini");
+}
+
+const GEMINI_UNKNOWN = { id: "gemini", has_limit: true, use_d30: { in: 0, out: 0 }, state: "unknown", plan: "other", windows: [] };
+
+async function providerStatusWorld(t: TestContext) {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const config = await cli(w, ["config", "gemini_limits", "on"]);
+  assert.equal(config.code, 0, config.text);
+  return w;
+}
+
+test("TP-7: status and usage report matched limits from the saved files and no input text", async (t) => {
+  const w = await providerStatusWorld(t);
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, plan: CANARY, windows: [{ ...PROVIDER_WINDOW, extra: CANARY }] });
+  const expected = {
+    ...GEMINI_UNKNOWN, state: "known", reason: null, last_good_at: NOW,
+    windows: [{ ...PROVIDER_WINDOW, source: "provider", forecast: null, forecast_reason: "few_samples" }],
+  };
+  assert.deepEqual(await geminiLimit(w), expected);
+  assert.deepEqual(await geminiLimit(w, "usage"), expected);
+  assert.deepEqual((await dataOf(w, "doctor")).limits, {
+    gemini: { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" },
+  });
+});
+
+test("TP-7: status omits Gemini with no use when the tool is missing or its switch is off", async (t) => {
+  const w = await providerStatusWorld(t);
+  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "missing", last_good_at: null });
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "missing" });
+  assert.equal(await geminiLimit(w), undefined);
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [PROVIDER_WINDOW] });
+  const config = await cli(w, ["config", "gemini_limits", "off"]);
+  assert.equal(config.code, 0, config.text);
+  assert.equal(await geminiLimit(w), undefined);
+  assert.deepEqual((await dataOf(w, "doctor")).limits, {
+    gemini: { switch: "off", last_attempt_at: NOW, outcome: "missing", state: "unknown" },
+  });
+});
+
+for (const [scenario, outcome, goodAt] of [
+  ["after reservation", "error", NOW - MINUTE_MS],
+  ["after good write and before outcome write", "error", NOW],
+  ["with an ok outcome but a different good stamp", "ok", NOW - MINUTE_MS],
+] as const) {
+  test(`TP-10 and TP-55: doctor agrees with status ${scenario}`, async (t) => {
+    const w = await providerStatusWorld(t);
+    providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome, extra: CANARY });
+    providerFile(w, PROVIDER_GOOD_FILE, { good_at: goodAt, plan: CANARY, windows: [PROVIDER_WINDOW] });
+    const status = await geminiLimit(w);
+    assert.deepEqual(status, { ...GEMINI_UNKNOWN, reason: "error", last_good_at: goodAt });
+    const doctor = await cli(w, ["doctor"]);
+    assert.equal(doctor.code, 0, doctor.text);
+    assert.deepEqual(doctor.env.data.limits, {
+      gemini: { switch: "on", last_attempt_at: NOW, outcome, state: "unknown" },
+    });
+    assert.equal(doctor.text.includes(CANARY), false);
+  });
+}
+
+test("limits omit values from a malformed good file or unsafe attempt file without changing the saved files", async (t) => {
+  const w = await providerStatusWorld(t);
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [{ ...PROVIDER_WINDOW, pool: CANARY }] });
+  assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "shape", last_good_at: null });
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [PROVIDER_WINDOW] });
+  const path = join(dataDir(w), PROVIDER_GOOD_FILE);
+  const before = readFileSync(path, "utf8");
+  chmodSync(join(dataDir(w), PROVIDER_STATE_FILE), 0o644);
+  assert.deepEqual(await geminiLimit(w, "usage"), { ...GEMINI_UNKNOWN, reason: "unsafe", last_good_at: NOW });
+  assert.equal(readFileSync(path, "utf8"), before);
+});
+
 test("Codex: the same percent seen in a later pass moves the time of the quota and the forecast, and adds no sample line", async (t) => {
   const w = makeWorld(t);
   seedFixtures(w);
@@ -630,7 +786,7 @@ test("TP-1: a damaged, over-size or foreign quota file shows as unknown, not as 
     for (const sub of subscriptions) {
       assert.deepEqual(sub.quota.unknown, { five_hour: reason, seven_day: reason }, sub.id);
     }
-    assert.deepEqual(limits?.filter((limit) => limit.has_limit).map(({ unknown }) => unknown),
+    assert.deepEqual(limits.filter((limit) => "unknown" in limit).map(({ unknown }) => unknown),
       subscriptions.map(({ quota }) => quota.unknown));
   };
   writeFileSync(path, "{not json", { mode: 0o600 });
@@ -738,7 +894,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
   assert.equal(run.code, 0);
   assert.equal(run.env.schema, SCHEMA_ID);
   const data = run.env.data;
-  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "routes", "rolling", "rolling_error", "limits", "periods", "periods_error"]);
+  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates",
+    "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "routes",
+    "rolling", "rolling_error", "limits", "periods", "periods_error"]);
   const snapshot = readSnapshot(dataDir(w), DEPS);
   assert.ok(snapshot.ok && snapshot.value?.data);
   for (const key of ["rolling", "rolling_error", "limits"]) assert.equal(Object.hasOwn(snapshot.value.data, key), false, key);
@@ -1179,7 +1337,7 @@ for (const [name, text, code] of DAYS_FAULTS) {
       const { periods, periods_error, rolling, rolling_error, limits } = run.env.data;
       assert.deepEqual([periods, periods_error, rolling, rolling_error], [null, code, null, code], command);
       const healthy: readonly LimitJson[] = whole[command].limits;
-      const known = healthy.filter((limit) => limit.has_limit && (limit.five_hour !== null || limit.seven_day !== null));
+      const known = healthy.filter((limit) => "five_hour" in limit && (limit.five_hour !== null || limit.seven_day !== null));
       assert.deepEqual(known.map(({ id }) => id), ["claude", "codex"]);
       assert.deepEqual(limits, known.map((limit) => ({ ...limit, use_d30: null })), command);
       assert.deepEqual(withoutDayRowFields(run.env.data), withoutDayRowFields(whole[command]), `${command} keeps all its other fields`);
@@ -1307,12 +1465,16 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const fixedData = { ...run.env.data, periods: null, periods_error: null };
     const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
-    const { rolling, rolling_error, limits, ...withoutUsage } = fixedData;
+    const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
+    assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
+    assert.equal(provider_queue.length, 4);
+    assert.ok(Array.isArray(self_check_by_provider));
+    const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
     assert.ok(rolling && limits, command);
     assert.equal(rolling.d30.models.length, 16);
     assert.equal(rolling.d30.models_other.count, 1_184);
     const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
-    const usageBytes = fixed - beforeUsage;
+    const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
     assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
     // Route fields extend the output at the top level and in each model and task.
     const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
@@ -1327,7 +1489,9 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     t.diagnostic(`${command}: fixed=${fixed}, usage=${usageBytes}, routes=${beforeUsage - earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
-    assert.deepEqual(periods.cut, { days: DAYS_HORIZON_DAYS - periods.days.length, weeks: 0, months: 0 });
+    assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
+    assert.equal(periods.cut.months, 0);
+    assert.ok(periods.weeks.length > 0, "the output keeps recent weeks");
     assert.ok(STATUS_OUTPUT_MAX_BYTES - fixed >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${STATUS_OUTPUT_MAX_BYTES - fixed} bytes`);
     assert.deepEqual(self_check.projects, projects);
     assert.deepEqual(estimates.map((row: Record<string, unknown>) => [row.key, row.basis_project]), open.map((item) => [item.key, item.tags.project]));
@@ -1418,7 +1582,7 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing", kimi: "missing" });
 });
 
 test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
@@ -1697,7 +1861,10 @@ test("pool: a Codex seven day percent of a week that has ended does not count in
   recordQuota(w, { five_hour: point(5, later + 2 * HOUR_MS), week: point(10, later + 3 * DAY_MS) }, later);
   const run = await cli(w, ["status"], { io: { ...withEnv(w, POOL_ENV), deps: { ...DEPS, nowMs: () => later } } });
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+  assert.deepEqual(run.env.data.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
+  });
 });
 
 test("tasks: a finished task whose window a later sync left out has no period tokens and no week percent", async (t) => {
@@ -1899,7 +2066,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  const added = new Set<string>(["queue", "routes", ...USAGE_FIELDS]);
+  const added = new Set<string>(["queue", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
   assert.deepEqual(top.filter((key) => !added.has(key)), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
   assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
@@ -1996,7 +2163,10 @@ test("pool: combined with weights gives the weighted sum of the week percents of
   assert.equal(run.code, 0, run.text);
   const { pool, tasks } = run.env.data;
   // The Codex percent is unknown in this folder, so the sum is unknown.
-  assert.deepEqual(pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+  assert.deepEqual(pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
+  });
   // A null would count as 0 in the arithmetic, so the known values are compared directly.
   const weekPct = (OPUS_BETA_WEIGHTED / CLAUDE_FIXTURE_WEIGHTED) * 10;
   assert.equal(typeof tasks[0].shares[0].week_pct, "number");
@@ -3008,7 +3178,8 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   const run = await cli(w, ["doctor", "--claude-root", w.claude, "--codex-root", w.sb.path("no-codex")]);
   assert.equal(run.code, 0, run.text);
   const doctor = run.env.data;
-  assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool"]);
+  assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool", "limits"]);
+  assert.deepEqual(doctor.limits, { gemini: { switch: "off", last_attempt_at: null, outcome: null, state: "unknown" } });
   assert.deepEqual(doctor.pool, { mode: "separate", reason: null });
   assert.deepEqual(doctor.store, { version: 2 });
   assert.deepEqual(doctor.snapshot, { state: "ok", stopped: null, at: NOW });
@@ -3017,7 +3188,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing", kimi: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -3124,6 +3295,7 @@ function seedV1Store(w: World): string {
   };
   assert.equal(saved.version, 2);
   delete saved.data["routes"];
+  delete saved.data["routes_extra"];
   for (const field of ["model_folds", "other_models", "bad_key"]) delete saved.report[field];
   const old = JSON.stringify({ ...saved, version: 1, data: { ...saved.data, version: 1 } });
   writeFileSync(snapshot, old);
@@ -3170,7 +3342,7 @@ test("TP-14 / TP-18: status and usage keep the v1 schema and read the saved rout
   assert.equal(usage.code, 0, usage.text);
   assert.deepEqual([status.env.schema, usage.env.schema], ["tokenmeter.v1", "tokenmeter.v1"]);
   const routes: StatusData["routes"] = status.env.data.routes;
-  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor"]);
+  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor", "kimi"]);
   assert.ok((routes[0]?.tokens.week.output ?? 0) > 0);
   assert.deepEqual(usage.env.data.routes, routes);
 });
@@ -3876,4 +4048,30 @@ test("bin statusline: the median start stays near a bare Node start", async (t) 
   const verdict = judgeTiming(commandMs, baselineMs);
   t.diagnostic(verdict.detail);
   assert.ok(verdict.ok, verdict.detail);
+});
+
+test("TP-52: estimate accepts new provider IDs and rejects an unknown ID", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  for (const subscription of ["proxy", "cursor", "gemini", "kimi", "together", "proxy_other"]) {
+    const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription, items: [{ key: "open", tags: {} }] }) });
+    assert.equal(run.code, 0, subscription);
+    assert.equal(run.env.data.estimates[0].subscription, subscription);
+    assert.equal(run.env.data.estimates[0].basis, "none");
+  }
+  const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription: "arbitrary", items: [] }) });
+  assert.equal(run.env.error.code, "usage_error");
+});
+
+test("TP-54: statusline stays Claude only with every task provider in status", async (t) => {
+  const w = makeWorld(t);
+  await syncCostTasks(w, THREE_COSTS, TWO_OPEN);
+  await collectOk(w);
+  const status = await cli(w, ["status"]);
+  assert.equal(status.code, 0);
+  assert.equal(status.env.data.provider_estimates.length, 10);
+  const { text } = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
+  assert.match(text, /^Claude wk 40%/);
+  assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);
+  assert.ok(text.trimEnd().length <= 80);
 });

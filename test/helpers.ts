@@ -11,10 +11,12 @@
 
 import { after } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type Result, err, ok } from "../src/core.ts";
+import { installNetworkGuard } from "./fixtures/net-guard.mjs";
 
 // Read before any env change. userInfo() uses the account database, not $HOME.
 export const REAL_HOME: string = realpathSync(userInfo().homedir);
@@ -124,14 +126,36 @@ export function suiteStartSnapshot(): DirSnapshot {
 }
 
 // Call once at the top of a test file. The check runs after the last test.
-export function installSuiteGuard(): void {
+export function installSuiteGuard(): (expected: number, probe: () => Promise<unknown>) => Promise<void> {
+  let attempts = 0;
+  installNetworkGuard(() => { attempts += 1; });
   after((context) => {
+    assert.equal(attempts, 0, "A test tried to use the network");
     if ("diagnostic" in context) {
       for (const dir of touchedDataDirs(SUITE_START)) {
         context.diagnostic(`${dir} has a new mtime; a real run of the tool may have written there`);
       }
     }
     assert.deepEqual(changedDataDirs(SUITE_START), [], "a real default data folder appeared or changed");
+  });
+  return async (expected, probe) => {
+    const before = attempts;
+    await probe();
+    assert.equal(attempts - before, expected);
+    attempts = before;
+  };
+}
+
+// Run the CLI directly. Do not pass the preload through NODE_OPTIONS.
+export function runGuardedBin(
+  args: readonly string[], env: NodeJS.ProcessEnv, input = "", preloads: readonly string[] = [],
+) {
+  assert.notEqual(args[0], "hud", "Use an injected HUD launcher instead of a guarded bin child");
+  const guard = new URL("./fixtures/net-guard.mjs", import.meta.url).href;
+  const bin = join(REPO_ROOT, "bin", "tokenmeter.js");
+  return spawnSync(process.execPath, ["--import", guard, ...preloads, bin, ...args], {
+    env: { ...env, NODE_OPTIONS: "", TOKENMETER_TEST_NET_GUARD: "1" },
+    input, encoding: "utf8", timeout: 8_000, maxBuffer: 4 * 1024 * 1024,
   });
 }
 

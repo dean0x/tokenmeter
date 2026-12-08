@@ -1,13 +1,13 @@
 # tokenmeter
 
-tokenmeter counts your Claude Code, Codex and local proxy tokens on your own machine.
-It shows how much of your weekly limit you have used and where you are heading.
+tokenmeter counts Claude Code, Codex, Kimi and local relay tokens on your machine.
+It shows how much of your limits you used and gives a forecast when it has enough data.
 Its token counts come from local logs and, when available, from your Codex account. It has no runtime dependencies.
 
 Use it to:
 
 - Show the Claude week percent on the Claude Code status line, with a forecast.
-- Read Codex quota for a HUD.
+- Read Codex and Gemini limits from the last refresh.
 - Count tokens for today, the week and the month, for each model family.
 - Show how much of the week each finished task used.
 - Estimate how much of the week a new task will use.
@@ -34,15 +34,21 @@ npm run build
 ## Credentials and network access
 
 tokenmeter needs no credentials. It does not read credential files or make HTTP calls itself.
-The optional Codex refresh runs the installed Codex CLI, which may contact its service.
-It requests account rate limits and can make a second request for daily account token totals.
+If `app_server` is on, only `refresh` can run `codex --version` and `codex app-server`.
+The Codex CLI can contact OpenAI to get rate limits and daily account token totals.
 The account totals include use from other machines and clients.
-`record` and `statusline` start no other program.
+If `gemini_limits` is on, only `refresh` can run `agy --version` and `agy usage --json`.
+It attempts `agy usage --json` at most once every five minutes per data folder.
+`agy` contacts Google with its own sign-in. tokenmeter reads no `agy` files.
 
-tokenmeter never prints or stores text from your sessions.
-It keeps numbers, the names of models, and short labels of folders.
-A test plants a marker text in every text field of the sample logs.
-The test checks that the marker is in no output and in no file of the data folder.
+Turn on `gemini_limits` in one data folder per machine.
+Each enabled folder has its own schedule, so two folders can make twice as many `agy` calls.
+
+`status`, `usage`, `record` and `statusline` start no process. `hud` can start one detached `refresh` per call.
+The [security policy](SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
+
+tokenmeter does not report or store session messages. `record` still copies its stdin to stdout.
+The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi session text or `agy` reply text reaches the output or store.
 
 ## Commands
 
@@ -59,16 +65,27 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints the last result of `collect`, saved quotas for Claude and Codex, available Codex account totals, calendar periods and rolling windows. It never reads the logs or starts a process. |
-| `tokenmeter usage` | The same as `status`, with up to 200 families in the top-level `models` list. `status` shows the top 8. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex and Gemini when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
-| `tokenmeter estimate` | Reads open items from stdin and prints an estimate for each. |
-| `tokenmeter doctor` | Prints counters only, to check that the logs are read. The `cross_day_claude_keys` counter excludes proxy replies. |
-| `tokenmeter record` | A filter for a status line. It copies stdin to stdout and stores the rate limits. |
-| `tokenmeter statusline` | A status line. It stores the rate limits and prints one short line. |
-| `tokenmeter hud` | Prints the stored Codex quota. It can start a background refresh. |
-| `tokenmeter config` | Prints the effective `app_server` setting. Add `app_server on` or `app_server off` to set it. |
+| `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi` and `limits.gemini`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
+| `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
+| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex` and `gemini`. It can start one detached refresh. |
+| `tokenmeter config` | Prints the effective `app_server` and `gemini_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
+
+The table lists public commands. `refresh` is an internal command with no output.
+With no `config.json`, `app_server` is on by default and `gemini_limits` is off.
+If a valid file omits a switch, that switch is off. If the file is invalid, both switches are off.
+A config write keeps the other switch value. It keeps the first 16 unknown keys that meet both conditions:
+
+- The name matches `^[a-z][a-z0-9_]{0,31}$`.
+- The value is `on` or `off`.
+
+The write drops all other unknown keys. It replaces an invalid private config file, including one with an unsupported version.
+If another process holds `config.lock`, the command reports `lock_held` and makes no change.
 
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
@@ -103,7 +120,16 @@ Then the code is `data_dir_unsafe`, and nothing is written.
 
 The folder holds the token counts from 7 days before the start of the current month, in UTC. See "The horizon" in the section about the folder match.
 It also holds the totals of each local day for the last 400 days (`days.json`). See "Days, weeks and months".
-It also holds the quota samples, the task windows, the task history and the estimate log.
+These files supply the saved quota data:
+
+- `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
+- `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
+- `limits-state.json` holds the Gemini attempt result and schedule. `provider-limits.json` holds the last valid Gemini windows.
+- `limits-gemini-YYYY-MM.jsonl` holds Gemini samples for task estimates. `agy-version.json` holds the key for a supported `agy` executable.
+- `config.json` holds the refresh switches.
+
+`windows.json` holds task windows and open items. `tasks.jsonl` holds finished task data.
+`estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
 `status.json` stores Codex raw log totals for today, the week, the month and each UTC date in `codex_raw`.
 That field holds only dates and token counts. It does not appear in command output.
@@ -163,7 +189,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | Damaged store file | `store_corrupt` | `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program | `store_newer` | A newer tokenmeter wrote the data. Nothing is written. Update tokenmeter. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window and sets their `use_d30` to `null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window. With `gemini_limits` on, it also keeps Gemini, unless the last outcome is `missing` and there is no saved value. These rows have `use_d30: null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See the section about the data folder. |
 | No usable Claude quota | ok, `quota.source: none` | Neither saved window has a usable value. Run `record` or `statusline` from the Claude Code status line. |
 | No usable Codex quota window | ok, `quota.unknown` | The window is `null`. `missing` means no saved window. `bad_shape` means invalid data. A window whose reset time has passed is `stale`. An invalid time or percent gives `out_of_range`. |
@@ -175,7 +201,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 15 o
 | No estimate basis | ok, `basis: none` | Fewer than 3 finished tasks have a cost, the calibration is not ready, or the costs are too equal to score a range. |
 | Estimate log damaged | ok, `estimate_log_damaged` above 0 | `collect` did not read a month file of the estimate log, or did not list the data folder in full. See the section about the estimate log for the steps that clear it. |
 | Estimate log at the cap | ok, `estimate_log_at_cap` above 0 | A month file of the estimate log holds 1 MiB and takes no new line. See the section about the estimate log. |
-| Another `collect` runs, or took the lock over | `lock_held` | Nothing was changed. Try again later. |
+| Another tokenmeter process holds the lock | `lock_held` | No data changed. Try again later. |
 | Bad command, flag or input | `usage_error` | The exit code is 2. |
 | Node older than 22.0 | `node_too_old` | Install a newer Node. |
 | Unexpected failure | `internal_error` | No text of the failure is printed. |
@@ -192,7 +218,8 @@ Only the `five_hour` and `seven_day` windows of the status line count.
 Model-scoped weekly limits (Opus, Sonnet) and Claude Desktop transcripts do not.
 
 The Claude quota comes from the status line, with `record` or `statusline`.
-`collect` gets Codex quota from the session logs. The [HUD refresh](#codex-quota-for-a-hud) can also read current limits from Codex.
+`collect` reads Claude `.jsonl` transcripts and Codex `rollout-*.jsonl` session logs at the roots listed above.
+It gets Codex quota from the session logs. The [refresh](#provider-limits-and-refresh) can also read current limits from Codex.
 `status` and `usage` read the quotas for both subscriptions from `quota-latest.json` when they run. They do not use the quotas in the snapshot.
 The Codex subscription's `quota.source` is `appserver` if at least one known window came from the app-server.
 If all known windows came from the logs, the source is `rollouts`. If neither window is known, it is `none`.
@@ -258,6 +285,24 @@ A run ID counts once per UTC date. With no run ID, two byte-equal lines in the s
 If you copy a port folder to a different port, lines without run IDs can count twice.
 Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI use are outside this count.
 
+### Direct Kimi use
+
+`collect` reads `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`.
+It skips the session index files and agents other than `main`.
+It does not read Kimi credentials or run the Kimi CLI. It ignores `KIMI_CODE_HOME`.
+The sessions root and its parent must be folders that you own. The same rule applies to each folder below the root.
+These folders must not be links or allow group or other writes.
+A wire file must be a private regular file that you own. It must have one hard link and be at most 256 MiB.
+After `collect`, run `doctor` to check the root state in `roots.kimi`. A value of `scanned` means the root is available.
+
+Before it parses JSON, the reader skips lines without the literal `"usage.record"`.
+It counts only `usage.record` events with `agentId: "main"` and `usageScope: "turn"`.
+The `time` field holds epoch milliseconds. Total input is the sum of `inputOther`, `inputCacheRead` and `inputCacheCreation`.
+The reader records cache reads and writes separately. The `output` field holds the output count.
+The known model IDs are `kimi-code/k3.1-pro` and `kimi-code/kimi-for-coding`. Other model IDs show as `other`.
+The reader does not store session text. Direct use has no task folder.
+Task history can retain raw Kimi totals from relay rows with a task folder. Kimi account limits are not available.
+
 ## Tasks and tags
 
 A task is a window of time in some folders.
@@ -287,6 +332,10 @@ An open item can carry a `stage` tag, the work stage of the item, for example `i
 See "The estimate log and the self-check".
 `tokenmeter estimate` reads `{"items": [{"key": "I-1", "tags": {"type": "feature"}, "features": {"size": 150}}]}` from stdin.
 It uses the type and the features to find similar tasks. See "The estimate".
+Set `subscription` to a provider ID to select it. The default is `claude`.
+The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other`.
+Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape in `estimates`.
+A provider with no estimate data returns `basis: "none"` and a reason.
 
 A task or item can have a `project` tag, for example `"tags": {"project": "alpha"}`.
 If it has no `project` tag, tokenmeter uses its `repo` tag. If it has both, `project` wins.
@@ -455,7 +504,7 @@ Then `high_pct` and `raw_high` are `null`, and `low_pct` is the cost so far: rea
 An open range reads rough: its basis word is `wide`, also on a feature fit or a pair fit.
 `basis_name` keeps the name of the basis.
 The estimate log keeps the basis of the fit, so an item that runs past its range writes no new line.
-`tokenmeter estimate` reads no window, so it has no low end rule.
+`tokenmeter estimate` does not use the cost of an open window, so it has no low end rule.
 
 When a running item has used 0.5 percent of the week or more, it takes the `spent` basis instead of any other.
 Its range is the 10th to 90th percentile of the costs of the finished tasks that cost at least as much as the item has used.
@@ -748,23 +797,52 @@ Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
 These fields use the local day and month and the last seven days. Tasks split time that they share in the same way.
 If a finished task used the proxy but has no window, a period that can overlap the task has `null`.
 A period that starts after the task ends has 0. Older snapshots can have `null` until the next `collect`.
-Proxy route totals do not affect quota, `week_pct`, calibration, the pool, estimates or the queue.
+Proxy route totals do not affect quota, `week_pct`, calibration or the Claude and Codex estimates.
+A folder-attributed Kimi relay row also counts for Kimi task estimates. Direct Kimi rows do not count for any task.
 
-By default the two subscriptions are separate.
+`provider_estimates` has up to five rows per open item: `claude`, `codex`, `cursor`, `gemini` and `kimi`.
+`spent` is the cost so far in the open window for the item. Rows with unit `pct` have `spent: null`.
+The row with the largest `spent` has `main: true` and comes first. For this choice, `null` counts as zero.
+
+Claude and Codex use transcript tokens. Kimi uses the costs of finished relay tasks when at least five have costs.
+Cursor has no task estimate basis. Kimi has no percent estimate because it has no limit source.
+For a Gemini percent estimate, a finished task must last at least five minutes.
+It needs a sample on each side, at most 15 minutes away.
+A bracket that crosses a reset or overlaps another known task gives no delta.
+Gemini and Kimi use the 25th, 50th and 90th percentiles of five or more finished tasks for `low`, `typical` and `high`.
+They use tasks with the same `type` tag first. If fewer than five match, they use all tasks with usable costs.
+For unit `pct`, each of `low`, `typical` and `high` is a percent of the provider's pool window.
+For Gemini, this is pool `gemini`, window `week`.
+
+`provider_queue` names its `unit` and `stat`. Codex gives the mean in percent of its week.
+Other non-Claude rows give the sum of medians when all items have a range.
+Their unit is `weighted_tokens` for a token basis and `pct_window` otherwise, even if the queue is empty.
+`collect` records non-Claude predictions in private `provider-estimates-YYYY-MM.jsonl` files, separate from the Claude log.
+`self_check_by_provider` reports scores by provider and unit. The Claude estimate fields and log format stay the same.
+
+By default the providers are separate.
 Then `pool` is `{"mode":"separate"}`, and `pool_pct` of each task is `null`.
 
-To read the two subscriptions as one pool, set two variables:
+To use one pool, set two variables:
 
 ```sh
 export TOKENMETER_POOL=combined
 export TOKENMETER_POOL_WEIGHTS=claude=0.5,codex=1
 ```
 
+Use at least two distinct provider IDs. This build accepts `claude`, `codex` and `gemini`.
 Each weight is a number above 0 and up to 1.
-Then `pool` is `{"mode":"combined","weights":{"claude":0.5,"codex":1},"used_pct":<number or null>}`.
-`used_pct` is the sum of each weight times the `seven_day` percent.
-`pool_pct` of a task is the sum of each weight times the `week_pct` of its shares.
-Each of them is `null` when a percent that it needs is unknown. A percent whose week has ended is unknown.
+The combined `pool` has `weights`, `used_pct`, `included_weight` and `excluded`.
+`used_pct` adds each included weight times its window percent. The calculation does not change the weights.
+Claude and Codex use their weekly window. Gemini uses the `gemini` weekly window.
+`included_weight` is the sum of the weights of available windows.
+Each `excluded` entry has the provider `id` and a fixed `reason`.
+If a weighted Claude or Codex subscription has no current week percent, `used_pct` is `null`.
+If no window contributes, `used_pct` is `null` and `pool.reason` is `no_contributors`.
+A current window with zero use contributes zero.
+`pool_pct` of a task adds the weight times `week_pct` for each weighted transcript share.
+If one of these shares has no `week_pct`, the task pool percent is `null`.
+For each other weighted provider, it adds the weight times the task delta. If the delta is not available, `pool_excluded` gives the reason.
 A combined pool with missing or bad weights is separate.
 `tokenmeter doctor` shows `pool.reason`: `pool_weights_missing`, `pool_weights_bad`, or `pool_mode_bad` for an unknown mode.
 
@@ -786,13 +864,13 @@ If only `days.json` is damaged, delete that one file. The next `collect` builds 
 ### The backfill
 
 `collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
-A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy` and `cursor` routes get their own marks.
+A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy`, `cursor` and `kimi` routes get their own marks.
 A new route gets history only from logs that still exist. The normal scan handles rows inside the store horizon.
 
 - If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
   For a month before the horizon, an unreadable bucket file cuts the backfill. Inside the horizon, it stops `collect`.
 - The backfill adds older log rows from the last 400 days. It reads the logs for routes that have no mark.
-  If only Cursor has no mark, it reads only Cursor usage logs.
+  If only Kimi has no mark, it reads only Kimi usage logs.
   It uses each route's saved bucket rows to avoid double counts. It skips proxy replies on a date with bucket rows for that route.
   It counts a native Claude message once per UTC day. It skips a Codex key that the recent dedupe files already hold.
 
@@ -855,7 +933,9 @@ Any other value of the flag gives `usage_error`.
 The lists have caps: 410 days, 60 weeks and 15 months, the newest rows.
 The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 900 KiB.
 The other fields of the output take their bytes first. The periods get the bytes that are left.
-The months take them first, then the weeks, then the days. A list that does not fit leaves out its oldest rows.
+If the newest day row fits, the reply keeps it first.
+If space is short, the reply omits older day rows first, then week rows, then month rows.
+Each list loses its oldest rows first.
 `periods.cut` gives the number of rows that the byte budget left out of each list: `days`, `weeks` and `months`.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
 In the largest cases, the 900 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
@@ -890,7 +970,7 @@ Set the status line command in the settings of Claude Code:
 ```
 
 Claude Code runs the command and gives it a JSON text on stdin.
-`tokenmeter statusline` stores the rate limits. Then it prints one line:
+`tokenmeter statusline` stores the Claude rate limits. Then it prints one line for Claude only:
 
 ```
 Claude wk 40% | 70% by reset | today 2.7k, 3m ago
@@ -904,7 +984,7 @@ Claude wk 80% | 140% by reset, runs out in 24h | today 2.7k, 3m ago
 
 With no result of `collect`, the line has the week and the forecast only.
 With no data folder, or an unsafe one, the line is `tokenmeter: no data`.
-The line is plain ASCII and at most about 80 characters.
+The line is plain ASCII and has at most 80 characters before the newline.
 The command prints nothing on stderr and always exits 0.
 It does not run `collect`. Schedule `collect` as shown at the end of this section.
 
@@ -980,11 +1060,12 @@ Its `routes` map gives the raw token sum for today, the week and the month for e
 `models[].subscription` can now be `claude`, `codex` or `null`. It is `null` if the row's `route` has no subscription.
 The schema stays `tokenmeter.v1`.
 
-The top-level `routes` list has totals for `proxy` and `cursor`, separate from `subscriptions`.
+The top-level `routes` list has totals for `proxy`, `cursor` and direct `kimi` use, separate from `subscriptions`.
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
-Proxy uses the Claude log root. Cursor uses the subswitch usage root.
+Proxy uses the Claude log root. Cursor uses the subswitch usage root. Kimi uses the Kimi sessions root.
+In `status.json`, `routes` contains only Proxy and Cursor. `routes_extra` contains Kimi.
 An older snapshot can have an empty `routes` list until the next `collect`.
-Proxy and Cursor use the last seven days for their status week. Claude and Codex use their quota weeks when available.
+Proxy, Cursor and Kimi use the last seven days for their status week. Claude and Codex use their quota weeks when available.
 The status family week adds each route's own week.
 The `periods` lists use the same local calendar week for all routes.
 
@@ -1000,6 +1081,7 @@ Check `collect.at` for the age of the data. `complete` does not tell you how rec
 `d7` uses whole local dates. `routes[].tokens.week` uses a seven-day span of time slots from the last `collect`.
 `subscriptions[].tokens.week` uses the saved subscription period and can include Codex account totals.
 All `rolling` totals come from log day rows only, including Codex totals.
+The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
 - `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
@@ -1029,27 +1111,48 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   Each known window (`five_hour` or `seven_day`) has `pct`, `resets_at`, `at` and `source` (`record`, `rollouts` or `appserver`).
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
-- Other providers appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
-  `has_limit: false` means tokenmeter has no quota source for that provider.
+  `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
+- If `gemini_limits` is off or absent, Gemini appears only with nonzero `d30` use, even if a saved value exists.
+  Its row has only `id`, `has_limit: false` and `use_d30`.
+- If `gemini_limits` is on, Gemini has `has_limit: true`.
+  The row does not appear if the last outcome is `missing` and Gemini has no use or saved value.
+  Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
+  The pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other group names map to `other`.
+  Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
+  The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
+  `windows` omits expired windows. If the last attempt failed, the list is empty.
+  A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
+  The reason is `"negative"` if the used percent falls in the same reset period.
+- Providers without a limit source appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
+  Kimi, Cursor, Together and other proxy use have no limit source.
 
-### Codex quota for a HUD
+### Provider limits and refresh
 
 Run `tokenmeter hud` with no flags or stdin. From a source checkout, run `npm run build` first.
-The command returns the stored quota at once. It does not write to the data folder or wait for Codex.
+The command returns the stored limits at once. It does not write to the data folder or wait for a provider.
 
-Read `data.hud` for the format version (1). Read `data.codex` for the quota, or `null` if no usable reading exists.
-The `windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
+Read `data.hud` for the format version (1). `data.codex` keeps the same format and is `null` if no usable Codex reading exists.
+The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-If the newest reading is missing or at least 60 seconds old, a HUD call can start a detached refresh.
-The first refresh creates the data folder if necessary. The refresh reads only the tails of recent Codex session logs.
-It normally runs at most once per minute per data folder, and only in response to a HUD call.
-A full disk or simultaneous HUD calls before the first refresh takes its lock can cause extra starts.
+Read `data.providers` for the current Codex and Gemini limits. This list excludes Claude and omits expired windows.
+Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
+Each window adds `window_minutes`. It has no `source` or `forecast` field.
+`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini`.
+`outcome` is the result of the last attempt. `state` tells you if the saved value is current.
 
-The Codex limits read is on by default. It needs Codex 0.56.0 or newer on `PATH` and does not run on Windows.
-The Codex lookup and the child process `PATH` use only folders that you or root own.
-Group and other users must not have write access to these folders or to the Codex executable.
-You or root must also own the executable and its folder.
+If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
+The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
+If the Gemini switch is on and its schedule is due, that schedule can also cause a refresh.
+Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
+If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
+A full disk or simultaneous calls before the first refresh takes its lock can cause extra refresh starts.
+
+The Codex account requests need Codex 0.56.0 or newer on `PATH`.
+The Codex and `agy` child processes do not run on Windows.
+The executable lookup and child `PATH` use only absolute folders that you or root own.
+You or root must also own each executable and its folder.
+Group and other users must not have write access to these paths.
 The refresher checks `codex --version` when necessary. It runs `codex app-server` to request account rate limits over stdin and stdout.
 It tries the limits read at most once per minute per data folder. Some failures extend the wait before another attempt.
 After a limits reply, it can request daily account totals in the same process.
@@ -1059,13 +1162,15 @@ An account request can fail without a change to the limits result.
 ```sh
 tokenmeter config
 tokenmeter config app_server off
+tokenmeter config gemini_limits on
 ```
 
-The off switch prevents new Codex processes and stops the account usage request. The refresh still reads the local logs.
+`app_server off` prevents new Codex processes. The refresh still reads local Codex logs.
 Saved account totals stay available until they expire.
-Run `tokenmeter config app_server on` to enable both requests again.
+Run `tokenmeter config app_server on` to enable both account requests again.
+Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
 
-For current Codex readings, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
+For current provider limits, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
 `status` and `usage` read the saved values. They do not start a refresh or any other process.
 
 ### Keep the numbers fresh

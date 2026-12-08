@@ -5,10 +5,11 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
+import { writeSwitch } from "../src/config.ts";
 import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
@@ -21,13 +22,13 @@ import {
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
 import { runCli } from "../src/cli.ts";
-import { SLOT_MS, SNAPSHOT_MAX_MODELS, asRow, parseJson } from "../src/core.ts";
+import { SLOT_MS, SNAPSHOT_MAX_MODELS, SYNC_MAX_OPEN_ITEMS, asRow, parseJson, refreshableIds } from "../src/core.ts";
 import { DayRows, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
-import { QUOTA_LATEST_FILE, storeCodexQuota } from "../src/quota.ts";
+import { QUOTA_LATEST_FILE, recordStatuslineQuota, storeCodexQuota } from "../src/quota.ts";
 import {
   STATUS_FILE,
   type BuildInput,
@@ -48,8 +49,8 @@ import {
   refreshShares,
   writeSnapshot,
 } from "../src/status.ts";
-import { type Provider, slotOf } from "../src/store.ts";
-import { type TaskEntry, attribute, freezeDue } from "../src/tasks.ts";
+import { type Provider, bucketKey, slotOf } from "../src/store.ts";
+import { TASK_HISTORY_FILE, type TaskEntry, attribute, freezeDue, freezeTasks, loadTaskHistory, sync } from "../src/tasks.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -147,6 +148,13 @@ function overlay(input: StatusData, account: AccountUsage | null, zone = UTC, no
 
 const QUOTA_NOW = START + 24 * HOUR;
 
+const GEMINI_POOL_WEIGHTS = "gemini=.25,claude=.5";
+const GEMINI_POOL_WINDOW = { pool: "gemini", window: "week", unit: "percent", pct: 40, over: false, at: QUOTA_NOW, resets_at: QUOTA_NOW + 60_000 };
+const GEMINI_OTHER_WINDOWS = [
+  { ...GEMINI_POOL_WINDOW, window: "five_hour", pct: 80, resets_at: QUOTA_NOW + HOUR },
+  { ...GEMINI_POOL_WINDOW, pool: "claude_gpt", pct: 60, resets_at: QUOTA_NOW + HOUR },
+];
+
 function quotaStatusWorld(t: TestContext) {
   const sandbox = makeSandbox(t);
   const codex = {
@@ -163,22 +171,97 @@ function quotaStatusWorld(t: TestContext) {
     writeQuota: (body: object | string) => {
       writeFileSync(latestPath, typeof body === "string" ? body : JSON.stringify(body), { mode: 0o600 });
     },
-    async run(command: "status" | "usage" | "tasks", nowMs = QUOTA_NOW) {
+    writeGeminiAttempt: (outcome: string, at = QUOTA_NOW) => {
+      writeFileSync(join(sandbox.dataDir, "limits-state.json"), JSON.stringify({ version: 1, providers: {
+        gemini: { attempt_at: at, next_at: at + 300_000, outcome },
+      } }), { mode: 0o600 });
+    },
+    writeGeminiGood: (windows: readonly object[]) => {
+      writeFileSync(join(sandbox.dataDir, "provider-limits.json"), JSON.stringify({ version: 1, providers: {
+        gemini: { good_at: QUOTA_NOW, windows },
+      } }), { mode: 0o600 });
+    },
+    async run(command: "status" | "usage" | "tasks" | "collect" | "doctor", nowMs = QUOTA_NOW, weights = "claude=0.5,codex=1") {
       let text = "";
+      let stderr = "";
       const exit = await runCli([command], {
-        stdin: Readable.from([]), stdout: { write: (line) => { text += line; } }, stderr: { write: () => undefined },
-        env: { ...sandbox.env, TOKENMETER_POOL: "combined", TOKENMETER_POOL_WEIGHTS: "claude=0.5,codex=1" },
+        stdin: Readable.from([]), stdout: { write: (line) => { text += line; } }, stderr: { write: (line) => { stderr += line; } },
+        env: { ...sandbox.env, TOKENMETER_POOL: "combined", TOKENMETER_POOL_WEIGHTS: weights },
         platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => nowMs },
         zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
       });
       const parsed = parseJson(text);
       assert.equal(exit, 0, text);
+      assert.doesNotMatch(text + stderr, /CANARY-pool/);
       assert.ok(parsed.ok);
       assert.partialDeepStrictEqual(parsed.value, { schema: "tokenmeter.v1", ok: true });
       return asRow(asRow(parsed.value)?.["data"]);
     },
   };
 }
+
+test("TP-94: collect and the live overlay agree on a pool without a Codex weight or reading", async (t) => {
+  const w = quotaStatusWorld(t);
+  assert.ok(recordStatuslineQuota(w.dataDir, {
+    five_hour: { reason: "absent" }, week: { usedPercent: 20, resetsAt: WEEK_END },
+  }, QUOTA_NOW).ok);
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  await w.run("collect", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  const saved = readSnapshot(w.dataDir);
+  assert.ok(saved.ok);
+  const live = await w.run("status", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  assert.deepEqual(saved.value?.data?.pool, {
+    mode: "combined", weights: { claude: 0.5, gemini: 0.25 }, used_pct: 20, included_weight: 0.75, excluded: [],
+  });
+  assert.deepEqual(live?.pool, saved.value?.data?.pool);
+});
+
+test("TP-100: the pool drops the expired Gemini week but not a still current week from another provider", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: { week: { usedPercent: 20, at: QUOTA_NOW, resetsAt: WEEK_END } } });
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  const live = await w.run("status", GEMINI_POOL_WINDOW.resets_at, GEMINI_POOL_WEIGHTS);
+  assert.partialDeepStrictEqual(live, {
+    pool: { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason: "reset" }] },
+    limits: [{ id: "claude" }, { id: "gemini", state: "known", windows: [
+      { pool: "gemini", window: "five_hour" }, { pool: "claude_gpt", window: "week" },
+    ] }],
+  });
+});
+
+test("TP-45: an unavailable Gemini pool window never supplies a percent or reply text", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: { week: { usedPercent: 20, at: QUOTA_NOW, resetsAt: WEEK_END } } });
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  for (const [outcome, at, reason] of [
+    ["timeout", QUOTA_NOW, "timeout"], ["CANARY-pool", QUOTA_NOW, "shape"], ["ok", QUOTA_NOW - 1, "error"],
+  ] as const) {
+    w.writeGeminiAttempt(outcome, at);
+    const live = await w.run("usage", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+    assert.partialDeepStrictEqual(live, {
+      pool: { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason }] },
+      limits: [{ id: "claude" }, { id: "gemini", state: "unknown", windows: [] }],
+    });
+  }
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood(GEMINI_OTHER_WINDOWS);
+  const live = await w.run("status", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  assert.partialDeepStrictEqual(live?.pool, { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason: "no_week" }] });
+});
+
+test("TP-44: mode and weight text never reach status, doctor or the snapshot", async (t) => {
+  const w = quotaStatusWorld(t);
+  const weights = "claude=1,CANARY-pool=1";
+  await w.run("collect", QUOTA_NOW, weights);
+  assert.doesNotMatch(readFileSync(join(w.dataDir, STATUS_FILE), "utf8"), /CANARY-pool/);
+  assert.deepEqual((await w.run("status", QUOTA_NOW, weights))?.pool, { mode: "separate" });
+  assert.deepEqual((await w.run("doctor", QUOTA_NOW, weights))?.pool, { mode: "separate", reason: "pool_weights_bad" });
+});
 
 test("status uses both saved quotas for the forecast and combined shares", async (t) => {
   const w = quotaStatusWorld(t);
@@ -199,6 +282,14 @@ test("status uses both saved quotas for the forecast and combined shares", async
         },
         forecast: { burn_pct_per_h: 1, at_reset_pct: 168, runs_out_at: START + 100 * HOUR, at: QUOTA_NOW, basis: "latest sample" },
       },
+    ],
+    limits: [
+      { id: "claude", windows: [{ pool: "main", window: "week", unit: "percent", pct: 20, source: "record" }] },
+      { id: "codex", windows: [
+        { pool: "main", window: "five_hour", unit: "percent", pct: 12, source: "appserver" },
+        { pool: "main", window: "week", unit: "percent", pct: 24, source: "rollouts",
+          forecast: { burn_pct_per_h: 1, at_reset_pct: 168, runs_out_at: START + 100 * HOUR, at: QUOTA_NOW, basis: "latest sample" } },
+      ] },
     ],
     pool: { used_pct: 34 },
     tasks: [{ shares: [{ subscription: "claude", week_pct: 5 }, { subscription: "codex", week_pct: 6 }], pool_pct: 8.5 }],
@@ -592,16 +683,47 @@ test("combined mode: pool has the weights and the weighted sum of the seven day 
     mode: "combined",
     weights: { claude: 0.5, codex: 1 },
     used_pct: 0.5 * 40 + 1 * 20,
+    included_weight: 1.5,
+    excluded: [],
   });
 });
 
-test("combined mode: used_pct is null when a seven day percent is unknown", () => {
+test("combined mode: used_pct is null when a weighted legacy subscription has no known week", () => {
   const input = data([subscription("claude", 1000, 40), subscription("codex", 500, null)], []);
   assert.deepEqual(refreshShares(input, COMBINED, NOW).pool, {
     mode: "combined",
     weights: { claude: 0.5, codex: 1 },
     used_pct: null,
+    included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
   });
+});
+
+test("TP-45: no pool contributors give a reason, but a known zero gives zero", () => {
+  const weights = { claude: 0.5, gemini: 0.25 };
+  const pool = { mode: "combined", weights } as const;
+  const noReading = data([subscription("claude", 0, null)], []);
+  const zeroReading = data([subscription("claude", 0, 0)], []);
+  assert.deepEqual(refreshShares(noReading, pool, NOW).pool, {
+    mode: "combined", weights, used_pct: null, included_weight: 0, reason: "no_contributors",
+    excluded: [{ id: "claude", reason: "missing" }, { id: "gemini", reason: "missing" }],
+  });
+  assert.deepEqual(refreshShares(zeroReading, pool, NOW).pool, {
+    mode: "combined", weights, used_pct: 0, included_weight: 0.5, excluded: [{ id: "gemini", reason: "missing" }],
+  });
+});
+
+test("TP-94: a weighted legacy subscription that is absent does not veto the pool", () => {
+  const input = data([subscription("claude", 1000, 40)], []);
+  assert.partialDeepStrictEqual(refreshShares(input, COMBINED, NOW).pool, { used_pct: 20 });
+});
+
+test("an unweighted legacy share does not change the task pool percent", () => {
+  const input = data([subscription("claude", 1000, 40), subscription("codex", 500, null)], [
+    task("both", [share("claude", 250), share("codex", 100)]),
+  ]);
+  const pool = { mode: "combined", weights: { claude: 0.5, gemini: 0.25 } } as const;
+  assert.equal(refreshShares(input, pool, NOW).tasks[0]?.pool_pct, 5);
 });
 
 test("combined mode: pool_pct is the weighted sum of the week percents of the shares of the task", () => {
@@ -669,7 +791,9 @@ test("week_pct is unknown when the seven day reading is of another reset period 
   near(result.tasks[0]?.shares[1]?.week_pct ?? null, 4);
   assert.equal(result.tasks[0]?.pool_pct, null);
   // The percent of the reading itself is still known, so the pool keeps it.
-  assert.deepEqual(result.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 5 + 1 * 20 });
+  assert.deepEqual(result.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 5 + 1 * 20, included_weight: 1.5, excluded: [],
+  });
 });
 
 test("week_pct is known when the reset time of the reading is within the tolerance of the end of the week", () => {
@@ -695,13 +819,18 @@ test("a seven day percent whose reset time has passed gives no week_pct and no p
   ]);
   const before = refreshShares(input, COMBINED, WEEK_END - 1);
   near(before.tasks[0]?.shares[1]?.week_pct ?? null, 4);
-  assert.deepEqual(before.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 40 + 1 * 20 });
+  assert.deepEqual(before.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 40 + 1 * 20, included_weight: 1.5, excluded: [],
+  });
 
   for (const now of [WEEK_END, WEEK_END + HOUR]) {
     const after = refreshShares(input, COMBINED, now);
     assert.deepEqual(after.tasks[0]?.shares.map((s) => s.week_pct), [null, null]);
     assert.equal(after.tasks[0]?.pool_pct, null);
-    assert.deepEqual(after.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+    assert.deepEqual(after.pool, {
+      mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0, reason: "no_contributors",
+      excluded: [{ id: "claude", reason: "reset" }, { id: "codex", reason: "reset" }],
+    });
   }
 });
 
@@ -1363,18 +1492,24 @@ test("TP-18: route totals include families below the snapshot model limit", () =
   assert.deepEqual(routes, [
     { id: "proxy", label: "Proxy", root: "ok", tokens: samePeriods((SNAPSHOT_MAX_MODELS + 1) * 2) },
     { id: "cursor", label: "Cursor", root: "skipped", tokens: samePeriods(2) },
+    { id: "kimi", label: "Kimi", root: "skipped", tokens: samePeriods(0) },
   ]);
   assert.deepEqual(subscriptions.map(({ id, tokens }) => [id, tokens]), [["claude", samePeriods(2)], ["codex", samePeriods(2)]]);
   assert.deepEqual(estimates, []);
 });
 
-test("TP-39: status maps the last collect's Cursor root state to the route", () => {
+test("status uses the Claude root for Proxy and the Cursor root for Cursor", () => {
   const input = buildInput([], []);
-  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"]] as const;
+  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"],
+    [undefined, "skipped"]] as const;
   for (const [cursor, expected] of states) {
-    const roots = { ...input.roots, cursor };
+    const roots = { ...input.roots, claude: "missing" as const, ...(cursor === undefined ? {} : { cursor }) };
     const { routes } = buildStatus({ ...input, roots }).data;
-    assert.equal(routes?.find(({ id }) => id === "cursor")?.root, expected);
+    assert.deepEqual(routes.map(({ id, label, root }) => ({ id, label, root })), [
+      { id: "proxy", label: "Proxy", root: "root_missing" },
+      { id: "cursor", label: "Cursor", root: expected },
+      { id: "kimi", label: "Kimi", root: "skipped" },
+    ]);
   }
 });
 
@@ -1431,6 +1566,11 @@ test("TP-20: a frozen proxy task has period counts while its window stays and un
   assert.partialDeepStrictEqual(gone, { shares: [], routes: { proxy: { today_weighted: 0, week_weighted: null, month_weighted: 0 } } });
 });
 
+function legacyStatusFixture(): StatusData {
+  const data = buildUsage([]);
+  return { ...data, routes: data.routes.filter(({ id }) => id === "proxy" || id === "cursor") };
+}
+
 function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   mkdirSync(dataDir, { mode: 0o700 });
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
@@ -1459,7 +1599,7 @@ test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters",
 test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence and refuses bad values", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const save = (saved: Record<string, unknown>) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1489,10 +1629,29 @@ test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence
   }
 });
 
+test("the snapshot reader requires the legacy subscription IDs in order", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = legacyStatusFixture();
+  const [claude, codex] = data.subscriptions;
+  assert.ok(claude !== undefined && codex !== undefined);
+  const save = (subscriptions: readonly unknown[]) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report, stopped: null,
+      data: { ...data, subscriptions } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  assert.equal(save([claude, codex]).ok, true);
+  for (const rows of [[codex, claude], [claude, claude], [claude, { ...codex, id: "gemini" }]]) {
+    const read = save(rows);
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+});
+
 test("the snapshot reader accepts legacy models and rejects damaged family rows", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const save = (model: unknown, version = 2) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version, report, stopped: null, data: { ...data, version, models: [model] } }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1514,7 +1673,7 @@ test("the snapshot reader accepts legacy models and rejects damaged family rows"
 test("the snapshot reader accepts exactly the model limit and refuses one more valid family", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
-  const data = buildUsage([]);
+  const data = legacyStatusFixture();
   const counts = columns(1);
   const models = Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({
     name: `model-${i}`, subscription: null, route: "proxy", routes: { proxy: { today: 1, week: 1, month: 1 } },
@@ -1532,6 +1691,85 @@ test("the snapshot reader accepts exactly the model limit and refuses one more v
 
   const refused = save(models);
   assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
+});
+
+const SAVED_PROVIDER_FIELDS = {
+  provider_estimates: [{ key: "next", subscription: "kimi", main: true, reason: null, basis: "tokens",
+    unit: "weighted_tokens", low: 100, typical: 200, high: 300, spent: null, n: 5 }],
+  provider_queue: [{ subscription: "kimi", unit: "weighted_tokens", stat: "sum_p50", expected: 200,
+    low: 100, high: 300, n_items: 1, reason: null }],
+  self_check_by_provider: [{ subscription: "gemini", unit: "pct", n: 5, hit_rate: 0.8 }],
+} as const;
+const SAVED_DELTA = { id: "gemini", pct: 12, reason: null } as const;
+const SAVED_TASK = { ...task("finished", []), open: false, end: NOW, pool_deltas: [SAVED_DELTA] };
+const SNAPSHOT_CANARY = "CANARY-provider-snapshot";
+
+function statusFromEditedSnapshot(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  const report = emptyReport(sandbox.dataDir);
+  const data = { ...legacyStatusFixture(), ...SAVED_PROVIDER_FIELDS, tasks: [SAVED_TASK] };
+  assert.ok(writeSnapshot(sandbox.dataDir, { stopped: null, report, data }).ok);
+  const path = join(sandbox.dataDir, STATUS_FILE);
+  const parsed = parseJson(readFileSync(path, "utf8"));
+  assert.ok(parsed.ok);
+  const snapshot = asRow(parsed.value);
+  const savedData = asRow(snapshot?.["data"]);
+  assert.ok(snapshot !== null && savedData !== null);
+
+  return async (overrides: object) => {
+    writeFileSync(path, JSON.stringify({ ...snapshot, data: { ...savedData, ...overrides } }), { mode: 0o600 });
+    const output = { stdout: "", stderr: "" };
+    const exit = await runCli(["status"], {
+      stdin: Readable.from([]), stdout: { write: (text) => { output.stdout += text; } },
+      stderr: { write: (text) => { output.stderr += text; } }, env: sandbox.env, homeDir: sandbox.home,
+      platform: process.platform, deps: { ...defaultDeps(), nowMs: () => NOW }, zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
+    });
+    assert.equal(exit, 0);
+    assert.ok(!(output.stdout + output.stderr).includes(SNAPSHOT_CANARY), "The snapshot canary reached the output");
+    const reply = parseJson(output.stdout);
+    assert.ok(reply.ok);
+    const live = asRow(asRow(reply.value)?.["data"]);
+    assert.ok(live !== null);
+    return live;
+  };
+}
+
+test("status drops bad saved provider rows but keeps the valid rows", async (t) => {
+  const status = statusFromEditedSnapshot(t);
+  const { provider_estimates: [estimate], provider_queue: [queue], self_check_by_provider: [check] } = SAVED_PROVIDER_FIELDS;
+  const live = await status({
+    provider_estimates: [{ ...estimate, key: "bad key" }, estimate, { ...estimate, reason: SNAPSHOT_CANARY }],
+    provider_queue: [queue, { ...queue, low: 400 }],
+    self_check_by_provider: [{ ...check, subscription: "unknown" }, check, { ...check, hit_rate: 1.01 }],
+    // Each task has room for only one delta in the current registry.
+    tasks: [SAVED_TASK, { ...SAVED_TASK, label: "bad-pct", pool_deltas: [{ ...SAVED_DELTA, pct: 101 }] },
+      { ...SAVED_TASK, label: "bad-reason", pool_deltas: [{ ...SAVED_DELTA, pct: null, reason: SNAPSHOT_CANARY }] }],
+  });
+  assert.deepEqual(live["provider_estimates"], [estimate]);
+  assert.deepEqual(live["provider_queue"], [queue]);
+  assert.deepEqual(live["self_check_by_provider"], [check]);
+  const tasks = live["tasks"];
+  assert.ok(Array.isArray(tasks));
+  assert.deepEqual(tasks.map((value: unknown) => [asRow(value)?.["label"], asRow(value)?.["pool_deltas"]]),
+    [[SAVED_TASK.label, [SAVED_DELTA]], ["bad-pct", undefined], ["bad-reason", undefined]]);
+});
+
+test("status drops each saved provider list that exceeds its row cap", async (t) => {
+  const status = statusFromEditedSnapshot(t);
+  const { provider_estimates: [estimate], provider_queue: [queue], self_check_by_provider: [check] } = SAVED_PROVIDER_FIELDS;
+  const live = await status({
+    provider_estimates: Array.from({ length: 5 * SYNC_MAX_OPEN_ITEMS + 1 }, (_, i) => ({ ...estimate, key: `open-${i}` })),
+    provider_queue: Array.from({ length: 6 }, () => queue),
+    self_check_by_provider: Array.from({ length: 6 }, () => check),
+    tasks: [{ ...SAVED_TASK, pool_deltas: Array.from({ length: refreshableIds.length + 1 }, () => SAVED_DELTA) }],
+  });
+  assert.deepEqual(live["provider_estimates"], []);
+  assert.deepEqual(live["provider_queue"], []);
+  assert.deepEqual(live["self_check_by_provider"], []);
+  const tasks = live["tasks"];
+  assert.ok(Array.isArray(tasks));
+  assert.partialDeepStrictEqual(tasks, [{ label: SAVED_TASK.label }]);
+  assert.equal(asRow(tasks[0])?.["pool_deltas"], undefined);
 });
 
 test("TP-20: the snapshot reader accepts valid task proxy periods and refuses a negative period", (t) => {
@@ -1878,4 +2116,115 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, under_floor: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
   assert.deepEqual(Object.keys(read.self_check ?? {}), SELF_CHECK_KEYS);
   assert.deepEqual([read.version, read.written_at, read.pool], [1, START + HOUR, { mode: "separate" }]);
+});
+
+function kimiStatusRow(root = "ok") {
+  return { id: "kimi", label: "Kimi", root, tokens: { today: columns(0), week: columns(0), month: columns(0) } };
+}
+
+test("TP-4: the Kimi route uses the Kimi root, not the Cursor root", () => {
+  const input = buildInput([], []);
+  for (const [kimi, expected] of [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"]] as const) {
+    const { routes } = buildStatus({ ...input, roots: { ...input.roots, cursor: "skipped", kimi } }).data;
+    assert.deepEqual(routes.find(({ id }) => id === "kimi"), kimiStatusRow(expected));
+  }
+});
+
+test("TP-90: the snapshot keeps legacy routes and joins only valid extra routes", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = legacyStatusFixture();
+  const kimi = kimiStatusRow();
+  const { routes } = data;
+  const path = join(dataDir, STATUS_FILE);
+  function save(extra: object, legacy: unknown = routes) {
+    writeFileSync(path, JSON.stringify({ version: 2, report, stopped: null, data: { ...data, routes: legacy, ...extra } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  }
+  const old = save({});
+  assert.ok(old.ok);
+  assert.deepEqual(old.value?.data?.routes, routes);
+  const current = save({ routes_extra: [kimi] }, [...routes].reverse());
+  assert.ok(current.ok);
+  assert.deepEqual(current.value?.data?.routes, [...routes, kimi]);
+  assert.notEqual(current.value?.data && Object.hasOwn(current.value.data, "routes_extra"), true);
+  for (const extra of [null, [kimi, kimi], [routes[0]], [{ ...kimi, label: "CANARY-wire-label" }], [{ ...kimi, tokens: {} }], [{ ...kimi, extra: "CANARY-wire-extra" }]]) {
+    const read = save({ routes_extra: extra });
+    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  }
+  const invalidLegacy = save({}, [...routes, kimi]);
+  assert.equal(invalidLegacy.ok ? null : invalidLegacy.error.code, "store_corrupt");
+});
+
+async function runKimiTestCli(sandbox: ReturnType<typeof makeSandbox>, command: "collect" | "status" | "doctor") {
+  const output = { stdout: "", stderr: "" };
+  const code = await runCli([command], {
+    stdin: Readable.from([]), stdout: { write: (text) => { output.stdout += text; } },
+    stderr: { write: (text) => { output.stderr += text; } }, env: { ...sandbox.env, KIMI_CODE_HOME: sandbox.path("ignored") },
+    platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => Date.parse("2026-11-20T20:00:00Z") },
+    zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
+  });
+  assert.equal(code, 0, output.stdout);
+  assert.doesNotMatch(output.stdout + output.stderr, /CANARY-wire/i);
+  return JSON.parse(output.stdout).data;
+}
+
+test("TP-90: collect stores the two 0.8.0 routes and status joins the Kimi row", async (t) => {
+  const sb = makeSandbox(t);
+  const wire = join(sb.home, ".kimi-code", "sessions", "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
+  mkdirSync(dirname(wire), { recursive: true });
+  writeFileSync(wire, readFileSync(join(import.meta.dirname, "fixtures", "kimi-wire.jsonl")), { mode: 0o600 });
+  const relay = join(sb.home, ".claude", "projects", "-work", "relay.jsonl");
+  mkdirSync(dirname(relay), { recursive: true });
+  writeFileSync(relay, `${JSON.stringify({ type: "assistant", cwd: "/work", timestamp: "2026-11-20T19:00:00Z",
+    message: { id: "relay-1", model: "kimi-k3.1-pro", usage: { input_tokens: 6, output_tokens: 2 } } })}\n`, { mode: 0o600 });
+
+  await runKimiTestCli(sb, "collect");
+  const { data: saved } = JSON.parse(readFileSync(join(sb.dataDir, STATUS_FILE), "utf8"));
+  assert.deepEqual(saved.routes.map(({ id, label }: { id: string; label: string }) => [id, label]), [["proxy", "Proxy"], ["cursor", "Cursor"]]);
+  assert.equal(saved.routes[0].tokens.today.input, 6);
+  assert.partialDeepStrictEqual(saved.routes_extra, [{ id: "kimi", label: "Kimi", root: "ok", tokens: {
+    today: { input: 13470, cache_read: 24576, cache_write: 71, cache_write_1h: 0, output: 142 },
+  } }]);
+  const live = await runKimiTestCli(sb, "status");
+  assert.deepEqual(live.routes, [...saved.routes, ...saved.routes_extra]);
+  assert.equal(Object.hasOwn(live, "routes_extra"), false);
+  const doctor = await runKimiTestCli(sb, "doctor");
+  assert.equal(doctor.roots.kimi, "scanned");
+  for (const name of readdirSync(sb.dataDir)) assert.doesNotMatch(readFileSync(join(sb.dataDir, name), "utf8"), /CANARY-wire/i);
+});
+
+test("TP-98: five frozen relay tasks keep raw Kimi columns across a fresh history read", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const windows = Array.from({ length: 5 }, (_, i) => ({ label: `K${i}`, start: START - 3 * DAY + i * HOUR, end: START - 3 * DAY + (i + 1) * HOUR }));
+  const payload = { windows: windows.map(({ start, end, ...w }) => ({ ...w, start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(), match: { folders: ["/work"] }, tags: {} })), open: [] };
+  assert.ok(sync(dataDir, JSON.stringify(payload), NOW).ok);
+  const rows = Object.fromEntries(windows.flatMap(({ start }, i) => [
+    [bucketKey(slotOf(start), "proxy", "kimi-k3.1-pro", "-work"), [i + 1, 2, 3, 4, 5]],
+    [bucketKey(slotOf(start), "kimi", "other", "unknown"), [100, 0, 0, 0, 0]],
+  ]));
+  writeFileSync(join(dataDir, "buckets-2026-10.json"), JSON.stringify({ version: 2, rows }), { mode: 0o600 });
+  const path = join(dataDir, TASK_HISTORY_FILE);
+  writeFileSync(path, `${JSON.stringify({ version: 2, label: "old", start: windows[0]?.start, end: windows[0]?.end,
+    shared: false, tags: {}, claude: [0, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] })}\n`, { mode: 0o600 });
+
+  const frozen = freezeTasks(dataDir, NOW, true);
+  assert.deepEqual(frozen, { ok: true, value: { frozen: 5, total: 6 } });
+  const loaded = loadTaskHistory(dataDir);
+  assert.ok(loaded.ok);
+  assert.equal(Object.hasOwn(loaded.value.entries.find(({ label }) => label === "old")?.routes ?? {}, "kimi"), false);
+  for (const [i, { label }] of windows.entries()) {
+    assert.partialDeepStrictEqual(loaded.value.entries.find((row) => row.label === label)?.routes,
+      { kimi: { input: i + 1, cacheWrite5m: 2, cacheWrite1h: 3, cacheRead: 4, output: 5 } });
+  }
+  const estimates = buildStatus({ ...buildInput([], loaded.value.entries), openItems: [{ key: "next", tags: {}, features: {} }] }).data;
+  assert.partialDeepStrictEqual(estimates.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
+    basis: "tokens", typical: totalsOf([3, 2, 3, 4, 5]).weighted, n: 5,
+  });
+  const body = readFileSync(path, "utf8");
+  writeFileSync(path, body.replace('"kimi":[1,2,3,4,5]', '"kimi":[-1,2,3,4,5]'));
+  const malformed = loadTaskHistory(dataDir);
+  assert.equal(malformed.ok ? null : malformed.error.code, "store_corrupt");
 });

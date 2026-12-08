@@ -7,10 +7,8 @@
 // of the store error that ended the last collect: then `data` and `report` are
 // null and every read of the snapshot answers with that code.
 //
-// `status` reads the snapshot, replaces the Claude quota by the reading of
-// quota-latest.json (a stale or out of range reading shows as unknown), and
-// works the Claude forecast, the week percent of each task share and the pool out
-// again from that reading. It never scans.
+// `status` reads the snapshot and applies the current quota records.
+// It recalculates forecasts, task share percentages and the pool. It never scans.
 //
 // All JSON field names here are the output format: snake_case. Times are epoch
 // milliseconds.
@@ -18,8 +16,8 @@
 import { join } from "node:path";
 import {
   CODEX_UTC_DAYS_MAX,
+  PROVIDERS_REGISTRY,
   type Result,
-  ROUTES,
   ROUTE_TOKEN,
   SLOT_MS,
   SNAPSHOT_MAX_MODELS,
@@ -31,9 +29,17 @@ import {
   asRow,
   compareText,
   isLabel,
+  isTranscriptId,
+  refreshableIds,
+  type RefreshableId,
   ok,
   rawTokens,
+  routeRoot,
   sanitizeModel,
+  snapshotRoute,
+  statusRouteIds,
+  type StatusRouteId,
+  transcriptIds,
 } from "./core.ts";
 import {
   type Analysis,
@@ -59,7 +65,6 @@ import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-u
 import type { CollectReport, RootState } from "./collect.ts";
 import { isDateName, localDateOf, monthStartDate, nextMonthStartDate, shiftDate } from "./days.ts";
 import {
-  type EstimateItem,
   type EstimateLogLine,
   type QueueSum,
   type SelfCheck,
@@ -78,8 +83,14 @@ import {
 } from "./estimator.ts";
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
-import type { CodexLatestQuota, LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
-import type { PoolConfig } from "./pool.ts";
+import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
+import { type PoolConfig, type PoolJson, type PoolProviderInput, poolJson } from "./pool.ts";
+import type { ProviderLogLine } from "./estimate-log.ts";
+import {
+  buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
+  readProviderEstimates, readProviderQueue, readTaskDeltas, taskEstimateContext, withCostSoFar,
+  type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
+} from "./provider-estimates.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
   type FreezeReport,
@@ -94,11 +105,14 @@ import {
 
 export const STATUS_FILE = "status.json";
 
-const LABELS: Readonly<Record<Provider, string>> = { claude: "Claude", codex: "Codex" };
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
-type StatusRoute = Exclude<(typeof ROUTES)[number], Provider>;
-const STATUS_ROUTES = ROUTES.filter((route): route is StatusRoute => !isSubscriptionRoute(route));
-const ROUTE_LABELS: Readonly<Record<StatusRoute, string>> = { proxy: "Proxy", cursor: "Cursor" };
+type LegacyLimitSource = (typeof PROVIDERS_REGISTRY)[Provider]["limits"]["source"];
+const QUOTA_SOURCES = {
+  record: { snapshot: "record", live: () => "record" },
+  codex: { snapshot: "rollouts", live: codexQuotaSource },
+} as const satisfies Readonly<Record<LegacyLimitSource, {
+  readonly snapshot: QuotaSource;
+  readonly live: (latest: LatestQuotas[Provider]) => QuotaSource;
+}>>;
 const COLLECT_STATES: readonly string[] = ["ok", "counting", "never", "stopped"];
 const ROOT_STATES: readonly string[] = ["scanned", "missing", "skipped", "unsafe"];
 const STOPPED_BY: readonly string[] = ["none", "bytes", "time"];
@@ -149,7 +163,7 @@ export interface ForecastJson {
   readonly at_reset_pct: number;
   readonly runs_out_at: number | null;
   readonly at: number;
-  readonly basis: "latest sample";
+  readonly basis: Forecast["basis"];
 }
 
 export interface CalibrationJson {
@@ -191,7 +205,7 @@ export interface SubscriptionOutputJson extends SubscriptionJson {
 }
 
 export interface RouteJson {
-  readonly id: StatusRoute;
+  readonly id: StatusRouteId;
   readonly label: string;
   readonly root: RootName;
   readonly tokens: PeriodTokensJson;
@@ -237,18 +251,13 @@ export interface TaskJson {
   // The pool part of the task: the weighted sum of its week percents. Null in the
   // separate mode, and when a week percent of the task is unknown.
   readonly pool_pct: number | null;
+  readonly pool_deltas?: readonly TaskDelta[];
+  readonly pool_excluded?: readonly { readonly id: RefreshableId; readonly reason: NonNullable<TaskDelta["reason"]> }[];
   // Older snapshots omit routes. No route here has a quota share.
   readonly routes?: { readonly proxy: TaskRouteJson };
 }
 
-export type PoolJson =
-  | { readonly mode: "separate" }
-  | {
-      readonly mode: "combined";
-      readonly weights: { readonly claude: number; readonly codex: number };
-      // The weighted sum of the two seven day percents, or null when one is unknown.
-      readonly used_pct: number | null;
-    };
+export type { PoolJson } from "./pool.ts";
 
 // `basis` is the word: similar, wide or none. `basis_name` says what the range
 // rests on: a feature name, type, all, spent or none. It is null in a snapshot
@@ -358,6 +367,9 @@ export interface StatusData {
   readonly models: readonly ModelJson[];
   readonly tasks: readonly TaskJson[];
   readonly estimates: readonly EstimateJson[];
+  readonly provider_estimates?: readonly ProviderEstimate[];
+  readonly provider_queue?: readonly ProviderQueue[];
+  readonly self_check_by_provider?: readonly (ProviderCheck | (ProviderCheck & SelfCheckJson))[];
   // Null in a snapshot from an older build, or when the object is not valid.
   readonly self_check: SelfCheckJson | null;
   readonly pool: PoolJson;
@@ -433,12 +445,13 @@ function quotaFromSamples(latest: SubscriptionUsage["latest"], source: QuotaSour
 
 function subscriptionJson(usage: SubscriptionUsage, root: RootState): SubscriptionJson {
   const id = usage.provider;
+  const { label, limits } = PROVIDERS_REGISTRY[id];
   return {
     id,
-    label: LABELS[id],
+    label,
     endpoint: null,
     root: rootName(root),
-    quota: quotaFromSamples(usage.latest, id === "claude" ? "record" : "rollouts"),
+    quota: quotaFromSamples(usage.latest, QUOTA_SOURCES[limits.source].snapshot),
     week: { start: usage.week.start, end: usage.week.end, kind: usage.week.kind },
     tokens: {
       today: tokensJson(usage.tokens.today),
@@ -520,6 +533,9 @@ export interface BuildInput {
   readonly history: readonly TaskEntry[];
   readonly openItems: readonly OpenItem[];
   readonly pool: PoolConfig;
+  readonly providers?: PoolProviderInput;
+  readonly providerSamples?: SampleIndex;
+  readonly providerLog?: { readonly lines: readonly ProviderLogLine[]; readonly damaged: boolean };
   // The estimate log as collect read it. A damaged log gives no self-check.
   readonly estimateLog: { readonly lines: readonly EstimateLogLine[]; readonly damaged: boolean };
 }
@@ -528,6 +544,7 @@ export interface BuiltStatus {
   readonly data: StatusData;
   // The lines for the estimate log. The caller appends them after the snapshot is written.
   readonly logLines: readonly EstimateLogLine[];
+  readonly providerLogLines: readonly ProviderLogLine[];
 }
 
 function calibrationsOfAnalysis(analysis: Analysis): Readonly<Record<Provider, Calibration>> {
@@ -539,7 +556,7 @@ function calibrationsOfAnalysis(analysis: Analysis): Readonly<Record<Provider, C
   return { claude: find("claude"), codex: find("codex") };
 }
 
-function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>): TaskJson[] {
+function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>, estimates: ReturnType<typeof taskEstimateContext>): TaskJson[] {
   const open = input.usage
     .filter((usage) => usage.window.end === null)
     .sort((a, b) => b.window.start - a.window.start)
@@ -572,6 +589,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
       };
       const proxy = usage?.routes.proxy.periods ?? (entry.routes.proxy.weighted === 0
         ? ZERO_TASK_PERIODS : periodsOfGoneWindow(entry.end, slots.proxy));
+      const deltas = deltasOf(entry, estimates).filter(({ reason }) => reason !== "off" && reason !== "no_limits");
       return {
         label: entry.label,
         tags: entry.tags,
@@ -581,6 +599,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
         shared: entry.shared,
         shares: sharesJson(entry.totals, calibrations, periods),
         pool_pct: null,
+        ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
         routes: { proxy: taskRouteJson(proxy) },
       };
     });
@@ -603,10 +622,6 @@ function currentSevenDay(sub: SubscriptionJson | undefined, nowMs: number): Quot
   return reading !== null && reading.resets_at > nowMs ? reading : null;
 }
 
-function sevenDayPct(subscriptions: readonly SubscriptionJson[], id: Provider, nowMs: number): number | null {
-  return currentSevenDay(subscriptions.find((sub) => sub.id === id), nowMs)?.pct ?? null;
-}
-
 // The part of the subscription's week that the task used, as a part of the seven
 // day percent: tokens of the task / tokens of the week x percent. Rounding can
 // put the tokens of one task a little over the tokens of the week, so the part
@@ -625,22 +640,27 @@ function weekPctOf(share: ShareJson, subscriptions: readonly SubscriptionJson[],
   return Math.min(Math.max(taskTokens, 0) / weekTotal, 1) * reading.pct;
 }
 
-function poolJson(subscriptions: readonly SubscriptionJson[], pool: PoolConfig, nowMs: number): PoolJson {
-  if (pool.mode === "separate") return { mode: "separate" };
-  const claude = sevenDayPct(subscriptions, "claude", nowMs);
-  const codex = sevenDayPct(subscriptions, "codex", nowMs);
-  const used = claude === null || codex === null ? null : pool.weights.claude * claude + pool.weights.codex * codex;
-  return { mode: "combined", weights: { claude: pool.weights.claude, codex: pool.weights.codex }, used_pct: used };
-}
-
-function poolPctOf(shares: readonly ShareJson[], pool: PoolConfig): number | null {
-  if (pool.mode === "separate") return null;
+function poolPctOf(shares: readonly ShareJson[], pool: PoolConfig, deltas: readonly TaskDelta[], open: boolean,
+  availability: ReadonlyMap<RefreshableId, ReturnType<typeof poolWindowReason>>): Pick<TaskJson, "pool_pct" | "pool_excluded"> {
+  if (pool.mode === "separate") return { pool_pct: null };
   let sum = 0;
+  let legacyUnknown = false;
   for (const share of shares) {
-    if (share.week_pct === null) return null;
-    sum += pool.weights[share.subscription] * share.week_pct;
+    const weight = pool.weights[share.subscription];
+    if (weight === undefined) continue;
+    if (share.week_pct === null) legacyUnknown = true;
+    else sum += weight * share.week_pct;
   }
-  return sum;
+  const excluded: NonNullable<TaskJson["pool_excluded"]>[number][] = [];
+  for (const id of refreshableIds) {
+    const weight = pool.weights[id];
+    if (weight === undefined) continue;
+    const delta = deltas.find((entry) => entry.id === id);
+    const reason = availability.get(id) ?? delta?.reason;
+    if (reason == null && delta?.pct != null) sum += weight * delta.pct;
+    else excluded.push({ id, reason: reason ?? (open ? "open_window" : "sample_gap") });
+  }
+  return { pool_pct: legacyUnknown ? null : sum, ...(excluded.length === 0 ? {} : { pool_excluded: excluded }) };
 }
 
 const NO_COSTS = { typical_pct: null, budget_pct: null } as const;
@@ -871,7 +891,9 @@ function periodTokens(value: number | null): number | null {
 // task out again from the data, at the time `nowMs`: the seven day percents may be
 // newer than the snapshot, or over. A snapshot from an older build has no tokens
 // for the periods: they read as 0 and the week percent as unknown, until the next collect.
-export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number): StatusData {
+export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number, providers?: PoolProviderInput): StatusData {
+  const availability = new Map(refreshableIds.flatMap((id) => pool.mode === "combined" && pool.weights[id] !== undefined
+    ? [[id, poolWindowReason(id, providers, nowMs)] as const] : []));
   const tasks = data.tasks.map((task): TaskJson => {
     const shares = task.shares.map(
       (share): ShareJson => ({
@@ -886,6 +908,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
       }),
     );
     const proxy = task.routes?.proxy;
+    const deltas = task.open ? [] : readTaskDeltas(task.pool_deltas);
     return {
       label: task.label,
       tags: task.tags,
@@ -894,7 +917,8 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
       end: task.end,
       shared: task.shared,
       shares,
-      pool_pct: poolPctOf(shares, pool),
+      ...poolPctOf(shares, pool, deltas, task.open, availability),
+      ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
       routes: { proxy: taskRouteJson({
         today: proxy?.today_weighted ?? null,
         week: proxy?.week_weighted ?? null,
@@ -907,29 +931,21 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
     tasks,
     estimates: data.estimates.map(withLaterFields),
     self_check: selfCheckOf(data.self_check),
-    pool: poolJson(data.subscriptions, pool, nowMs),
+    pool: poolJson(pool, nowMs, (id) => {
+      const sub = data.subscriptions.find((entry) => entry.id === id);
+      if (sub === undefined) return undefined;
+      const point = currentSevenDay(sub, nowMs);
+      return point === null ? { pct: null, reason: sub.quota.seven_day === null ? "missing" : "reset" } : point;
+    }, providers),
     queue: queueOf(data.queue),
+    ...(data.provider_estimates === undefined ? {} : { provider_estimates: readProviderEstimates(data.provider_estimates) }),
+    ...(data.provider_queue === undefined ? {} : { provider_queue: readProviderQueue(data.provider_queue) }),
+    ...(data.self_check_by_provider === undefined ? {} : { self_check_by_provider: providerChecksOf(data.self_check_by_provider) }),
   };
 }
 
 // The subscription that the snapshot estimates are for.
 const ESTIMATE_SUBSCRIPTION: Provider = "claude";
-
-// The open items, each with the weighted tokens that its running window has used
-// so far. The window carries the key of the item as its label. An item with no
-// open window has no cost so far. Several open windows with one label give the
-// largest: each of them is a task of its own in the history.
-function withCostSoFar(items: readonly OpenItem[], usage: readonly WindowUsage[]): readonly EstimateItem[] {
-  const spentBy = new Map<string, number>();
-  for (const { window, totals } of usage) {
-    if (window.end !== null) continue;
-    spentBy.set(window.label, Math.max(spentBy.get(window.label) ?? 0, totals[ESTIMATE_SUBSCRIPTION].weighted));
-  }
-  return items.map((item): EstimateItem => {
-    const spent = spentBy.get(item.key);
-    return spent === undefined ? item : { ...item, spent };
-  });
-}
 
 const UNREADABLE_SELF_CHECK: SelfCheckJson = {
   n: null,
@@ -973,7 +989,7 @@ function selfCheckJson(check: SelfCheck): SelfCheckJson {
   };
 }
 
-function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJson {
+function routeJson(analysis: Analysis, id: StatusRouteId, root: RootState): RouteJson {
   const columns = { today: newColumns(), week: newColumns(), month: newColumns() };
   // Sum the uncapped families. The model list in the snapshot can omit some of them.
   for (const model of analysis.models) {
@@ -983,7 +999,7 @@ function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJ
   }
   return {
     id,
-    label: ROUTE_LABELS[id],
+    label: PROVIDERS_REGISTRY[id].label,
     root: rootName(root),
     tokens: {
       today: tokensJson(totalsOf(columns.today)),
@@ -993,14 +1009,36 @@ function routeJson(analysis: Analysis, id: StatusRoute, root: RootState): RouteJ
   };
 }
 
+function providerChecksOf(value: unknown): NonNullable<StatusData["self_check_by_provider"]> {
+  if (!Array.isArray(value) || value.length > 5) return [];
+  return (value as readonly unknown[]).flatMap((value): NonNullable<StatusData["self_check_by_provider"]> => {
+    const row = asRow(value);
+    if (row === null) return [];
+    const { subscription, unit, n, hit_rate } = row;
+    if (subscription === "codex" && unit === "weighted_tokens") {
+      const check = selfCheckOf(row);
+      return check === null ? [] : [{ subscription, unit, ...check }];
+    }
+    if (!((subscription === "kimi" && unit === "weighted_tokens") ||
+      (unit === "pct" && refreshableIds.some((id) => id === subscription)))) return [];
+    if (!(n === null || (isCountValue(n) && n <= SELF_CHECK_TASKS)) || !(hit_rate === null || isShareOfOne(hit_rate))) return [];
+    const id = subscription === "kimi" ? subscription : refreshableIds.find((id) => id === subscription);
+    return id === undefined ? [] : [{ subscription: id, unit, n, hit_rate }];
+  });
+}
+
 export function buildStatus(input: BuildInput): BuiltStatus {
   const { analysis } = input;
   const calibrations = calibrationsOfAnalysis(analysis);
-  const items = withCostSoFar(input.openItems, input.usage);
+  const items = withCostSoFar(input.openItems, input.usage, ESTIMATE_SUBSCRIPTION);
   const estimates = estimateFromSignals(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION);
+  const context = taskEstimateContext(input);
+  const included = buildProviderEstimates(input, context, input.openItems, calibrations, estimates);
+  const providerLog = input.providerLog ?? { lines: [], damaged: false };
+  const checks = providerChecks(providerLog, context, input.history, calibrations);
   const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
   const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
-  const subscriptions = PROVIDERS.map((provider) => {
+  const subscriptions = transcriptIds.map((provider) => {
     const usage = analysis.subscriptions.find((s) => s.provider === provider);
     return usage === undefined ? null : subscriptionJson(usage, input.roots[provider]);
   }).filter((entry): entry is SubscriptionJson => entry !== null);
@@ -1026,8 +1064,12 @@ export function buildStatus(input: BuildInput): BuiltStatus {
         };
       },
     ),
-    tasks: tasksJson(input, calibrations),
+    tasks: tasksJson(input, calibrations, context),
     estimates: estimates.map(estimateJson),
+    provider_estimates: included.rows,
+    provider_queue: included.queue,
+    self_check_by_provider: [{ subscription: "codex", unit: "weighted_tokens",
+      ...(checks.codex === null ? UNREADABLE_SELF_CHECK : selfCheckJson(checks.codex)) }, ...checks.rows],
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
     queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
@@ -1037,12 +1079,12 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
-    // Proxy rows use the Claude root.
-    routes: STATUS_ROUTES.map((id) => routeJson(analysis, id, id === "proxy" ? input.roots.claude : input.roots.cursor ?? "skipped")),
+    routes: statusRouteIds.map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
   };
   return {
-    data: refreshShares(data, input.pool, input.nowMs),
+    data: refreshShares(data, input.pool, input.nowMs, input.providers),
     logLines: newLogLines(items, estimates, input.estimateLog.lines, input.nowMs),
+    providerLogLines: newProviderLogLines(included.rows, providerLog.lines, input.nowMs),
   };
 }
 
@@ -1076,25 +1118,27 @@ function quotaJson(latest: LatestQuota, source: QuotaSource): QuotaJson {
 }
 
 export function claudeQuotaJson(latest: LatestQuota): QuotaJson {
-  return quotaJson(latest, "record");
+  return quotaJson(latest, PROVIDERS_REGISTRY.claude.limits.source);
 }
 
-function codexQuotaJson(latest: CodexLatestQuota): QuotaJson {
-  const { five_hour: five, week } = latest;
-  const fromAppServer = (five.known && five.src === "appserver") || (week.known && week.src === "appserver");
-  return quotaJson(latest, fromAppServer ? "appserver" : "rollouts");
+function codexQuotaSource({ five_hour: five, week }: LatestQuotas[Provider]): QuotaSource {
+  const fromAppServer = (five.known && "src" in five && five.src === "appserver") ||
+    (week.known && "src" in week && week.src === "appserver");
+  return fromAppServer ? "appserver" : "rollouts";
 }
 
 // Use the latest quotas for both forecasts before the share refresh. The weeks
 // and token counts stay from the snapshot, even if a quota reset moved.
-export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number): StatusData {
+export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number, providers?: PoolProviderInput): StatusData {
   const subscriptions = data.subscriptions.map((sub) => {
-    const quota = sub.id === "claude" ? claudeQuotaJson(quotas.claude) : codexQuotaJson(quotas.codex);
-    const week = quotas[sub.id].week;
+    const latest = quotas[sub.id];
+    const source = QUOTA_SOURCES[PROVIDERS_REGISTRY[sub.id].limits.source].live(latest);
+    const quota = quotaJson(latest, source);
+    const { week } = latest;
     const forecast = week.known ? forecastFrom(week) : null;
     return { ...sub, quota, forecast: forecast === null ? null : forecastJson(forecast) };
   });
-  return refreshShares({ ...data, subscriptions }, pool, nowMs);
+  return refreshShares({ ...data, subscriptions }, pool, nowMs, providers);
 }
 
 type CodexRaw = Omit<CodexRawJson, "utc_days"> & { readonly utc_days: ReadonlyMap<string, number> };
@@ -1375,8 +1419,7 @@ function isSubscription(value: unknown, id: Provider): boolean {
 }
 
 function isShare(value: unknown): boolean {
-  const row = asRow(value);
-  return row !== null && PROVIDERS.includes(row["subscription"] as Provider);
+  return isTranscriptId(asRow(value)?.["subscription"]);
 }
 
 function isTaskRoutes(value: unknown): boolean {
@@ -1413,7 +1456,7 @@ function isModel(value: unknown): boolean {
   if (row === null || !PERIOD_NAMES.every((period) => isRouteTokens(row[period]))) return false;
   const { name, subscription, route, routes } = row;
   if (typeof name !== "string" || sanitizeModel(name) !== name) return false;
-  if (route === undefined && routes === undefined) return subscription === "claude" || subscription === "codex";
+  if (route === undefined && routes === undefined) return isTranscriptId(subscription);
   if (typeof route !== "string" || !ROUTE_NAME.test(route) || subscription !== (isSubscriptionRoute(route) ? route : null)) return false;
   const splits = asRow(routes);
   if (splits === null || !Object.hasOwn(splits, route)) return false;
@@ -1427,19 +1470,30 @@ function isRoute(value: unknown): value is RouteJson {
   const row = asRow(value);
   if (row === null) return false;
   const { id, label, root } = row;
-  const route = STATUS_ROUTES.find((candidate) => candidate === id);
-  if (route === undefined || label !== ROUTE_LABELS[route]) return false;
+  const route = statusRouteIds.find((candidate) => candidate === id);
+  if (route === undefined || label !== PROVIDERS_REGISTRY[route].label) return false;
   if (root !== "ok" && root !== "root_missing" && root !== "unsafe" && root !== "skipped") return false;
   const tokens = asRow(row["tokens"]);
   return tokens !== null && PERIOD_NAMES.every((period) => isRouteTokens(tokens[period]));
 }
 
-function isRoutes(value: unknown): value is readonly RouteJson[] {
-  return Array.isArray(value) && value.length <= STATUS_ROUTES.length && value.every(isRoute) &&
+const legacyRouteIds = statusRouteIds.filter((id) => snapshotRoute[id] === "legacy");
+const extraRouteIds = statusRouteIds.filter((id) => snapshotRoute[id] === "extra");
+
+function isExtraRoute(row: RouteJson): boolean {
+  return Object.keys(row).length === 4 && Object.keys(row.tokens).length === PERIOD_NAMES.length &&
+    PERIOD_NAMES.every((period) => Object.keys(row.tokens[period]).length === 6);
+}
+
+function isRoutes(value: unknown, ids: readonly StatusRouteId[], extra = false): value is readonly RouteJson[] {
+  return Array.isArray(value) && value.length <= ids.length && value.every((row) => isRoute(row) && ids.includes(row.id) && (!extra || isExtraRoute(row))) &&
     new Set(value.map(({ id }) => id)).size === value.length;
 }
 
-type SavedStatusData = Omit<StatusData, "routes"> & { readonly routes?: readonly RouteJson[] };
+type SavedStatusData = Omit<StatusData, "routes"> & {
+  readonly routes?: readonly RouteJson[];
+  readonly routes_extra?: readonly RouteJson[];
+};
 
 // The parts that the overlay and the reads depend on are checked; the rest is
 // checked for its kind. The file is private to this user and written here.
@@ -1452,11 +1506,12 @@ function isStatusData(value: unknown): value is SavedStatusData {
   if (collect === null || !isNumber(collect["at"]) || !isNumber(collect["progress_pct"])) return false;
   if (!COLLECT_STATES.includes(String(collect["state"]))) return false;
   const subscriptions = row["subscriptions"];
-  if (!Array.isArray(subscriptions) || subscriptions.length !== PROVIDERS.length) return false;
-  if (!isSubscription(subscriptions[0], "claude") || !isSubscription(subscriptions[1], "codex")) return false;
-  const { models, tasks, estimates, routes } = row;
+  if (!Array.isArray(subscriptions) || subscriptions.length !== transcriptIds.length) return false;
+  if (!transcriptIds.every((id, index) => isSubscription(subscriptions[index], id))) return false;
+  const { models, tasks, estimates, routes, routes_extra } = row;
   return (
-    (routes === undefined || isRoutes(routes)) &&
+    (routes === undefined || isRoutes(routes, legacyRouteIds)) &&
+    (routes_extra === undefined || isRoutes(routes_extra, extraRouteIds, true)) &&
     Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
@@ -1473,8 +1528,10 @@ function isCounters(value: unknown): value is Counters {
   if (roots === null || !ROOT_STATES.includes(String(roots["claude"])) || !ROOT_STATES.includes(String(roots["codex"]))) {
     return false;
   }
-  const cursor = roots["cursor"];
-  if (cursor !== undefined && (typeof cursor !== "string" || !ROOT_STATES.includes(cursor))) return false;
+  for (const key of ["cursor", "kimi"]) {
+    const root = roots[key];
+    if (root !== undefined && (typeof root !== "string" || !ROOT_STATES.includes(root))) return false;
+  }
   const skipped = asRow(row["skipped"]);
   if (skipped === null) return false;
   const codes = Object.keys(skipped);
@@ -1524,12 +1581,20 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   }
   const counters = readCounters(report);
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
-  const { routes = [], ...rest } = data;
+  const { routes: legacy = [], routes_extra: extra = [], ...rest } = data;
+  const byId = new Map([...legacy, ...extra].map((route) => [route.id, route]));
+  const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []);
   return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, routes }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {
-  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot });
+  const { data } = snapshot;
+  const saved = data === null ? null : {
+    ...data,
+    routes: data.routes.filter(({ id }) => snapshotRoute[id] === "legacy"),
+    routes_extra: data.routes.filter(({ id }) => snapshotRoute[id] === "extra"),
+  };
+  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot, data: saved });
   if (Buffer.byteLength(text, "utf8") > FILE_CAPS.status) return failure("internal_error", STATUS_FILE);
   const wrote = writeAtomic(join(dataDir, STATUS_FILE), text, deps);
   return wrote.ok ? ok(null) : failure("internal_error", STATUS_FILE);

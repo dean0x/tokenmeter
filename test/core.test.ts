@@ -5,6 +5,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -73,6 +74,7 @@ import {
   tempPathFor,
   writeAtomic,
 } from "../src/fsafe.ts";
+import * as core from "../src/core.ts";
 import { type LineOptions, parseRow, readLines, readRows } from "../src/lines.ts";
 import {
   REAL_HOME,
@@ -141,6 +143,36 @@ function sequenceSuffix(...values: string[]): () => string {
 // Sanitisers and core types (phase 1)
 // ---------------------------------------------------------------------------
 
+test("TP-30: only month windows accept a reset at 31 days plus slack", () => {
+  const max = 31 * 24 * 60 * 60_000 + core.RESET_SLACK_MS;
+  const at = (ahead: number) => ({ unit: "percent", pct: 100, resets_at: NOW + ahead });
+  assert.equal(core.checkWindowPoint("month", at(max), NOW).ok, true);
+  assert.deepEqual(core.checkWindowPoint("month", at(max + 1), NOW), { ok: false, error: "bad_reset" });
+  assert.deepEqual(core.checkWindowPoint("week", at(max), NOW), { ok: false, error: "bad_reset" });
+});
+
+test("TP-30: week and five-hour windows keep the existing limits", () => {
+  const point = { unit: "percent", pct: 100, resets_at: NOW + core.QUOTA_MAX_AHEAD_MS };
+  assert.equal(core.checkWindowPoint("week", point, NOW).ok, true);
+  assert.deepEqual(core.checkWindowPoint("week", { ...point, pct: 101 }, NOW), { ok: false, error: "bad_percent" });
+  const five = { ...point, resets_at: NOW + core.FIVE_HOUR_MS + core.RESET_SLACK_MS };
+  assert.equal(core.checkWindowPoint("five_hour", five, NOW).ok, true);
+  assert.deepEqual(core.checkWindowPoint("five_hour", { ...five, resets_at: five.resets_at + 1 }, NOW), { ok: false, error: "bad_reset" });
+  assert.equal(core.checkQuotaPoint(100, point.resets_at, NOW).ok, true);
+});
+
+test("TP-34: dollar windows keep raw cents and cap the percent", () => {
+  const spend = { unit: "usd", used_cents: 1200, limit_cents: 1000, resets_at: NOW + 1000 };
+  assert.deepEqual(core.checkWindowPoint("month", spend, NOW), { ok: true, value: { ...spend, pct: 100, over: true } });
+  assert.deepEqual(core.checkWindowPoint("month", { ...spend, used_cents: 1000 }, NOW), {
+    ok: true, value: { ...spend, used_cents: 1000, pct: 100, over: false },
+  });
+  assert.deepEqual(core.checkWindowPoint("month", { ...spend, limit_cents: 0 }, NOW), { ok: false, error: "zero_limit" });
+  for (const used_cents of [-1, 1.5, 1e9 + 1, Infinity]) {
+    assert.deepEqual(core.checkWindowPoint("month", { ...spend, used_cents }, NOW), { ok: false, error: "shape" });
+  }
+});
+
 test("sanitizeModel keeps good names and maps the rest to other", () => {
   assert.equal(sanitizeModel("claude-sonnet-4-5"), "claude-sonnet-4-5");
   assert.equal(sanitizeModel("<synthetic>"), "other");
@@ -152,7 +184,7 @@ test("sanitizeModel keeps good names and maps the rest to other", () => {
 });
 
 test("route registry lists subscriptions separately from known routes", () => {
-  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor"]);
+  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor", "kimi"]);
   assert.deepEqual(SUBSCRIPTIONS, ["claude", "codex"]);
 });
 
@@ -844,6 +876,26 @@ for (const cap of [NaN, 0, -1, 0.5]) {
     assert.equal(readFileSync(existing, "utf8"), "keep\n");
   });
 }
+
+test("a private append refuses a line that would pass the byte cap", (t) => {
+  const sb = makeSandbox(t);
+  const file = sb.path("log.jsonl");
+  writeFileSync(file, "é", { mode: 0o600 });
+  assert.equal(failureOf(appendLine(file, "x", undefined, 4)), "too_large");
+  assert.equal(readFileSync(file, "utf8"), "é");
+  valueOf(appendLine(file, "x", undefined, 5));
+  assert.equal(readFileSync(file, "utf8"), "é\nx\n");
+});
+
+test("a private append refuses a hard link and leaves its target unchanged", (t) => {
+  const sb = makeSandbox(t);
+  const target = sb.path("target.jsonl");
+  const file = sb.path("log.jsonl");
+  writeFileSync(target, "keep\n", { mode: 0o600 });
+  linkSync(target, file);
+  assert.equal(failureOf(appendLine(file, "x", undefined, 100)), "unsafe_file");
+  assert.equal(readFileSync(target, "utf8"), "keep\n");
+});
 
 test("appendLine refuses a file owned by another user and a folder", (t) => {
   const sb = makeSandbox(t);

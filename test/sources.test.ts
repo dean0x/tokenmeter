@@ -24,6 +24,7 @@ import {
   parseCursorRow,
   stepCodexRow,
 } from "../src/sources.ts";
+import * as sources from "../src/sources.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
 installSuiteGuard();
@@ -1128,4 +1129,50 @@ test("canary: a canary in a model, id or quota text field never reaches the outp
   assert.ok(!JSON.stringify(context).includes(CANARY));
   const limits = quotaStep({ limit_id: CANARY, primary: windowOf(CANARY, CANARY, CANARY) });
   assert.ok(!JSON.stringify(limits).includes(CANARY));
+});
+
+const KIMI_AT = 1795202084220;
+
+function parseKimi(row: Row) {
+  return sources.parseKimiRow(row, KIMI_AT + 1);
+}
+
+function kimiRows(): Row[] {
+  return readFileSync(fixture("kimi-wire.jsonl"), "utf8").trim().split("\n").map((line): Row => JSON.parse(line));
+}
+
+test("TP-40: Kimi maps the wire time and separate input, cache and output counts", () => {
+  const [usage] = kimiRows();
+  assert.ok(usage !== undefined);
+  assert.deepEqual(parseKimi(usage), { ok: true, value: {
+    at: KIMI_AT, folderKey: "unknown", model: "kimi-code/k3.1-pro",
+    tokens: { input: 6735, output: 71, cacheRead: 12288, cacheWrite5m: 0, cacheWrite1h: 0 },
+  } });
+});
+
+test("TP-91: Kimi keeps only fixed model IDs", () => {
+  const [, usage] = kimiRows();
+  assert.ok(usage !== undefined);
+  assert.equal(must(parseKimi(usage)).model, "other");
+  assert.equal(must(parseKimi({ ...usage, model: "KIMI-CODE/KIMI-FOR-CODING" })).model, "kimi-code/kimi-for-coding");
+  assert.equal(must(parseKimi({ ...usage, model: `kimi-code/k3.1-pro${"x".repeat(65)}` })).model, "other");
+});
+
+test("TP-40: Kimi ignores token-count and unknown events", () => {
+  const [, , countedTurn, unknownType] = kimiRows();
+  assert.ok(countedTurn !== undefined && unknownType !== undefined);
+  for (const row of [countedTurn, unknownType]) assert.deepEqual(parseKimi(row), { ok: false, error: "ignored_type" });
+});
+
+test("TP-40: Kimi refuses bad wire fields without a use record", () => {
+  const [usage, , , , badTime] = kimiRows();
+  assert.ok(usage !== undefined && badTime !== undefined);
+  for (const time of [badTime["time"], new Date(KIMI_AT).toISOString(), KIMI_AT + 0.5, KIMI_AT / 1000, KIMI_AT + 86_400_000]) {
+    assert.deepEqual(parseKimi({ ...usage, time }), { ok: false, error: "bad_time" });
+  }
+  assert.deepEqual(parseKimi({ ...usage, agentId: "CANARY-wire-agent" }), { ok: false, error: "bad_field" });
+  assert.deepEqual(parseKimi({ ...usage, usageScope: "CANARY-wire-scope" }), { ok: false, error: "bad_field" });
+  assert.deepEqual(parseKimi({ ...usage, usage: { inputOther: 6735, output: 71, inputCacheRead: 12288 } }), { ok: false, error: "bad_token" });
+  assert.deepEqual(parseKimi({ ...usage, usage: { inputOther: 6735, output: 71, inputCacheRead: "12288", inputCacheCreation: 0 } }), { ok: false, error: "bad_token" });
+  assert.deepEqual(parseKimi({ ...usage, usage: [6735, 71] }), { ok: false, error: "no_usage" });
 });

@@ -33,6 +33,7 @@ import {
   type ErrorRecord,
   MAX_FEATURES,
   MAX_TAGS,
+  providerOf,
   type Result,
   STORE_VERSION,
   SYNC_MAX_BYTES,
@@ -51,11 +52,14 @@ import {
   folderKey,
   isFeatureName,
   isLabel,
+  isRegistryId,
+  type RegistryId,
   ok,
   parseJson,
   rawTokens,
   sanitizeFeature,
   sanitizeTime,
+  transcriptIds,
 } from "./core.ts";
 import {
   type BucketRow,
@@ -97,7 +101,6 @@ export const SHARE_NOT_READY_LABEL = "not ready yet";
 // The second share shows from this part of the task's weighted tokens on.
 const SECOND_SHARE_MIN_FRACTION = 0.1;
 
-const PROVIDERS: readonly Provider[] = ["claude", "codex"];
 const FOLDER_KEY_PATTERN = /^[A-Za-z0-9-]{1,200}$/;
 
 // ---------------------------------------------------------------------------
@@ -184,7 +187,7 @@ export interface WindowUsage {
   // The weighted tokens of the window inside each period, split like `totals`.
   readonly periods: SubscriptionPeriods;
   /** Proxy use is measured apart from the quota and estimate inputs. */
-  readonly routes: { readonly proxy: RouteUsage };
+  readonly routes: { readonly proxy: RouteUsage; readonly kimi?: TokenTotals };
   // The window split at least one row with another window.
   readonly shared: boolean;
 }
@@ -197,7 +200,7 @@ export interface TaskEntry {
   readonly end: number;
   readonly shared: boolean;
   readonly totals: SubscriptionTotals;
-  readonly routes: { readonly proxy: TokenTotals };
+  readonly routes: { readonly proxy: TokenTotals; readonly kimi?: TokenTotals };
   readonly features: Features;
 }
 
@@ -238,7 +241,7 @@ export interface TaskShare {
 }
 
 export interface EstimateInput {
-  readonly subscription: Provider;
+  readonly subscription: RegistryId;
   readonly items: readonly OpenItem[];
   readonly refused: number;
   // The bad features of the kept items only.
@@ -475,7 +478,7 @@ export function parseEstimateInput(text: string): Result<EstimateInput, ErrorRec
   if (!body.ok) return body;
   const subscription = body.value["subscription"] ?? "claude";
   const items = listOf(body.value["items"], SYNC_MAX_OPEN_ITEMS);
-  if ((subscription !== "claude" && subscription !== "codex") || items === null) return usageError();
+  if (!isRegistryId(subscription) || items === null) return usageError();
   const keptItems = keepValid(items, parseOpenItem, (item) => item.key);
   return ok({
     subscription,
@@ -562,6 +565,7 @@ function entryLine(entry: TaskEntry): string {
     claude: columnsOf(entry.totals.claude),
     codex: columnsOf(entry.totals.codex),
     proxy: columnsOf(entry.routes.proxy),
+    ...(entry.routes.kimi === undefined ? {} : { kimi: columnsOf(entry.routes.kimi) }),
     features: entry.features,
   });
 }
@@ -587,6 +591,7 @@ function parseEntryLine(line: string): Result<Parsed<TaskEntry>, StoreError> {
   const claude = parseColumns(body.value["claude"]);
   const codex = parseColumns(body.value["codex"]);
   const proxy = body.value["proxy"] === undefined ? ZERO_TOTALS : parseColumns(body.value["proxy"]);
+  const kimi = body.value["kimi"] === undefined ? undefined : parseColumns(body.value["kimi"]);
   const valid =
     isLabel(label) &&
     tags !== null &&
@@ -596,10 +601,10 @@ function parseEntryLine(line: string): Result<Parsed<TaskEntry>, StoreError> {
     typeof shared === "boolean" &&
     claude !== null &&
     codex !== null &&
-    proxy !== null;
+    proxy !== null && kimi !== null;
   if (!valid) return failure("store_corrupt", TASK_HISTORY_FILE);
   return ok({
-    item: { label, tags, start, end, shared, totals: { claude, codex }, routes: { proxy }, features: features.item },
+    item: { label, tags, start, end, shared, totals: { claude, codex }, routes: { proxy, ...(kimi === undefined ? {} : { kimi }) }, features: features.item },
     featuresRefused: features.featuresRefused,
   });
 }
@@ -679,6 +684,7 @@ interface RouteColumns {
 interface Acc {
   readonly window: TaskWindow;
   readonly routes: Map<keyof PeriodSlots, RouteColumns>;
+  kimi: number[] | null;
   shared: boolean;
 }
 
@@ -754,6 +760,7 @@ export function attribute(
     (window): Acc => ({
       window,
       routes: new Map(),
+      kimi: null,
       shared: false,
     }),
   );
@@ -772,6 +779,7 @@ export function attribute(
     const matched = matchingWindows(byFolder, row);
     if (matched.length === 0) continue;
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
+    const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
     for (const acc of matched) {
       let columns = acc.routes.get(provider);
@@ -780,6 +788,7 @@ export function attribute(
         acc.routes.set(provider, columns);
       }
       addColumns(columns.total, tokens);
+      if (kimiRelay) addColumns(acc.kimi ??= newColumns(), tokens);
       for (const period of inside) addColumns(columns.periods[period], tokens);
       if (matched.length > 1) acc.shared = true;
     }
@@ -791,7 +800,7 @@ export function attribute(
       window: acc.window,
       totals: { claude: claude.total, codex: codex.total },
       periods: { claude: claude.periods, codex: codex.periods },
-      routes: { proxy: routeUsage(acc.routes.get("proxy")) },
+      routes: { proxy: routeUsage(acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedTotals(acc.kimi) }) },
       shared: acc.shared,
     };
   });
@@ -820,7 +829,7 @@ function entryOf(usage: WindowUsage): TaskEntry | null {
     end: window.end,
     shared: usage.shared,
     totals: usage.totals,
-    routes: { proxy: usage.routes.proxy.total },
+    routes: { proxy: usage.routes.proxy.total, ...(usage.routes.kimi === undefined ? {} : { kimi: usage.routes.kimi }) },
     features: window.features,
   };
 }
@@ -879,7 +888,7 @@ export function taskShares(
   totals: SubscriptionTotals,
   calibrations: Readonly<Record<Provider, Calibration>>,
 ): readonly TaskShare[] {
-  const used = PROVIDERS.filter((provider) => totals[provider].weighted > 0).sort(
+  const used = transcriptIds.filter((provider) => totals[provider].weighted > 0).sort(
     (a, b) => totals[b].weighted - totals[a].weighted,
   );
   const sum = used.reduce((acc, provider) => acc + totals[provider].weighted, 0);
