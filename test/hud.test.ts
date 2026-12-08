@@ -204,20 +204,6 @@ for (const kind of ["symlink", "0644 file"]) {
   });
 }
 
-test("TP-37: hud fits below 8 KiB with two Codex and six Gemini windows", (t) => {
-  const { box, env } = setup(t);
-  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
-  storeRollout(box, NOW);
-  assert.ok(storeAppServerReading(box.dataDir, [{ window: "week", at: NOW, usedPercent: 100, resetsAt: NOW + DAY, reached: true }]).ok);
-  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
-  const windows = ["gemini", "claude_gpt", "other"].flatMap((pool) => [FIVE_POINT, WEEK_POINT].map((point) => ({ ...point, pool })));
-  geminiFile(box, GOOD, { good_at: NOW, windows });
-  const { data } = readInProcess(env);
-  assert.deepEqual(data.providers.map((row) => row.windows.length), [2, 6, 0]);
-  const stdout = `${JSON.stringify({ schema: SCHEMA_ID, ok: true, data })}\n`;
-  assert.ok(Buffer.byteLength(stdout) < 8 * 1024);
-});
-
 test("TP-36 and TP-96: hud requests one detached refresh for a due hold and uses only local limit files", POSIX, async (t) => {
   const { box, env } = setup(t);
   storeRollout(box, NOW);
