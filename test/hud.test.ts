@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +12,8 @@ import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import { SCHEMA_ID, asRow, ok, parseJson } from "../src/core.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { readRefreshState, writeRefreshState, type RefreshOutcome } from "../src/gate.ts";
+import { readHud } from "../src/hud.ts";
+import type { startRefresh } from "../src/spawn.ts";
 import { storeAppServerReading, storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
 import { resolveCodex } from "../src/spawn.ts";
@@ -49,12 +52,18 @@ function envelope(stdout: string): Record<string, unknown> {
   return value;
 }
 
+function legacyEnvelope(stdout: string): Record<string, unknown> {
+  const value = envelope(stdout);
+  const data = asRow(value.data);
+  return { ...value, data: { hud: data?.hud, codex: data?.codex } };
+}
+
 function runHud(env: NodeJS.ProcessEnv): Record<string, unknown> {
   const child = spawnSync(process.execPath, [CLOCK, BIN, "hud"], { env, encoding: "utf8", timeout: 2_000 });
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stdout + child.stderr);
   assert.equal(child.stderr, "");
-  return envelope(child.stdout);
+  return legacyEnvelope(child.stdout);
 }
 
 function deferRefresh(box: Sandbox, outcome: RefreshOutcome, codexFound: boolean, now = NOW): void {
@@ -90,45 +99,154 @@ function finished(box: Sandbox, outcome: RefreshOutcome): boolean {
   return state.ok && state.value?.outcome === outcome && !existsSync(join(box.dataDir, "refresh.lock"));
 }
 
-test("hud requests one detached refresh for a due hold and shares the direct refresh schedule", POSIX, async (t) => {
+const STATE = "limits-state.json";
+const GOOD = "provider-limits.json";
+const CANARY = "hud-input-canary";
+const WEEK_POINT = { pool: "gemini", window: "week", unit: "percent", pct: 100, over: false, at: NOW, resets_at: NOW + DAY };
+const FIVE_POINT = { ...WEEK_POINT, window: "five_hour", resets_at: NOW + MINUTE };
+const CODEX_EMPTY = { id: "codex", state: "unknown", reason: "missing", last_good_at: null, stale_after_s: 691200, plan: "other", windows: [] };
+const GEMINI_EMPTY = { id: "gemini", state: "unknown", reason: "off", last_good_at: null, stale_after_s: 600, plan: "other", windows: [] };
+
+function geminiFile(box: Sandbox, file: string, gemini: object): string {
+  const path = join(box.dataDir, file);
+  writeFileSync(path, JSON.stringify({ version: 1, providers: { gemini } }), { mode: 0o600 });
+  return path;
+}
+
+function readInProcess(env: NodeJS.ProcessEnv, now = NOW) {
+  const starts: Parameters<typeof startRefresh>[] = [];
+  const launch: typeof startRefresh = (...args) => { starts.push(args); return ok(null); };
+  const data = readHud(BIN, launch, { env, deps: { ...defaultDeps(), nowMs: () => now } });
+  return { data, starts };
+}
+
+test("TP-35: hud adds provider rows and keeps the Codex object byte equal", (t) => {
+  const { box, env } = setup(t);
+  storeRollout(box, NOW, true);
+  const { stdout, starts } = probeStarts(box, "hud", env);
+  const data = asRow(envelope(stdout).data);
+  const old = expectedRollout(NOW, true).data.codex;
+  assert.ok(stdout.includes(`"codex":${JSON.stringify(old)}`));
+  assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
+    { pool: "main", window: "five_hour", window_minutes: 300, unit: "percent", pct: 24, over: false, resets_at: NOW + MINUTE, at: NOW },
+  ] }, GEMINI_EMPTY]);
+  assert.deepEqual(starts, []);
+});
+
+test("TP-7 and TP-35: hud shows Gemini with no Codex reading and gives no row to a use-only provider", (t) => {
+  const { box, env } = setup(t);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+  geminiFile(box, GOOD, { good_at: NOW, plan: CANARY, windows: [{ ...WEEK_POINT, extra: CANARY }] });
+  assert.deepEqual(readInProcess(env).data, { hud: 1, codex: null, providers: [
+    CODEX_EMPTY, { ...GEMINI_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [{ ...WEEK_POINT, window_minutes: 10080 }] },
+  ] });
+});
+
+for (const [label, outcome, setting, age, reason] of [
+  ["stale", "ok", "on", 10 * MINUTE, "stale"],
+  ["failure", "timeout", "on", 0, "timeout"],
+  ["off", "ok", "off", 0, "off"],
+  ["tool absent", "missing", "on", 0, "missing"],
+] as const) {
+  test(`TP-7: hud hides all Gemini values when the state is ${label}`, (t) => {
+    const { box, env } = setup(t);
+    const at = NOW - age;
+    assert.ok(writeSwitch(box.dataDir, "gemini_limits", setting).ok);
+    geminiFile(box, STATE, { attempt_at: at, outcome, next_at: at + 5 * MINUTE });
+    geminiFile(box, GOOD, { good_at: at, windows: [{ ...FIVE_POINT, at }, { ...WEEK_POINT, at }] });
+    assert.deepEqual(readInProcess(env).data.providers, [CODEX_EMPTY, { ...GEMINI_EMPTY, reason, last_good_at: at }]);
+  });
+}
+
+test("TP-100: hud omits only the expired window between two resets without a new fetch", (t) => {
+  const { box, env } = setup(t);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+  geminiFile(box, GOOD, { good_at: NOW, windows: [FIVE_POINT, WEEK_POINT] });
+  storeRollout(box, NOW);
+  deferRefresh(box, "missing", false, NOW + 2 * MINUTE);
+  const before = readInProcess(env);
+  const after = readInProcess(env, NOW + 2 * MINUTE);
+  assert.deepEqual(before.data.providers[1]?.windows.map(({ window }) => window), ["five_hour", "week"]);
+  assert.deepEqual(after.data.providers[1]?.windows.map(({ window }) => window), ["week"]);
+  assert.equal(after.data.providers[1]?.state, "known");
+  assert.deepEqual([before.starts, after.starts], [[], []]);
+});
+
+test("hud hides values from an unsafe state file or an invalid pool and leaves the good file intact", POSIX, (t) => {
+  const { box, env } = setup(t);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  const state = geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+  const good = geminiFile(box, GOOD, { good_at: NOW, windows: [{ ...WEEK_POINT, pool: CANARY }] });
+  assert.deepEqual(readInProcess(env).data.providers[1], { ...GEMINI_EMPTY, reason: "shape" });
+  geminiFile(box, GOOD, { good_at: NOW, windows: [WEEK_POINT] });
+  const before = readFileSync(good, "utf8");
+  chmodSync(state, 0o644);
+  assert.deepEqual(readInProcess(env).data.providers[1], { ...GEMINI_EMPTY, reason: "unsafe", last_good_at: NOW });
+  assert.equal(readFileSync(good, "utf8"), before);
+});
+
+test("TP-37: hud fits below 8 KiB with every supported window", (t) => {
+  const { box, env } = setup(t);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
+  storeRollout(box, NOW);
+  assert.ok(storeAppServerReading(box.dataDir, [{ window: "week", at: NOW, usedPercent: 100, resetsAt: NOW + DAY, reached: true }]).ok);
+  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
+  const windows = ["gemini", "claude_gpt", "other"].flatMap((pool) => [FIVE_POINT, WEEK_POINT].map((point) => ({ ...point, pool })));
+  geminiFile(box, GOOD, { good_at: NOW, windows });
+  const { data } = readInProcess(env);
+  assert.deepEqual(data.providers.map((row) => row.windows.length), [2, 6]);
+  const stdout = `${JSON.stringify({ schema: SCHEMA_ID, ok: true, data })}\n`;
+  assert.ok(Buffer.byteLength(stdout) < 8 * 1024);
+});
+
+test("TP-36 and TP-96: hud requests one detached refresh for a due hold and uses only local limit files", POSIX, async (t) => {
   const { box, env } = setup(t);
   storeRollout(box, NOW);
   assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
-  writeFileSync(join(box.dataDir, "limits-state.json"), JSON.stringify({ version: 1, providers: {
-    gemini: { attempt_at: NOW - 30 * MINUTE, outcome: "old", next_at: NOW, hold_until: NOW + DAY - 30 * MINUTE, key: "a".repeat(64) },
-  } }), { mode: 0o600 });
-  const guard = preload(`
-    import fs from 'node:fs';
-    import { syncBuiltinESMExports } from 'node:module';
-    const lstat = fs.lstatSync;
-    fs.lstatSync = (path, ...args) => {
-      if (path === ${JSON.stringify(env.PATH)} || String(path).endsWith('/agy')) throw new Error('Unexpected provider lookup');
-      return lstat(path, ...args);
-    };
+  geminiFile(box, STATE, { attempt_at: NOW - 30 * MINUTE, outcome: "old", next_at: NOW, hold_until: NOW + DAY - 30 * MINUTE, key: "a".repeat(64) });
+  const paths = new Set([box.dataDir, ...[STATE, GOOD, "config.json", "quota-latest.json", "refresh-state.json", "refresh.lock"].map((file) => join(box.dataDir, file))]);
+  const outside: unknown[] = [];
+  const checked = (path: unknown): void => {
+    if (typeof path === "string" && paths.has(path)) return;
+    outside.push(path);
+    assert.fail("Unexpected HUD file access");
+  };
+  const { openSync, lstatSync, statSync: stat } = fs;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => { checked(args[0]); return openSync(...args); });
+  t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstatSync>) => { checked(args[0]); return lstatSync(...args); });
+  t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) => {
+    if (args[0] !== box.root) checked(args[0]);
+    return stat(...args);
+  });
+  const startsDirectly = (["spawn", "spawnSync", "execFile", "execFileSync"] as const).map((method) =>
+    t.mock.method(childProcess, method, () => assert.fail("Unexpected child process")));
+  syncBuiltinESMExports();
+  try {
+    const { data, starts } = readInProcess(env);
+    assert.deepEqual(data.codex, expectedRollout(NOW).data.codex);
+    assert.deepEqual(starts, [[BIN, box.dataDir, env, true]]);
+    assert.deepEqual(startsDirectly.map((start) => start.mock.callCount()), [0, 0, 0, 0]);
+    assert.deepEqual(outside, []);
+  } finally {
+    t.mock.restoreAll();
     syncBuiltinESMExports();
-  `);
-  const { result, starts } = observeStarts(box, "hud", (observer) =>
-    spawnSync(process.execPath, [observer, CLOCK, guard, BIN, "hud"], { env, encoding: "utf8", timeout: 2_000 }));
-  assert.equal(result.status, 0);
-  assert.deepEqual(envelope(result.stdout), expectedRollout(NOW));
-  assert.equal(starts.length, 1);
+  }
 
   const refreshed = await refresh(box.dataDir, { homeDir: box.home, env, adapters: { gemini: {
     holdKey: () => ok("a".repeat(64)),
     readLimits: async () => assert.fail("the hold key did not change"),
   } } }, { ...defaultDeps(), nowMs: () => NOW });
   assert.ok(refreshed.ok);
-  const after = observeStarts(box, "hud-after-refresh", (observer) =>
-    spawnSync(process.execPath, [observer, CLOCK, guard, BIN, "hud"], { env, encoding: "utf8", timeout: 2_000 }));
-  assert.equal(after.result.status, 0);
-  assert.deepEqual(after.starts, []);
+  assert.deepEqual(readInProcess(env).starts, []);
 });
 
 test("hud starts one refresher but does not create the missing data folder itself", (t) => {
   const box = makeSandbox(t);
-  const { stdout, starts } = probeStarts(box, "hud", { ...box.env, PATH: box.path("bin") });
+  const { stdout, starts } = probeStarts(box, "hud", { ...box.env, PATH: box.path("bin"), NODE_OPTIONS: "--no-warnings" });
   const bin = realpathSync.native(BIN);
-  assert.deepEqual(envelope(stdout), EMPTY);
+  assert.deepEqual(legacyEnvelope(stdout), EMPTY);
   assert.equal(existsSync(box.dataDir), false);
   assert.deepEqual(starts, [
     ["spawn", process.execPath, [bin, "refresh"], dirname(bin), true, "ignore", "",
@@ -140,7 +258,7 @@ test("hud can start a refresher when several parent folders are missing", POSIX,
   const box = makeSandbox(t);
   const env = { ...box.env, PATH: box.path("bin"), TOKENMETER_DATA_DIR: box.path("new", "parent", "data") };
   const { stdout, starts } = probeStarts(box, "hud", env);
-  assert.deepEqual(envelope(stdout), EMPTY);
+  assert.deepEqual(legacyEnvelope(stdout), EMPTY);
   assert.equal(starts.length, 1);
   assert.equal(existsSync(box.path("new")), false);
 });
@@ -153,8 +271,8 @@ test("repeated HUD calls start no refresher when the data folder has a group-wri
   const env = { ...box.env, PATH: box.path("bin"), TOKENMETER_DATA_DIR: join(parent, "data") };
   const first = probeStarts(box, "hud", env);
   const second = probeStarts(box, "hud", env);
-  assert.deepEqual(envelope(first.stdout), EMPTY);
-  assert.deepEqual(envelope(second.stdout), EMPTY);
+  assert.deepEqual(legacyEnvelope(first.stdout), EMPTY);
+  assert.deepEqual(legacyEnvelope(second.stdout), EMPTY);
   assert.deepEqual([first.starts.length, second.starts.length], [0, 0]);
   assert.equal(existsSync(env.TOKENMETER_DATA_DIR), false);
 });
@@ -170,7 +288,7 @@ for (const kind of ["data folder", "nearest existing ancestor"] as const) {
     chmodSync(path, 0o500);
     try {
       const { stdout, starts } = probeStarts(box, "hud", { ...env, TOKENMETER_DATA_DIR: dataDir });
-      assert.deepEqual(envelope(stdout), EMPTY);
+      assert.deepEqual(legacyEnvelope(stdout), EMPTY);
       assert.deepEqual(starts, []);
     } finally {
       chmodSync(path, 0o700);
@@ -213,7 +331,7 @@ test("hud ignores a linked data folder and starts no refresher", POSIX, (t) => {
   const linked = box.path("linked-data");
   symlinkSync(box.dataDir, linked);
   const { stdout, starts } = probeStarts(box, "hud", { ...env, TOKENMETER_DATA_DIR: linked });
-  assert.deepEqual(envelope(stdout), EMPTY);
+  assert.deepEqual(envelope(stdout), { ...EMPTY, data: { ...EMPTY.data, providers: [] } });
   assert.deepEqual(starts, []);
 });
 
@@ -285,9 +403,13 @@ test("hud keeps both sources in window order and uses only the newest time for t
   ];
   for (const reached of [false, true]) {
     assert.ok(storeAppServerReading(box.dataDir, [{ ...base, reached }]).ok);
-    assert.deepEqual(runHud(env), { schema: SCHEMA_ID, ok: true, data: { hud: 1, codex: {
-      at: NOW, limit_reached: reached, windows,
-    } } });
+    const { stdout } = probeStarts(box, "hud", env);
+    const codex = { at: NOW, limit_reached: reached, windows };
+    assert.ok(stdout.includes(`"codex":${JSON.stringify(codex)}`));
+    const data = asRow(envelope(stdout).data);
+    assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
+      { pool: "main", window: "week", window_minutes: 10080, unit: "percent", pct: 82, over: false, resets_at: NOW + DAY, at: NOW },
+    ] }, GEMINI_EMPTY]);
   }
 });
 
@@ -348,8 +470,8 @@ test("hud closes stdout within 300 ms with stdin open and a detached refresh sti
   try {
     assert.deepEqual({ code, signal, stderr }, { code: 0, signal: null, stderr: "" });
     assert.ok(elapsed < 300, `HUD stdout took ${elapsed.toFixed(0)} ms to close`);
-    assert.ok(Buffer.byteLength(stdout) <= 4_096);
-    assert.equal(stdout, `${JSON.stringify(EMPTY)}\n`);
+    assert.ok(Buffer.byteLength(stdout) < 8_192);
+    assert.deepEqual(legacyEnvelope(stdout), EMPTY);
     await waitFor(() => existsSync(join(box.dataDir, "rpc-pid")));
     assert.equal(existsSync(join(box.dataDir, "refresh.lock")), true);
   } finally {
@@ -399,7 +521,7 @@ test("doctor, status and hud emit envelopes from the installed tarball", POSIX, 
       command,
     );
     if (command === "hud") {
-      assert.deepEqual(value, EMPTY);
+      assert.deepEqual(value, { ...EMPTY, data: { ...EMPTY.data, providers: [CODEX_EMPTY, GEMINI_EMPTY] } });
       assert.equal(starts.length, 0, "The installed HUD must not start a refresher");
     }
   }

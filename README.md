@@ -65,10 +65,10 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints an estimate for each. |
-| `tokenmeter doctor` | Prints counters only, to check that the logs are read. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters and limit states. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | A filter for a status line. It copies stdin to stdout and stores the rate limits. |
 | `tokenmeter statusline` | A status line. It stores the rate limits and prints one short line. |
-| `tokenmeter hud` | Prints the stored Codex quota. It can start a background refresh. |
+| `tokenmeter hud` | Prints the stored provider limits and the Codex quota. It can start a background refresh. |
 | `tokenmeter config` | Prints the effective `app_server` and `gemini_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
@@ -1042,11 +1042,15 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
 ### Codex quota for a HUD
 
 Run `tokenmeter hud` with no flags or stdin. From a source checkout, run `npm run build` first.
-The command returns the stored quota at once. It does not write to the data folder or wait for Codex.
+The command returns the stored limits at once. It does not write to the data folder or wait for a provider.
 
-Read `data.hud` for the format version (1). Read `data.codex` for the quota, or `null` if no usable reading exists.
-The `windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
+Read `data.hud` for the format version (1). `data.codex` keeps the same format and is `null` if no usable Codex reading exists.
+The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
+
+Read `data.providers` for the current Codex and Gemini limits. This list excludes Claude and omits expired windows.
+Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s` and `plan`. The `stale_after_s` value is in seconds.
+Compare `doctor` and `status` to check the saved Gemini limits. `doctor` gives `switch`, `last_attempt_at`, `outcome` and current `state` in `data.limits.gemini`.
 
 If the newest Codex reading is missing or at least 60 seconds old, a HUD call can start a detached refresh.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.

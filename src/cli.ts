@@ -8,7 +8,7 @@
 //                 also gives one fixed warning line on stderr
 //   tasks         the tasks of the snapshot
 //   estimate      estimates for the open items on stdin
-//   doctor        counters only: no text from a source reaches the output
+//   doctor        counters and state: no text from a source reaches the output
 //   config        reads or sets provider switches
 //   record        the statusline filter (the bin runs it without this module)
 //   statusline    stores the rate limits as record does, then prints one short
@@ -33,6 +33,8 @@ import {
   err,
   errorRecord,
   ok,
+  PROVIDERS_REGISTRY,
+  refreshableIds,
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
 import { type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
@@ -61,7 +63,7 @@ import {
   prepareDataDir,
   resolveDataDirPath,
 } from "./fsafe.ts";
-import { readLimitsState, readProviderLimits } from "./limits-store.ts";
+import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
@@ -615,6 +617,17 @@ function storeVersion(dataDir: string, deps: FsDeps): Result<number | null, Stor
   return ok(typeof version === "number" ? version : null);
 }
 
+function doctorLimits(dataDir: string, nowMs: number, deps: FsDeps) {
+  const switches = readSwitches(dataDir, deps);
+  const attempts = readLimitsState(dataDir, deps);
+  const good = readProviderLimits(dataDir, deps);
+  return Object.fromEntries(refreshableIds.map((id) => {
+    const setting = switches[PROVIDERS_REGISTRY[id].limits.switchKey] ?? "off";
+    const { last_attempt_at, outcome, state } = judgeProvider(attempts, good, { id, setting }, nowMs);
+    return [id, { switch: setting, last_attempt_at, outcome, state }];
+  }));
+}
+
 function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps } = ctx.io;
   const dir = dataDirOf(ctx, false);
@@ -654,6 +667,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },
     cross_day_claude_keys: crossDay.value,
     pool: { mode: pool.mode, reason: pool.mode === "separate" ? pool.reason : null },
+    limits: doctorLimits(dataDir, nowMs, deps),
   });
 }
 

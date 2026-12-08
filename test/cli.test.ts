@@ -666,6 +666,9 @@ test("TP-7: status and usage report matched limits from the saved files and no i
   };
   assert.deepEqual(await geminiLimit(w), expected);
   assert.deepEqual(await geminiLimit(w, "usage"), expected);
+  assert.deepEqual((await dataOf(w, "doctor")).limits, {
+    gemini: { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" },
+  });
 });
 
 test("TP-7: a missing tool with no use is omitted, but switch off retains the last good stamp", async (t) => {
@@ -677,7 +680,30 @@ test("TP-7: a missing tool with no use is omitted, but switch off retains the la
   const config = await cli(w, ["config", "gemini_limits", "off"]);
   assert.equal(config.code, 0, config.text);
   assert.deepEqual(await geminiLimit(w), { ...GEMINI_UNKNOWN, reason: "off", last_good_at: NOW });
+  assert.deepEqual((await dataOf(w, "doctor")).limits, {
+    gemini: { switch: "off", last_attempt_at: NOW, outcome: "missing", state: "unknown" },
+  });
 });
+
+for (const [scenario, outcome, goodAt] of [
+  ["after reservation", "error", NOW - MINUTE_MS],
+  ["after good write and before outcome write", "error", NOW],
+  ["with an ok outcome but a different good stamp", "ok", NOW - MINUTE_MS],
+] as const) {
+  test(`TP-10 and TP-55: doctor agrees with status ${scenario}`, async (t) => {
+    const w = await providerStatusWorld(t);
+    providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome, extra: CANARY });
+    providerFile(w, PROVIDER_GOOD_FILE, { good_at: goodAt, plan: CANARY, windows: [PROVIDER_WINDOW] });
+    const status = await geminiLimit(w);
+    assert.deepEqual(status, { ...GEMINI_UNKNOWN, reason: "error", last_good_at: goodAt });
+    const doctor = await cli(w, ["doctor"]);
+    assert.equal(doctor.code, 0, doctor.text);
+    assert.deepEqual(doctor.env.data.limits, {
+      gemini: { switch: "on", last_attempt_at: NOW, outcome, state: "unknown" },
+    });
+    assert.equal(doctor.text.includes(CANARY), false);
+  });
+}
 
 test("limits omit values from a malformed good file or unsafe attempt file without changing the saved files", async (t) => {
   const w = await providerStatusWorld(t);
@@ -3138,7 +3164,8 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   const run = await cli(w, ["doctor", "--claude-root", w.claude, "--codex-root", w.sb.path("no-codex")]);
   assert.equal(run.code, 0, run.text);
   const doctor = run.env.data;
-  assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool"]);
+  assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool", "limits"]);
+  assert.deepEqual(doctor.limits, { gemini: { switch: "off", last_attempt_at: null, outcome: null, state: "unknown" } });
   assert.deepEqual(doctor.pool, { mode: "separate", reason: null });
   assert.deepEqual(doctor.store, { version: 2 });
   assert.deepEqual(doctor.snapshot, { state: "ok", stopped: null, at: NOW });
