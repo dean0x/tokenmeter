@@ -1853,7 +1853,10 @@ test("pool: a Codex seven day percent of a week that has ended does not count in
   recordQuota(w, { five_hour: point(5, later + 2 * HOUR_MS), week: point(10, later + 3 * DAY_MS) }, later);
   const run = await cli(w, ["status"], { io: { ...withEnv(w, POOL_ENV), deps: { ...DEPS, nowMs: () => later } } });
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+  assert.deepEqual(run.env.data.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
+  });
 });
 
 test("tasks: a finished task whose window a later sync left out has no period tokens and no week percent", async (t) => {
@@ -2152,7 +2155,10 @@ test("pool: combined with weights gives the weighted sum of the week percents of
   assert.equal(run.code, 0, run.text);
   const { pool, tasks } = run.env.data;
   // The Codex percent is unknown in this folder, so the sum is unknown.
-  assert.deepEqual(pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+  assert.deepEqual(pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
+  });
   // A null would count as 0 in the arithmetic, so the known values are compared directly.
   const weekPct = (OPUS_BETA_WEIGHTED / CLAUDE_FIXTURE_WEIGHTED) * 10;
   assert.equal(typeof tasks[0].shares[0].week_pct, "number");

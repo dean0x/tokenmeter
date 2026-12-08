@@ -363,6 +363,7 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 
   const progressPct = progressPercent(report.totalBytes, report.backlogBytes);
   const log = readEstimateLog(dataDir, nowMs, deps);
+  const pool = poolFromEnv(ctx.io.env);
   const built = buildStatus({
     nowMs,
     analysis,
@@ -372,7 +373,8 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     usage,
     history: history.value.entries,
     openItems: tasks.value.open,
-    pool: poolFromEnv(ctx.io.env),
+    pool,
+    ...(pool.mode === "combined" ? { providers: providerLimitInputs(dataDir, deps) } : {}),
     estimateLog: { lines: log.lines, damaged: log.damaged > 0 },
   });
   const featuresRefused = tasks.value.featuresRefused + history.value.featuresRefused;
@@ -473,11 +475,16 @@ function loadData(ctx: Ctx): Result<{ readonly dataDir: string; readonly snapsho
   return ok({ dataDir: dir.value, snapshot: snapshot.value, data });
 }
 
+function providerLimitInputs(dataDir: string, deps: FsDeps) {
+  return { state: readLimitsState(dataDir, deps), good: readProviderLimits(dataDir, deps), switches: readSwitches(dataDir, deps) };
+}
+
 interface Current {
   readonly dataDir: string;
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
   readonly quotas: LatestQuotas;
+  readonly providers: ReturnType<typeof providerLimitInputs>;
   readonly nowMs: number;
 }
 
@@ -488,9 +495,10 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
   const { deps, env, zone } = ctx.io;
   const nowMs = deps.nowMs();
   const quotas = readLatestQuotas(dataDir, nowMs, deps);
-  const withQuota = overlayLatestQuota(loaded.value.data, quotas, poolFromEnv(env), nowMs);
+  const providers = providerLimitInputs(dataDir, deps);
+  const withQuota = overlayLatestQuota(loaded.value.data, quotas, poolFromEnv(env), nowMs, providers);
   const account = readAccountUsage(dataDir, nowMs, deps);
-  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, quotas, nowMs });
+  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, quotas, providers, nowMs });
 }
 
 // The first day of the week: the flag, else the first weekday of the locale.
@@ -543,16 +551,14 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   if (!weekStart.ok) return weekStart;
   const current = currentStatus(ctx);
   if (!current.ok) return current;
-  const { dataDir, data, quotas, nowMs } = current.value;
+  const { dataDir, data, quotas, providers, nowMs } = current.value;
   const { deps, zone } = ctx.io;
   const rows = loadDayRows(dataDir, deps);
   const rolling_error = rows.ok ? null : rows.error.code;
   if (rolling_error === "internal_error") return fail(rolling_error);
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect }) : null;
-  const providers = {
-    state: readLimitsState(dataDir, deps), good: readProviderLimits(dataDir, deps), switches: readSwitches(dataDir, deps), nowMs,
-  };
-  const shaped = { ...shape(data), rolling, rolling_error, limits: limitsOf(data.subscriptions, quotas, rolling, providers) };
+  const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs });
+  const shaped = { ...shape(data), rolling, rolling_error, limits };
   return ok({ ...shaped, ...periodsPart(ctx, current.value, rows, shaped, weekStart.value) });
 }
 

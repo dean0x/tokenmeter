@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
+import { writeSwitch } from "../src/config.ts";
 import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
@@ -27,7 +28,7 @@ import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, WEEK_MS, localZone, zoneNamed } from "../src/periods.ts";
 import { periodsOf } from "../src/rollup.ts";
 import type { PoolConfig } from "../src/pool.ts";
-import { QUOTA_LATEST_FILE, storeCodexQuota } from "../src/quota.ts";
+import { QUOTA_LATEST_FILE, recordStatuslineQuota, storeCodexQuota } from "../src/quota.ts";
 import {
   STATUS_FILE,
   type BuildInput,
@@ -147,6 +148,13 @@ function overlay(input: StatusData, account: AccountUsage | null, zone = UTC, no
 
 const QUOTA_NOW = START + 24 * HOUR;
 
+const GEMINI_POOL_WEIGHTS = "gemini=.25,claude=.5";
+const GEMINI_POOL_WINDOW = { pool: "gemini", window: "week", unit: "percent", pct: 40, over: false, at: QUOTA_NOW, resets_at: QUOTA_NOW + 60_000 };
+const GEMINI_OTHER_WINDOWS = [
+  { ...GEMINI_POOL_WINDOW, window: "five_hour", pct: 80, resets_at: QUOTA_NOW + HOUR },
+  { ...GEMINI_POOL_WINDOW, pool: "claude_gpt", pct: 60, resets_at: QUOTA_NOW + HOUR },
+];
+
 function quotaStatusWorld(t: TestContext) {
   const sandbox = makeSandbox(t);
   const codex = {
@@ -163,22 +171,97 @@ function quotaStatusWorld(t: TestContext) {
     writeQuota: (body: object | string) => {
       writeFileSync(latestPath, typeof body === "string" ? body : JSON.stringify(body), { mode: 0o600 });
     },
-    async run(command: "status" | "usage" | "tasks", nowMs = QUOTA_NOW) {
+    writeGeminiAttempt: (outcome: string, at = QUOTA_NOW) => {
+      writeFileSync(join(sandbox.dataDir, "limits-state.json"), JSON.stringify({ version: 1, providers: {
+        gemini: { attempt_at: at, next_at: at + 300_000, outcome },
+      } }), { mode: 0o600 });
+    },
+    writeGeminiGood: (windows: readonly object[]) => {
+      writeFileSync(join(sandbox.dataDir, "provider-limits.json"), JSON.stringify({ version: 1, providers: {
+        gemini: { good_at: QUOTA_NOW, windows },
+      } }), { mode: 0o600 });
+    },
+    async run(command: "status" | "usage" | "tasks" | "collect" | "doctor", nowMs = QUOTA_NOW, weights = "claude=0.5,codex=1") {
       let text = "";
+      let stderr = "";
       const exit = await runCli([command], {
-        stdin: Readable.from([]), stdout: { write: (line) => { text += line; } }, stderr: { write: () => undefined },
-        env: { ...sandbox.env, TOKENMETER_POOL: "combined", TOKENMETER_POOL_WEIGHTS: "claude=0.5,codex=1" },
+        stdin: Readable.from([]), stdout: { write: (line) => { text += line; } }, stderr: { write: (line) => { stderr += line; } },
+        env: { ...sandbox.env, TOKENMETER_POOL: "combined", TOKENMETER_POOL_WEIGHTS: weights },
         platform: process.platform, homeDir: sandbox.home, deps: { ...defaultDeps(), nowMs: () => nowMs },
         zone: UTC, budget: DEFAULT_BUDGET, locale: "en-US",
       });
       const parsed = parseJson(text);
       assert.equal(exit, 0, text);
+      assert.doesNotMatch(text + stderr, /CANARY-pool/);
       assert.ok(parsed.ok);
       assert.partialDeepStrictEqual(parsed.value, { schema: "tokenmeter.v1", ok: true });
       return asRow(asRow(parsed.value)?.["data"]);
     },
   };
 }
+
+test("TP-94: collect and the live overlay agree on a pool without a Codex weight or reading", async (t) => {
+  const w = quotaStatusWorld(t);
+  assert.ok(recordStatuslineQuota(w.dataDir, {
+    five_hour: { reason: "absent" }, week: { usedPercent: 20, resetsAt: WEEK_END },
+  }, QUOTA_NOW).ok);
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  await w.run("collect", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  const saved = readSnapshot(w.dataDir);
+  assert.ok(saved.ok);
+  const live = await w.run("status", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  assert.deepEqual(saved.value?.data?.pool, {
+    mode: "combined", weights: { claude: 0.5, gemini: 0.25 }, used_pct: 20, included_weight: 0.75, excluded: [],
+  });
+  assert.deepEqual(live?.pool, saved.value?.data?.pool);
+});
+
+test("TP-100: the pool drops the expired Gemini week but not a still current week from another provider", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: { week: { usedPercent: 20, at: QUOTA_NOW, resetsAt: WEEK_END } } });
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  const live = await w.run("status", GEMINI_POOL_WINDOW.resets_at, GEMINI_POOL_WEIGHTS);
+  assert.partialDeepStrictEqual(live, {
+    pool: { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason: "reset" }] },
+    limits: [{ id: "claude" }, { id: "gemini", state: "known", windows: [
+      { pool: "gemini", window: "five_hour" }, { pool: "claude_gpt", window: "week" },
+    ] }],
+  });
+});
+
+test("TP-45: an unavailable Gemini pool window never supplies a percent or reply text", async (t) => {
+  const w = quotaStatusWorld(t);
+  w.writeQuota({ version: 1, claude: { week: { usedPercent: 20, at: QUOTA_NOW, resetsAt: WEEK_END } } });
+  assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
+  w.writeGeminiGood([GEMINI_POOL_WINDOW, ...GEMINI_OTHER_WINDOWS]);
+  for (const [outcome, at, reason] of [
+    ["timeout", QUOTA_NOW, "timeout"], ["CANARY-pool", QUOTA_NOW, "shape"], ["ok", QUOTA_NOW - 1, "error"],
+  ] as const) {
+    w.writeGeminiAttempt(outcome, at);
+    const live = await w.run("usage", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+    assert.partialDeepStrictEqual(live, {
+      pool: { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason }] },
+      limits: [{ id: "claude" }, { id: "gemini", state: "unknown", windows: [] }],
+    });
+  }
+  w.writeGeminiAttempt("ok");
+  w.writeGeminiGood(GEMINI_OTHER_WINDOWS);
+  const live = await w.run("status", QUOTA_NOW, GEMINI_POOL_WEIGHTS);
+  assert.partialDeepStrictEqual(live?.pool, { used_pct: 10, included_weight: 0.5, excluded: [{ id: "gemini", reason: "no_week" }] });
+});
+
+test("TP-44: mode and weight text never reach status, doctor or the snapshot", async (t) => {
+  const w = quotaStatusWorld(t);
+  const weights = "claude=1,CANARY-pool=1";
+  await w.run("collect", QUOTA_NOW, weights);
+  assert.doesNotMatch(readFileSync(join(w.dataDir, STATUS_FILE), "utf8"), /CANARY-pool/);
+  assert.deepEqual((await w.run("status", QUOTA_NOW, weights))?.pool, { mode: "separate" });
+  assert.deepEqual((await w.run("doctor", QUOTA_NOW, weights))?.pool, { mode: "separate", reason: "pool_weights_bad" });
+});
 
 test("status uses both saved quotas for the forecast and combined shares", async (t) => {
   const w = quotaStatusWorld(t);
@@ -600,16 +683,47 @@ test("combined mode: pool has the weights and the weighted sum of the seven day 
     mode: "combined",
     weights: { claude: 0.5, codex: 1 },
     used_pct: 0.5 * 40 + 1 * 20,
+    included_weight: 1.5,
+    excluded: [],
   });
 });
 
-test("combined mode: used_pct is null when a seven day percent is unknown", () => {
+test("combined mode: used_pct is null when a weighted legacy subscription has no known week", () => {
   const input = data([subscription("claude", 1000, 40), subscription("codex", 500, null)], []);
   assert.deepEqual(refreshShares(input, COMBINED, NOW).pool, {
     mode: "combined",
     weights: { claude: 0.5, codex: 1 },
     used_pct: null,
+    included_weight: 0.5,
+    excluded: [{ id: "codex", reason: "missing" }],
   });
+});
+
+test("TP-45: no pool contributors give a reason, but a known zero gives zero", () => {
+  const weights = { claude: 0.5, gemini: 0.25 };
+  const pool = { mode: "combined", weights } as const;
+  const noReading = data([subscription("claude", 0, null)], []);
+  const zeroReading = data([subscription("claude", 0, 0)], []);
+  assert.deepEqual(refreshShares(noReading, pool, NOW).pool, {
+    mode: "combined", weights, used_pct: null, included_weight: 0, reason: "no_contributors",
+    excluded: [{ id: "claude", reason: "missing" }, { id: "gemini", reason: "missing" }],
+  });
+  assert.deepEqual(refreshShares(zeroReading, pool, NOW).pool, {
+    mode: "combined", weights, used_pct: 0, included_weight: 0.5, excluded: [{ id: "gemini", reason: "missing" }],
+  });
+});
+
+test("TP-94: a weighted legacy subscription that is absent does not veto the pool", () => {
+  const input = data([subscription("claude", 1000, 40)], []);
+  assert.partialDeepStrictEqual(refreshShares(input, COMBINED, NOW).pool, { used_pct: 20 });
+});
+
+test("an unweighted legacy share does not change the task pool percent", () => {
+  const input = data([subscription("claude", 1000, 40), subscription("codex", 500, null)], [
+    task("both", [share("claude", 250), share("codex", 100)]),
+  ]);
+  const pool = { mode: "combined", weights: { claude: 0.5, gemini: 0.25 } } as const;
+  assert.equal(refreshShares(input, pool, NOW).tasks[0]?.pool_pct, 5);
 });
 
 test("combined mode: pool_pct is the weighted sum of the week percents of the shares of the task", () => {
@@ -677,7 +791,9 @@ test("week_pct is unknown when the seven day reading is of another reset period 
   near(result.tasks[0]?.shares[1]?.week_pct ?? null, 4);
   assert.equal(result.tasks[0]?.pool_pct, null);
   // The percent of the reading itself is still known, so the pool keeps it.
-  assert.deepEqual(result.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 5 + 1 * 20 });
+  assert.deepEqual(result.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 5 + 1 * 20, included_weight: 1.5, excluded: [],
+  });
 });
 
 test("week_pct is known when the reset time of the reading is within the tolerance of the end of the week", () => {
@@ -703,13 +819,18 @@ test("a seven day percent whose reset time has passed gives no week_pct and no p
   ]);
   const before = refreshShares(input, COMBINED, WEEK_END - 1);
   near(before.tasks[0]?.shares[1]?.week_pct ?? null, 4);
-  assert.deepEqual(before.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 40 + 1 * 20 });
+  assert.deepEqual(before.pool, {
+    mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: 0.5 * 40 + 1 * 20, included_weight: 1.5, excluded: [],
+  });
 
   for (const now of [WEEK_END, WEEK_END + HOUR]) {
     const after = refreshShares(input, COMBINED, now);
     assert.deepEqual(after.tasks[0]?.shares.map((s) => s.week_pct), [null, null]);
     assert.equal(after.tasks[0]?.pool_pct, null);
-    assert.deepEqual(after.pool, { mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null });
+    assert.deepEqual(after.pool, {
+      mode: "combined", weights: { claude: 0.5, codex: 1 }, used_pct: null, included_weight: 0, reason: "no_contributors",
+      excluded: [{ id: "claude", reason: "reset" }, { id: "codex", reason: "reset" }],
+    });
   }
 });
 

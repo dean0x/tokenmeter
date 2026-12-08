@@ -7,10 +7,8 @@
 // of the store error that ended the last collect: then `data` and `report` are
 // null and every read of the snapshot answers with that code.
 //
-// `status` reads the snapshot, replaces the Claude quota by the reading of
-// quota-latest.json (a stale or out of range reading shows as unknown), and
-// works the Claude forecast, the week percent of each task share and the pool out
-// again from that reading. It never scans.
+// `status` reads the snapshot and applies the current quota records.
+// It recalculates forecasts, task share percentages and the pool. It never scans.
 //
 // All JSON field names here are the output format: snake_case. Times are epoch
 // milliseconds.
@@ -85,7 +83,7 @@ import {
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
-import type { PoolConfig } from "./pool.ts";
+import { type PoolConfig, type PoolJson, type PoolProviderInput, poolJson } from "./pool.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
   type FreezeReport,
@@ -250,14 +248,7 @@ export interface TaskJson {
   readonly routes?: { readonly proxy: TaskRouteJson };
 }
 
-export type PoolJson =
-  | { readonly mode: "separate" }
-  | {
-      readonly mode: "combined";
-      readonly weights: { readonly claude: number; readonly codex: number };
-      // The weighted sum of the two seven day percents, or null when one is unknown.
-      readonly used_pct: number | null;
-    };
+export type { PoolJson } from "./pool.ts";
 
 // `basis` is the word: similar, wide or none. `basis_name` says what the range
 // rests on: a feature name, type, all, spent or none. It is null in a snapshot
@@ -530,6 +521,7 @@ export interface BuildInput {
   readonly history: readonly TaskEntry[];
   readonly openItems: readonly OpenItem[];
   readonly pool: PoolConfig;
+  readonly providers?: PoolProviderInput;
   // The estimate log as collect read it. A damaged log gives no self-check.
   readonly estimateLog: { readonly lines: readonly EstimateLogLine[]; readonly damaged: boolean };
 }
@@ -613,10 +605,6 @@ function currentSevenDay(sub: SubscriptionJson | undefined, nowMs: number): Quot
   return reading !== null && reading.resets_at > nowMs ? reading : null;
 }
 
-function sevenDayPct(subscriptions: readonly SubscriptionJson[], id: Provider, nowMs: number): number | null {
-  return currentSevenDay(subscriptions.find((sub) => sub.id === id), nowMs)?.pct ?? null;
-}
-
 // The part of the subscription's week that the task used, as a part of the seven
 // day percent: tokens of the task / tokens of the week x percent. Rounding can
 // put the tokens of one task a little over the tokens of the week, so the part
@@ -635,20 +623,14 @@ function weekPctOf(share: ShareJson, subscriptions: readonly SubscriptionJson[],
   return Math.min(Math.max(taskTokens, 0) / weekTotal, 1) * reading.pct;
 }
 
-function poolJson(subscriptions: readonly SubscriptionJson[], pool: PoolConfig, nowMs: number): PoolJson {
-  if (pool.mode === "separate") return { mode: "separate" };
-  const claude = sevenDayPct(subscriptions, "claude", nowMs);
-  const codex = sevenDayPct(subscriptions, "codex", nowMs);
-  const used = claude === null || codex === null ? null : pool.weights.claude * claude + pool.weights.codex * codex;
-  return { mode: "combined", weights: { claude: pool.weights.claude, codex: pool.weights.codex }, used_pct: used };
-}
-
 function poolPctOf(shares: readonly ShareJson[], pool: PoolConfig): number | null {
   if (pool.mode === "separate") return null;
   let sum = 0;
   for (const share of shares) {
+    const weight = pool.weights[share.subscription];
+    if (weight === undefined) continue;
     if (share.week_pct === null) return null;
-    sum += pool.weights[share.subscription] * share.week_pct;
+    sum += weight * share.week_pct;
   }
   return sum;
 }
@@ -881,7 +863,7 @@ function periodTokens(value: number | null): number | null {
 // task out again from the data, at the time `nowMs`: the seven day percents may be
 // newer than the snapshot, or over. A snapshot from an older build has no tokens
 // for the periods: they read as 0 and the week percent as unknown, until the next collect.
-export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number): StatusData {
+export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number, providers?: PoolProviderInput): StatusData {
   const tasks = data.tasks.map((task): TaskJson => {
     const shares = task.shares.map(
       (share): ShareJson => ({
@@ -917,7 +899,12 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number)
     tasks,
     estimates: data.estimates.map(withLaterFields),
     self_check: selfCheckOf(data.self_check),
-    pool: poolJson(data.subscriptions, pool, nowMs),
+    pool: poolJson(pool, nowMs, (id) => {
+      const sub = data.subscriptions.find((entry) => entry.id === id);
+      if (sub === undefined) return undefined;
+      const point = currentSevenDay(sub, nowMs);
+      return point === null ? { pct: null, reason: sub.quota.seven_day === null ? "missing" : "reset" } : point;
+    }, providers),
     queue: queueOf(data.queue),
   };
 }
@@ -1050,7 +1037,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
     routes: statusRouteIds.map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
   };
   return {
-    data: refreshShares(data, input.pool, input.nowMs),
+    data: refreshShares(data, input.pool, input.nowMs, input.providers),
     logLines: newLogLines(items, estimates, input.estimateLog.lines, input.nowMs),
   };
 }
@@ -1096,7 +1083,7 @@ function codexQuotaSource({ five_hour: five, week }: LatestQuotas[Provider]): Qu
 
 // Use the latest quotas for both forecasts before the share refresh. The weeks
 // and token counts stay from the snapshot, even if a quota reset moved.
-export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number): StatusData {
+export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool: PoolConfig, nowMs: number, providers?: PoolProviderInput): StatusData {
   const subscriptions = data.subscriptions.map((sub) => {
     const latest = quotas[sub.id];
     const source = QUOTA_SOURCES[PROVIDERS_REGISTRY[sub.id].limits.source].live(latest);
@@ -1105,7 +1092,7 @@ export function overlayLatestQuota(data: StatusData, quotas: LatestQuotas, pool:
     const forecast = week.known ? forecastFrom(week) : null;
     return { ...sub, quota, forecast: forecast === null ? null : forecastJson(forecast) };
   });
-  return refreshShares({ ...data, subscriptions }, pool, nowMs);
+  return refreshShares({ ...data, subscriptions }, pool, nowMs, providers);
 }
 
 type CodexRaw = Omit<CodexRawJson, "utc_days"> & { readonly utc_days: ReadonlyMap<string, number> };

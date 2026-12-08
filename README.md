@@ -763,21 +763,28 @@ If a finished task used the proxy but has no window, a period that can overlap t
 A period that starts after the task ends has 0. Older snapshots can have `null` until the next `collect`.
 Proxy route totals do not affect quota, `week_pct`, calibration, the pool, estimates or the queue.
 
-By default the two subscriptions are separate.
+By default the providers are separate.
 Then `pool` is `{"mode":"separate"}`, and `pool_pct` of each task is `null`.
 
-To read the two subscriptions as one pool, set two variables:
+To use one pool, set two variables:
 
 ```sh
 export TOKENMETER_POOL=combined
 export TOKENMETER_POOL_WEIGHTS=claude=0.5,codex=1
 ```
 
+Use at least two distinct provider IDs. This build accepts `claude`, `codex` and `gemini`.
 Each weight is a number above 0 and up to 1.
-Then `pool` is `{"mode":"combined","weights":{"claude":0.5,"codex":1},"used_pct":<number or null>}`.
-`used_pct` is the sum of each weight times the `seven_day` percent.
-`pool_pct` of a task is the sum of each weight times the `week_pct` of its shares.
-Each of them is `null` when a percent that it needs is unknown. A percent whose week has ended is unknown.
+The combined `pool` has `weights`, `used_pct`, `included_weight` and `excluded`.
+`used_pct` adds each included weight times its window percent. The calculation does not change the weights.
+Claude and Codex use their weekly window. Gemini uses the `gemini` weekly window.
+`included_weight` is the sum of the weights of available windows.
+Each `excluded` entry has the provider `id` and a fixed `reason`.
+If a weighted Claude or Codex subscription has no current week percent, `used_pct` is `null`.
+If no window contributes, `used_pct` is `null` and `pool.reason` is `no_contributors`.
+A current window with zero use contributes zero.
+`pool_pct` of a task adds the weight times `week_pct` for each weighted subscription share.
+If one of these shares has no `week_pct`, the task pool percent is `null`.
 A combined pool with missing or bad weights is separate.
 `tokenmeter doctor` shows `pool.reason`: `pool_weights_missing`, `pool_weights_bad`, or `pool_mode_bad` for an unknown mode.
 
