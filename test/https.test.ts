@@ -94,6 +94,21 @@ for (const [name, headers, body] of [
   });
 }
 
+test("TP-75: refuses an array of content encodings", async () => {
+  const fake = fakeTransport();
+  const headers: Record<string, string | string[]> = { ...JSON_HEADERS, "content-encoding": ["identity"] };
+  const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
+  fake.respond(200, headers).end("{}");
+  assert.deepEqual(await result, err("shape"));
+});
+
+test("TP-75: refuses a string chunk with valid JSON", async () => {
+  const fake = fakeTransport();
+  const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
+  fake.respond(200).setEncoding("utf8").end("{}");
+  assert.deepEqual(await result, err("shape"));
+});
+
 test("TP-75: accepts exactly 64 KiB of JSON with identity encoding", async () => {
   const fake = fakeTransport();
   const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
@@ -163,17 +178,19 @@ test("TP-77: an abort after send destroys the request and drops a late reply", a
   assert.equal(destroy.mock.callCount(), 1);
 });
 
-for (const dest of [
-  { ...DEST, host: "http://limits.example.invalid" },
-  { ...DEST, host: "limits.example.invalid:8443" },
-  { ...DEST, host: "a".repeat(254) },
-  { ...DEST, path: "https://other.example.invalid/" },
-  { ...DEST, path: "//other.example.invalid/" },
-  { ...DEST, path: "/v1/../usage" },
-  { ...DEST, path: "/v1/usage?value=not-for-url" },
-]) {
-  test(`TP-77: refuses a destination outside the fixed HTTPS shape: ${dest.host} ${dest.path}`, async () => {
+for (const [name, dest] of [
+  ["host with a scheme", { ...DEST, host: "http://limits.example.invalid" }],
+  ["host with a port", { ...DEST, host: "limits.example.invalid:8443" }],
+  ["host over 253 characters", { ...DEST, host: "a".repeat(254) }],
+  ["path with a scheme", { ...DEST, path: "https://other.example.invalid/" }],
+  ["path with an authority", { ...DEST, path: "//other.example.invalid/" }],
+  ["path with a dot segment", { ...DEST, path: "/v1/../usage" }],
+  ["path with a query", { ...DEST, path: "/v1/usage?value=not-for-url" }],
+  ["path over 2048 characters", { ...DEST, path: "/" + "a".repeat(2048) }],
+] as const) {
+  test(`TP-77: refuses a ${name} before transport`, async () => {
     const fake = fakeTransport();
+    fake.req.once("sent", () => fake.respond(200).end("{}"));
     assert.deepEqual(await httpsGetJson(dest, AUTH, { ...CANCELLATION, transport: fake.transport }), err("error"));
     assert.equal(fake.calls.length, 0);
   });
