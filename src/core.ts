@@ -54,7 +54,7 @@ const ERROR_HINTS: Readonly<Record<ErrorCode, string>> = {
   store_too_large: "A store file would pass its size limit. Counting stopped and nothing was written.",
   data_dir_unsafe: "The data folder is not safe to use. It was refused.",
   root_missing: "The source folder does not exist yet.",
-  lock_held: "Another collect is running. Nothing was changed.",
+  lock_held: "Another tokenmeter process holds the lock. Nothing was changed.",
 };
 
 export function errorRecord(code: ErrorCode): ErrorRecord {
@@ -199,6 +199,187 @@ export const HORIZON_DAYS = 7;
 
 export const ROUTES = ["claude", "codex", "proxy", "cursor"] as const;
 export const SUBSCRIPTIONS = ["claude", "codex"] as const;
+
+// ---------------------------------------------------------------------------
+// Provider registry
+// ---------------------------------------------------------------------------
+
+export const FIVE_HOUR_MS = 5 * HOUR_MS;
+export const RESET_SLACK_MS = 5 * MINUTE_MS;
+export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
+
+interface ProviderRoles {
+  readonly route: boolean;
+  readonly transcript: boolean;
+  readonly view: boolean;
+  readonly scan: boolean;
+}
+
+interface LimitWindowDescriptor {
+  readonly key: string;
+  readonly maxAheadMs: number;
+  readonly unit: "percent" | "usd";
+}
+
+interface LimitDescriptor {
+  readonly source: "record" | "codex" | "provider";
+  readonly switchKey?: string;
+  readonly intervalMs: number;
+  readonly pools: readonly { readonly id: string; readonly windows: readonly LimitWindowDescriptor[] }[];
+  readonly poolWindow: { readonly pool: string; readonly window: string };
+  readonly staleAfterMs: number;
+}
+
+interface ProviderDescriptor {
+  readonly label: string;
+  readonly roles: ProviderRoles;
+  readonly limits: LimitDescriptor | null;
+  readonly estimateBasis: "tokens" | "pct_delta" | "none";
+}
+
+const WEEK_WINDOW = { key: "week", maxAheadMs: QUOTA_MAX_AHEAD_MS, unit: "percent" } as const;
+const CLAUDE_FIVE_HOUR = { key: "five_hour", maxAheadMs: QUOTA_MAX_AHEAD_MS, unit: "percent" } as const;
+const FIVE_HOUR_WINDOW = { ...CLAUDE_FIVE_HOUR, maxAheadMs: FIVE_HOUR_MS + RESET_SLACK_MS } as const;
+const PERCENT_WINDOWS = [FIVE_HOUR_WINDOW, WEEK_WINDOW] as const;
+const MAIN_WEEK = { pool: "main", window: "week" } as const;
+const GEMINI_INTERVAL_MS = 5 * MINUTE_MS;
+
+// Declaration order is the route and view order.
+export const PROVIDERS_REGISTRY = {
+  claude: {
+    label: "Claude",
+    roles: { route: true, transcript: true, view: true, scan: true },
+    limits: {
+      source: "record", intervalMs: MINUTE_MS, staleAfterMs: QUOTA_MAX_AHEAD_MS,
+      pools: [{ id: "main", windows: [CLAUDE_FIVE_HOUR, WEEK_WINDOW] }], poolWindow: MAIN_WEEK,
+    },
+    estimateBasis: "tokens",
+  },
+  codex: {
+    label: "Codex",
+    roles: { route: true, transcript: true, view: true, scan: true },
+    limits: {
+      source: "codex", switchKey: "app_server", intervalMs: MINUTE_MS, staleAfterMs: QUOTA_MAX_AHEAD_MS,
+      pools: [{ id: "main", windows: PERCENT_WINDOWS }], poolWindow: MAIN_WEEK,
+    },
+    estimateBasis: "tokens",
+  },
+  proxy: {
+    label: "Proxy",
+    roles: { route: true, transcript: false, view: false, scan: false },
+    limits: null,
+    estimateBasis: "none",
+  },
+  cursor: {
+    label: "Cursor",
+    roles: { route: true, transcript: false, view: true, scan: true },
+    limits: null,
+    estimateBasis: "none",
+  },
+  gemini: {
+    label: "Gemini",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: {
+      source: "provider", switchKey: "gemini_limits", intervalMs: GEMINI_INTERVAL_MS, staleAfterMs: 2 * GEMINI_INTERVAL_MS,
+      pools: [{ id: "gemini", windows: PERCENT_WINDOWS }, { id: "claude_gpt", windows: PERCENT_WINDOWS }],
+      poolWindow: { pool: "gemini", window: "week" },
+    },
+    estimateBasis: "pct_delta",
+  },
+  kimi: {
+    label: "Kimi",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: null,
+    estimateBasis: "tokens",
+  },
+  together: {
+    label: "Together",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: null,
+    estimateBasis: "none",
+  },
+  proxy_other: {
+    label: "Other proxy",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: null,
+    estimateBasis: "none",
+  },
+} as const satisfies Readonly<Record<string, ProviderDescriptor>>;
+
+type Registry = typeof PROVIDERS_REGISTRY;
+type RegistryId = keyof Registry;
+type IdsWithRole<Role extends keyof ProviderRoles> = {
+  [Id in RegistryId]: Registry[Id]["roles"][Role] extends true ? Id : never;
+}[RegistryId];
+
+export type RouteId = IdsWithRole<"route">;
+export type TranscriptId = IdsWithRole<"transcript">;
+export type Provider = TranscriptId;
+export type ViewId = IdsWithRole<"view">;
+export type ScanId = IdsWithRole<"scan">;
+export type StatusRouteId = Exclude<RouteId, TranscriptId>;
+export type LimitId = {
+  [Id in RegistryId]: Registry[Id]["limits"] extends null ? never : Id;
+}[RegistryId];
+export type RefreshableId = {
+  [Id in LimitId]: Registry[Id]["limits"]["source"] extends "provider" ? Id : never;
+}[LimitId];
+export type SwitchKey = {
+  [Id in LimitId]: Registry[Id]["limits"] extends { readonly switchKey: infer Key } ? Key : never;
+}[LimitId];
+
+const registryIds = Object.keys(PROVIDERS_REGISTRY).filter((id): id is RegistryId => Object.hasOwn(PROVIDERS_REGISTRY, id));
+
+function idsWithRole<Role extends keyof ProviderRoles>(role: Role): readonly IdsWithRole<Role>[] {
+  return registryIds.filter((id): id is IdsWithRole<Role> => PROVIDERS_REGISTRY[id].roles[role]);
+}
+
+export const routeIds = idsWithRole("route");
+export const transcriptIds = idsWithRole("transcript");
+export const viewIds = idsWithRole("view");
+export const scanIds = idsWithRole("scan");
+export const statusRouteIds: readonly StatusRouteId[] =
+  routeIds.filter((id): id is StatusRouteId => !PROVIDERS_REGISTRY[id].roles.transcript);
+export const limitIds: readonly LimitId[] = registryIds.filter((id): id is LimitId => PROVIDERS_REGISTRY[id].limits !== null);
+export const refreshableIds: readonly RefreshableId[] =
+  limitIds.filter((id): id is RefreshableId => PROVIDERS_REGISTRY[id].limits.source === "provider");
+export const switchKeys: readonly SwitchKey[] = limitIds.flatMap((id) => {
+  const limits = PROVIDERS_REGISTRY[id].limits;
+  return "switchKey" in limits ? [limits.switchKey] : [];
+});
+
+export const sampleOrder = {
+  claude: "latest",
+  codex: "highest",
+} as const satisfies Readonly<Record<TranscriptId, "latest" | "highest">>;
+
+// Fix the Kimi status policy before its route becomes active.
+type StatusRoutePolicyId = StatusRouteId | "kimi";
+export const routeRoot = {
+  proxy: "claude",
+  cursor: "cursor",
+  kimi: "kimi",
+} as const satisfies Readonly<Record<StatusRoutePolicyId, TranscriptId | ScanId | "kimi">>;
+export const snapshotRoute = {
+  proxy: "legacy",
+  cursor: "legacy",
+  kimi: "extra",
+} as const satisfies Readonly<Record<StatusRoutePolicyId, "legacy" | "extra">>;
+export const scanFlag = {
+  claude: "always",
+  codex: "always",
+  cursor: "readCursor",
+} as const satisfies Readonly<Record<ScanId, "always" | "readCursor">>;
+
+export function providerOf(route: RouteId, rawModel: string): ViewId {
+  if (route !== "proxy") return route;
+  const name = rawModel.toLowerCase();
+  if (name.includes("gemini")) return "gemini";
+  const hasVendor = name.includes("/");
+  if (!hasVendor && (name.startsWith("kimi") || name.startsWith("k3") || name.startsWith("moonshot"))) return "kimi";
+  return hasVendor ? "together" : "proxy_other";
+}
+
 /** D5: Store keys accept route names even when this build has no reader for them. */
 export const ROUTE_TOKEN = "[a-z][a-z0-9]{0,15}";
 export const ROUTE_MAX_MODELS_PER_MONTH = 32;
@@ -350,9 +531,6 @@ export function asRow(value: unknown): Readonly<Record<string, unknown>> | null 
 }
 
 export const PERCENT_MAX = 100;
-export const FIVE_HOUR_MS = 5 * HOUR_MS;
-export const RESET_SLACK_MS = 5 * MINUTE_MS;
-export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
 // Epoch values from this size up are milliseconds; smaller ones are seconds.
 const MILLISECOND_EPOCH_FLOOR = 1e11;
 const MS_PER_SECOND = 1000;

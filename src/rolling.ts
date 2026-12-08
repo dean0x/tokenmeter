@@ -1,6 +1,6 @@
 // Rolling views of the log day rows and the overlaid subscription limits.
 import { type CollectState, forecastFrom } from "./analysis.ts";
-import { FIVE_HOUR_MS, ROUTES } from "./core.ts";
+import { FIVE_HOUR_MS, ROUTES, providerOf } from "./core.ts";
 import { type DayRows, type DayTotals, shiftDate, topModels, zeroColumns } from "./days.ts";
 import type { Zone } from "./periods.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
@@ -10,20 +10,12 @@ import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSourc
 export const PROVIDER_IDS = ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
-type Route = (typeof ROUTES)[number];
+export { providerOf };
+
 const KNOWN_ROUTES: ReadonlySet<string> = new Set(ROUTES);
 const PROXY_PREFIX = "proxy|";
 const MODEL_LIMIT = 16;
 const NO_COLUMNS: readonly number[] = [];
-
-export function providerOf(route: Route, rawModel: string): ProviderId {
-  if (route !== "proxy") return route;
-  const name = rawModel.toLowerCase();
-  if (name.includes("gemini")) return "gemini";
-  const hasVendor = name.includes("/");
-  if (!hasVendor && (name.startsWith("kimi") || name.startsWith("k3") || name.startsWith("moonshot"))) return "kimi";
-  return hasVendor ? "together" : "proxy_other";
-}
 
 interface ProviderJson extends TotalJson {
   readonly id: ProviderId;
