@@ -306,7 +306,11 @@ export const PROVIDERS_REGISTRY = {
 } as const satisfies Readonly<Record<string, ProviderDescriptor>>;
 
 type Registry = typeof PROVIDERS_REGISTRY;
-type RegistryId = keyof Registry;
+export type RegistryId = keyof Registry;
+
+export function isRegistryId(value: unknown): value is RegistryId {
+  return typeof value === "string" && Object.hasOwn(PROVIDERS_REGISTRY, value);
+}
 type IdsWithRole<Role extends keyof ProviderRoles> = {
   [Id in RegistryId]: Registry[Id]["roles"][Role] extends true ? Id : never;
 }[RegistryId];

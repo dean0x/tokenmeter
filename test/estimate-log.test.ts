@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { totalsOf } from "../src/analysis.ts";
+import * as providerLog from "../src/estimate-log.ts";
 import { FEATURE_NAME_MAX, MAX_FEATURES, SYNC_MAX_OPEN_ITEMS } from "../src/core.ts";
 import {
   ESTIMATE_LOG_CAP_BYTES,
@@ -403,7 +404,7 @@ test("TP-25: an append to a month file at or above the cap is refused, and the f
   assert.equal(appendEstimateLines(dir, [logged("A", NOW)], ALL_READ, DEPS).full, 1, "over the cap");
 });
 
-test("TP-25 and TP-133: a file below the cap takes one maximum-size scoped line and still reads it", (t) => {
+test("TP-25 and TP-133: a maximum-size scoped line fits when it ends at the cap", (t) => {
   const { dir } = folder(t);
   const file = join(dir, fileOf(NOW));
   const features = featureNames(16).map((name) => name.padEnd(16, "a"));
@@ -411,7 +412,7 @@ test("TP-25 and TP-133: a file below the cap takes one maximum-size scoped line 
     basis: "similar", basisName: features.slice(0, 2).join("+"), features,
     stage: "b".repeat(64), basisProject: "c".repeat(64), low: 1.0000000000000002e-307, high: Number.MAX_VALUE,
   });
-  const before = ESTIMATE_LOG_CAP_BYTES - 1;
+  const before = ESTIMATE_LOG_CAP_BYTES - Buffer.byteLength(linesText(line));
   put(dir, fileOf(NOW), `${"x".repeat(before - 1)}\n`);
   assert.deepEqual(appendEstimateLines(dir, [line, logged("B", NOW)], ALL_READ, DEPS), { appended: 1, full: 1, failed: 0 });
   assert.equal(statSync(file).size, before + Buffer.byteLength(linesText(line)));
@@ -757,4 +758,32 @@ test("TP-63: an item logged two months before its window starts keeps its month 
   assert.equal(keep, Date.UTC(2026, 6, 20));
   assert.deepEqual(pruneEstimateLog(dir, keep), { removed: 2, failed: 0 });
   assert.deepEqual(names(dir), ["estimates-2026-07.jsonl", "estimates-2026-10.jsonl"]);
+});
+
+const providerLine = { at: NOW, key: "A", subscription: "gemini", unit: "pct", basis: "pct_delta", low: 0, typical: 2, high: 3 } as const;
+const PROVIDER_MONTH = "provider-estimates-2026-11.jsonl";
+
+test("TP-51: the provider log and the Claude log read only their own lines", (t) => {
+  const { dir } = folder(t);
+  put(dir, fileOf(NOW), linesText(logged("A", NOW)));
+  assert.equal(typeof providerLog.appendProviderEstimateLines, "function");
+  assert.deepEqual(providerLog.appendProviderEstimateLines(dir, [providerLine], ALL_READ, DEPS), { appended: 1, full: 0, failed: 0 });
+  assert.equal(readFileSync(join(dir, PROVIDER_MONTH), "utf8"), `${JSON.stringify(providerLine)}\n`);
+  assert.deepEqual(providerLog.readProviderEstimateLog(dir, NOW, DEPS).lines, [providerLine]);
+  assert.deepEqual(readEstimateLog(dir, NOW, DEPS).lines, [logged("A", NOW)]);
+});
+
+test("TP-51: a linked or full provider month cannot change", (t) => {
+  const { dir, elsewhere } = folder(t);
+  put(dir, PROVIDER_MONTH, "x".repeat(ESTIMATE_LOG_CAP_BYTES));
+  assert.equal(typeof providerLog.appendProviderEstimateLines, "function");
+  assert.equal(providerLog.appendProviderEstimateLines(dir, [providerLine], ALL_READ, DEPS).full, 1);
+  assert.equal(statSync(join(dir, PROVIDER_MONTH)).size, ESTIMATE_LOG_CAP_BYTES);
+  put(dir, "other-month-target", "keep");
+  writeFileSync(elsewhere, "keep", { mode: 0o600 });
+  symlinkSync(elsewhere, join(dir, "provider-estimates-2026-10.jsonl"));
+  const read = providerLog.readProviderEstimateLog(dir, NOW, DEPS);
+  assert.deepEqual(read.unreadMonths, ["2026-10"]);
+  assert.equal(providerLog.appendProviderEstimateLines(dir, [{ ...providerLine, at: NOW - 10 * DAY_MS }], read, DEPS).failed, 1);
+  assert.equal(readFileSync(elsewhere, "utf8"), "keep");
 });
