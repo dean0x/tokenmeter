@@ -84,7 +84,7 @@ export type PoolJson =
       readonly reason?: "no_contributors";
     };
 
-function providerReading(id: RefreshableId, nowMs: number, input: PoolProviderInput | undefined): PoolReading {
+export function providerPoolReading(id: RefreshableId, nowMs: number, input: PoolProviderInput | undefined): PoolReading {
   if (input === undefined) return { pct: null, reason: "missing" };
   const { poolWindow, switchKey } = PROVIDERS_REGISTRY[id].limits;
   const setting = input.switches[switchKey] ?? "off";
@@ -107,7 +107,7 @@ export function poolJson(
     const weight = pool.weights[id];
     if (weight === undefined) continue;
     const legacy = isTranscriptId(id);
-    const reading = legacy ? legacyReading(id) : providerReading(id, nowMs, providers);
+    const reading = legacy ? legacyReading(id) : providerPoolReading(id, nowMs, providers);
     if (reading === undefined || reading.pct === null) {
       excluded.push({ id, reason: reading?.reason ?? "missing" });
       legacyUnknown ||= legacy && reading !== undefined;

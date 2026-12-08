@@ -52,7 +52,8 @@ import {
   folderKey,
   isFeatureName,
   isLabel,
-  isTranscriptId,
+  isRegistryId,
+  type RegistryId,
   ok,
   parseJson,
   rawTokens,
@@ -240,7 +241,7 @@ export interface TaskShare {
 }
 
 export interface EstimateInput {
-  readonly subscription: Provider;
+  readonly subscription: RegistryId;
   readonly items: readonly OpenItem[];
   readonly refused: number;
   // The bad features of the kept items only.
@@ -477,7 +478,7 @@ export function parseEstimateInput(text: string): Result<EstimateInput, ErrorRec
   if (!body.ok) return body;
   const subscription = body.value["subscription"] ?? "claude";
   const items = listOf(body.value["items"], SYNC_MAX_OPEN_ITEMS);
-  if (!isTranscriptId(subscription) || items === null) return usageError();
+  if (!isRegistryId(subscription) || items === null) return usageError();
   const keptItems = keepValid(items, parseOpenItem, (item) => item.key);
   return ok({
     subscription,

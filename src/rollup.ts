@@ -369,8 +369,10 @@ export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxB
     rowOf(clock, start, nextMonthStartDate(start), sum, PERIODS_LONG_ROW_MODELS),
   );
   const room = Math.max(0, maxBytes - FRAME_BYTES);
-  const fitMonths = newestWithin(monthRows.slice(-PERIODS_MAX_MONTHS), room);
-  const fitWeeks = newestWithin(weekRows.slice(-PERIODS_MAX_WEEKS), room - fitMonths.bytes);
+  // Keep the newest day visible when the fixed status fields leave less room.
+  const dayRoom = newestWithin(dayRows.slice(-1), room).bytes;
+  const fitMonths = newestWithin(monthRows.slice(-PERIODS_MAX_MONTHS), room - dayRoom);
+  const fitWeeks = newestWithin(weekRows.slice(-PERIODS_MAX_WEEKS), room - dayRoom - fitMonths.bytes);
   const fitDays = newestWithin(dayRows.slice(-PERIODS_MAX_DAYS), room - fitMonths.bytes - fitWeeks.bytes);
   return {
     week_start: weekStart, days: fitDays.rows, weeks: fitWeeks.rows, months: fitMonths.rows,

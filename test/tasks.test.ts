@@ -1760,11 +1760,18 @@ test("the estimate input: subscription defaults to claude; a bad label is refuse
   for (const text of [
     "{nope",
     "[]",
-    JSON.stringify({ subscription: "gemini", items: [] }),
+    JSON.stringify({ subscription: "not-registered", items: [] }),
     JSON.stringify({ items: "x" }),
     JSON.stringify({ items: Array.from({ length: SYNC_MAX_OPEN_ITEMS + 1 }, (_, i) => ({ key: `B-${i}`, tags: {} })) }),
     " ".repeat(SYNC_MAX_BYTES + 1),
   ]) {
     assert.equal(JSON.stringify(parseEstimateInput(text)), JSON.stringify({ ok: false, error: errorRecord("usage_error") }));
+  }
+});
+
+test("TP-52: estimate input accepts every registry ID", () => {
+  for (const subscription of ["claude", "codex", "proxy", "cursor", "gemini", "kimi", "together", "proxy_other"]) {
+    const result = parseEstimateInput(JSON.stringify({ subscription, items: [] }));
+    assert.equal(result.ok ? result.value.subscription : null, subscription);
   }
 });

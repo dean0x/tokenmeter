@@ -30,6 +30,8 @@ import {
   compareText,
   isLabel,
   isTranscriptId,
+  refreshableIds,
+  type RefreshableId,
   ok,
   rawTokens,
   routeRoot,
@@ -63,7 +65,6 @@ import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-u
 import type { CollectReport, RootState } from "./collect.ts";
 import { isDateName, localDateOf, monthStartDate, nextMonthStartDate, shiftDate } from "./days.ts";
 import {
-  type EstimateItem,
   type EstimateLogLine,
   type QueueSum,
   type SelfCheck,
@@ -84,6 +85,12 @@ import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import { type PoolConfig, type PoolJson, type PoolProviderInput, poolJson } from "./pool.ts";
+import type { ProviderLogLine } from "./estimate-log.ts";
+import {
+  buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
+  readProviderEstimates, readProviderQueue, readTaskDeltas, taskEstimateContext, withCostSoFar,
+  type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
+} from "./provider-estimates.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
   type FreezeReport,
@@ -244,6 +251,8 @@ export interface TaskJson {
   // The pool part of the task: the weighted sum of its week percents. Null in the
   // separate mode, and when a week percent of the task is unknown.
   readonly pool_pct: number | null;
+  readonly pool_deltas?: readonly TaskDelta[];
+  readonly pool_excluded?: readonly { readonly id: RefreshableId; readonly reason: NonNullable<TaskDelta["reason"]> }[];
   // Older snapshots omit routes. No route here has a quota share.
   readonly routes?: { readonly proxy: TaskRouteJson };
 }
@@ -358,6 +367,9 @@ export interface StatusData {
   readonly models: readonly ModelJson[];
   readonly tasks: readonly TaskJson[];
   readonly estimates: readonly EstimateJson[];
+  readonly provider_estimates?: readonly ProviderEstimate[];
+  readonly provider_queue?: readonly ProviderQueue[];
+  readonly self_check_by_provider?: readonly (ProviderCheck | (ProviderCheck & SelfCheckJson))[];
   // Null in a snapshot from an older build, or when the object is not valid.
   readonly self_check: SelfCheckJson | null;
   readonly pool: PoolJson;
@@ -522,6 +534,8 @@ export interface BuildInput {
   readonly openItems: readonly OpenItem[];
   readonly pool: PoolConfig;
   readonly providers?: PoolProviderInput;
+  readonly providerSamples?: SampleIndex;
+  readonly providerLog?: { readonly lines: readonly ProviderLogLine[]; readonly damaged: boolean };
   // The estimate log as collect read it. A damaged log gives no self-check.
   readonly estimateLog: { readonly lines: readonly EstimateLogLine[]; readonly damaged: boolean };
 }
@@ -530,6 +544,7 @@ export interface BuiltStatus {
   readonly data: StatusData;
   // The lines for the estimate log. The caller appends them after the snapshot is written.
   readonly logLines: readonly EstimateLogLine[];
+  readonly providerLogLines: readonly ProviderLogLine[];
 }
 
 function calibrationsOfAnalysis(analysis: Analysis): Readonly<Record<Provider, Calibration>> {
@@ -541,7 +556,7 @@ function calibrationsOfAnalysis(analysis: Analysis): Readonly<Record<Provider, C
   return { claude: find("claude"), codex: find("codex") };
 }
 
-function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>): TaskJson[] {
+function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>, estimates: ReturnType<typeof taskEstimateContext>): TaskJson[] {
   const open = input.usage
     .filter((usage) => usage.window.end === null)
     .sort((a, b) => b.window.start - a.window.start)
@@ -574,6 +589,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
       };
       const proxy = usage?.routes.proxy.periods ?? (entry.routes.proxy.weighted === 0
         ? ZERO_TASK_PERIODS : periodsOfGoneWindow(entry.end, slots.proxy));
+      const deltas = deltasOf(entry, estimates).filter(({ reason }) => reason !== "off" && reason !== "no_limits");
       return {
         label: entry.label,
         tags: entry.tags,
@@ -583,6 +599,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
         shared: entry.shared,
         shares: sharesJson(entry.totals, calibrations, periods),
         pool_pct: null,
+        ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
         routes: { proxy: taskRouteJson(proxy) },
       };
     });
@@ -623,16 +640,27 @@ function weekPctOf(share: ShareJson, subscriptions: readonly SubscriptionJson[],
   return Math.min(Math.max(taskTokens, 0) / weekTotal, 1) * reading.pct;
 }
 
-function poolPctOf(shares: readonly ShareJson[], pool: PoolConfig): number | null {
-  if (pool.mode === "separate") return null;
+function poolPctOf(shares: readonly ShareJson[], pool: PoolConfig, deltas: readonly TaskDelta[], open: boolean,
+  availability: ReadonlyMap<RefreshableId, ReturnType<typeof poolWindowReason>>): Pick<TaskJson, "pool_pct" | "pool_excluded"> {
+  if (pool.mode === "separate") return { pool_pct: null };
   let sum = 0;
+  let legacyUnknown = false;
   for (const share of shares) {
     const weight = pool.weights[share.subscription];
     if (weight === undefined) continue;
-    if (share.week_pct === null) return null;
-    sum += weight * share.week_pct;
+    if (share.week_pct === null) legacyUnknown = true;
+    else sum += weight * share.week_pct;
   }
-  return sum;
+  const excluded: NonNullable<TaskJson["pool_excluded"]>[number][] = [];
+  for (const id of refreshableIds) {
+    const weight = pool.weights[id];
+    if (weight === undefined) continue;
+    const delta = deltas.find((entry) => entry.id === id);
+    const reason = availability.get(id) ?? delta?.reason;
+    if (reason == null && delta?.pct != null) sum += weight * delta.pct;
+    else excluded.push({ id, reason: reason ?? (open ? "open_window" : "sample_gap") });
+  }
+  return { pool_pct: legacyUnknown ? null : sum, ...(excluded.length === 0 ? {} : { pool_excluded: excluded }) };
 }
 
 const NO_COSTS = { typical_pct: null, budget_pct: null } as const;
@@ -864,6 +892,8 @@ function periodTokens(value: number | null): number | null {
 // newer than the snapshot, or over. A snapshot from an older build has no tokens
 // for the periods: they read as 0 and the week percent as unknown, until the next collect.
 export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number, providers?: PoolProviderInput): StatusData {
+  const availability = new Map(refreshableIds.flatMap((id) => pool.mode === "combined" && pool.weights[id] !== undefined
+    ? [[id, poolWindowReason(id, providers, nowMs)] as const] : []));
   const tasks = data.tasks.map((task): TaskJson => {
     const shares = task.shares.map(
       (share): ShareJson => ({
@@ -878,6 +908,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number,
       }),
     );
     const proxy = task.routes?.proxy;
+    const deltas = task.open ? [] : readTaskDeltas(task.pool_deltas);
     return {
       label: task.label,
       tags: task.tags,
@@ -886,7 +917,8 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number,
       end: task.end,
       shared: task.shared,
       shares,
-      pool_pct: poolPctOf(shares, pool),
+      ...poolPctOf(shares, pool, deltas, task.open, availability),
+      ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
       routes: { proxy: taskRouteJson({
         today: proxy?.today_weighted ?? null,
         week: proxy?.week_weighted ?? null,
@@ -906,27 +938,14 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number,
       return point === null ? { pct: null, reason: sub.quota.seven_day === null ? "missing" : "reset" } : point;
     }, providers),
     queue: queueOf(data.queue),
+    ...(data.provider_estimates === undefined ? {} : { provider_estimates: readProviderEstimates(data.provider_estimates) }),
+    ...(data.provider_queue === undefined ? {} : { provider_queue: readProviderQueue(data.provider_queue) }),
+    ...(data.self_check_by_provider === undefined ? {} : { self_check_by_provider: providerChecksOf(data.self_check_by_provider) }),
   };
 }
 
 // The subscription that the snapshot estimates are for.
 const ESTIMATE_SUBSCRIPTION: Provider = "claude";
-
-// The open items, each with the weighted tokens that its running window has used
-// so far. The window carries the key of the item as its label. An item with no
-// open window has no cost so far. Several open windows with one label give the
-// largest: each of them is a task of its own in the history.
-function withCostSoFar(items: readonly OpenItem[], usage: readonly WindowUsage[]): readonly EstimateItem[] {
-  const spentBy = new Map<string, number>();
-  for (const { window, totals } of usage) {
-    if (window.end !== null) continue;
-    spentBy.set(window.label, Math.max(spentBy.get(window.label) ?? 0, totals[ESTIMATE_SUBSCRIPTION].weighted));
-  }
-  return items.map((item): EstimateItem => {
-    const spent = spentBy.get(item.key);
-    return spent === undefined ? item : { ...item, spent };
-  });
-}
 
 const UNREADABLE_SELF_CHECK: SelfCheckJson = {
   n: null,
@@ -990,11 +1009,33 @@ function routeJson(analysis: Analysis, id: StatusRouteId, root: RootState): Rout
   };
 }
 
+function providerChecksOf(value: unknown): NonNullable<StatusData["self_check_by_provider"]> {
+  if (!Array.isArray(value) || value.length > 5) return [];
+  return (value as readonly unknown[]).flatMap((value): NonNullable<StatusData["self_check_by_provider"]> => {
+    const row = asRow(value);
+    if (row === null) return [];
+    const { subscription, unit, n, hit_rate } = row;
+    if (subscription === "codex" && unit === "weighted_tokens") {
+      const check = selfCheckOf(row);
+      return check === null ? [] : [{ subscription, unit, ...check }];
+    }
+    if (!((subscription === "kimi" && unit === "weighted_tokens") ||
+      (unit === "pct" && refreshableIds.some((id) => id === subscription)))) return [];
+    if (!(n === null || (isCountValue(n) && n <= SELF_CHECK_TASKS)) || !(hit_rate === null || isShareOfOne(hit_rate))) return [];
+    const id = subscription === "kimi" ? subscription : refreshableIds.find((id) => id === subscription);
+    return id === undefined ? [] : [{ subscription: id, unit, n, hit_rate }];
+  });
+}
+
 export function buildStatus(input: BuildInput): BuiltStatus {
   const { analysis } = input;
   const calibrations = calibrationsOfAnalysis(analysis);
-  const items = withCostSoFar(input.openItems, input.usage);
+  const items = withCostSoFar(input.openItems, input.usage, ESTIMATE_SUBSCRIPTION);
   const estimates = estimateFromSignals(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION);
+  const context = taskEstimateContext(input);
+  const included = buildProviderEstimates(input, context, input.openItems, calibrations, estimates);
+  const providerLog = input.providerLog ?? { lines: [], damaged: false };
+  const checks = providerChecks(providerLog, context, input.history, calibrations);
   const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
   const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
   const subscriptions = transcriptIds.map((provider) => {
@@ -1023,8 +1064,12 @@ export function buildStatus(input: BuildInput): BuiltStatus {
         };
       },
     ),
-    tasks: tasksJson(input, calibrations),
+    tasks: tasksJson(input, calibrations, context),
     estimates: estimates.map(estimateJson),
+    provider_estimates: included.rows,
+    provider_queue: included.queue,
+    self_check_by_provider: [{ subscription: "codex", unit: "weighted_tokens",
+      ...(checks.codex === null ? UNREADABLE_SELF_CHECK : selfCheckJson(checks.codex)) }, ...checks.rows],
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
     queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
@@ -1039,6 +1084,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
   return {
     data: refreshShares(data, input.pool, input.nowMs, input.providers),
     logLines: newLogLines(items, estimates, input.estimateLog.lines, input.nowMs),
+    providerLogLines: newProviderLogLines(included.rows, providerLog.lines, input.nowMs),
   };
 }
 

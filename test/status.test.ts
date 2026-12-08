@@ -2140,6 +2140,10 @@ test("TP-98: five frozen relay tasks keep raw Kimi columns across a fresh histor
     assert.partialDeepStrictEqual(loaded.value.entries.find((row) => row.label === label)?.routes,
       { kimi: { input: i + 1, cacheWrite5m: 2, cacheWrite1h: 3, cacheRead: 4, output: 5 } });
   }
+  const estimates = buildStatus({ ...buildInput([], loaded.value.entries), openItems: [{ key: "next", tags: {}, features: {} }] }).data;
+  assert.partialDeepStrictEqual(estimates.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
+    basis: "tokens", typical: totalsOf([3, 2, 3, 4, 5]).weighted, n: 5,
+  });
   const body = readFileSync(path, "utf8");
   writeFileSync(path, body.replace('"kimi":[1,2,3,4,5]', '"kimi":[-1,2,3,4,5]'));
   const malformed = loadTaskHistory(dataDir);

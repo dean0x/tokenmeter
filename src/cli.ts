@@ -35,6 +35,7 @@ import {
   ok,
   PROVIDERS_REGISTRY,
   refreshableIds,
+  isTranscriptId,
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
 import { type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
@@ -51,9 +52,12 @@ import {
 import {
   type EstimateLogRead,
   type MonthAccess,
+  type ProviderLogLine,
   appendEstimateLines,
+  appendProviderEstimateLines,
   pruneEstimateLog,
   readEstimateLog,
+  readProviderEstimateLog,
 } from "./estimate-log.ts";
 import { type EstimateLogLine, estimateFromSignals, keepTime } from "./estimator.ts";
 import {
@@ -66,6 +70,7 @@ import {
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
+import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
 import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
 import { type LimitJson, type RollingJson, limitsOf, rollingOf } from "./rolling.ts";
@@ -363,6 +368,8 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 
   const progressPct = progressPercent(report.totalBytes, report.backlogBytes);
   const log = readEstimateLog(dataDir, nowMs, deps);
+  const providerLog = readProviderEstimateLog(dataDir, nowMs, deps);
+  const providers = providerLimitInputs(dataDir, deps);
   const pool = poolFromEnv(ctx.io.env);
   const built = buildStatus({
     nowMs,
@@ -374,19 +381,22 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     history: history.value.entries,
     openItems: tasks.value.open,
     pool,
-    ...(pool.mode === "combined" ? { providers: providerLimitInputs(dataDir, deps) } : {}),
+    providers,
+    providerSamples: readTaskSamples(dataDir, providers, nowMs, deps),
+    providerLog: { lines: providerLog.lines, damaged: providerLog.damaged > 0 },
     estimateLog: { lines: log.lines, damaged: log.damaged > 0 },
   });
   const featuresRefused = tasks.value.featuresRefused + history.value.featuresRefused;
   const counters = countersOf({ report, quota: quota.value, freeze: frozen.value, featuresRefused, estimateLog: log });
-  const published = publishCollect(dataDir, { built, counters, log, finished: history.value.entries, tasks: tasks.value }, deps);
+  const published = publishCollect(dataDir, { built, counters, log, providerLog, finished: history.value.entries, tasks: tasks.value }, deps);
   if (!published.ok) return published;
   return ok({
     at: nowMs,
     state,
     progress_pct: progressPct,
     counters,
-    estimate_log: published.value,
+    estimate_log: published.value.estimate_log,
+    provider_estimate_log: published.value.provider_estimate_log,
     days_backfill: report.backfill,
   });
 }
@@ -430,6 +440,7 @@ interface Publication {
   readonly counters: Counters;
   // The read of the estimate log that the status was built with.
   readonly log: EstimateLogRead;
+  readonly providerLog: EstimateLogRead<ProviderLogLine>;
   // What the keep rule needs: the finished tasks, and the open items and windows
   // of the last sync.
   readonly finished: readonly TaskEntry[];
@@ -440,9 +451,9 @@ interface Publication {
 // The order matters: a failed snapshot write leaves the log as it was.
 function publishCollect(
   dataDir: string,
-  { built, counters, log, finished, tasks }: Publication,
+  { built, counters, log, providerLog, finished, tasks }: Publication,
   deps: FsDeps,
-): Result<EstimateLogReport, ErrorRecord> {
+): Result<{ readonly estimate_log: EstimateLogReport; readonly provider_estimate_log: ReturnType<typeof appendProviderEstimateLines> }, ErrorRecord> {
   const written = writeSnapshot(dataDir, { stopped: null, data: built.data, report: counters }, deps);
   if (!written.ok) return fail("internal_error");
   const keepAtMs = keepTime({
@@ -454,7 +465,10 @@ function publishCollect(
   });
   // A failure here is told in this result only. The snapshot stays, and the next
   // collect writes the same lines again, because they are compared with the log.
-  return ok(updateEstimateLog(dataDir, { lines: built.logLines, read: log, keepAtMs }, deps));
+  return ok({
+    estimate_log: updateEstimateLog(dataDir, { lines: built.logLines, read: log, keepAtMs }, deps),
+    provider_estimate_log: appendProviderEstimateLines(dataDir, built.providerLogLines, providerLog, deps),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -597,17 +611,21 @@ async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> 
   if (!loaded.ok) return loaded;
   const history = loadTaskHistory(loaded.value.dataDir, ctx.io.deps);
   if (!history.ok) return err(stopOn(loaded.value.dataDir, history.error, ctx.io.deps));
-  const estimates = estimateFromSignals(
-    input.value.items,
-    history.value.entries,
-    calibrationsOf(loaded.value.data),
-    input.value.subscription,
-  );
-  return ok({
-    refused: input.value.refused,
-    refused_features: input.value.featuresRefused,
-    estimates: estimates.map(estimateJson),
-  });
+  const { items, subscription, refused, featuresRefused } = input.value;
+  const head = { refused, refused_features: featuresRefused };
+  if (isTranscriptId(subscription)) {
+    const estimates = estimateFromSignals(items, history.value.entries, calibrationsOf(loaded.value.data), subscription);
+    return ok({ ...head, estimates: estimates.map(estimateJson) });
+  }
+  const { dataDir } = loaded.value;
+  const { deps } = ctx.io;
+  const nowMs = deps.nowMs();
+  const tasks = loadTaskWindows(dataDir, deps);
+  if (!tasks.ok) return err(errorRecord(tasks.error.code));
+  const providers = providerLimitInputs(dataDir, deps);
+  const context = taskEstimateContext({ nowMs, history: history.value.entries, usage: attribute(tasks.value.windows, []),
+    providers, providerSamples: readTaskSamples(dataDir, providers, nowMs, deps) });
+  return ok({ ...head, estimates: otherEstimates(subscription, items, context).map((row) => ({ ...row, main: true })) });
 }
 
 // ---------------------------------------------------------------------------

@@ -894,7 +894,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
   assert.equal(run.code, 0);
   assert.equal(run.env.schema, SCHEMA_ID);
   const data = run.env.data;
-  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "routes", "rolling", "rolling_error", "limits", "periods", "periods_error"]);
+  assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates",
+    "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "routes",
+    "rolling", "rolling_error", "limits", "periods", "periods_error"]);
   const snapshot = readSnapshot(dataDir(w), DEPS);
   assert.ok(snapshot.ok && snapshot.value?.data);
   for (const key of ["rolling", "rolling_error", "limits"]) assert.equal(Object.hasOwn(snapshot.value.data, key), false, key);
@@ -1463,12 +1465,16 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const fixedData = { ...run.env.data, periods: null, periods_error: null };
     const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
-    const { rolling, rolling_error, limits, ...withoutUsage } = fixedData;
+    const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
+    assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
+    assert.equal(provider_queue.length, 4);
+    assert.ok(Array.isArray(self_check_by_provider));
+    const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
     assert.ok(rolling && limits, command);
     assert.equal(rolling.d30.models.length, 16);
     assert.equal(rolling.d30.models_other.count, 1_184);
     const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
-    const usageBytes = fixed - beforeUsage;
+    const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
     assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
     // Route fields extend the output at the top level and in each model and task.
     const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
@@ -1483,7 +1489,9 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
     t.diagnostic(`${command}: fixed=${fixed}, usage=${usageBytes}, routes=${beforeUsage - earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
-    assert.deepEqual(periods.cut, { days: DAYS_HORIZON_DAYS - periods.days.length, weeks: 0, months: 0 });
+    assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
+    assert.equal(periods.cut.months, 0);
+    assert.ok(periods.weeks.length > 0, "the output keeps recent weeks");
     assert.ok(STATUS_OUTPUT_MAX_BYTES - fixed >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${STATUS_OUTPUT_MAX_BYTES - fixed} bytes`);
     assert.deepEqual(self_check.projects, projects);
     assert.deepEqual(estimates.map((row: Record<string, unknown>) => [row.key, row.basis_project]), open.map((item) => [item.key, item.tags.project]));
@@ -2058,7 +2066,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  const added = new Set<string>(["queue", "routes", ...USAGE_FIELDS]);
+  const added = new Set<string>(["queue", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
   assert.deepEqual(top.filter((key) => !added.has(key)), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
   assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
@@ -4040,4 +4048,30 @@ test("bin statusline: the median start stays near a bare Node start", async (t) 
   const verdict = judgeTiming(commandMs, baselineMs);
   t.diagnostic(verdict.detail);
   assert.ok(verdict.ok, verdict.detail);
+});
+
+test("TP-52: estimate accepts new provider IDs and rejects an unknown ID", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  for (const subscription of ["proxy", "cursor", "gemini", "kimi", "together", "proxy_other"]) {
+    const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription, items: [{ key: "open", tags: {} }] }) });
+    assert.equal(run.code, 0, subscription);
+    assert.equal(run.env.data.estimates[0].subscription, subscription);
+    assert.equal(run.env.data.estimates[0].basis, "none");
+  }
+  const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription: "arbitrary", items: [] }) });
+  assert.equal(run.env.error.code, "usage_error");
+});
+
+test("TP-54: statusline stays Claude only with every task provider in status", async (t) => {
+  const w = makeWorld(t);
+  await syncCostTasks(w, THREE_COSTS, TWO_OPEN);
+  await collectOk(w);
+  const status = await cli(w, ["status"]);
+  assert.equal(status.code, 0);
+  assert.equal(status.env.data.provider_estimates.length, 10);
+  const { text } = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
+  assert.match(text, /^Claude wk 40%/);
+  assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);
+  assert.ok(text.trimEnd().length <= 80);
 });
