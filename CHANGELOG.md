@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.9.0
+
 - Add `limits[].windows` to `status` and `usage`. Claude and Codex keep their quota fields. Gemini adds percent windows from `agy`.
 - Add `providers` to `hud` for Codex and Gemini. Keep `hud: 1` and the legacy `codex` field. Add `limits.gemini` to `doctor`.
 - Add the `gemini_limits` switch, off by default. Keep the `app_server` default when no config file exists.
