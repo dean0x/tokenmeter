@@ -6,14 +6,14 @@
 // and statusline included. The one place where the canary of the input is on
 // stdout is the pass-through of record: record copies its stdin, byte for byte.
 //
-// The static checks forbid network code, credential file names and debug output.
-// Only the spawn module can use `child_process`. The command checks verify which commands start a process.
+// The static checks limit network and child process modules to exact source files.
+// They also check credential file names and debug output.
 // The package has no `.jsonl` files outside the fixtures and names no tool that uses it.
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -23,6 +23,8 @@ import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
 import { readHud } from "../src/hud.ts";
+import type { HttpsRequest } from "../src/https.ts";
+import { createKimiAdapter } from "../src/kimi-limits.ts";
 import { readLimitsState } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
 import { AGY_USAGE_ARGS, AGY_VERSION_ARGS } from "../src/spawn.ts";
@@ -609,20 +611,90 @@ test("static: no .jsonl file on disk in src or bin", () => {
   assert.deepEqual(files.filter((file) => file.endsWith(".jsonl")).map((file) => relative(REPO, file)), []);
 });
 
+function kimiCanaryHome(box: Sandbox, expiresAt: number): void {
+  const dir = join(box.home, ".kimi-code", "credentials");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "kimi-code.json"), JSON.stringify({ access_token: `${CANARY}.${randomUUID()}`,
+    refresh_token: `${CANARY}.${randomUUID()}`, expires_at: expiresAt }), { mode: 0o600 });
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  assert.ok(writeAppServerSetting(box.dataDir, "off").ok);
+  assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY.kimi.limits.switchKey, "on").ok);
+}
+
+test("TP-65, TP-66: a Kimi reply saves fixed fields and a bad reply preserves the last good sample", async (t) => {
+  const w = makeWorld(t);
+  kimiCanaryHome(w.sb, Math.floor(NOW / 1_000) + 3_600);
+  let ratio: number | string = 0.25;
+  const transport: HttpsRequest = (_options, respond) => ({ on() {}, destroy() {}, end() {
+    const window = { used_ratio: ratio, reset_time: new Date(NOW + 3_600_000).toISOString() };
+    const body = { usages: { limit_5h: window, limit_month_total: window, limit_month_code: window },
+      boosterWallet: { balance: "canary-7f3e-reply" } };
+    respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      statusCode: 200, headers: { "content-type": "application/json" },
+    }));
+  } });
+  const options = { homeDir: w.sb.home, env: { ...w.sb.env, PATH: w.sb.path("no-bin") }, adapters: { kimi: createKimiAdapter(transport) } };
+  const step = { name: "doctor", args: ["doctor"], stdin: "" } as const;
+  assert.ok((await refresh(w.sb.dataDir, options, DEPS)).ok);
+  const saved = join(w.sb.dataDir, "provider-limits.json");
+  const good = readFileSync(saved, "utf8");
+  assert.equal(asRow(asRow(jsonObject(good).providers)?.kimi)?.good_at, NOW);
+  ratio = "canary-7f3e-bad-ratio";
+  const later = { ...DEPS, nowMs: () => NOW + 300_000 };
+  assert.ok((await refresh(w.sb.dataDir, options, later)).ok);
+  assert.equal(readFileSync(saved, "utf8"), good);
+  const run = await runHere(w, step, later);
+  const limits = asRow(asRow(jsonObject(run.stdout).data)?.limits);
+  assert.deepEqual(limits?.kimi, { switch: "on", last_attempt_at: later.nowMs(), outcome: "bad_percent", state: "unknown" });
+  assertCleanText(run.stdout + run.stderr, "Kimi doctor");
+  assertNoCanaryStored("Kimi refresh", w.sb.dataDir);
+});
+
+for (const [debug, outcome] of [["", "ok"], ["http", "error"]] as const) {
+  test(`TP-65, TP-66: a guarded Kimi child gives ${outcome} without token or reply text`, (t) => {
+    const box = makeSandbox(t);
+    kimiCanaryHome(box, Math.floor(Date.now() / 1_000) + 3_600);
+    const preload = new URL("./fixtures/kimi-refresh-preload.mjs", import.meta.url).href;
+    const env = { ...box.env, PATH: box.path("no-bin"), NODE_DEBUG: debug };
+    const child = runGuardedBin(["doctor"], env, "", [`--import=${preload}`]);
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+    const limits = asRow(asRow(jsonObject(child.stdout).data)?.limits);
+    assert.equal(asRow(limits?.kimi)?.outcome, outcome);
+    assertCleanText(child.stdout + child.stderr, "guarded Kimi doctor");
+    assertNoCanaryStored("guarded Kimi refresh", box.dataDir);
+  });
+}
+
+const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-code-env-0e4f99c69cc27850.json",
+  "api.kimi.com", "api.kimi.ai", "access_token", "expires_at"];
+
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process", ...KIMI_SOURCE_WORDS];
+const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+  [join("src", "https.ts"), ["node:https", "node:tls"]],
+  [join("src", "kimi-limits.ts"), KIMI_SOURCE_WORDS],
+  [join("src", "spawn.ts"), ["child_process"]],
+]);
 
 function moduleSpecifiers(text: string): readonly string[] {
   return Array.from(text.matchAll(/\b(?:from|import|require)\s*(?:\(\s*)?(["'`])([^"'`]+)\1/g), (match) => match[2] ?? "");
 }
 
-function assertNoNetworkModule(text: string, name: string): void {
-  for (const module of NETWORK_MODULES) {
-    const specifier = `node:${module}`;
-    assert.equal(text.includes(specifier), false, `${name} holds ${specifier}`);
+function assertSourceBoundary(text: string, name: string): void {
+  const allowed = SOURCE_GUARD_EXCEPTIONS.get(name) ?? [];
+  for (const word of BANNED_SOURCE_WORDS) {
+    if (!allowed.includes(word)) assert.equal(text.includes(word), false, `${name} holds ${word}`);
+  }
+  for (const specifier of text.match(/node:[a-z0-9_]+/g) ?? []) {
+    if (!allowed.includes(specifier)) {
+      assert.equal(NETWORK_MODULES.includes(specifier.slice("node:".length)), false, `${name} holds ${specifier}`);
+    }
   }
   for (const specifier of moduleSpecifiers(text)) {
     assert.equal(NETWORK_MODULES.includes(specifier), false, `${name} holds ${specifier}`);
   }
+  assert.equal(/fetch\s*\(/.test(text), false, `${name} uses fetch`);
 }
 
 test("static: the network module ban rejects bare and node: specifiers", () => {
@@ -632,21 +704,37 @@ test("static: the network module ban rejects bare and node: specifiers", () => {
     'import "http2";',
     'const http2 = await import("node:http2");',
   ]) {
-    assert.throws(() => assertNoNetworkModule(source, "probe"), /probe holds /, source);
+    assert.throws(() => assertSourceBoundary(source, "probe"), /probe holds /, source);
   }
-  assert.doesNotThrow(() => assertNoNetworkModule('type ProviderKind = "agy" | "https";', "probe"));
+  assert.doesNotThrow(() => assertSourceBoundary('type ProviderKind = "agy" | "https";', "probe"));
 });
 
-test("static: only spawn.ts can use child_process, and no source names network code or credential files", () => {
-  const banned = ["WebSocket", "auth.json", "credentials.json", ".netrc"];
+test("TP-78: the transport has only the exact HTTPS and TLS exceptions", () => {
+  const transport = join("src", "https.ts");
+  const credfile = join("src", "credfile.ts");
+  const allowed = 'import "node:https"; import "node:tls";';
+  assert.doesNotThrow(() => assertSourceBoundary(allowed, transport));
+  assert.throws(() => assertSourceBoundary(allowed, credfile), /holds node:https/);
+  assert.throws(() => assertSourceBoundary('import "https";', transport), /holds https/);
+  assert.throws(() => assertSourceBoundary('import "node:http";', transport), /holds node:http/);
+  assert.throws(() => assertSourceBoundary('const name = "auth.json";', credfile), /holds auth\.json/);
+  assert.throws(() => assertSourceBoundary('fetch("/");', transport), /uses fetch/);
+});
+
+test("TP-78: only the Kimi adapter can name its credential fields, slots and hosts", () => {
+  const adapter = join("src", "kimi-limits.ts");
+  for (const word of KIMI_SOURCE_WORDS) {
+    const probe = JSON.stringify(word);
+    assert.doesNotThrow(() => assertSourceBoundary(probe, adapter));
+    assert.throws(() => assertSourceBoundary(probe, join("src", "https.ts")), /holds /);
+  }
+  assert.throws(() => assertSourceBoundary('import "node:https";', adapter), /holds node:https/);
+});
+
+test("TP-78: source files use only their own guard exceptions", () => {
   const files = readAll(sourceFiles());
   assert.ok(files.length >= 14, "the source files are found");
-  for (const [name, text] of files) {
-    assertNoNetworkModule(text, name);
-    for (const word of banned) assert.equal(text.includes(word), false, `${name} holds ${word}`);
-    assert.equal(/fetch\s*\(/.test(text), false, `${name} uses fetch`);
-    if (name !== join("src", "spawn.ts")) assert.equal(text.includes("child_process"), false, `${name} holds child_process`);
-  }
+  for (const [name, text] of files) assertSourceBoundary(text, name);
 });
 
 test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetch ban stays in force", () => {
@@ -713,21 +801,21 @@ test("TP-59: a test with a credential switch uses only the guarded runner for ch
 test("TP-79: use-only providers have no limit switch, module or destination", (t) => {
   const w = makeWorld(t);
   const src = sourceFiles();
-  for (const id of CREDENTIAL_PROVIDERS) {
-    if (PROVIDERS_REGISTRY[id].limits !== null) continue;
+  const useOnly = CREDENTIAL_PROVIDERS.filter((id) => PROVIDERS_REGISTRY[id].limits === null);
+  assert.ok(useOnly.includes("cursor"), "Cursor stays use-only");
+  for (const id of useOnly) {
     const key = `${id}_limits`;
     assert.ok(!switchKeys.some((entry) => entry === key));
-    const run = runChild(["config", key, "on"], w.sb.env, "");
-    assert.equal(run.code, 2);
+    const run = runGuardedBin(["config", key, "on"], w.sb.env);
+    assert.ifError(run.error);
+    assert.equal(run.signal, null);
+    assert.equal(run.status, 2);
     assert.equal(asRow(jsonObject(run.stdout).error)?.code, "usage_error");
     assert.equal(existsSync(w.sb.dataDir), false);
     assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
-    const destination = id === "kimi" ? /api\.kimi\.com|KIMI_DESTINATION/i : /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i;
-    for (const [name, text] of readAll(src)) assert.doesNotMatch(text, destination, name);
+    assert.equal(SOURCE_GUARD_EXCEPTIONS.has(join("src", `${id}-limits.ts`)), false);
   }
-  if (CREDENTIAL_PROVIDERS.every((id) => PROVIDERS_REGISTRY[id].limits === null)) {
-    for (const name of ["https", "credfile"]) assert.equal(existsSync(join(REPO, "src", `${name}.ts`)), false);
-  }
+  for (const [name, text] of readAll(src)) assert.doesNotMatch(text, /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i, name);
 });
 
 // Use invalid arguments so the real APIs cannot reach a host.

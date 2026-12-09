@@ -7,7 +7,7 @@ Its token counts come from local logs and, when available, from your Codex accou
 Use it to:
 
 - Show the Claude week percent on the Claude Code status line, with a forecast.
-- Read Codex and Gemini limits from the last refresh.
+- Read Codex, Gemini and Kimi limits from the last refresh.
 - Count tokens for today, the week and the month, for each model family.
 - Show how much of the week each finished task used.
 - Estimate how much of the week a new task will use.
@@ -33,7 +33,7 @@ npm run build
 
 ## Credentials and network access
 
-tokenmeter needs no credentials. It does not read credential files or make HTTP calls itself.
+By default, tokenmeter needs no credentials and makes no direct network requests.
 If `app_server` is on, only `refresh` can run `codex --version` and `codex app-server`.
 The Codex CLI can contact OpenAI to get rate limits and daily account token totals.
 The account totals include use from other machines and clients.
@@ -43,6 +43,15 @@ It attempts `agy usage --json` at most once every five minutes per data folder.
 
 Turn on `gemini_limits` in one data folder per machine.
 Each enabled folder has its own schedule, so two folders can make twice as many `agy` calls.
+
+`kimi_limits` is off by default. Only `refresh` reads a Kimi credential file when you turn it on.
+It checks `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`.
+The first file supplies the access token for `https://api.kimi.com/coding/v1/usages`.
+The second file supplies the access token for `https://api.kimi.ai/coding/v1/usages`.
+A non-private file or two slot files give unknown limits and no request.
+tokenmeter does not store, log or refresh the token. It does not read Kimi configuration or use Kimi environment overrides.
+Kimi requests do not use `HTTPS_PROXY`. If Node network diagnostics are on, the refresh skips the request.
+The wallet balance does not appear in the output.
 
 `status`, `usage`, `record` and `statusline` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
@@ -65,21 +74,21 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex and Gemini when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi` and `limits.gemini`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
-| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex` and `gemini`. It can start one detached refresh. |
-| `tokenmeter config` | Prints the effective `app_server` and `gemini_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
+| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `gemini` and `kimi`. It can start one detached refresh. |
+| `tokenmeter config` | Prints the effective `app_server`, `gemini_limits` and `kimi_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 The table lists public commands. `refresh` is an internal command with no output.
-With no `config.json`, `app_server` is on by default and `gemini_limits` is off.
-If a valid file omits a switch, that switch is off. If the file is invalid, both switches are off.
-A config write keeps the other switch value. It keeps the first 16 unknown keys that meet both conditions:
+With no `config.json`, `app_server` is on by default and `gemini_limits` and `kimi_limits` are off.
+If a valid file omits a switch, that switch is off. If the file is invalid, all switches are off.
+A config write keeps the other switch values. It keeps the first 16 unknown keys that meet both conditions:
 
 - The name matches `^[a-z][a-z0-9_]{0,31}$`.
 - The value is `on` or `off`.
@@ -124,8 +133,8 @@ These files supply the saved quota data:
 
 - `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
 - `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
-- `limits-state.json` holds the Gemini attempt result and schedule. `provider-limits.json` holds the last valid Gemini windows.
-- `limits-gemini-YYYY-MM.jsonl` holds Gemini samples for task estimates. `agy-version.json` holds the key for a supported `agy` executable.
+- `limits-state.json` holds the Gemini and Kimi attempt results and schedules. `provider-limits.json` holds the last valid Gemini and Kimi windows.
+- `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl` hold samples for forecasts and task estimates. `agy-version.json` holds the key for a supported `agy` executable.
 - `config.json` holds the refresh switches.
 
 `windows.json` holds task windows and open items. `tasks.jsonl` holds finished task data.
@@ -301,7 +310,7 @@ The `time` field holds epoch milliseconds. Total input is the sum of `inputOther
 The reader records cache reads and writes separately. The `output` field holds the output count.
 The known model IDs are `kimi-code/k3.1-pro` and `kimi-code/kimi-for-coding`. Other model IDs show as `other`.
 The reader does not store session text. Direct use has no task folder.
-Task history can retain raw Kimi totals from relay rows with a task folder. Kimi account limits are not available.
+Task history can retain raw Kimi totals from relay rows with a task folder.
 
 ## Tasks and tags
 
@@ -804,15 +813,17 @@ A folder-attributed Kimi relay row also counts for Kimi task estimates. Direct K
 `spent` is the cost so far in the open window for the item. Rows with unit `pct` have `spent: null`.
 The row with the largest `spent` has `main: true` and comes first. For this choice, `null` counts as zero.
 
-Claude and Codex use transcript tokens. Kimi uses the costs of finished relay tasks when at least five have costs.
-Cursor has no task estimate basis. Kimi has no percent estimate because it has no limit source.
-For a Gemini percent estimate, a finished task must last at least five minutes.
+Claude and Codex use transcript tokens. Cursor has no task estimate basis.
+Read `unit` on every estimate and queue row. Kimi can change units between reads.
+Kimi uses percent if it has a current, usable `main`/`week` limit and fewer than five finished relay tasks with costs.
+Then its estimates use `pct` and its queue uses `pct_window`. Otherwise both use `weighted_tokens`.
+For a Gemini or Kimi percent estimate, a finished task must last at least five minutes.
 It needs a sample on each side, at most 15 minutes away.
 A bracket that crosses a reset or overlaps another known task gives no delta.
 Gemini and Kimi use the 25th, 50th and 90th percentiles of five or more finished tasks for `low`, `typical` and `high`.
 They use tasks with the same `type` tag first. If fewer than five match, they use all tasks with usable costs.
 For unit `pct`, each of `low`, `typical` and `high` is a percent of the provider's pool window.
-For Gemini, this is pool `gemini`, window `week`.
+For Gemini, this is pool `gemini`, window `week`. For Kimi, it is pool `main`, window `week`.
 
 `provider_queue` names its `unit` and `stat`. Codex gives the mean in percent of its week.
 Other non-Claude rows give the sum of medians when all items have a range.
@@ -830,11 +841,11 @@ export TOKENMETER_POOL=combined
 export TOKENMETER_POOL_WEIGHTS=claude=0.5,codex=1
 ```
 
-Use at least two distinct provider IDs. This build accepts `claude`, `codex` and `gemini`.
+Use at least two distinct provider IDs. This build accepts `claude`, `codex`, `gemini` and `kimi`.
 Each weight is a number above 0 and up to 1.
 The combined `pool` has `weights`, `used_pct`, `included_weight` and `excluded`.
 `used_pct` adds each included weight times its window percent. The calculation does not change the weights.
-Claude and Codex use their weekly window. Gemini uses the `gemini` weekly window.
+Claude and Codex use their weekly window. Gemini uses the `gemini` weekly window. Kimi uses the `main` weekly window, if present.
 `included_weight` is the sum of the weights of available windows.
 Each `excluded` entry has the provider `id` and a fixed `reason`.
 If a weighted Claude or Codex subscription has no current week percent, `used_pct` is `null`.
@@ -1112,19 +1123,21 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
   `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
-- If `gemini_limits` is off or absent, Gemini appears only with nonzero `d30` use, even if a saved value exists.
+- If its limit switch is off or absent, Gemini or Kimi appears only with nonzero `d30` use, even if a saved value exists.
   Its row has only `id`, `has_limit: false` and `use_d30`.
-- If `gemini_limits` is on, Gemini has `has_limit: true`.
-  The row does not appear if the last outcome is `missing` and Gemini has no use or saved value.
+- If its limit switch is on, Gemini or Kimi has `has_limit: true`.
+  The row does not appear if the last outcome is `missing` and the provider has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
-  The pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other group names map to `other`.
+  The Gemini pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other Gemini groups map to `other`.
+  Kimi requires the `main` five-hour window and the `main` and `code` month windows in each reply.
+  If the reply has no Kimi week, the other windows can still be known.
   Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
   `windows` omits expired windows. If the last attempt failed, the list is empty.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"negative"` if the used percent falls in the same reset period.
 - Providers without a limit source appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
-  Kimi, Cursor, Together and other proxy use have no limit source.
+  Cursor, Together and other proxy use have no limit source.
 
 ### Provider limits and refresh
 
@@ -1135,15 +1148,16 @@ Read `data.hud` for the format version (1). `data.codex` keeps the same format a
 The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-Read `data.providers` for the current Codex and Gemini limits. This list excludes Claude and omits expired windows.
+Read `data.providers` for the current Codex, Gemini and Kimi limits. This list excludes Claude and omits expired windows.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
-Each window adds `window_minutes`. It has no `source` or `forecast` field.
-`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini`.
+Each window adds `window_minutes`. This value is `null` for a `month` window.
+Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
+`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini` and `data.limits.kimi`.
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
 
 If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
-If the Gemini switch is on and its schedule is due, that schedule can also cause a refresh.
+If a Gemini or Kimi attempt is due and its switch is on, `hud` can also start a refresh.
 Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
 If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
 A full disk or simultaneous calls before the first refresh takes its lock can cause extra refresh starts.
@@ -1163,12 +1177,14 @@ An account request can fail without a change to the limits result.
 tokenmeter config
 tokenmeter config app_server off
 tokenmeter config gemini_limits on
+tokenmeter config kimi_limits on
 ```
 
 `app_server off` prevents new Codex processes. The refresh still reads local Codex logs.
 Saved account totals stay available until they expire.
 Run `tokenmeter config app_server on` to enable both account requests again.
 Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
+Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
 
 For current provider limits, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
 `status` and `usage` read the saved values. They do not start a refresh or any other process.

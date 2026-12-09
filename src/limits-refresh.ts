@@ -41,6 +41,7 @@ const POLICIES: Readonly<Record<ProviderKind, {
 function providerKind(id: RefreshableId): ProviderKind | null {
   switch (id) {
     case "gemini": return "agy";
+    case "kimi": return "https";
     default: id satisfies never; return null;
   }
 }
@@ -130,10 +131,11 @@ async function runStep(pass: Pass, step: ReadStep, now: number): Promise<StepRes
     return refusal(pass, step.id) === "off" ? { reading: err("off") } : null;
   }
   try {
-    const reading = await pass.adapters[step.id].readLimits(ctx);
+    let attemptKey = step.key;
+    const reading = await pass.adapters[step.id].readLimits(ctx, (key) => { attemptKey = key; });
     if (ctx.signal.aborted) return { reading: err("timeout") };
     if (reading.ok || !POLICIES[step.kind].backoff[reading.error].hold) return { reading };
-    const key = step.key ?? await checkKey(pass, step, ctx);
+    const key = attemptKey ?? await checkKey(pass, step, ctx);
     return key === undefined ? { reading } : { reading, key };
   } catch {
     return { reading: err("error") };

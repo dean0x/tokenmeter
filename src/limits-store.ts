@@ -43,7 +43,8 @@ export interface FetchCtx {
 }
 
 export interface ProviderAdapter {
-  readonly readLimits: (ctx: FetchCtx) => Promise<Result<ProviderReading, LimitFailure>>;
+  // Capture the identity used for this attempt, not a replacement that arrives during the request.
+  readonly readLimits: (ctx: FetchCtx, captureHoldKey?: (key: string) => void) => Promise<Result<ProviderReading, LimitFailure>>;
   readonly holdKey: (ctx: FetchCtx) => Result<string, LimitFailure> | Promise<Result<string, LimitFailure>>;
 }
 

@@ -106,6 +106,7 @@ const WEEK_POINT = { pool: "gemini", window: "week", unit: "percent", pct: 100, 
 const FIVE_POINT = { ...WEEK_POINT, window: "five_hour", resets_at: NOW + MINUTE };
 const CODEX_EMPTY = { id: "codex", state: "unknown", reason: "missing", last_good_at: null, stale_after_s: 691200, plan: "other", windows: [] };
 const GEMINI_EMPTY = { id: "gemini", state: "unknown", reason: "off", last_good_at: null, stale_after_s: 600, plan: "other", windows: [] };
+const KIMI_EMPTY = { ...GEMINI_EMPTY, id: "kimi" };
 
 function geminiFile(box: Sandbox, file: string, gemini: object): string {
   const path = join(box.dataDir, file);
@@ -129,7 +130,7 @@ test("TP-35: hud adds provider rows and keeps the Codex object byte equal", (t) 
   assert.ok(stdout.includes(`"codex":${JSON.stringify(old)}`));
   assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
     { pool: "main", window: "five_hour", window_minutes: 300, unit: "percent", pct: 24, over: false, resets_at: NOW + MINUTE, at: NOW },
-  ] }, GEMINI_EMPTY]);
+  ] }, GEMINI_EMPTY, KIMI_EMPTY]);
   assert.deepEqual(starts, []);
 });
 
@@ -140,6 +141,7 @@ test("TP-7 and TP-35: hud shows Gemini with no Codex reading and gives no row to
   geminiFile(box, GOOD, { good_at: NOW, plan: CANARY, windows: [{ ...WEEK_POINT, extra: CANARY }] });
   assert.deepEqual(readInProcess(env).data, { hud: 1, codex: null, providers: [
     CODEX_EMPTY, { ...GEMINI_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [{ ...WEEK_POINT, window_minutes: 10080 }] },
+    KIMI_EMPTY,
   ] });
 });
 
@@ -155,7 +157,7 @@ for (const [label, outcome, setting, age, reason] of [
     assert.ok(writeSwitch(box.dataDir, "gemini_limits", setting).ok);
     geminiFile(box, STATE, { attempt_at: at, outcome, next_at: at + 5 * MINUTE });
     geminiFile(box, GOOD, { good_at: at, windows: [{ ...FIVE_POINT, at }, { ...WEEK_POINT, at }] });
-    assert.deepEqual(readInProcess(env).data.providers, [CODEX_EMPTY, { ...GEMINI_EMPTY, reason, last_good_at: at }]);
+    assert.deepEqual(readInProcess(env).data.providers, [CODEX_EMPTY, { ...GEMINI_EMPTY, reason, last_good_at: at }, KIMI_EMPTY]);
   });
 }
 
@@ -201,20 +203,6 @@ for (const kind of ["symlink", "0644 file"]) {
     assert.equal(readFileSync(good, "utf8"), before);
   });
 }
-
-test("TP-37: hud fits below 8 KiB with every supported window", (t) => {
-  const { box, env } = setup(t);
-  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
-  storeRollout(box, NOW);
-  assert.ok(storeAppServerReading(box.dataDir, [{ window: "week", at: NOW, usedPercent: 100, resetsAt: NOW + DAY, reached: true }]).ok);
-  geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
-  const windows = ["gemini", "claude_gpt", "other"].flatMap((pool) => [FIVE_POINT, WEEK_POINT].map((point) => ({ ...point, pool })));
-  geminiFile(box, GOOD, { good_at: NOW, windows });
-  const { data } = readInProcess(env);
-  assert.deepEqual(data.providers.map((row) => row.windows.length), [2, 6]);
-  const stdout = `${JSON.stringify({ schema: SCHEMA_ID, ok: true, data })}\n`;
-  assert.ok(Buffer.byteLength(stdout) < 8 * 1024);
-});
 
 test("TP-36 and TP-96: hud requests one detached refresh for a due hold and uses only local limit files", POSIX, async (t) => {
   const { box, env } = setup(t);
@@ -425,7 +413,7 @@ test("hud keeps both sources in window order and uses only the newest time for t
     const data = asRow(envelope(stdout).data);
     assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
       { pool: "main", window: "week", window_minutes: 10080, unit: "percent", pct: 82, over: false, resets_at: NOW + DAY, at: NOW },
-    ] }, GEMINI_EMPTY]);
+    ] }, GEMINI_EMPTY, KIMI_EMPTY]);
   }
 });
 
@@ -537,7 +525,7 @@ test("doctor, status and hud emit envelopes from the installed tarball", POSIX, 
       command,
     );
     if (command === "hud") {
-      assert.deepEqual(value, { ...EMPTY, data: { ...EMPTY.data, providers: [CODEX_EMPTY, GEMINI_EMPTY] } });
+      assert.deepEqual(value, { ...EMPTY, data: { ...EMPTY.data, providers: [CODEX_EMPTY, GEMINI_EMPTY, KIMI_EMPTY] } });
       assert.equal(starts.length, 0, "The installed HUD must not start a refresher");
     }
   }

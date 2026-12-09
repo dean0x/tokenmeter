@@ -1,0 +1,1023 @@
+{
+  "schema": "tokenmeter.v1",
+  "ok": true,
+  "data": {
+    "version": 2,
+    "written_at": 1793707200000,
+    "collect": {
+      "at": 1793707200000,
+      "state": "ok",
+      "progress_pct": 100
+    },
+    "subscriptions": [
+      {
+        "id": "claude",
+        "label": "Claude",
+        "endpoint": null,
+        "root": "root_missing",
+        "quota": {
+          "five_hour": {
+            "pct": 12,
+            "resets_at": 1793714400000,
+            "at": 1793707200000
+          },
+          "seven_day": {
+            "pct": 36,
+            "resets_at": 1793966400000,
+            "at": 1793707200000
+          },
+          "source": "record",
+          "unknown": {
+            "five_hour": null,
+            "seven_day": null
+          }
+        },
+        "week": {
+          "start": 1793361600000,
+          "end": 1793966400000,
+          "kind": "reset"
+        },
+        "tokens": {
+          "today": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          },
+          "week": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          },
+          "month": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          }
+        },
+        "forecast": {
+          "burn_pct_per_h": 0.375,
+          "at_reset_pct": 63,
+          "runs_out_at": null,
+          "at": 1793707200000,
+          "basis": "latest sample"
+        },
+        "calibration": null,
+        "account": null
+      },
+      {
+        "id": "codex",
+        "label": "Codex",
+        "endpoint": null,
+        "root": "root_missing",
+        "quota": {
+          "five_hour": {
+            "pct": 18,
+            "resets_at": 1793714400000,
+            "at": 1793707200000
+          },
+          "seven_day": {
+            "pct": 42,
+            "resets_at": 1793966400000,
+            "at": 1793707200000
+          },
+          "source": "appserver",
+          "unknown": {
+            "five_hour": null,
+            "seven_day": null
+          }
+        },
+        "week": {
+          "start": 1793361600000,
+          "end": 1793966400000,
+          "kind": "reset"
+        },
+        "tokens": {
+          "today": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          },
+          "week": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          },
+          "month": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0,
+            "total": 0,
+            "source": "logs"
+          }
+        },
+        "forecast": {
+          "burn_pct_per_h": 0.4375,
+          "at_reset_pct": 73.5,
+          "runs_out_at": null,
+          "at": 1793707200000,
+          "basis": "latest sample"
+        },
+        "calibration": null,
+        "account": null
+      }
+    ],
+    "models": [],
+    "tasks": [],
+    "estimates": [],
+    "provider_estimates": [],
+    "provider_queue": [
+      {
+        "subscription": "codex",
+        "expected": 0,
+        "low": 0,
+        "high": 0,
+        "n_items": 0,
+        "reason": null,
+        "unit": "pct_week",
+        "stat": "mean"
+      },
+      {
+        "subscription": "cursor",
+        "expected": 0,
+        "low": 0,
+        "high": 0,
+        "n_items": 0,
+        "reason": null,
+        "unit": "pct_window",
+        "stat": "sum_p50"
+      },
+      {
+        "subscription": "gemini",
+        "expected": 0,
+        "low": 0,
+        "high": 0,
+        "n_items": 0,
+        "reason": null,
+        "unit": "pct_window",
+        "stat": "sum_p50"
+      },
+      {
+        "subscription": "kimi",
+        "expected": 0,
+        "low": 0,
+        "high": 0,
+        "n_items": 0,
+        "reason": null,
+        "unit": "pct_window",
+        "stat": "sum_p50"
+      }
+    ],
+    "self_check_by_provider": [
+      {
+        "subscription": "codex",
+        "unit": "weighted_tokens",
+        "n": 0,
+        "hit_rate": null,
+        "error_factor": null,
+        "bias": null,
+        "band_low": null,
+        "band_high": null,
+        "width": null,
+        "useful_rate": null,
+        "under_floor": 0,
+        "stages": {},
+        "projects": {}
+      },
+      {
+        "subscription": "kimi",
+        "unit": "weighted_tokens",
+        "n": 0,
+        "hit_rate": null
+      },
+      {
+        "subscription": "gemini",
+        "unit": "pct",
+        "n": 0,
+        "hit_rate": null
+      },
+      {
+        "subscription": "kimi",
+        "unit": "pct",
+        "n": 0,
+        "hit_rate": null
+      }
+    ],
+    "self_check": {
+      "n": 0,
+      "hit_rate": null,
+      "error_factor": null,
+      "bias": null,
+      "band_low": null,
+      "band_high": null,
+      "width": null,
+      "useful_rate": null,
+      "under_floor": 0,
+      "stages": {},
+      "projects": {}
+    },
+    "pool": {
+      "mode": "separate"
+    },
+    "queue": {
+      "count": 0,
+      "expected_pct": 0,
+      "low_pct": 0,
+      "high_pct": 0,
+      "likely_low_pct": 0,
+      "likely_high_pct": 0,
+      "spent_pct": 0
+    },
+    "routes": [
+      {
+        "id": "proxy",
+        "label": "Proxy",
+        "root": "root_missing",
+        "tokens": {
+          "today": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "week": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "month": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          }
+        }
+      },
+      {
+        "id": "cursor",
+        "label": "Cursor",
+        "root": "root_missing",
+        "tokens": {
+          "today": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "week": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "month": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          }
+        }
+      },
+      {
+        "id": "kimi",
+        "label": "Kimi",
+        "root": "root_missing",
+        "tokens": {
+          "today": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "week": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "month": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          }
+        }
+      }
+    ],
+    "rolling": {
+      "today": "2026-11-03",
+      "d1": {
+        "start": "2026-11-03",
+        "end": "2026-11-03",
+        "complete": false,
+        "providers": [
+          {
+            "id": "claude",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "codex",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "cursor",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "gemini",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "kimi",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "together",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "proxy_other",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          }
+        ],
+        "total": {
+          "raw": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "in": 0,
+          "out": 0
+        },
+        "models": [],
+        "models_other": {
+          "count": 0
+        }
+      },
+      "d7": {
+        "start": "2026-10-28",
+        "end": "2026-11-03",
+        "complete": false,
+        "providers": [
+          {
+            "id": "claude",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "codex",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "cursor",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "gemini",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "kimi",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "together",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "proxy_other",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          }
+        ],
+        "total": {
+          "raw": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "in": 0,
+          "out": 0
+        },
+        "models": [],
+        "models_other": {
+          "count": 0
+        }
+      },
+      "d30": {
+        "start": "2026-10-05",
+        "end": "2026-11-03",
+        "complete": false,
+        "providers": [
+          {
+            "id": "claude",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "codex",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "cursor",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "gemini",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "kimi",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "together",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          },
+          {
+            "id": "proxy_other",
+            "raw": {
+              "input": 0,
+              "cache_write": 0,
+              "cache_write_1h": 0,
+              "cache_read": 0,
+              "output": 0,
+              "weighted": 0
+            },
+            "in": 0,
+            "out": 0,
+            "cache_hit_rate": null
+          }
+        ],
+        "total": {
+          "raw": {
+            "input": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "output": 0,
+            "weighted": 0
+          },
+          "in": 0,
+          "out": 0
+        },
+        "models": [],
+        "models_other": {
+          "count": 0
+        }
+      }
+    },
+    "rolling_error": null,
+    "limits": [
+      {
+        "id": "claude",
+        "has_limit": true,
+        "use_d30": {
+          "in": 0,
+          "out": 0
+        },
+        "five_hour": {
+          "pct": 12,
+          "resets_at": 1793714400000,
+          "at": 1793707200000,
+          "source": "record"
+        },
+        "seven_day": {
+          "pct": 36,
+          "resets_at": 1793966400000,
+          "at": 1793707200000,
+          "source": "record"
+        },
+        "unknown": {
+          "five_hour": null,
+          "seven_day": null
+        },
+        "forecast": {
+          "five_hour": null,
+          "seven_day": {
+            "burn_pct_per_h": 0.375,
+            "at_reset_pct": 63,
+            "runs_out_at": null,
+            "at": 1793707200000,
+            "basis": "latest sample"
+          }
+        },
+        "windows": [
+          {
+            "pct": 12,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "record",
+            "pool": "main",
+            "unit": "percent",
+            "over": false,
+            "window": "five_hour",
+            "forecast": null
+          },
+          {
+            "pct": 36,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "record",
+            "pool": "main",
+            "unit": "percent",
+            "over": false,
+            "window": "week",
+            "forecast": {
+              "burn_pct_per_h": 0.375,
+              "at_reset_pct": 63,
+              "runs_out_at": null,
+              "at": 1793707200000,
+              "basis": "latest sample"
+            }
+          }
+        ]
+      },
+      {
+        "id": "codex",
+        "has_limit": true,
+        "use_d30": {
+          "in": 0,
+          "out": 0
+        },
+        "five_hour": {
+          "pct": 18,
+          "resets_at": 1793714400000,
+          "at": 1793707200000,
+          "source": "appserver"
+        },
+        "seven_day": {
+          "pct": 42,
+          "resets_at": 1793966400000,
+          "at": 1793707200000,
+          "source": "appserver"
+        },
+        "unknown": {
+          "five_hour": null,
+          "seven_day": null
+        },
+        "forecast": {
+          "five_hour": {
+            "burn_pct_per_h": 6,
+            "at_reset_pct": 30,
+            "runs_out_at": null,
+            "at": 1793707200000,
+            "basis": "latest sample"
+          },
+          "seven_day": {
+            "burn_pct_per_h": 0.4375,
+            "at_reset_pct": 73.5,
+            "runs_out_at": null,
+            "at": 1793707200000,
+            "basis": "latest sample"
+          }
+        },
+        "windows": [
+          {
+            "pct": 18,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "appserver",
+            "pool": "main",
+            "unit": "percent",
+            "over": false,
+            "window": "five_hour",
+            "forecast": {
+              "burn_pct_per_h": 6,
+              "at_reset_pct": 30,
+              "runs_out_at": null,
+              "at": 1793707200000,
+              "basis": "latest sample"
+            }
+          },
+          {
+            "pct": 42,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "appserver",
+            "pool": "main",
+            "unit": "percent",
+            "over": false,
+            "window": "week",
+            "forecast": {
+              "burn_pct_per_h": 0.4375,
+              "at_reset_pct": 73.5,
+              "runs_out_at": null,
+              "at": 1793707200000,
+              "basis": "latest sample"
+            }
+          }
+        ]
+      },
+      {
+        "id": "gemini",
+        "has_limit": true,
+        "use_d30": {
+          "in": 0,
+          "out": 0
+        },
+        "last_good_at": 1793707200000,
+        "state": "known",
+        "reason": null,
+        "plan": "other",
+        "windows": [
+          {
+            "pool": "gemini",
+            "window": "five_hour",
+            "pct": 100,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "gemini",
+            "window": "week",
+            "pct": 100,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "claude_gpt",
+            "window": "five_hour",
+            "pct": 100,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "claude_gpt",
+            "window": "week",
+            "pct": 100,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "other",
+            "window": "five_hour",
+            "pct": 100,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "other",
+            "window": "week",
+            "pct": 100,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          }
+        ]
+      },
+      {
+        "id": "kimi",
+        "has_limit": true,
+        "use_d30": {
+          "in": 0,
+          "out": 0
+        },
+        "last_good_at": 1793707200000,
+        "state": "known",
+        "reason": null,
+        "plan": "other",
+        "windows": [
+          {
+            "pool": "main",
+            "window": "five_hour",
+            "pct": 25,
+            "resets_at": 1793714400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "main",
+            "window": "week",
+            "pct": 50,
+            "resets_at": 1793966400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "main",
+            "window": "month",
+            "pct": 75,
+            "resets_at": 1796126400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          },
+          {
+            "pool": "code",
+            "window": "month",
+            "pct": 100,
+            "resets_at": 1796126400000,
+            "at": 1793707200000,
+            "source": "provider",
+            "forecast": null,
+            "forecast_reason": "few_samples",
+            "unit": "percent",
+            "over": false
+          }
+        ]
+      }
+    ],
+    "periods": {
+      "week_start": "mon",
+      "days": [],
+      "weeks": [],
+      "months": [],
+      "cut": {
+        "days": 0,
+        "weeks": 0,
+        "months": 0
+      }
+    },
+    "periods_error": null
+  }
+}

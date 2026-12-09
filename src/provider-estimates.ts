@@ -193,22 +193,28 @@ function percentileRange(item: EstimateItem, subscription: RegistryId, costs: Co
     high: percentile(cohort, 0.9), spent, n: cohort.length };
 }
 
+function estimateUnit(subscription: RegistryId, context: Context): Prediction["unit"] {
+  if (subscription !== "kimi") return "pct";
+  const percent = context.percent.get(subscription);
+  if (percent === undefined || percent.reason === "off" || percent.reason === "no_limits") return "weighted_tokens";
+  return context.kimi.all.length >= MIN_TASKS ? "weighted_tokens" : "pct";
+}
+
 export function otherEstimates(subscription: Exclude<RegistryId, TranscriptId>, items: readonly EstimateItem[], context: Context): readonly ProviderEstimate[] {
   const percent = context.percent.get(subscription);
-  return items.map((item) => {
-    if (subscription === "kimi" && context.kimi.all.length >= MIN_TASKS)
-      return percentileRange(item, subscription, context.kimi, "weighted_tokens", "few_tasks");
-    if (percent !== undefined) return percentileRange(item, subscription, percent.costs, "pct", percent.reason);
-    return subscription === "kimi"
-      ? none(item, subscription, "weighted_tokens", context.kimi.all.length === 0 ? "no_limits" : "few_tasks", item.spent ?? null, context.kimi.all.length)
-      : none(item, subscription, "pct", "no_limits", null);
-  });
+  const unit = estimateUnit(subscription, context);
+  if (unit === "weighted_tokens") {
+    const reason = context.kimi.all.length === 0 ? "no_limits" : "few_tasks";
+    return items.map((item) => percentileRange(item, subscription, context.kimi, unit, reason));
+  }
+  return items.map((item) => percent === undefined ? none(item, subscription, unit, "no_limits", null)
+    : percentileRange(item, subscription, percent.costs, unit, percent.reason));
 }
 
 type Calibrations = Readonly<Record<TranscriptId, Calibration>>;
 
-function queueOf(subscription: Exclude<RegistryId, TranscriptId>, rows: readonly ProviderEstimate[]): ProviderQueue {
-  const unit = PROVIDERS_REGISTRY[subscription].estimateBasis === "tokens" ? "weighted_tokens" : "pct_window";
+function queueOf(subscription: Exclude<RegistryId, TranscriptId>, rows: readonly ProviderEstimate[], context: Context): ProviderQueue {
+  const unit = estimateUnit(subscription, context) === "pct" ? "pct_window" : "weighted_tokens";
   let expected = 0;
   let low = 0;
   let high = 0;
@@ -247,7 +253,7 @@ export function buildProviderEstimates(
     } else {
       const estimates = otherEstimates(id, spent, context);
       rows.set(id, estimates);
-      queue.push(queueOf(id, estimates));
+      queue.push(queueOf(id, estimates, context));
     }
   }
   return { rows: items.flatMap((_, i) => {

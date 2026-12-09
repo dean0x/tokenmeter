@@ -222,6 +222,12 @@
         "unit": "pct",
         "n": 0,
         "hit_rate": null
+      },
+      {
+        "subscription": "kimi",
+        "unit": "pct",
+        "n": 0,
+        "hit_rate": null
       }
     ],
     "self_check": {

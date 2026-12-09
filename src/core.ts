@@ -242,6 +242,8 @@ const FIVE_HOUR_WINDOW = { ...CLAUDE_FIVE_HOUR, maxAheadMs: FIVE_HOUR_MS + RESET
 const PERCENT_WINDOWS = [FIVE_HOUR_WINDOW, WEEK_WINDOW] as const;
 const MAIN_WEEK = { pool: "main", window: "week" } as const;
 const GEMINI_INTERVAL_MS = 5 * MINUTE_MS;
+const KIMI_INTERVAL_MS = 5 * MINUTE_MS;
+const MONTH_WINDOW = { key: "month", maxAheadMs: MONTH_MAX_AHEAD_MS, unit: "percent" } as const;
 
 // Declaration order is the route and view order.
 export const PROVIDERS_REGISTRY = {
@@ -288,7 +290,11 @@ export const PROVIDERS_REGISTRY = {
   kimi: {
     label: "Kimi",
     roles: { route: true, transcript: false, view: true, scan: true },
-    limits: null,
+    limits: {
+      source: "provider", switchKey: "kimi_limits", intervalMs: KIMI_INTERVAL_MS, staleAfterMs: 2 * KIMI_INTERVAL_MS,
+      pools: [{ id: "main", windows: [...PERCENT_WINDOWS, MONTH_WINDOW] }, { id: "code", windows: [MONTH_WINDOW] }],
+      poolWindow: MAIN_WEEK,
+    },
     estimateBasis: "tokens",
   },
   together: {

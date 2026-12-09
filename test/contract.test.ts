@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
-import { asRow, SCHEMA_ID } from "../src/core.ts";
+import { asRow, ok, SCHEMA_ID } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
+import type { HttpsRequest } from "../src/https.ts";
 import { readHud } from "../src/hud.ts";
+import { createKimiAdapter } from "../src/kimi-limits.ts";
+import type { ProviderWindow } from "../src/limits-store.ts";
 import { parseStatusline, recordStatuslineQuota, storeAppServerReading } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
 import { writeFakeAgy } from "./fixtures/fake-agy.mjs";
@@ -51,6 +55,7 @@ function assertGolden(name: string, reply: unknown): void {
   const path = join(import.meta.dirname, "fixtures", "contract", `${name}.json`);
   const actual = `${JSON.stringify(reply, null, 2)}\n`;
   if (process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
+  assert.ok(existsSync(path), `Missing contract fixture: ${name}`);
   assert.equal(actual, readFileSync(path, "utf8"), `${name} changed`);
 }
 
@@ -103,4 +108,72 @@ test("TP-83: status and HUD producer replies match the fixed-clock fixtures", { 
   assertGolden("status-providers", status);
   assertGolden("hud-providers", withCodex);
   assertGolden("hud-codex-null", noCodex);
+});
+
+function seedKimiSignIn(box: Sandbox): void {
+  const dir = join(box.home, ".kimi-code", "credentials");
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  writeFileSync(join(dir, "kimi-code.json"), JSON.stringify({
+    access_token: randomUUID(), expires_at: FIVE_RESET / 1_000,
+  }), { mode: 0o600 });
+}
+
+const kimiTransport: HttpsRequest = (_options, respond) => ({
+  on() {},
+  destroy() {},
+  end() {
+    const window = (used_ratio: number, reset: number) => ({ used_ratio, reset_time: new Date(reset).toISOString() });
+    const body = { usages: {
+      limit_5h: window(0.25, FIVE_RESET),
+      limit_7d: window(0.5, WEEK_RESET),
+      limit_month_total: window(0.75, NOW + 28 * 24 * HOUR),
+      limit_month_code: window(1, NOW + 28 * 24 * HOUR),
+    } };
+    respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      statusCode: 200, headers: { "content-type": "application/json" },
+    }));
+  },
+});
+
+const GEMINI_WINDOWS: readonly ProviderWindow[] = ["gemini", "claude_gpt", "other"].flatMap((pool) =>
+  ([["five_hour", FIVE_RESET], ["week", WEEK_RESET]] as const).map(([window, resets_at]) => ({
+    pool, window, resets_at, unit: "percent", pct: 100, over: false, at: NOW,
+  })));
+
+const KIMI_WINDOWS = [["main", "five_hour"], ["main", "week"], ["main", "month"], ["code", "month"]];
+
+test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fits below 8 KiB", async (t) => {
+  const box = makeSandbox(t);
+  const env = { ...box.env, PATH: box.path("no-bin") };
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  seedKimiSignIn(box);
+  assert.ok(writeAppServerSetting(box.dataDir, "off", DEPS).ok);
+  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on", DEPS).ok);
+  assert.ok(writeSwitch(box.dataDir, "kimi_limits", "on", DEPS).ok);
+  const adapters = { kimi: createKimiAdapter(kimiTransport), gemini: {
+    holdKey: () => assert.fail("A first refresh has no hold"),
+    readLimits: async () => ok({ plan: "other" as const, windows: GEMINI_WINDOWS }),
+  } };
+  assert.ok((await refresh(box.dataDir, { homeDir: box.home, env, adapters }, DEPS)).ok);
+  seedLegacy(box.dataDir);
+
+  const hudReply = hud(env);
+  assert.deepEqual(hudReply.data.providers.map(({ windows }) => windows.length), [2, 6, 4]);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(hudReply)}\n`) < 8 * 1024);
+  const kimiHud = hudReply.data.providers.find(({ id }) => id === "kimi");
+  assert.equal(kimiHud?.state, "known");
+  assert.deepEqual(kimiHud?.windows.map(({ pool, window }) => [pool, window]), KIMI_WINDOWS);
+  assert.deepEqual(kimiHud?.windows.filter(({ window }) => window === "month").map(({ window_minutes }) => window_minutes), [null, null]);
+
+  await run(box, ["collect"]);
+  const status = await run(box, ["status", "--week-start", "mon"]);
+  const limits = asRow(asRow(status)?.data)?.limits;
+  assert.ok(Array.isArray(limits));
+  const kimiStatus = asRow(limits.find((entry: unknown) => asRow(entry)?.id === "kimi"));
+  assert.equal(kimiStatus?.state, "known");
+  assert.ok(Array.isArray(kimiStatus.windows));
+  assert.deepEqual(kimiStatus.windows.map((entry: unknown) => [asRow(entry)?.pool, asRow(entry)?.window]), KIMI_WINDOWS);
+
+  await t.test("status matches the enabled Kimi fixture", () => assertGolden("status-kimi", status));
+  await t.test("HUD matches the enabled Kimi fixture", () => assertGolden("hud-kimi", hudReply));
 });

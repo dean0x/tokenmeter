@@ -49,8 +49,8 @@ test("TP-44 and TP-94: weights accept two or all registry limit ids without a re
   assert.deepEqual(poolFromEnv(env("combined", "gemini=.5,claude=.25")), {
     mode: "combined", weights: { claude: 0.25, gemini: 0.5 },
   });
-  assert.deepEqual(poolFromEnv(env("combined", "gemini=.5,codex=1,claude=.25")), {
-    mode: "combined", weights: { claude: 0.25, codex: 1, gemini: 0.5 },
+  assert.deepEqual(poolFromEnv(env("combined", "gemini=.5,kimi=.75,codex=1,claude=.25")), {
+    mode: "combined", weights: { claude: 0.25, codex: 1, gemini: 0.5, kimi: 0.75 },
   });
 });
 
@@ -88,7 +88,6 @@ test("pool: combined with bad weights falls back to separate with pool_weights_b
     "claude=1,codex=1,gemini=1,gemini=1",
     "claude=1,__proto__=1",
     "gemini=1,constructor=1",
-    "claude=1,kimi=1",
     "gemini=1,cursor=1",
     "1,1",
     "claude==1,codex=1",
