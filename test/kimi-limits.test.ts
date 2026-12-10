@@ -341,16 +341,32 @@ for (const [name, detail] of [
   });
 }
 
-test("a zero ratio with no reset ignores the counts", async (t) => {
-  const usages = { limit_7d: { used_ratio: 0 } };
-  const bare = setup(t, usages);
-  const counted = setup(t, usages, 200, { usage: { limit: "1", used: "1", resetTime: iso(WEEK_RESET) } });
-  bare.put();
-  counted.put();
-  const expected = await bare.adapter.readLimits(bare.ctx);
-  assert.equal(expected.ok, false);
-  assert.deepEqual(await counted.adapter.readLimits(counted.ctx), expected);
+test("a zero week ratio with no reset returns only bad_reset, also with counts", async (t) => {
+  const s = setup(t, { limit_7d: { used_ratio: 0 } }, 200, { usage: { limit: "1", used: "1", resetTime: iso(WEEK_RESET) } });
+  s.put();
+  assert.deepEqual(await s.adapter.readLimits(s.ctx), err("bad_reset"));
 });
+
+for (const [name, usage, pct] of [
+  ["a bad used count and a good remaining count", { limit: "100", used: "4.5", remaining: "40" }, 0],
+  ["counts from another period", { limit: "100", used: "40", resetTime: iso(WEEK_RESET - 5_001) }, 0],
+  ["a reset exactly 5 s apart", { limit: "100", used: "40", resetTime: iso(WEEK_RESET + 5_000) }, 40],
+] as const) {
+  test(`a zero week ratio with ${name} gives ${pct} percent`, async (t) => {
+    const points = await readPoints(t, { limit_7d: RATIO_ZERO.limit_7d },
+      { usage: { resetTime: iso(WEEK_RESET), ...usage } });
+    assert.deepEqual(points, [["main", "week", pct, WEEK_RESET]]);
+  });
+}
+
+for (const [index, pct] of [[15, 40], [16, 0]] as const) {
+  test(`a five-hour count entry at index ${index} gives ${pct} percent`, async (t) => {
+    const filler = Array.from({ length: index }, () => fiveHourCount({ limit: "100", used: "90" }, 60));
+    const points = await readPoints(t, { limit_5h: RATIO_ZERO.limit_5h },
+      { limits: [...filler, fiveHourCount({ limit: "100", used: "40", resetTime: iso(RESET) })] });
+    assert.deepEqual(points, [["main", "five_hour", pct, RESET]]);
+  });
+}
 
 test("a count list that is not an array leaves a zero ratio at zero", async (t) => {
   const points = await readPoints(t, { limit_5h: RATIO_ZERO.limit_5h },
