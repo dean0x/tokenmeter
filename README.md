@@ -1129,8 +1129,8 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   The row does not appear if the last outcome is `missing` and the provider has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
   The Gemini pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other Gemini groups map to `other`.
-  Kimi requires the `main` five-hour window and the `main` and `code` month windows in each reply.
-  If the reply has no Kimi week, the other windows can still be known.
+  A Kimi reply can omit any window. The other windows can still be known. A reply with no known window is `shape`.
+  If a Kimi five-hour or week ratio is 0, tokenmeter reads the count fields of the same reset period.
   Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
   `windows` omits expired windows. If the last attempt failed, the list is empty.

@@ -22,7 +22,7 @@ const USAGES = { limit_5h: ENTRY, limit_month_total: ENTRY, limit_month_code: EN
 const DEFAULT_FILE = "kimi-code.json";
 const GLOBAL_FILE = "kimi-code-env-0e4f99c69cc27850.json";
 
-function setup(t: TestContext, usages: unknown = USAGES, statusCode = 200) {
+function setup(t: TestContext, usages: unknown = USAGES, statusCode = 200, counts: Readonly<Record<string, unknown>> = {}) {
   const box = makeSandbox(t);
   const dir = join(box.home, ".kimi-code", "credentials");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -30,7 +30,7 @@ function setup(t: TestContext, usages: unknown = USAGES, statusCode = 200) {
   const transport: HttpsRequest = (options, respond) => {
     calls.push(options);
     return { on() {}, destroy() {}, end() {
-      respond(Object.assign(Readable.from([Buffer.from(JSON.stringify({ usages,
+      respond(Object.assign(Readable.from([Buffer.from(JSON.stringify({ ...counts, usages,
         boosterWallet: { balance: "canary-7f3e-wallet" }, plan: "canary-7f3e-plan",
       }))]), { statusCode, headers: { "content-type": "application/json" } }));
     } };
@@ -264,12 +264,99 @@ for (const [name, entry, code] of [
 }
 
 for (const missing of Object.keys(USAGES)) {
-  test(`TP-68: a reply without ${missing} is unknown`, async (t) => {
+  test(`a reply without ${missing} keeps the other windows`, async (t) => {
     const s = setup(t, Object.fromEntries(Object.entries(USAGES).filter(([key]) => key !== missing)));
     s.put();
-    assert.deepEqual(await s.adapter.readLimits(s.ctx), err("shape"));
+    const result = await s.adapter.readLimits(s.ctx);
+    assert.ok(result.ok);
+    const expected = [["limit_5h", "main", "five_hour"], ["limit_month_total", "main", "month"],
+      ["limit_month_code", "code", "month"]].filter(([key]) => key !== missing).map(([, pool, window]) => [pool, window, 25]);
+    assert.deepEqual(result.value.windows.map(({ pool, window, pct }) => [pool, window, pct]), expected);
   });
 }
+
+const WEEK_RESET = NOW + 3 * 86_400_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const fiveHourCount = (detail: unknown, duration = 300) =>
+  ({ window: { duration, timeUnit: "TIME_UNIT_MINUTE" }, detail });
+const RATIO_ZERO = {
+  limit_5h: { used_ratio: 0, reset_time: iso(RESET) },
+  limit_7d: { used_ratio: 0, reset_time: iso(WEEK_RESET) },
+};
+
+async function readPoints(t: TestContext, usages: unknown, counts: Readonly<Record<string, unknown>>) {
+  const s = setup(t, usages, 200, counts);
+  s.put();
+  const result = await s.adapter.readLimits(s.ctx);
+  assert.ok(result.ok);
+  assert.equal(s.calls.length, 1);
+  return result.value.windows.map(({ pool, window, pct, resets_at }) => [pool, window, pct, resets_at]);
+}
+
+test("a reply with no month windows (CodexBar 5221) gives the short windows", async (t) => {
+  const points = await readPoints(t, RATIO_ZERO, {
+    usage: { limit: "100", remaining: "100", resetTime: iso(WEEK_RESET) },
+    limits: [fiveHourCount({ limit: "100", remaining: "100", resetTime: iso(RESET) })],
+  });
+  assert.deepEqual(points, [["main", "five_hour", 0, RESET], ["main", "week", 0, WEEK_RESET]]);
+});
+
+test("a zero ratio with use in the same-period counts (CodexBar 3754) gives the count use", async (t) => {
+  const points = await readPoints(t, RATIO_ZERO, {
+    usage: { limit: "100", used: "19", remaining: "81", resetTime: "2026-12-11T00:00:01.449979Z" },
+    limits: [fiveHourCount({ limit: "100", used: "1", remaining: "99", resetTime: "2026-12-08T00:01:01.449979Z" })],
+  });
+  assert.deepEqual(points, [["main", "five_hour", 1, RESET], ["main", "week", 19, WEEK_RESET]]);
+});
+
+test("a zero ratio with only limit and remaining counts gives their difference", async (t) => {
+  const points = await readPoints(t, RATIO_ZERO, {
+    usage: { limit: 200, remaining: 150, resetTime: iso(WEEK_RESET) },
+    limits: [fiveHourCount({ limit: "100" }, 60), fiveHourCount({ limit: "100", remaining: "75", resetTime: iso(RESET) })],
+  });
+  assert.deepEqual(points, [["main", "five_hour", 25, RESET], ["main", "week", 25, WEEK_RESET]]);
+});
+
+test("a nonzero ratio wins over the counts, and a zero month ratio stays zero", async (t) => {
+  const points = await readPoints(t, { limit_5h: { used_ratio: 0.5, reset_time: iso(RESET) },
+    limit_month_total: { used_ratio: 0, reset_time: iso(WEEK_RESET) } }, {
+    usage: { limit: "100", used: "90", resetTime: iso(WEEK_RESET) },
+    limits: [fiveHourCount({ limit: "100", used: "10", resetTime: iso(RESET) })],
+  });
+  assert.deepEqual(points, [["main", "five_hour", 50, RESET], ["main", "month", 0, WEEK_RESET]]);
+});
+
+for (const [name, detail] of [
+  ["another quota period", { limit: "100", used: "40", resetTime: iso(RESET + 5_001) }],
+  ["a zero limit", { limit: "0", used: "40", resetTime: iso(RESET) }],
+  ["remaining above the limit", { limit: "100", remaining: "101", resetTime: iso(RESET) }],
+  ["a fractional count", { limit: "100", used: "4.5", resetTime: iso(RESET) }],
+  ["a negative count", { limit: 100, used: -1, resetTime: iso(RESET) }],
+  ["no reset", { limit: "100", used: "40" }],
+  ["no counts", { resetTime: iso(RESET) }],
+] as const) {
+  test(`a zero ratio stays zero for counts with ${name}`, async (t) => {
+    const points = await readPoints(t, { limit_5h: RATIO_ZERO.limit_5h }, { limits: [fiveHourCount(detail)] });
+    assert.deepEqual(points, [["main", "five_hour", 0, RESET]]);
+  });
+}
+
+test("a zero ratio with no reset ignores the counts", async (t) => {
+  const usages = { limit_7d: { used_ratio: 0 } };
+  const bare = setup(t, usages);
+  const counted = setup(t, usages, 200, { usage: { limit: "1", used: "1", resetTime: iso(WEEK_RESET) } });
+  bare.put();
+  counted.put();
+  const expected = await bare.adapter.readLimits(bare.ctx);
+  assert.equal(expected.ok, false);
+  assert.deepEqual(await counted.adapter.readLimits(counted.ctx), expected);
+});
+
+test("a count list that is not an array leaves a zero ratio at zero", async (t) => {
+  const points = await readPoints(t, { limit_5h: RATIO_ZERO.limit_5h },
+    { limits: { 0: fiveHourCount({ limit: "100", used: "40", resetTime: iso(RESET) }) } });
+  assert.deepEqual(points, [["main", "five_hour", 0, RESET]]);
+});
 
 test("a reply with no recognized window is unknown", async (t) => {
   const s = setup(t, { ignored: ENTRY });
