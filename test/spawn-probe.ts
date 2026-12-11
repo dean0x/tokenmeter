@@ -33,7 +33,7 @@ export function observeStarts<T>(
 }
 
 export function probeStarts(
-  box: Sandbox, command: "hud" | "record" | "status" | "statusline" | "usage", env: NodeJS.ProcessEnv, input = "",
+  box: Sandbox, command: "hud" | "record" | "sessions" | "status" | "statusline" | "usage", env: NodeJS.ProcessEnv, input = "",
 ): { readonly stdout: string; readonly starts: readonly unknown[] } {
   const { result: child, starts } = observeStarts(box, command, (preload) =>
     spawnSync(process.execPath, [preload, BIN, command], { env, input, encoding: "utf8", timeout: 2_000 }));
