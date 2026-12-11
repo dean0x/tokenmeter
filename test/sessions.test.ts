@@ -275,9 +275,9 @@ function codexCount(total: number, window: number, at = NOW) {
   } } };
 }
 
-function kimiUsage(fields = {}) {
+function kimiUsage(fields = {}, counts = {}) {
   return { type: "usage.record", time: NOW, usageScope: "turn", agentId: "main", model: KIMI_MODEL, ...fields,
-    usage: { inputOther: 5, inputCacheRead: 10, inputCacheCreation: 15, output: 25 } };
+    usage: { inputOther: 5, inputCacheRead: 10, inputCacheCreation: 15, output: 25, ...counts } };
 }
 
 function sessionData(roots: sessions.SessionRoots, options?: sessions.SessionReadOptions, deps = DEPS) {
@@ -330,8 +330,10 @@ test("TP-9 to TP-11: each Codex rollout uses the last request total and its log 
 
 test("TP-12 and TP-43: Kimi reads main turns and uses an exact model window only", (t) => {
   const { file, roots } = sandbox(t);
-  file(kimiWire(1), NOW, jsonl(kimiUsage(), kimiUsage({ agentId: "worker" }), kimiUsage({ usageScope: "session" }),
-    kimiUsage({ time: String(NOW) }), { ...kimiUsage(), usage: { ...kimiUsage().usage, output: -1 } }));
+  const otherCounts = { inputOther: 40 };
+  file(kimiWire(1), NOW, jsonl(kimiUsage(), kimiUsage({ agentId: "worker" }, otherCounts),
+    kimiUsage({ usageScope: "session" }, otherCounts), kimiUsage({ time: String(NOW) }, otherCounts),
+    kimiUsage({}, { ...otherCounts, output: -1 }), kimiUsage({}, { inputOther: TOKEN_MAX })));
   file(kimiWire(2), NOW - 1000, jsonl(kimiUsage({ model: KIMI_MODEL.toUpperCase() })));
   const result = (options?: sessions.SessionReadOptions) => sessionData(roots, options).sessions
     .map(({ tokens, window, window_source, percent, reason }) => [tokens, window, window_source, percent, reason]);
@@ -428,6 +430,17 @@ test("TP-13: only the private, one-link Kimi wire reaches the reader", (t) => {
   assert.deepEqual(data.sessions.map(({ tokens }) => tokens), [30]);
 });
 
+test("Kimi checks file privacy again when it opens a wire", (t) => {
+  const { roots, file } = sandbox(t);
+  const wire = file(kimiWire(1), NOW, jsonl(kimiUsage()));
+  const data = sessionData(roots, { readRows: (path, options, _onRow, deps) => {
+    assert.equal(path, wire);
+    chmodSync(wire, 0o640);
+    return readRows(path, options, () => assert.fail("unexpected row"), deps);
+  } });
+  assert.deepEqual(data.sessions.map(({ tokens, reason }) => [tokens, reason]), [[null, "unreadable"]]);
+});
+
 test("TP-18: a relative root is unsafe and does not stop another provider", (t) => {
   const { roots, file } = sandbox(t);
   file(codexRollout("one"), NOW, jsonl(codexCount(25, 100)));
@@ -456,6 +469,16 @@ test("TP-22: the command deadline stops a Claude walk and skips later walks", (t
   assert.deepEqual(data.providers.filter(({ state }) => state === "incomplete").map(({ id }) => id), ["claude", "codex", "kimi"]);
   assert.ok(data.sessions.length > 0 && data.sessions.length < 8);
   assert.ok(data.sessions.every(({ provider, reason, tokens }) => provider === "claude" && reason === "read_budget" && tokens === null));
+});
+
+test("a one-second walk deadline does not stop the next provider", (t) => {
+  const { roots, file } = sandbox(t);
+  for (let i = 0; i < 12; i += 1) file(["claude", "project", `${i}.jsonl`], NOW, jsonl(CLAUDE_USAGE));
+  file(codexRollout("recent"), NOW, jsonl(codexCount(25, 100)));
+  let checks = 0;
+  const data = sessionData(roots, {}, { ...DEPS, nowMs: () => ++checks <= 6 ? NOW : NOW + 1_000 });
+  assert.deepEqual(data.providers.slice(0, 2), [{ id: "claude", state: "incomplete" }, { id: "codex", state: "scanned" }]);
+  assert.equal(data.sessions.find(({ provider }) => provider === "codex")?.tokens, 25);
 });
 
 test("TP-23: select the global newest 64 before reads, then display in registry order", (t) => {
