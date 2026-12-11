@@ -1,16 +1,77 @@
 import assert from "node:assert/strict";
+import { ChildProcess, exec, execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, relative } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate as afterIo, setTimeout as wait } from "node:timers/promises";
 import { asRow, err, ok } from "../src/core.ts";
-import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, checkCodexVersion, resolveAgy, resolveCodex, runAgy, runCodex, startRefresh } from "../src/spawn.ts";
+import {
+  AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS, checkCodexVersion, readCursorKeychain,
+  resolveAgy, resolveCodex, runAgy, runCodex, startRefresh,
+} from "../src/spawn.ts";
 import { writeFakeCodex, type FakeMode } from "./fixtures/fake-codex.mjs";
 import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy, type FakeAgyMode } from "./fixtures/fake-agy.mjs";
-import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+import { installSuiteGuard, makeSandbox, runGuardedBin, type Sandbox } from "./helpers.ts";
 
-installSuiteGuard();
+const verifyGuard = installSuiteGuard();
 const posix = { skip: process.platform === "win32" };
+const KEYCHAIN_GUARD_MESSAGE = "Keychain access is disabled in tests";
+const BLOCKED_ARGS = ["--version", "find-generic-password"];
+
+// Without a guard, these calls can only run Node, run an echo, or fail with ENOENT.
+for (const [name, attempt] of [
+  ["spawn", (box: Sandbox) => spawn(process.execPath, BLOCKED_ARGS, { env: box.env })],
+  ["spawnSync", (box: Sandbox) => spawnSync(box.path("security"), { env: box.env })],
+  ["spawnSync with a shell", (box: Sandbox) => spawnSync("echo security", { env: box.env, shell: true })],
+  ["execFile", (box: Sandbox) => execFile(process.execPath, BLOCKED_ARGS, { env: box.env })],
+  ["execFileSync", (box: Sandbox) => execFileSync(process.execPath, ["--version", "security"], { env: box.env })],
+  ["exec", (box: Sandbox) => exec('echo "/usr/bin/security"', { env: box.env })],
+  ["execSync", (box: Sandbox) => execSync("echo find-generic-password", { env: box.env })],
+  ["fork", (box: Sandbox) => fork(process.execPath, BLOCKED_ARGS, { env: box.env, execArgv: ["--version"], silent: true })],
+] as const) {
+  test(`the suite guard blocks a keychain reference in ${name}`, async (t) => {
+    const box = makeSandbox(t);
+    await verifyGuard(1, async () => {
+      assert.throws(() => attempt(box), { message: KEYCHAIN_GUARD_MESSAGE });
+    });
+  });
+}
+
+test("the suite guard lets an unrelated child start through", (t) => {
+  const box = makeSandbox(t);
+  const child = spawnSync(process.execPath, ["--version", "security-check"], { env: box.env, encoding: "utf8" });
+  assert.equal(child.status, 0);
+  assert.equal(child.stdout.trim(), process.version);
+});
+
+const SPAWN_IMPORT = 'import { spawnSync } from "node:child_process";';
+const CAUGHT_START = `try { spawnSync(process.execPath, ${JSON.stringify(BLOCKED_ARGS)}); } catch {}`;
+
+test("the guarded CLI child fails even when code catches the guard error", (t) => {
+  const box = makeSandbox(t);
+  const probe = box.path("caught-start.mjs");
+  writeFileSync(probe, `${SPAWN_IMPORT}\n${CAUGHT_START}`);
+  const child = runGuardedBin(["config"], box.env, "", [`--import=${probe}`]);
+  assert.equal(child.status, 1);
+  assert.equal(child.stderr, `${KEYCHAIN_GUARD_MESSAGE}\n`);
+});
+
+test("the suite fails even when a test catches the guard error", (t) => {
+  const box = makeSandbox(t);
+  const probe = box.path("caught-start.test.mjs");
+  const helpers = new URL("./helpers.ts", import.meta.url).href;
+  writeFileSync(probe, `
+    import { installSuiteGuard } from ${JSON.stringify(helpers)};
+    import { test } from "node:test";
+    ${SPAWN_IMPORT}
+    installSuiteGuard();
+    test("catches an attempt", () => { ${CAUGHT_START} });
+  `);
+  const child = spawnSync(process.execPath, ["--test", probe], { env: box.env, encoding: "utf8" });
+  assert.equal(child.status, 1);
+  assert.match(child.stdout, /A test tried to use the network or keychain/);
+});
 
 function fake(t: TestContext, mode?: FakeMode) {
   const box = makeSandbox(t);
@@ -38,6 +99,211 @@ function assertChildEnv(text: string, expected: Readonly<Record<string, string>>
   }
   assert.deepEqual({ env, cwd: child["cwd"] }, { env: expected, cwd });
 }
+
+type KeychainDeps = NonNullable<Parameters<typeof readCursorKeychain>[1]>;
+type KeychainStat = ReturnType<NonNullable<KeychainDeps["lstat"]>>;
+type KeychainSpawn = NonNullable<KeychainDeps["spawn"]>;
+const SYSTEM_BIN = "/usr/bin";
+const SECURITY = "/usr/bin/security";
+const REPLY = "synthetic keychain reply";
+
+function stockMetadata(path: string): KeychainStat {
+  return {
+    uid: 0, mode: 0o755, isSymbolicLink: () => false,
+    isDirectory: () => path === SYSTEM_BIN, isFile: () => path === SECURITY,
+  };
+}
+
+function unusedKeychain() {
+  const calls: string[] = [];
+  const deps = {
+    platform: "darwin",
+    lstat: (path) => { calls.push(path); return stockMetadata(path); },
+    spawn: () => { calls.push("spawn"); throw new Error("unexpected spawn"); },
+  } satisfies KeychainDeps;
+  return { calls, deps };
+}
+
+function nodeKeychain(t: TestContext, script: string) {
+  const box = makeSandbox(t);
+  const fake = box.path("keychain.mjs");
+  writeFileSync(fake, script);
+  const fakeSpawn: KeychainSpawn = (file, args, options) => {
+    assert.equal(file, SECURITY);
+    assert.equal(args, CURSOR_KEYCHAIN_ARGS);
+    assert.deepEqual(options, {
+      shell: false, detached: true, cwd: "/", stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: "/usr/bin:/bin", HOME: box.home },
+    });
+    return spawn(process.execPath, [fake], { ...options, cwd: box.root });
+  };
+  return { box, deps: { platform: "darwin", lstat: stockMetadata, spawn: fakeSpawn } as const };
+}
+
+test("the runner uses only the frozen keychain command and trims one trailing LF", posix, async (t) => {
+  const { box, deps } = nodeKeychain(t, `process.stdout.write(${JSON.stringify(REPLY + "\n\n")});`);
+  assert.deepEqual(CURSOR_KEYCHAIN_ARGS, ["find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"]);
+  assert.equal(Object.isFrozen(CURSOR_KEYCHAIN_ARGS), true);
+  assert.deepEqual(await readCursorKeychain({ homeDir: box.home }, deps), ok(REPLY + "\n"));
+});
+
+for (const platform of ["linux", "win32"] as const) {
+  test(`the keychain runner refuses ${platform} before it checks metadata`, async (t) => {
+    const { home } = makeSandbox(t);
+    const { calls, deps } = unusedKeychain();
+    const result = await readCursorKeychain({ homeDir: home }, { ...deps, platform });
+    assert.deepEqual({ result, calls }, { result: err("unsupported"), calls: [] });
+  });
+}
+
+test("a relative keychain home gives error and has no side effect", async () => {
+  const { calls, deps } = unusedKeychain();
+  const result = await readCursorKeychain({ homeDir: "relative" }, deps);
+  assert.deepEqual({ result, calls }, { result: err("error"), calls: [] });
+});
+
+for (const [name, allowProbes, signal] of [
+  ["a pre-abort", 2, AbortSignal.abort()],
+  ["an initial refusal", 0, undefined],
+  ["a refusal after the folder check", 1, undefined],
+  ["a refusal just before spawn", 2, undefined],
+] as const) {
+  test(`the keychain runner stops without more side effects after ${name}`, async (t) => {
+    const { home } = makeSandbox(t);
+    const { calls, deps } = unusedKeychain();
+    const result = await readCursorKeychain({
+      homeDir: home, ...(signal === undefined ? {} : { signal }), mayStart: () => calls.length < allowProbes,
+    }, deps);
+    assert.deepEqual({ result, calls }, {
+      result: err("aborted"), calls: signal ? [] : [SYSTEM_BIN, SECURITY].slice(0, allowProbes),
+    });
+  });
+}
+
+test("an abort during the last permission check prevents the start", async (t) => {
+  const { home } = makeSandbox(t);
+  const { calls, deps } = unusedKeychain();
+  const controller = new AbortController();
+  const result = await readCursorKeychain({
+    homeDir: home, signal: controller.signal,
+    mayStart: () => { if (calls.length === 2) controller.abort(); return true; },
+  }, deps);
+  assert.deepEqual({ result, calls }, { result: err("aborted"), calls: [SYSTEM_BIN, SECURITY] });
+});
+
+for (const [path, wrongType] of [[SYSTEM_BIN, { isDirectory: () => false }], [SECURITY, { isFile: () => false }]] as const) {
+  for (const [reason, fields] of [
+    ["link", { isSymbolicLink: () => true }], ["non-root owner", { uid: 501 }],
+    ["group-write bit", { mode: 0o775 }], ["world-write bit", { mode: 0o757 }], ["wrong type", wrongType],
+  ] as const) {
+    test(`a ${reason} on ${path} gives unsafe before spawn`, async (t) => {
+      const { home } = makeSandbox(t);
+      const { calls, deps } = unusedKeychain();
+      const lstat = (name: string) => ({ ...stockMetadata(name), ...(name === path ? fields : {}) });
+      const result = await readCursorKeychain({ homeDir: home }, { ...deps, lstat });
+      assert.deepEqual({ result, calls }, { result: err("unsafe"), calls: [] });
+    });
+  }
+}
+
+test("a failed keychain binary stat gives unsafe before spawn", async (t) => {
+  const { home } = makeSandbox(t);
+  const { calls, deps } = unusedKeychain();
+  const lstat = (name: string) => {
+    if (name === SECURITY) throw new Error(REPLY);
+    return stockMetadata(name);
+  };
+  const result = await readCursorKeychain({ homeDir: home }, { ...deps, lstat });
+  assert.deepEqual({ result, calls }, { result: err("unsafe"), calls: [] });
+});
+
+test("macOS system keychain metadata passes without a real child start", { skip: process.platform !== "darwin" }, async (t) => {
+  const { home } = makeSandbox(t);
+  const { calls, deps: { spawn } } = unusedKeychain();
+  const result = await readCursorKeychain({ homeDir: home }, { spawn });
+  assert.deepEqual({ result, calls }, { result: err("error"), calls: ["spawn"] });
+});
+
+for (const [code, reason] of [[44, "missing"], [36, "denied"], [51, "denied"], [128, "denied"]] as const) {
+  test(`keychain exit ${code} gives ${reason} with no reply text`, posix, async (t) => {
+    const { box, deps } = nodeKeychain(t, `process.stdout.write(${JSON.stringify(REPLY)}, () => process.exit(${code}));`);
+    assert.deepEqual(await readCursorKeychain({ homeDir: box.home }, deps), err(reason));
+  });
+}
+
+test("a signal exit gives denied with no reply text", posix, async (t) => {
+  const { box, deps } = nodeKeychain(t, `process.stdout.write(${JSON.stringify(REPLY)}, () => process.kill(process.pid, "SIGTERM"));`);
+  assert.deepEqual(await readCursorKeychain({ homeDir: box.home }, deps), err("denied"));
+});
+
+for (const bytes of [8_192, 8_193]) {
+  test(`the keychain runner applies its byte limit at ${bytes} bytes of stdout`, posix, async (t) => {
+    const text = "é".repeat(4_096) + (bytes === 8_192 ? "" : "x");
+    const { box, deps } = nodeKeychain(t, `process.stdout.write(${JSON.stringify(text)});`);
+    const expected = bytes === 8_192 ? ok(text) : err("output_limit");
+    assert.deepEqual(await readCursorKeychain({ homeDir: box.home }, deps), expected);
+  });
+}
+
+function watchKeychainBuffer(t: TestContext): () => Buffer | undefined {
+  const buffers: Buffer[] = [];
+  const allocate = Buffer.alloc;
+  t.mock.method(Buffer, "alloc", (...args: Parameters<typeof Buffer.alloc>) => {
+    const buffer = allocate(...args);
+    if (buffer.length === 8_192) buffers.push(buffer);
+    return buffer;
+  });
+  return () => buffers[0];
+}
+
+for (const [name, result] of [
+  ["success", ok(REPLY)], ["missing", err("missing")], ["denied", err("denied")],
+  ["child error", err("error")], ["stream error", err("error")],
+  ["aborted", err("aborted")], ["output_limit", err("output_limit")],
+] as const) {
+  test(`the capture buffer is zeroed after ${name}`, async (t) => {
+    const { home } = makeSandbox(t);
+    const buffer = watchKeychainBuffer(t);
+    const controller = new AbortController();
+    const stdout = new PassThrough();
+    const child = Object.assign(new ChildProcess(), { stdout });
+    const answer = readCursorKeychain({ homeDir: home, signal: controller.signal }, {
+      platform: "darwin", lstat: stockMetadata, spawn: () => child,
+    });
+    stdout.write(REPLY);
+    if (name === "child error") child.emit("error", new Error(REPLY));
+    else if (name === "stream error") stdout.emit("error", new Error(REPLY));
+    else if (name === "output_limit") stdout.write(Buffer.alloc(8_193));
+    else if (name === "aborted") controller.abort();
+    else child.emit("close", { success: 0, missing: 44, denied: 36 }[name]);
+    assert.deepEqual(await answer, result);
+    const captured = buffer();
+    assert.ok(captured);
+    assert.equal(captured.every((byte) => byte === 0), true);
+  });
+}
+
+test("the three-second keychain timeout kills a descendant and clears stdout", posix, async (t) => {
+  const { box, deps } = nodeKeychain(t, `
+    import { spawn } from "node:child_process";
+    process.stdout.write(${JSON.stringify(REPLY)});
+    spawn(process.execPath, ["descendant.mjs"], { stdio: "ignore" });
+    setTimeout(() => {}, 6_000);
+  `);
+  writeFileSync(box.path("descendant.mjs"), `
+    import { writeFileSync } from "node:fs";
+    process.on("SIGTERM", () => writeFileSync("term", "1"));
+    setTimeout(() => writeFileSync("survivor", "1"), 3_550);
+  `);
+  const buffer = watchKeychainBuffer(t);
+  assert.deepEqual(await readCursorKeychain({ homeDir: box.home }, deps), err("timeout"));
+  const captured = buffer();
+  assert.ok(captured);
+  assert.equal(captured.every((byte) => byte === 0), true);
+  assert.equal(existsSync(box.path("term")), true);
+  await wait(1_000);
+  assert.equal(existsSync(box.path("survivor")), false);
+});
 
 test("Codex is off on Windows even if PATH is set", () => {
   assert.deepEqual(resolveCodex({ PATH: process.cwd() }, "win32"), err("missing"));

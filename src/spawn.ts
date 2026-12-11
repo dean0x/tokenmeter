@@ -1,7 +1,7 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, type ChildProcessByStdio, type SpawnOptionsWithStdioTuple } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { createHash } from "node:crypto";
-import { accessSync, constants, realpathSync, statSync, type Stats } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync, statSync, type Stats } from "node:fs";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { err, ok, type Result } from "./core.ts";
 import { defaultDeps, readOwnFile, writeOwnFile } from "./fsafe.ts";
@@ -373,6 +373,117 @@ export async function runAgy(agy: ResolvedAgy, args: AgyArgs, options: AgyRunOpt
   return runTool(agy, { tool: "agy", args: fixed }, options, {
     onLine: (text) => ok(text),
     onExit: () => err("error"),
+  });
+}
+
+const SYSTEM_BIN = "/usr/bin";
+const KEYCHAIN_BIN = "/usr/bin/security";
+const KEYCHAIN_TIMEOUT_MS = 3_000;
+const KEYCHAIN_OUTPUT_BYTES = 8 * 1024;
+export const CURSOR_KEYCHAIN_ARGS = Object.freeze(["find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"] as const);
+
+export type KeychainReadError = "unsupported" | "unsafe" | "missing" | "denied" | "timeout" | "output_limit" | "aborted" | "error";
+
+interface KeychainReadOptions {
+  readonly homeDir: string;
+  readonly signal?: AbortSignal;
+  readonly mayStart?: () => boolean;
+}
+
+type KeychainStat = (path: string) => Pick<Stats, "uid" | "mode" | "isDirectory" | "isFile" | "isSymbolicLink">;
+interface KeychainChild {
+  readonly pid?: number | undefined;
+  readonly stdout: Readable;
+  on(event: "error", listener: () => void): void;
+  once(event: "close", listener: (code: number | null) => void): void;
+}
+interface KeychainDeps {
+  readonly platform?: NodeJS.Platform;
+  readonly lstat?: KeychainStat;
+  readonly spawn?: (
+    file: string, args: readonly string[], options: SpawnOptionsWithStdioTuple<"ignore", "pipe", "ignore">,
+  ) => KeychainChild;
+}
+
+function safeKeychainEntry(lstat: KeychainStat, path: string, kind: "file" | "directory"): boolean {
+  try {
+    const info = lstat(path);
+    return info.uid === 0 && (info.mode & SHARED_WRITE) === 0 && !info.isSymbolicLink()
+      && (kind === "directory" ? info.isDirectory() : info.isFile());
+  } catch {
+    return false;
+  }
+}
+
+export async function readCursorKeychain(
+  { homeDir, signal, mayStart }: KeychainReadOptions,
+  { platform = process.platform, lstat = lstatSync, spawn: start = spawn }: KeychainDeps = {},
+): Promise<Result<string, KeychainReadError>> {
+  if (platform !== "darwin") return err("unsupported");
+  if (!isAbsolute(homeDir)) return err("error");
+
+  let child: KeychainChild;
+  const canStart = () => !signal?.aborted && mayStart?.() !== false && !signal?.aborted;
+  try {
+    if (!canStart()) return err("aborted");
+    if (!safeKeychainEntry(lstat, SYSTEM_BIN, "directory")) return err("unsafe");
+    if (!canStart()) return err("aborted");
+    if (!safeKeychainEntry(lstat, KEYCHAIN_BIN, "file")) return err("unsafe");
+    if (!canStart()) return err("aborted");
+    child = start(KEYCHAIN_BIN, CURSOR_KEYCHAIN_ARGS, {
+      shell: false, detached: true, cwd: "/", stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: "/usr/bin:/bin", HOME: homeDir },
+    });
+  } catch {
+    return err("error");
+  }
+
+  return new Promise((resolve) => {
+    const output = Buffer.alloc(KEYCHAIN_OUTPUT_BYTES);
+    let length = 0;
+    let settled = false;
+    const abort = () => stop("aborted");
+    const deadline = setTimeout(() => stop("timeout"), KEYCHAIN_TIMEOUT_MS);
+
+    function finish(result: Result<string, KeychainReadError>, stopChild = false): void {
+      if (settled) return;
+      settled = true;
+      output.fill(0);
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", abort);
+      child.stdout.destroy();
+      if (stopChild && signalGroup(child.pid, "SIGTERM")) {
+        setTimeout(() => {
+          signalGroup(child.pid, "SIGKILL");
+          resolve(result);
+        }, KILL_GRACE_MS);
+        return;
+      }
+      resolve(result);
+    }
+
+    function stop(reason: KeychainReadError): void {
+      finish(err(reason), true);
+    }
+
+    const failed = () => stop("error");
+    child.on("error", failed);
+    child.stdout.on("error", failed);
+    child.stdout.on("data", (chunk: unknown) => {
+      if (settled) return;
+      if (!Buffer.isBuffer(chunk)) { failed(); return; }
+      if (chunk.length > output.length - length) { stop("output_limit"); return; }
+      length += chunk.copy(output, length);
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      if (code !== 0) { finish(err(code === 44 ? "missing" : "denied")); return; }
+      const end = length > 0 && output[length - 1] === 10 ? length - 1 : length;
+      finish(ok(output.toString("utf8", 0, end)));
+    });
+
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
   });
 }
 
