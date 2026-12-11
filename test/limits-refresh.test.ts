@@ -475,6 +475,23 @@ test("a provider budget that does not fit leaves the due time and starts nothing
   assert.deepEqual(s.attempt(AT), prior);
 });
 
+for (const [name, elapsed, expectedStarts] of [
+  ["Cursor skips the read with 8,999 ms left", 6_001, 0],
+  ["Cursor starts the read with 9,000 ms left", 6_000, 1],
+] as const) {
+  test(name, async (t) => {
+    const s = setupCursor(t);
+    const prior = { ...successAttempt(AT - FLOOR), outcome: "error" };
+    assert.ok(writeLimitsState(s.box.dataDir, { cursor: prior }, s.depsAt(AT)).ok);
+    let clockCalls = 0;
+    let starts = 0;
+    await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return CURSOR_SUCCESS.readLimits(ctx); } }, AT, s.depsAt(AT),
+      () => clockCalls++ === 0 ? 0 : elapsed);
+    assert.equal(starts, expectedStarts);
+    assert.deepEqual(s.attempt(AT), expectedStarts === 0 ? prior : successAttempt(AT));
+  });
+}
+
 for (const [id, budget, start, success] of [
   ["Gemini", 6_000, setup, SUCCESS], ["Cursor", 9_000, setupCursor, CURSOR_SUCCESS],
 ] as const) {
