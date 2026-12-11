@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.9.1
+
 - Show the Kimi windows that a reply has, also when the reply has no month windows.
 - If a Kimi five-hour or week ratio is 0, read the count fields of the same reset period.
 
