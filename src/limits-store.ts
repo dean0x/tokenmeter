@@ -139,9 +139,14 @@ function sampleOf(point: ProviderWindow): LimitSample {
     : { at, pct, resets_at, unit: point.unit, over: point.over };
 }
 
+function sameSampleBasis(a: LimitSample, b: LimitSample): boolean {
+  if (a.unit === "usd" && b.unit === "usd") return a.limit_cents === b.limit_cents;
+  return a.unit === b.unit;
+}
+
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
   const sample = parseSample(window, input, latest.at);
-  if (!sample.ok || sample.value.unit !== latest.unit || !sameLimitPeriod(sample.value, latest)) return null;
+  if (!sample.ok || !sameSampleBasis(sample.value, latest) || !sameLimitPeriod(sample.value, latest)) return null;
   return sample.value;
 }
 
@@ -250,7 +255,7 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
 
 function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
   const anchor = sampleOf(point);
-  if (before === undefined || before.unit !== point.unit || point.at < before.at) return { ...point, anchor, prev: null };
+  if (before === undefined || !sameSampleBasis(before, point) || point.at < before.at) return { ...point, anchor, prev: null };
   if (!sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
   if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, anchor, prev: before.anchor };
   if (before.prev !== null) return { ...point, anchor: before.anchor, prev: before.prev };
@@ -393,7 +398,10 @@ export function writeProviderLimits(
     const candidate = candidates[id];
     if (candidate === undefined) continue;
     const logged = appendSamples(dataDir, id, candidate, now, deps, refusal);
-    results[id] = logged.ok ? "ok" : logged.error;
+    // Cursor forecasts use the good snapshot, not the sample log. The save still checks for a stop.
+    const logOptional = id === "cursor" && !logged.ok &&
+      (logged.error === "too_large" || logged.error === "unsafe" || logged.error === "error");
+    results[id] = logged.ok || logOptional ? "ok" : logged.error;
   }
   return saveAccepted(dataDir, old.value, candidates, results, deps, refusal);
 }
