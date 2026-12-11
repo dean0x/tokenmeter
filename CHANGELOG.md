@@ -4,6 +4,9 @@
 
 - Add Cursor included usage and individual spend limits to `hud`, `status` and `usage`. Add `limits.cursor` to `doctor`.
   The `cursor_limits` switch is off by default. It uses only the macOS keychain sign-in. Cursor limits do not change task estimates or pool weights.
+
+## 0.9.1
+
 - Show the Kimi windows that a reply has, also when the reply has no month windows.
 - If a Kimi five-hour or week ratio is 0, read the count fields of the same reset period.
 
