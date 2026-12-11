@@ -23,10 +23,11 @@ import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
+import { REFRESH_INTERVAL_MS, writeRefreshState } from "../src/gate.ts";
 import { readHud } from "../src/hud.ts";
 import type { HttpsRequest } from "../src/https.ts";
 import { createKimiAdapter } from "../src/kimi-limits.ts";
-import { readLimitsState } from "../src/limits-store.ts";
+import { readLimitsState, writeLimitsState } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
 import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS } from "../src/spawn.ts";
 import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.mjs";
@@ -885,13 +886,72 @@ test("TP-57: read commands do not import provider refresh, network or credential
 
 const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;
 
-test("TP-59: tests with a credential switch use only the guarded child helper", () => {
-  const switchName = /\b(?:kimi|cursor)_limits\b/;
-  const childHelper = /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/;
-  const tests = filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts"));
-  for (const [name, text] of readAll(tests)) {
-    if (switchName.test(text)) assert.doesNotMatch(text, childHelper, name);
+const CREDENTIAL_SWITCH_LITERAL = /\b(?:kimi|cursor)_limits\b/;
+// Match property access and destructuring, even if the provider id is indirect.
+const REGISTRY_SWITCH_REFERENCE = /\bswitchKey\b/;
+const CHILD_HELPER = /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/g;
+const CHILD_MODULE = "node:child_process";
+const SUITE_GUARD_IMPORT = /^import \{ [^\n]*\binstallSuiteGuard\b[^\n]* \} from "\.\/helpers\.ts";$/m;
+const SUITE_GUARD_INSTALL = /^(?:const verifyNetworkGuard = )?installSuiteGuard\(\);$/m;
+const CANARY_TEST = join("test", "canary.test.ts");
+
+// These suites install the shared guard before any launch. runChild wraps runGuardedBin.
+// The start probes observe calls, and commandOutput runs Git, offline npm pack and tar.
+const SUITE_GUARDED_TEST_CHILDREN: ReadonlyMap<string, {
+  readonly helpers: readonly string[];
+  readonly imports: readonly string[];
+}> = new Map([
+  [CANARY_TEST, {
+    helpers: ["runChild", "probeStarts", "observeStarts", "commandOutput"],
+    imports: [
+      `import { spawnSync } from "${CHILD_MODULE}";`,
+      `    import { spawnSync } from '${CHILD_MODULE}';`, // TP-59 child probe
+    ],
+  }],
+  [join("test", "cli.test.ts"), {
+    helpers: [],
+    imports: [`import { spawn } from "${CHILD_MODULE}";`],
+  }],
+]);
+
+function unguardedTestChildren(name: string, text: string): readonly string[] {
+  const hasLiteral = CREDENTIAL_SWITCH_LITERAL.test(text);
+  if (!hasLiteral && !REGISTRY_SWITCH_REFERENCE.test(text)) return [];
+  const unguarded = new Set(text.match(CHILD_HELPER));
+  const suite = SUITE_GUARDED_TEST_CHILDREN.get(name);
+  if (!hasLiteral && suite !== undefined && SUITE_GUARD_IMPORT.test(text) && SUITE_GUARD_INSTALL.test(text)) {
+    for (const helper of suite.helpers) unguarded.delete(helper);
+    const rest = suite.imports.reduce((source, allowed) => source.replace(`\n${allowed}\n`, "\n"), `\n${text}\n`);
+    if (!moduleSpecifiers(rest).some((specifier) => /^(?:node:)?child_process$/.test(specifier))) unguarded.delete("child_process");
   }
+  return [...unguarded];
+}
+
+test("TP-59: the static switch check distinguishes guarded child launches", () => {
+  const rawLaunch = `import { spawn } from '${CHILD_MODULE}'; spawn(bin, args);`;
+  for (const key of [
+    `'${CREDENTIAL_PROVIDERS[0]}_limits'`,
+    "PROVIDERS_REGISTRY.cursor.limits.switchKey",
+    "limits.switchKey",
+  ]) {
+    const setting = `writeSwitch(dir, ${key}, 'on');`;
+    assert.deepEqual(unguardedTestChildren("probe", `${rawLaunch} ${setting}`), ["child_process"], key);
+    assert.deepEqual(unguardedTestChildren("probe", `${setting} runGuardedBin(['refresh'], env);`), [], key);
+  }
+  const guardImport = 'import { installSuiteGuard } from "./helpers.ts";';
+  const launch = "writeSwitch(dir, limits.switchKey, 'on'); runChild(['config'], env, '');";
+  const guarded = `${guardImport}\ninstallSuiteGuard();\n${launch}`;
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, `${guardImport}\n${launch}`), ["runChild"]);
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, guarded), []);
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, `${guarded}\n${rawLaunch}`), ["child_process"]);
+});
+
+test("TP-59: tests with a credential switch use only guarded child helpers", () => {
+  const tests = readAll(filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts")));
+  assert.ok(tests.some(([, text]) => CREDENTIAL_SWITCH_LITERAL.test(text)), "test files name a literal switch");
+  assert.ok(tests.some(([name, text]) => name !== CANARY_TEST && REGISTRY_SWITCH_REFERENCE.test(text)),
+    "test files use a registry switch");
+  for (const [name, text] of tests) assert.deepEqual(unguardedTestChildren(name, text), [], name);
 });
 
 test("TP-59: child launchers refuse a keychain attempt without a switch name", (t) => {
@@ -949,15 +1009,32 @@ test("TP-36: read commands and config start no child when Cursor limits are on",
   assert.equal(existsSync(box.path("data", "limits-state.json")), false);
 });
 
-test("TP-36: HUD only calls its refresh launcher when Cursor limits are due", (t) => {
-  const box = makeSandbox(t);
-  enableCursor(box);
-  const launches: string[] = [];
-  const hud = readHud(BIN, (_bin, dataDir) => { launches.push(dataDir); return ok(null); }, { env: box.env, deps: DEPS });
-  assert.deepEqual(launches, [box.dataDir]);
-  assert.equal(hud.providers.find(({ id }) => id === "cursor")?.state, "unknown");
-  assert.equal(existsSync(box.path("data", "limits-state.json")), false);
-});
+for (const [state, setting, deferred, expected] of [
+  ["due", "on", false, 1],
+  ["not due", "on", true, 0],
+  ["off", "off", false, 0],
+] as const) {
+  test(`TP-36: HUD launch count with Cursor ${state} is ${expected}`, (t) => {
+    const box = makeSandbox(t);
+    mkdirSync(box.dataDir, { mode: 0o700 });
+    const nextRefreshAt = NOW + REFRESH_INTERVAL_MS;
+    assert.ok(writeRefreshState(box.dataDir, {
+      lastAttemptAt: NOW, nextRefreshAt, nextAppServerAt: nextRefreshAt, outcome: "missing", binKey: null, codexFound: false,
+    }, DEPS).ok);
+    assert.ok(writeSwitch(box.dataDir, CURSOR_SWITCH, setting, DEPS).ok);
+    const attempts = deferred ? { cursor: {
+      attempt_at: NOW, next_at: NOW + PROVIDERS_REGISTRY.cursor.limits.intervalMs, outcome: "missing",
+    } } : {};
+    if (deferred) assert.ok(writeLimitsState(box.dataDir, attempts, DEPS).ok);
+
+    const launches: string[] = [];
+    const hud = readHud(BIN, (_bin, dataDir) => { launches.push(dataDir); return ok(null); }, { env: box.env, deps: DEPS });
+    assert.deepEqual(launches, expected === 1 ? [box.dataDir] : []);
+    assert.equal(hud.providers.find(({ id }) => id === "cursor")?.state, "unknown");
+    assert.equal(existsSync(box.path("data", "limits-state.json")), deferred);
+    assert.deepEqual(readLimitsState(box.dataDir, DEPS), ok(attempts));
+  });
+}
 
 // Use invalid arguments so the real APIs cannot reach a host.
 const NETWORK_PROBE = `
