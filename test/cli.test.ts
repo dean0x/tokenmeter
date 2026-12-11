@@ -152,6 +152,9 @@ async function cli(w: World, args: readonly string[], options: CliOptions = {}):
   return { code, text, stderr: errs.join(""), env: JSON.parse(text) as Envelope };
 }
 
+const CURSOR_SWITCH = PROVIDERS_REGISTRY.cursor.limits.switchKey;
+const CURSOR_CONFIG_OFF = { [CURSOR_SWITCH]: "off" } as const;
+const CURSOR_DOCTOR_OFF = { switch: CURSOR_CONFIG_OFF[CURSOR_SWITCH], last_attempt_at: null, outcome: null, state: "unknown" } as const;
 const KIMI_CONFIG_OFF = { [PROVIDERS_REGISTRY.kimi.limits.switchKey]: "off" } as const;
 const KIMI_DOCTOR_OFF = { switch: "off", last_attempt_at: null, outcome: null, state: "unknown" } as const;
 
@@ -159,7 +162,7 @@ test("config reports all defaults without creation of a data folder", async (t) 
   const w = makeWorld(t);
   const run = await cli(w, ["config"]);
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
@@ -171,9 +174,23 @@ test("config writes to the selected folder, reports it, and reads the saved valu
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { app_server, data_dir: dataDir });
     const read = await cli(w, ["config", "--data-dir", dataDir]);
-    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("TP-1: config saves and reports each Cursor switch value", async (t) => {
+  const w = makeWorld(t);
+  for (const setting of ["on", "off"]) {
+    const set = await cli(w, ["config", CURSOR_SWITCH, setting]);
+    assert.equal(set.code, 0, set.text);
+    assert.deepEqual(set.env.data, { [CURSOR_SWITCH]: setting, data_dir: w.sb.dataDir });
+    const saved = JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8"));
+    assert.deepEqual(saved, { version: 1, app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    const read = await cli(w, ["config"]);
+    assert.equal(read.code, 0, read.text);
+    assert.deepEqual(read.env.data, { app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+  }
 });
 
 test("a Gemini write to a missing config keeps app_server on", async (t) => {
@@ -182,7 +199,7 @@ test("a Gemini write to a missing config keeps app_server on", async (t) => {
   assert.equal(set.code, 0, set.text);
   assert.deepEqual(set.env.data, { gemini_limits: "on", data_dir: w.sb.dataDir });
   assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8")), {
-    version: 1, app_server: "on", gemini_limits: "on", ...KIMI_CONFIG_OFF,
+    version: 1, app_server: "on", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF,
   });
 });
 
@@ -193,21 +210,21 @@ test("a Gemini write keeps app_server off in an old config", async (t) => {
   writeFileSync(path, '{"version":1,"app_server":"off"}', { mode: 0o600 });
   const set = await cli(w, ["config", "gemini_limits", "on"]);
   assert.equal(set.code, 0, set.text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
 });
 
 test("config reports Gemini off when an old writer omits its key", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"app_server":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
 });
 
 test("a valid config without app_server keeps it off", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"gemini_limits":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
 });
 
 test("config rejects invalid keys and values without creation of a data folder", async (t) => {
@@ -237,7 +254,7 @@ test("config rejects a held write lock but still reads all saved switches", asyn
   assert.equal(set.code, 1, set.text);
   assert.deepEqual(set.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
   assert.equal(readFileSync(path, "utf8"), text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
 });
 
 test("config reports all switches off for an invalid version or setting", async (t) => {
@@ -250,7 +267,7 @@ test("config reports all switches off for an invalid version or setting", async 
     '{"version":1,"app_server":"on","gemini_limits":true}',
   ]) {
     writeFileSync(path, text, { mode: 0o600 });
-    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
   }
 });
 
@@ -262,7 +279,7 @@ test("config reports off for a damaged, group-readable, or linked file", async (
   const expectOff = async () => {
     const run = await cli(w, ["config"]);
     assert.equal(run.code, 0, run.text);
-    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
   };
   await expectOff();
   writeFileSync(config, '{"version":1,"app_server":"on"}');
@@ -638,8 +655,8 @@ const PROVIDER_STATE_FILE = "limits-state.json";
 const PROVIDER_GOOD_FILE = "provider-limits.json";
 const PROVIDER_WINDOW = { pool: "gemini", window: "week", unit: "percent", over: false, pct: 100, at: NOW, resets_at: FIVE_RESET };
 
-function providerFile(w: World, file: string, gemini: object): void {
-  writeFileSync(join(dataDir(w), file), JSON.stringify({ version: 1, providers: { gemini } }), { mode: 0o600 });
+function providerFile(w: World, file: string, value: object, id: "gemini" | "cursor" = "gemini"): void {
+  writeFileSync(join(dataDir(w), file), JSON.stringify({ version: 1, providers: { [id]: value } }), { mode: 0o600 });
 }
 
 async function geminiLimit(w: World, command = "status") {
@@ -659,6 +676,18 @@ async function providerStatusWorld(t: TestContext) {
   return w;
 }
 
+test("TP-33: doctor reports only the switch, last attempt, outcome and state for Cursor", async (t) => {
+  const w = makeWorld(t);
+  const set = await cli(w, ["config", CURSOR_SWITCH, "on"]);
+  assert.equal(set.code, 0, set.text);
+  const window = { ...PROVIDER_WINDOW, pool: "included", window: "month" };
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" }, "cursor");
+  providerFile(w, PROVIDER_GOOD_FILE, { good_at: NOW, windows: [window] }, "cursor");
+  const run = await cli(w, ["doctor"]);
+  assert.equal(run.code, 0, run.text);
+  assert.deepEqual(run.env.data.limits.cursor, { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" });
+});
+
 test("TP-7: status and usage report matched limits from the saved files and no input text", async (t) => {
   const w = await providerStatusWorld(t);
   providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW, next_at: NOW + 5 * MINUTE_MS, outcome: "ok" });
@@ -671,7 +700,7 @@ test("TP-7: status and usage report matched limits from the saved files and no i
   assert.deepEqual(await geminiLimit(w, "usage"), expected);
   assert.deepEqual((await dataOf(w, "doctor")).limits, {
     gemini: { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" },
-    kimi: KIMI_DOCTOR_OFF,
+    cursor: CURSOR_DOCTOR_OFF, kimi: KIMI_DOCTOR_OFF,
   });
 });
 
@@ -686,7 +715,7 @@ test("TP-7: status omits Gemini with no use when the tool is missing or its swit
   assert.equal(await geminiLimit(w), undefined);
   assert.deepEqual((await dataOf(w, "doctor")).limits, {
     gemini: { switch: "off", last_attempt_at: NOW, outcome: "missing", state: "unknown" },
-    kimi: KIMI_DOCTOR_OFF,
+    cursor: CURSOR_DOCTOR_OFF, kimi: KIMI_DOCTOR_OFF,
   });
 });
 
@@ -705,7 +734,7 @@ for (const [scenario, outcome, goodAt] of [
     assert.equal(doctor.code, 0, doctor.text);
     assert.deepEqual(doctor.env.data.limits, {
       gemini: { switch: "on", last_attempt_at: NOW, outcome, state: "unknown" },
-      kimi: KIMI_DOCTOR_OFF,
+      cursor: CURSOR_DOCTOR_OFF, kimi: KIMI_DOCTOR_OFF,
     });
     assert.equal(doctor.text.includes(CANARY), false);
   });
@@ -3185,7 +3214,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(run.code, 0, run.text);
   const doctor = run.env.data;
   assert.deepEqual(Object.keys(doctor), ["store", "snapshot", "counters", "roots", "quota", "tasks", "cross_day_claude_keys", "pool", "limits"]);
-  assert.deepEqual(doctor.limits, { gemini: { switch: "off", last_attempt_at: null, outcome: null, state: "unknown" }, kimi: KIMI_DOCTOR_OFF });
+  assert.deepEqual(doctor.limits, { gemini: { switch: "off", last_attempt_at: null, outcome: null, state: "unknown" }, cursor: CURSOR_DOCTOR_OFF, kimi: KIMI_DOCTOR_OFF });
   assert.deepEqual(doctor.pool, { mode: "separate", reason: null });
   assert.deepEqual(doctor.store, { version: 2 });
   assert.deepEqual(doctor.snapshot, { state: "ok", stopped: null, at: NOW });
