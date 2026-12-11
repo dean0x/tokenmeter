@@ -194,7 +194,7 @@ const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
 const KIMI_WORK_DIR = /^wd_.+_[0-9a-f]{12}$/s;
 const KIMI_SESSION_DIR = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KIMI_WALK_MAX_ENTRIES = 100_000;
-const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
+export const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
 const CURSOR_PORT = /^[1-9][0-9]{0,4}$/;
 const CURSOR_MAX_PORT = 65_535;
 const CURSOR_MAX_PORTS = 64;
@@ -215,7 +215,7 @@ const TWO_DIGITS = /^\d{2}$/;
 type Source = { readonly provider: Exclude<ScanId, "cursor"> } | { readonly provider: "cursor"; readonly port: number };
 type ScanSource = Source["provider"];
 
-type Candidate = Source & {
+export type Candidate = Source & {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
@@ -423,6 +423,19 @@ function findClaude(finder: Finder, realRoot: string): void {
   }
 }
 
+function findClaudeTop(finder: Finder, realRoot: string): void {
+  for (const project of listFolder(finder, "claude", realRoot)) {
+    if (walkStopped(finder, "claude")) return;
+    if (project === SUBAGENTS_FOLDER) continue;
+    const folder = join(realRoot, project);
+    if (!enterFolder(finder, "claude", realRoot, folder)) continue;
+    for (const name of listFolder(finder, "claude", folder)) {
+      if (walkStopped(finder, "claude")) return;
+      if (isClaudeFile(name)) addFile(finder, { provider: "claude" }, join(folder, name), true, realRoot);
+    }
+  }
+}
+
 function numbered(names: readonly string[], pattern: RegExp): readonly (readonly [string, number])[] {
   return names.filter((name) => pattern.test(name)).map((name): [string, number] => [name, Number(name)]);
 }
@@ -511,12 +524,14 @@ function findKimi(finder: Finder, root: string, checkAge: boolean): void {
       if (!KIMI_SESSION_DIR.test(name)) continue;
       const session = join(path, name);
       if (!enterOwnedFolder(finder, "kimi", session)) continue;
+      if (!finder.allowFirstFile && walkStopped(finder, "kimi")) return;
       const agents = join(session, "agents");
       if (!enterOwnedFolder(finder, "kimi", agents)) continue;
+      if (!finder.allowFirstFile && walkStopped(finder, "kimi")) return;
       const main = join(agents, "main");
-      if (enterOwnedFolder(finder, "kimi", main)) {
-        addFile(finder, { provider: "kimi" }, join(main, "wire.jsonl"), checkAge, main);
-      }
+      if (!enterOwnedFolder(finder, "kimi", main)) continue;
+      if (!finder.allowFirstFile && walkStopped(finder, "kimi")) return;
+      addFile(finder, { provider: "kimi" }, join(main, "wire.jsonl"), checkAge, main);
     }
   }
 }
@@ -558,7 +573,7 @@ export function findCodexFiles(
   return ok(finder.found.sort(newestFirst));
 }
 
-function findCodexByMtime(finder: Finder, real: string, maxDays: number, maxFilesPerDay: number): void {
+function findCodexByMtime(finder: Finder, real: string, maxDays: number, maxFilesPerDay: number, reportDayCut = false): void {
   let days = 0;
   for (const year of descendingNames(finder, real, FOUR_DIGITS)) {
     if (walkStopped(finder, "codex")) return;
@@ -572,12 +587,18 @@ function findCodexByMtime(finder: Finder, real: string, maxDays: number, maxFile
         if (walkStopped(finder, "codex")) return;
         const dayPath = join(monthPath, day);
         if (!enterFolder(finder, "codex", real, dayPath)) continue;
+        if (days >= maxDays) {
+          haltWalk(finder, "codex");
+          return;
+        }
         days += 1;
-        for (const name of descendingNames(finder, dayPath, CODEX_FILE).slice(0, maxFilesPerDay)) {
+        const names = descendingNames(finder, dayPath, CODEX_FILE);
+        if (names.length > maxFilesPerDay) finder.incomplete.add("codex");
+        for (const name of names.slice(0, maxFilesPerDay)) {
           if (walkStopped(finder, "codex")) return;
           addFile(finder, { provider: "codex" }, join(dayPath, name), true, real);
         }
-        if (days >= maxDays) return;
+        if (days >= maxDays && !reportDayCut) return;
       }
     }
   }
@@ -607,6 +628,50 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     incomplete: new Set(),
     halted: new Set(),
   };
+}
+
+const SESSION_MAX_FILES = 256;
+type SessionSource = Exclude<ScanSource, "cursor">;
+
+export interface SessionFileSearch {
+  readonly state: RootState;
+  readonly candidates: readonly Candidate[];
+  readonly incomplete: boolean;
+}
+
+function findSessionFiles(
+  provider: SessionSource,
+  root: string | null,
+  horizonMs: number,
+  deadlineMs: number,
+  deps: FsDeps,
+  walk: (finder: Finder, realRoot: string) => void,
+): Result<SessionFileSearch, FsError> {
+  if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(horizonMs)) return err({ code: "bad_input", sys: null });
+  const { state, real } = provider === "kimi" ? openOwnedRoot(root, deps.uid) : openRoot(root);
+  const finder = makeFinder(horizonMs, MAX_ENTRIES_PER_FOLDER, SESSION_MAX_FILES, { nowMs: deps.nowMs, deadlineMs }, false, deps.uid);
+  if (real !== null) walk(finder, real);
+  return ok({ state, candidates: finder.found.sort(newestFirst), incomplete: finder.incomplete.has(provider) });
+}
+
+export function findClaudeSessionFiles(
+  root: string | null, horizonMs: number, deadlineMs: number, deps: FsDeps = defaultDeps(),
+): Result<SessionFileSearch, FsError> {
+  return findSessionFiles("claude", root, horizonMs, deadlineMs, deps, findClaudeTop);
+}
+
+export function findKimiSessionFiles(
+  root: string | null, horizonMs: number, deadlineMs: number, deps: FsDeps = defaultDeps(),
+): Result<SessionFileSearch, FsError> {
+  return findSessionFiles("kimi", root, horizonMs, deadlineMs, deps, (finder, real) => findKimi(finder, real, true));
+}
+
+export function findCodexSessionFiles(
+  root: string | null, horizonMs: number, deadlineMs: number, deps: FsDeps = defaultDeps(),
+): Result<SessionFileSearch, FsError> {
+  return findSessionFiles("codex", root, horizonMs, deadlineMs, deps, (finder, real) => {
+    findCodexByMtime(finder, real, CODEX_WALK_LIMITS.maxDays, CODEX_WALK_LIMITS.maxFilesPerDay, true);
+  });
 }
 
 function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid: number, backfill: Pass["backfill"]): Discovery {

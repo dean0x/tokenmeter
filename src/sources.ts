@@ -168,6 +168,35 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
   });
 }
 
+export interface ClaudeContext {
+  // For an exact window lookup only. Do not emit the model name.
+  readonly model: string | null;
+  readonly tokens: number;
+}
+
+export function parseClaudeContext(row: Row): Result<ClaudeContext, SkipReason> {
+  if (row["type"] !== "assistant" || row["isSidechain"] === true) return err("not_assistant");
+  if (row["isApiErrorMessage"] === true) return err("api_error");
+  const message = asRow(row["message"]);
+  if (message === null) return err("no_usage");
+  if (message["model"] === "<synthetic>") return err("synthetic");
+  const usage = asRow(message["usage"]);
+  if (usage === null) return err("no_usage");
+  const id = message["id"];
+  if (typeof id === "string" && id.startsWith(CURSOR_ROUTE_ID_PREFIX)) return err("cursor_route");
+
+  const input = sanitizeTokens(usage["input_tokens"]);
+  if (!input.ok) return input;
+  const created = optionalCount(usage["cache_creation_input_tokens"], sanitizeTokens);
+  if (!created.ok) return created;
+  const cached = optionalCount(usage["cache_read_input_tokens"], sanitizeTokens);
+  if (!cached.ok) return cached;
+  const total = sanitizeTokens(input.value + created.value + cached.value);
+  if (!total.ok) return total;
+  const model = sanitizeModel(message["model"]);
+  return ok({ model: model === "other" ? null : model, tokens: total.value });
+}
+
 // ---------------------------------------------------------------------------
 // Cursor
 // ---------------------------------------------------------------------------

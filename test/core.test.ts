@@ -1272,6 +1272,46 @@ test("random line lengths over many chunks match a plain split", (t) => {
   assert.equal(valueOf(result).offset, body.length);
 });
 
+test("TP-47: a past stop time reads no chunk", (t) => {
+  const file = makeSandbox(t).path("rows.jsonl");
+  writeFileSync(file, "first\n");
+  const { lines, result } = collect(file, { offset: 0, stopAtMs: NOW - 1 }, { ...defaultDeps(), nowMs: () => NOW });
+  assert.deepEqual(lines, []);
+  assert.equal(valueOf(result).offset, 0);
+  assert.equal(valueOf(result).stopped, true);
+});
+
+test("TP-47: a deadline between chunks returns only the first chunk's complete lines", (t) => {
+  const file = makeSandbox(t).path("rows.jsonl");
+  writeFileSync(file, "first\n" + "x".repeat(CHUNK_BYTES - 6) + "\nlast\n");
+  let now = NOW;
+  const lines: string[] = [];
+  const scan = readLines(file, { offset: 0, stopAtMs: NOW + 1 }, (line) => {
+    lines.push(line);
+    now = NOW + 1;
+  }, { ...defaultDeps(), nowMs: () => now });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0], "first");
+  assert.equal(valueOf(scan).offset, 6);
+  assert.equal(valueOf(scan).stopped, true);
+});
+
+test("TP-47: without a stop time the scan reads all chunks", (t) => {
+  const file = makeSandbox(t).path("rows.jsonl");
+  const first = "x".repeat(CHUNK_BYTES - 1);
+  writeFileSync(file, first + "\nlast\n");
+  const { lines, result } = collect(file, { offset: 0 });
+  assert.deepEqual(lines, [first, "last"]);
+  assert.equal(valueOf(result).stopped, false);
+});
+
+test("rejects a stop time that is not a safe integer", (t) => {
+  const missing = makeSandbox(t).path("missing.jsonl");
+  for (const stopAtMs of [NaN, Infinity, NOW + 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(failureOf(readLines(missing, { offset: 0, stopAtMs }, () => {})), "bad_input");
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Rows: parse, count by reason code only
 // ---------------------------------------------------------------------------
