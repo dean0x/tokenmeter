@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
+import { cursorAdapter } from "../src/cursor-limits.ts";
 import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
+import { providerAdapters } from "../src/providers.ts";
 import { PROVIDER_IDS } from "../src/rolling.ts";
 import { isSubscriptionRoute } from "../src/store.ts";
 import { parseEstimateInput } from "../src/tasks.ts";
@@ -66,11 +68,27 @@ test("the scan policy requires a flag only for Cursor", () => {
   assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always" });
 });
 
-test("Kimi joins the limit registry and Cursor stays use-only", () => {
-  assert.deepEqual(core.limitIds, ["claude", "codex", "gemini", "kimi"]);
-  assert.deepEqual(core.switchKeys, ["app_server", "gemini_limits", "kimi_limits"]);
-  assert.deepEqual(core.refreshableIds, ["gemini", "kimi"]);
-  assert.equal(registry.cursor.limits, null);
+test("Cursor joins the limit registry before Gemini and Kimi", () => {
+  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi"]);
+  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits"]);
+  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi"]);
+});
+
+test("Cursor limits offer included percent and monthly spend windows", () => {
+  const week = { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" };
+  const month = { key: "month", maxAheadMs: 31 * 24 * 60 * 60_000 + 300_000, unit: "percent" };
+  assert.deepEqual(registry.cursor.limits, {
+    source: "provider", switchKey: "cursor_limits", intervalMs: 300_000, staleAfterMs: 600_000,
+    pools: [
+      { id: "included", windows: [week, month] },
+      { id: "spend", windows: [{ ...month, unit: "usd" }] },
+    ],
+    poolWindow: { pool: "included", window: "month" },
+  });
+});
+
+test("the refresh registry uses the Cursor adapter for Cursor", () => {
+  assert.equal(Object.entries(providerAdapters).find(([id]) => id === "cursor")?.[1], cursorAdapter);
 });
 
 test("Kimi limits offer percent windows and use the main week for the pool", () => {

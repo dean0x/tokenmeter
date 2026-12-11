@@ -241,6 +241,7 @@ const CLAUDE_FIVE_HOUR = { key: "five_hour", maxAheadMs: QUOTA_MAX_AHEAD_MS, uni
 const FIVE_HOUR_WINDOW = { ...CLAUDE_FIVE_HOUR, maxAheadMs: FIVE_HOUR_MS + RESET_SLACK_MS } as const;
 const PERCENT_WINDOWS = [FIVE_HOUR_WINDOW, WEEK_WINDOW] as const;
 const MAIN_WEEK = { pool: "main", window: "week" } as const;
+const CURSOR_INTERVAL_MS = 5 * MINUTE_MS;
 const GEMINI_INTERVAL_MS = 5 * MINUTE_MS;
 const KIMI_INTERVAL_MS = 5 * MINUTE_MS;
 const MONTH_WINDOW = { key: "month", maxAheadMs: MONTH_MAX_AHEAD_MS, unit: "percent" } as const;
@@ -274,7 +275,14 @@ export const PROVIDERS_REGISTRY = {
   cursor: {
     label: "Cursor",
     roles: { route: true, transcript: false, view: true, scan: true },
-    limits: null,
+    limits: {
+      source: "provider", switchKey: "cursor_limits", intervalMs: CURSOR_INTERVAL_MS, staleAfterMs: 2 * CURSOR_INTERVAL_MS,
+      pools: [
+        { id: "included", windows: [WEEK_WINDOW, MONTH_WINDOW] },
+        { id: "spend", windows: [{ ...MONTH_WINDOW, unit: "usd" }] },
+      ],
+      poolWindow: { pool: "included", window: "month" },
+    },
     estimateBasis: "none",
   },
   gemini: {

@@ -16,10 +16,11 @@ const FLOOR = { ms: 5 * MINUTE } as const;
 const RETRY = { ms: 15 * MINUTE } as const;
 const WAIT_HOUR = { ms: HOUR } as const;
 const WAIT_DAY = { ms: DAY } as const;
-const HOLD_SIX_HOURS = { ms: 6 * HOUR, hold: true } as const;
+const WAIT_SIX_HOURS = { ms: 6 * HOUR } as const;
+const HOLD_SIX_HOURS = { ...WAIT_SIX_HOURS, hold: true } as const;
 const HOLD_DAY = { ms: DAY, hold: true } as const;
 
-type ProviderKind = "agy" | "https";
+type ProviderKind = "agy" | "https" | "cursor";
 const POLICIES: Readonly<Record<ProviderKind, {
   readonly timeoutMs: number;
   readonly backoff: Readonly<Record<LimitOutcome, Backoff>>;
@@ -36,10 +37,17 @@ const POLICIES: Readonly<Record<ProviderKind, {
     shape: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY, unsupported: WAIT_DAY,
     old: RETRY, stale: RETRY,
   } },
+  cursor: { timeoutMs: 9_000, backoff: {
+    ok: FLOOR, off: FLOOR, timeout: RETRY, error: WAIT_HOUR, missing: WAIT_HOUR, rate: WAIT_HOUR, expired: WAIT_HOUR,
+    auth: WAIT_SIX_HOURS, bad_token: WAIT_SIX_HOURS, shape: WAIT_DAY, unsupported: WAIT_DAY, unsafe: WAIT_DAY,
+    too_large: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY,
+    old: RETRY, stale: RETRY, zero_limit: WAIT_HOUR,
+  } },
 };
 
 function providerKind(id: RefreshableId): ProviderKind | null {
   switch (id) {
+    case "cursor": return "cursor";
     case "gemini": return "agy";
     case "kimi": return "https";
     default: id satisfies never; return null;
