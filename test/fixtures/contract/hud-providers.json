@@ -55,6 +55,15 @@
         "reason": null
       },
       {
+        "id": "cursor",
+        "state": "unknown",
+        "reason": "off",
+        "last_good_at": null,
+        "stale_after_s": 600,
+        "plan": "other",
+        "windows": []
+      },
+      {
         "id": "gemini",
         "state": "known",
         "reason": null,

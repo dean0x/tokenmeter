@@ -106,6 +106,7 @@ const WEEK_POINT = { pool: "gemini", window: "week", unit: "percent", pct: 100, 
 const FIVE_POINT = { ...WEEK_POINT, window: "five_hour", resets_at: NOW + MINUTE };
 const CODEX_EMPTY = { id: "codex", state: "unknown", reason: "missing", last_good_at: null, stale_after_s: 691200, plan: "other", windows: [] };
 const GEMINI_EMPTY = { id: "gemini", state: "unknown", reason: "off", last_good_at: null, stale_after_s: 600, plan: "other", windows: [] };
+const CURSOR_EMPTY = { ...GEMINI_EMPTY, id: "cursor" };
 const KIMI_EMPTY = { ...GEMINI_EMPTY, id: "kimi" };
 
 function geminiFile(box: Sandbox, file: string, gemini: object): string {
@@ -121,7 +122,7 @@ function readInProcess(env: NodeJS.ProcessEnv, now = NOW) {
   return { data, starts };
 }
 
-test("TP-35: hud adds provider rows and keeps the Codex object byte equal", (t) => {
+test("TP-2 and TP-35: hud shows the off Cursor row and keeps the Codex object byte equal", (t) => {
   const { box, env } = setup(t);
   storeRollout(box, NOW, true);
   const { stdout, starts } = probeStarts(box, "hud", env);
@@ -130,7 +131,7 @@ test("TP-35: hud adds provider rows and keeps the Codex object byte equal", (t) 
   assert.ok(stdout.includes(`"codex":${JSON.stringify(old)}`));
   assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
     { pool: "main", window: "five_hour", window_minutes: 300, unit: "percent", pct: 24, over: false, resets_at: NOW + MINUTE, at: NOW },
-  ] }, GEMINI_EMPTY, KIMI_EMPTY]);
+  ] }, CURSOR_EMPTY, GEMINI_EMPTY, KIMI_EMPTY]);
   assert.deepEqual(starts, []);
 });
 
@@ -140,7 +141,9 @@ test("TP-7 and TP-35: hud shows Gemini with no Codex reading and gives no row to
   geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
   geminiFile(box, GOOD, { good_at: NOW, plan: CANARY, windows: [{ ...WEEK_POINT, extra: CANARY }] });
   assert.deepEqual(readInProcess(env).data, { hud: 1, codex: null, providers: [
-    CODEX_EMPTY, { ...GEMINI_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [{ ...WEEK_POINT, window_minutes: 10080 }] },
+    CODEX_EMPTY,
+    CURSOR_EMPTY,
+    { ...GEMINI_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [{ ...WEEK_POINT, window_minutes: 10080 }] },
     KIMI_EMPTY,
   ] });
 });
@@ -157,7 +160,7 @@ for (const [label, outcome, setting, age, reason] of [
     assert.ok(writeSwitch(box.dataDir, "gemini_limits", setting).ok);
     geminiFile(box, STATE, { attempt_at: at, outcome, next_at: at + 5 * MINUTE });
     geminiFile(box, GOOD, { good_at: at, windows: [{ ...FIVE_POINT, at }, { ...WEEK_POINT, at }] });
-    assert.deepEqual(readInProcess(env).data.providers, [CODEX_EMPTY, { ...GEMINI_EMPTY, reason, last_good_at: at }, KIMI_EMPTY]);
+    assert.deepEqual(readInProcess(env).data.providers, [CODEX_EMPTY, CURSOR_EMPTY, { ...GEMINI_EMPTY, reason, last_good_at: at }, KIMI_EMPTY]);
   });
 }
 
@@ -170,9 +173,11 @@ test("TP-100: hud omits only the expired window between two resets without a new
   deferRefresh(box, "missing", false, NOW + 2 * MINUTE);
   const before = readInProcess(env);
   const after = readInProcess(env, NOW + 2 * MINUTE);
-  assert.deepEqual(before.data.providers[1]?.windows.map(({ window }) => window), ["five_hour", "week"]);
-  assert.deepEqual(after.data.providers[1]?.windows.map(({ window }) => window), ["week"]);
-  assert.equal(after.data.providers[1]?.state, "known");
+  const beforeGemini = before.data.providers.find(({ id }) => id === "gemini");
+  const afterGemini = after.data.providers.find(({ id }) => id === "gemini");
+  assert.deepEqual(beforeGemini?.windows.map(({ window }) => window), ["five_hour", "week"]);
+  assert.deepEqual(afterGemini?.windows.map(({ window }) => window), ["week"]);
+  assert.equal(afterGemini?.state, "known");
   assert.deepEqual([before.starts, after.starts], [[], []]);
 });
 
@@ -181,7 +186,7 @@ test("hud hides values from an invalid pool", (t) => {
   assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
   geminiFile(box, STATE, { attempt_at: NOW, outcome: "ok", next_at: NOW + 5 * MINUTE });
   geminiFile(box, GOOD, { good_at: NOW, windows: [{ ...WEEK_POINT, pool: CANARY }] });
-  assert.deepEqual(readInProcess(env).data.providers[1], { ...GEMINI_EMPTY, reason: "shape" });
+  assert.deepEqual(readInProcess(env).data.providers.find(({ id }) => id === "gemini"), { ...GEMINI_EMPTY, reason: "shape" });
 });
 
 for (const kind of ["symlink", "0644 file"]) {
@@ -198,7 +203,7 @@ for (const kind of ["symlink", "0644 file"]) {
     const calls = [readInProcess(env), readInProcess(env)];
     assert.deepEqual(calls.map(({ starts }) => starts.length), [0, 0]);
     for (const { data } of calls) {
-      assert.deepEqual(data.providers[1], { ...GEMINI_EMPTY, reason: "unsafe", last_good_at: NOW });
+      assert.deepEqual(data.providers.find(({ id }) => id === "gemini"), { ...GEMINI_EMPTY, reason: "unsafe", last_good_at: NOW });
     }
     assert.equal(readFileSync(good, "utf8"), before);
   });
@@ -413,7 +418,7 @@ test("hud keeps both sources in window order and uses only the newest time for t
     const data = asRow(envelope(stdout).data);
     assert.deepEqual(data?.providers, [{ ...CODEX_EMPTY, state: "known", reason: null, last_good_at: NOW, windows: [
       { pool: "main", window: "week", window_minutes: 10080, unit: "percent", pct: 82, over: false, resets_at: NOW + DAY, at: NOW },
-    ] }, GEMINI_EMPTY, KIMI_EMPTY]);
+    ] }, CURSOR_EMPTY, GEMINI_EMPTY, KIMI_EMPTY]);
   }
 });
 
@@ -525,7 +530,7 @@ test("doctor, status and hud emit envelopes from the installed tarball", POSIX, 
       command,
     );
     if (command === "hud") {
-      assert.deepEqual(value, { ...EMPTY, data: { ...EMPTY.data, providers: [CODEX_EMPTY, GEMINI_EMPTY, KIMI_EMPTY] } });
+      assert.deepEqual(value, { ...EMPTY, data: { ...EMPTY.data, providers: [CODEX_EMPTY, CURSOR_EMPTY, GEMINI_EMPTY, KIMI_EMPTY] } });
       assert.equal(starts.length, 0, "The installed HUD must not start a refresher");
     }
   }

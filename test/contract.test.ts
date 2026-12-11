@@ -158,7 +158,7 @@ test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fi
   seedLegacy(box.dataDir);
 
   const hudReply = hud(env);
-  assert.deepEqual(hudReply.data.providers.map(({ windows }) => windows.length), [2, 6, 4]);
+  assert.deepEqual(hudReply.data.providers.map(({ windows }) => windows.length), [2, 0, 6, 4]);
   assert.ok(Buffer.byteLength(`${JSON.stringify(hudReply)}\n`) < 8 * 1024);
   const kimiHud = hudReply.data.providers.find(({ id }) => id === "kimi");
   assert.equal(kimiHud?.state, "known");
