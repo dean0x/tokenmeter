@@ -7,7 +7,7 @@ Its token counts come from local logs and, when available, from your Codex accou
 Use it to:
 
 - Show the Claude week percent on the Claude Code status line, with a forecast.
-- Read Codex, Gemini and Kimi limits from the last refresh.
+- Read Codex, Cursor, Gemini and Kimi limits from the last refresh.
 - Count tokens for today, the week and the month, for each model family.
 - Show how much of the week each finished task used.
 - Estimate how much of the week a new task will use.
@@ -53,6 +53,24 @@ tokenmeter does not store, log or refresh the token. It does not read Kimi confi
 Kimi requests do not use `HTTPS_PROXY`. If Node network diagnostics are on, the refresh skips the request.
 The wallet balance does not appear in the output.
 
+`cursor_limits` is off by default and works only on macOS. Only `refresh` reads the Cursor keychain item.
+It runs the fixed command `/usr/bin/security find-generic-password -a cursor-user -s cursor-access-token -w`.
+It ignores `auth.json` and the file and memory stores. An old keychain item can still be read.
+The keychain read gives `missing` only when the item is absent.
+
+The token goes only in the `Authorization` header of JSON POSTs to `https://api2.cursor.sh`:
+
+- `/aiserver.v1.DashboardService/GetCurrentPeriodUsage`
+- `/aiserver.v1.DashboardService/GetPlanInfo`
+- `/aiserver.v1.DashboardService/GetHardLimit`
+
+These requests use no proxy and have no protobuf fallback.
+Node network diagnostics stop the requests, but not the local keychain read.
+tokenmeter does not store, log or refresh the token.
+While `hud` runs, a Cursor attempt can run every five minutes per enabled data folder.
+That is at most 288 keychain reads and 864 POSTs a day per folder.
+If macOS shows a keychain prompt, see the [prompt trust rule](SECURITY.md#cursor-keychain-access).
+
 `status`, `usage`, `record` and `statusline` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
@@ -74,19 +92,19 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `limits.cursor`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
-| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `gemini` and `kimi`. It can start one detached refresh. |
-| `tokenmeter config` | Prints the effective `app_server`, `gemini_limits` and `kimi_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
+| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini` and `kimi`. It can start one detached refresh. |
+| `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits` and `kimi_limits` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 The table lists public commands. `refresh` is an internal command with no output.
-With no `config.json`, `app_server` is on by default and `gemini_limits` and `kimi_limits` are off.
+With no `config.json`, `app_server` is on by default. `cursor_limits`, `gemini_limits` and `kimi_limits` are off.
 If a valid file omits a switch, that switch is off. If the file is invalid, all switches are off.
 A config write keeps the other switch values. It keeps the first 16 unknown keys that meet both conditions:
 
@@ -133,8 +151,9 @@ These files supply the saved quota data:
 
 - `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
 - `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
-- `limits-state.json` holds the Gemini and Kimi attempt results and schedules. `provider-limits.json` holds the last valid Gemini and Kimi windows.
-- `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl` hold samples for forecasts and task estimates. `agy-version.json` holds the key for a supported `agy` executable.
+- `limits-state.json` holds the Cursor, Gemini and Kimi attempt results and schedules. `provider-limits.json` holds their last valid windows.
+- `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl` hold limit samples. Cursor forecasts use the last valid snapshot, not the sample log.
+- `agy-version.json` holds the key for a supported `agy` executable.
 - `config.json` holds the refresh switches.
 
 `windows.json` holds task windows and open items. `tasks.jsonl` holds finished task data.
@@ -1123,21 +1142,22 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
   `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
-- If its limit switch is off or absent, Gemini or Kimi appears only with nonzero `d30` use, even if a saved value exists.
+- If its limit switch is off or absent, Cursor, Gemini or Kimi appears only with nonzero `d30` use, even if a saved value exists.
   Its row has only `id`, `has_limit: false` and `use_d30`.
-- If its limit switch is on, Gemini or Kimi has `has_limit: true`.
+- If its limit switch is on, Cursor, Gemini or Kimi has `has_limit: true`.
   The row does not appear if the last outcome is `missing` and the provider has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
   The Gemini pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other Gemini groups map to `other`.
   A Kimi reply can omit any window. The other windows can still be known. A reply with no known window is `shape`.
   If a Kimi five-hour or week ratio is 0, tokenmeter reads the count fields of the same reset period.
-  Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
+  Each window has `pool`, `window`, `unit`, `pct` from 0 to 100, `over`, `resets_at`, `at`, `source: "provider"` and `forecast`.
+  A `percent` window has `over: false`. For Cursor's `usd` window, see below.
   The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
   `windows` omits expired windows. If the last attempt failed, the list is empty.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"negative"` if the used percent falls in the same reset period.
-- Providers without a limit source appear only if they have nonzero `d30` use. Their entries have only `id`, `has_limit: false` and `use_d30`.
-  Cursor, Together and other proxy use have no limit source.
+- Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
+  Their entries have only `id`, `has_limit: false` and `use_d30`.
 
 ### Provider limits and refresh
 
@@ -1148,16 +1168,29 @@ Read `data.hud` for the format version (1). `data.codex` keeps the same format a
 The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-Read `data.providers` for the current Codex, Gemini and Kimi limits. This list excludes Claude and omits expired windows.
+Read `data.providers` for the current Codex, Cursor, Gemini and Kimi limits, in that order.
+This list excludes Claude and omits expired windows. If the HUD refuses the data folder, the list is empty.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
 Each window adds `window_minutes`. This value is `null` for a `month` window.
 Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
-`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini` and `data.limits.kimi`.
+`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.cursor`, `data.limits.gemini` and `data.limits.kimi`.
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
+
+Cursor limits have two pools:
+
+- `included` shows the used percent. It has a `month` window that resets at the end of the billing cycle. For a weekly plan it has a `week` window with the included usage reset.
+- `spend` shows an individual on-demand spend limit. It has a `month` window with `unit: "usd"`, `used_cents`, `limit_cents`, `pct` and `over`. `pct` stops at 100. `over` is true only above the limit.
+
+No `spend` window means the spend limit is unknown. It does not mean on-demand spend is off.
+For example, the window can be absent when spend is off, unlimited or part of a team pool.
+Cursor reports `plan: "other"` and has no `five_hour` window. Accounts with no plan usage give `unsupported`.
+Cursor limits do not supply task estimates or a weight in the combined pool.
+When `cursor_limits` is off, its HUD row has `reason: "off"` and no windows. `last_good_at` keeps the last valid snapshot time, if one exists.
 
 If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
-If a Gemini or Kimi attempt is due and its switch is on, `hud` can also start a refresh.
+If a Cursor, Gemini or Kimi attempt is due and its switch is on, `hud` can also start a refresh.
+After a Cursor `auth` or `bad_token` outcome, the next attempt waits six hours. A new sign-in does not end the wait.
 Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
 If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
 A full disk or simultaneous calls before the first refresh takes its lock can cause extra refresh starts.
@@ -1176,6 +1209,7 @@ An account request can fail without a change to the limits result.
 ```sh
 tokenmeter config
 tokenmeter config app_server off
+tokenmeter config cursor_limits on
 tokenmeter config gemini_limits on
 tokenmeter config kimi_limits on
 ```
@@ -1183,6 +1217,7 @@ tokenmeter config kimi_limits on
 `app_server off` prevents new Codex processes. The refresh still reads local Codex logs.
 Saved account totals stay available until they expire.
 Run `tokenmeter config app_server on` to enable both account requests again.
+Run `tokenmeter config cursor_limits off` to stop new Cursor attempts.
 Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
 Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
 

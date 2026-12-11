@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
-import { ok } from "../src/core.ts";
-import type { ProviderWindow } from "../src/limits-store.ts";
-import { newProviderLogLines, type ProviderEstimate } from "../src/provider-estimates.ts";
+import { ok, PROVIDERS_REGISTRY } from "../src/core.ts";
+import { acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
+import { judgeProvider, readLimitsState, readProviderLimits, readProviderSamples, writeLimitsState, writeProviderLimits,
+  type ProviderWindow } from "../src/limits-store.ts";
+import { newProviderLogLines, readTaskDeltas, readTaskSamples, type ProviderEstimate } from "../src/provider-estimates.ts";
+import { readLatestQuotas } from "../src/quota.ts";
+import { limitsOf } from "../src/rolling.ts";
 import { buildStatus, type BuildInput } from "../src/status.ts";
 import { attribute, type TaskEntry } from "../src/tasks.ts";
-import { installSuiteGuard } from "./helpers.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -24,7 +29,7 @@ function task(index: number, start = START + index * 60 * MIN, end = start + 10 
 }
 
 function point(at: number, pct: number, over: Partial<Extract<ProviderWindow, { unit: "percent" }>> = {}): ProviderWindow {
-  return { at, pct, resets_at: RESET, unit: "percent", pool: "gemini", window: "week", ...over };
+  return { at, pct, resets_at: RESET, unit: "percent", over: false, pool: "gemini", window: "week", ...over };
 }
 
 function input(history: readonly TaskEntry[], samples: readonly ProviderWindow[]): BuildInput & Required<Pick<BuildInput, "providers">> {
@@ -179,6 +184,203 @@ test("Kimi and Gemini keep their queue units with or without open items", () => 
       unit: "pct_window", n_items: openItems.length,
     });
   }
+});
+
+const cursorSwitch = PROVIDERS_REGISTRY.cursor.limits.switchKey;
+
+function cursorMonth(at: number, pct: number): ProviderWindow {
+  return point(at, pct, { pool: "included", window: "month" });
+}
+
+function cursorInput(history: readonly TaskEntry[]): BuildInput & Required<Pick<BuildInput, "providers">> {
+  const current = cursorMonth(NOW, 35);
+  return {
+    ...input(history, []),
+    providers: { switches: { [cursorSwitch]: "on" },
+      state: ok({ cursor: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "ok" } }),
+      good: ok({ cursor: { good_at: NOW, plan: "other", windows: [{ ...current, anchor: current, prev: null }] } }) },
+    providerSamples: { cursor: history.flatMap(({ start, end }) => [cursorMonth(start, 10), cursorMonth(end, 20)]) },
+  };
+}
+
+test("TP-38: known Cursor limits supply no estimate range, self-check or task delta", () => {
+  const history = Array.from({ length: 5 }, (_, i) => task(i));
+  const configured = cursorInput(history);
+  const { state, good } = configured.providers;
+  assert.equal(judgeProvider(state, good, { id: "cursor", setting: "on" }, NOW).state, "known");
+  const { data } = buildStatus(configured);
+  assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "cursor"), {
+    unit: "pct", basis: "none", reason: "no_limits", low: null, typical: null, high: null, n: 0,
+  });
+  assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "cursor"), {
+    unit: "pct_window", reason: "no_limits", expected: null,
+  });
+  assert.equal(data.self_check_by_provider?.some(({ subscription }) => subscription === "cursor"), false);
+  assert.deepEqual(data.tasks.flatMap(({ pool_deltas }) => pool_deltas ?? []), []);
+});
+
+test("TP-38: task estimates do not load samples from a known Cursor month", (t) => {
+  const box = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(box.dataDir).ok);
+  const sample = cursorMonth(NOW, 35);
+  writeFileSync(box.path("data", "limits-cursor-2026-11.jsonl"), `${JSON.stringify(sample)}\n`, { mode: 0o600 });
+  assert.deepEqual(readProviderSamples(box.dataDir, "cursor", ["2026-11"], deps), [sample]);
+  assert.deepEqual(readTaskSamples(box.dataDir, cursorInput([]).providers, NOW, deps), {});
+});
+
+test("TP-38: a saved Cursor task delta is not accepted", () => {
+  const gemini = { id: "gemini", pct: 10, reason: null };
+  assert.deepEqual(readTaskDeltas([gemini, { ...gemini, id: "cursor" }]), [gemini]);
+});
+
+function cursorStore(t: TestContext) {
+  const box = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(box.dataDir).ok);
+  const lock = acquireLock(box.path("data", "refresh.lock"), deps);
+  assert.ok(lock.ok);
+  t.after(() => { releaseLock(lock.value, deps); });
+  return { box, deps, log: box.path("data", "limits-cursor-2026-11.jsonl") };
+}
+
+function cursorUpdate(point: ProviderWindow) {
+  return { cursor: { good_at: point.at, plan: "other", windows: [point] } };
+}
+
+test("TP-47: a full Cursor sample log does not prevent a fresh known snapshot", (t) => {
+  const { box, deps, log } = cursorStore(t);
+  const fullLog = Buffer.alloc(1024 * 1024, 32);
+  writeFileSync(log, fullLog, { mode: 0o600 });
+
+  const current = cursorMonth(NOW, 35);
+  const { dataDir } = box;
+  const saved = writeProviderLimits(dataDir, cursorUpdate(current), deps);
+  assert.ok(saved.ok);
+  const outcome = saved.value.cursor;
+  assert.equal(outcome, "ok");
+  assert.ok(writeLimitsState(dataDir, { cursor: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome } }, deps).ok);
+  const available = judgeProvider(readLimitsState(dataDir, deps), readProviderLimits(dataDir, deps),
+    { id: "cursor", setting: "on" }, NOW);
+  assert.partialDeepStrictEqual(available, { state: "known", last_good_at: NOW,
+    windows: [{ pool: "included", window: "month", pct: 35 }] });
+  assert.deepEqual(readFileSync(log), fullLog);
+});
+
+test("A linked Cursor sample log stays intact and gives an unsafe outcome with a fresh snapshot", { skip: process.platform === "win32" }, (t) => {
+  const { box, deps, log } = cursorStore(t);
+  const target = box.path("target");
+  writeFileSync(target, "unchanged", { mode: 0o600 });
+  symlinkSync(target, log);
+
+  const saved = writeProviderLimits(box.dataDir, cursorUpdate(cursorMonth(NOW, 35)), deps);
+
+  assert.equal(readlinkSync(log), target);
+  assert.equal(readFileSync(target, "utf8"), "unchanged");
+  assert.partialDeepStrictEqual(readProviderLimits(box.dataDir, deps), ok({ cursor: { good_at: NOW, windows: [{ pct: 35 }] } }));
+  assert.deepEqual(saved, ok({ cursor: "unsafe" }));
+});
+
+test("A full Cursor sample log does not override a switch or deadline stop", (t) => {
+  const { box: { dataDir }, deps, log } = cursorStore(t);
+  writeFileSync(log, Buffer.alloc(1024 * 1024, 32), { mode: 0o600 });
+  const update = cursorUpdate(cursorMonth(NOW, 35));
+  for (const stop of ["off", "timeout"] as const) {
+    assert.deepEqual(writeProviderLimits(dataDir, update, deps, () => stop), ok({ cursor: stop }));
+    assert.deepEqual(readProviderLimits(dataDir, deps), ok({}));
+  }
+});
+
+test("Cursor refuses a folder that changes before a sample or snapshot write", { skip: process.platform === "win32" }, (t) => {
+  const { box: { dataDir, path }, deps, log } = cursorStore(t);
+  const update = cursorUpdate(cursorMonth(NOW, 35));
+  const changeMode = () => { chmodSync(dataDir, 0o777); return null; };
+  try {
+    assert.deepEqual(writeProviderLimits(dataDir, update, deps, changeMode), { ok: false, error: "unsafe" });
+    assert.equal(existsSync(log), false);
+    assert.equal(existsSync(path("data", "provider-limits.json")), false);
+    assert.deepEqual(writeLimitsState(dataDir, {}, deps), { ok: false, error: "unsafe" });
+    assert.equal(existsSync(path("data", "limits-state.json")), false);
+  } finally {
+    chmodSync(dataDir, 0o700);
+  }
+});
+
+test("A refused Cursor sample does not permit a snapshot in a changed folder", { skip: process.platform === "win32" }, (t) => {
+  const { box, deps, log } = cursorStore(t);
+  writeFileSync(log, Buffer.alloc(1024 * 1024, 32), { mode: 0o600 });
+  try {
+    const saved = writeProviderLimits(box.dataDir, cursorUpdate(cursorMonth(NOW, 35)), deps, () => {
+      chmodSync(box.dataDir, 0o777);
+      return null;
+    });
+    assert.deepEqual(saved, { ok: false, error: "unsafe" });
+    assert.equal(existsSync(box.path("data", "provider-limits.json")), false);
+  } finally {
+    chmodSync(box.dataDir, 0o700);
+  }
+});
+
+test("Cursor accepts no key or hold time in its saved attempt", (t) => {
+  const { box, deps } = cursorStore(t);
+  const state = box.path("data", "limits-state.json");
+  const attempt = { attempt_at: NOW, outcome: "auth", next_at: NOW + 360 * MIN };
+  for (const extra of [{ key: "a".repeat(64) }, { hold_until: attempt.next_at }]) {
+    const providers = { cursor: { ...attempt, ...extra } };
+    assert.deepEqual(writeLimitsState(box.dataDir, providers, deps), { ok: false, error: "shape" });
+    writeFileSync(state, JSON.stringify({ version: 1, providers }), { mode: 0o600 });
+    assert.deepEqual(readLimitsState(box.dataDir, deps), { ok: false, error: "shape" });
+  }
+});
+
+test("Cursor accepts only its registry pools on read and write", (t) => {
+  const { box, deps, log } = cursorStore(t);
+  const update = cursorUpdate({ ...cursorMonth(NOW, 35), pool: "other" });
+  assert.deepEqual(writeProviderLimits(box.dataDir, update, deps), ok({ cursor: "shape" }));
+  assert.equal(existsSync(log), false);
+  const good = box.path("data", "provider-limits.json");
+  assert.equal(existsSync(good), false);
+  writeFileSync(good, JSON.stringify({ version: 1, providers: update }), { mode: 0o600 });
+  assert.deepEqual(readProviderLimits(box.dataDir, deps), { ok: false, error: "shape" });
+});
+
+test("Cursor adds a sample only when the value or reset changes", (t) => {
+  const { box: { dataDir }, deps, log } = cursorStore(t);
+  const first = cursorMonth(NOW - 15 * MIN, 10);
+  const repeat = { ...first, at: NOW - 10 * MIN };
+  const changed = { ...first, at: NOW - 5 * MIN, pct: 11 };
+  const reset = { ...changed, at: NOW, resets_at: RESET + MIN };
+  for (const sample of [first, repeat, changed, reset]) {
+    assert.deepEqual(writeProviderLimits(dataDir, cursorUpdate(sample), deps), ok({ cursor: "ok" }));
+  }
+  assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 3);
+  assert.deepEqual(readProviderSamples(dataDir, "cursor", ["2026-11"], deps), [first, changed, reset]);
+});
+
+const spendBefore = { at: NOW - 10 * MIN, pct: 10, resets_at: RESET, unit: "usd", over: false,
+  pool: "spend", window: "month", used_cents: 100, limit_cents: 1_000 } as const;
+const spendAfter = { ...spendBefore, at: NOW, pct: 20, limit_cents: 500 };
+
+test("TP-48: a Cursor spend cap change starts a new forecast anchor", (t) => {
+  const { box: { dataDir }, deps } = cursorStore(t);
+  for (const sample of [spendBefore, spendAfter]) {
+    assert.deepEqual(writeProviderLimits(dataDir, cursorUpdate(sample), deps), ok({ cursor: "ok" }));
+  }
+  const configured = cursorInput([]);
+  const good = readProviderLimits(dataDir, deps);
+  const limits = limitsOf([], readLatestQuotas(dataDir, NOW, deps), null, { ...configured.providers, good, nowMs: NOW });
+  assert.partialDeepStrictEqual(limits.find(({ id }) => id === "cursor"), {
+    state: "known", windows: [{ pool: "spend", used_cents: 100, limit_cents: 500, forecast: null, forecast_reason: "few_samples" }],
+  });
+  assert.ok(good.ok);
+  assert.partialDeepStrictEqual(good.value.cursor?.windows[0], { anchor: { at: NOW, limit_cents: 500 }, prev: null });
+});
+
+test("A saved Cursor forecast cannot use samples with different spend caps", (t) => {
+  const { box, deps } = cursorStore(t);
+  const mixedCaps = { ...spendAfter, anchor: spendAfter, prev: spendBefore };
+  writeFileSync(box.path("data", "provider-limits.json"), JSON.stringify({ version: 1, providers: cursorUpdate(mixedCaps) }), { mode: 0o600 });
+  assert.deepEqual(readProviderLimits(box.dataDir, deps), { ok: false, error: "shape" });
 });
 
 test("TP-50: Codex spent uses the open Codex window, not the Claude window", () => {

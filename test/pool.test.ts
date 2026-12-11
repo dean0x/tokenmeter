@@ -62,6 +62,15 @@ test("TP-44: a third entry adds only one entry's space to the weight cap", () =>
   assert.deepEqual(poolFromEnv(env("combined", weights(151))), { mode: "separate", reason: "pool_weights_bad" });
 });
 
+test("TP-39: four eligible weights fit at 200 characters and not at 201", () => {
+  const suffix = ",gemini=1,kimi=1";
+  const weights = (length: number) => weightsOfLength(length - suffix.length) + suffix;
+  assert.deepEqual(poolFromEnv(env("combined", weights(200))), {
+    mode: "combined", weights: { claude: 1, codex: 1, gemini: 1, kimi: 1 },
+  });
+  assert.deepEqual(poolFromEnv(env("combined", weights(201))), { mode: "separate", reason: "pool_weights_bad" });
+});
+
 test("pool: combined with no weights falls back to separate with pool_weights_missing", () => {
   const missing = { mode: "separate", reason: "pool_weights_missing" };
   assert.deepEqual(poolFromEnv(env("combined")), missing);

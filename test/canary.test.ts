@@ -18,16 +18,18 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
+import { createCursorAdapter } from "../src/cursor-limits.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
+import { REFRESH_INTERVAL_MS, writeRefreshState } from "../src/gate.ts";
 import { readHud } from "../src/hud.ts";
 import type { HttpsRequest } from "../src/https.ts";
 import { createKimiAdapter } from "../src/kimi-limits.ts";
-import { readLimitsState } from "../src/limits-store.ts";
+import { readLimitsState, writeLimitsState } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
-import { AGY_USAGE_ARGS, AGY_VERSION_ARGS } from "../src/spawn.ts";
+import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS } from "../src/spawn.ts";
 import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.mjs";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
@@ -35,7 +37,7 @@ import { storeAppServerReading } from "../src/quota.ts";
 import { LEDGER_FILE } from "../src/store.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
-import { probeStarts } from "./spawn-probe.ts";
+import { observeStarts, probeStarts } from "./spawn-probe.ts";
 
 const verifyNetworkGuard = installSuiteGuard();
 
@@ -666,15 +668,90 @@ for (const [debug, outcome] of [["", "ok"], ["http", "error"]] as const) {
   });
 }
 
+const CURSOR_SWITCH = PROVIDERS_REGISTRY.cursor.limits.switchKey;
+
+function enableCursor(box: Sandbox): void {
+  mkdirSync(box.dataDir, { mode: 0o700, recursive: true });
+  assert.ok(writeAppServerSetting(box.dataDir, "off").ok);
+  assert.ok(writeSwitch(box.dataDir, CURSOR_SWITCH, "on").ok);
+}
+
+function cursorOutcome(run: Output): unknown {
+  assert.equal(run.code, 0);
+  assertCleanText(run.stdout + run.stderr, "Cursor doctor");
+  return asRow(asRow(asRow(jsonObject(run.stdout).data)?.limits)?.cursor)?.outcome;
+}
+
+test("TP-15 and TP-24: Cursor saves fixed fields and keeps the last good file after a bad reply", async (t) => {
+  const w = makeWorld(t);
+  const box = w.sb;
+  enableCursor(box);
+  const token = `${CANARY}.${Buffer.from(JSON.stringify({ exp: (NOW + HOUR_MS) / 1_000 })).toString("base64url")}.test-only`;
+  let pct: unknown = 42.5;
+  let reads = 0;
+  const paths: string[] = [];
+  const transport: HttpsRequest = (options, respond) => {
+    const rpc = options.path?.split("/").at(-1) ?? "";
+    paths.push(rpc);
+    assert.equal(asRow(options.headers)?.Authorization, `Bearer ${token}`);
+    const reset = NOW + DAY_MS;
+    const body = rpc === "GetCurrentPeriodUsage" ? { billingCycleEnd: reset, planUsage: { totalPercentUsed: pct } }
+      : rpc === "GetPlanInfo" ? { planInfo: {} } : {};
+    return { on() {}, destroy() {}, end() {
+      respond(Object.assign(Readable.from([Buffer.from(JSON.stringify({ ...body, ignored: `${CANARY}-reply` }))]), {
+        statusCode: 200, headers: { "content-type": "application/json" },
+      }));
+    } };
+  };
+  const keychain = async () => { reads += 1; return ok(token); };
+  const cursor = createCursorAdapter({ platform: "darwin", keychain, transport });
+  const opts = { homeDir: box.home, env: { ...box.env, PATH: box.path("no-bin") }, adapters: { cursor } };
+  const doctor = { name: "doctor", args: ["doctor"], stdin: "" } as const;
+  assert.ok((await refresh(box.dataDir, opts, DEPS)).ok);
+  assert.equal(cursorOutcome(await runHere(w, doctor)), "ok");
+  const saved = box.path("data", "provider-limits.json");
+  const good = readFileSync(saved, "utf8");
+  pct = `${CANARY}-bad-percent`;
+  const later = { ...DEPS, nowMs: () => NOW + PROVIDERS_REGISTRY.cursor.limits.intervalMs };
+  assert.ok((await refresh(box.dataDir, opts, later)).ok);
+  assert.equal(cursorOutcome(await runHere(w, doctor, later)), "bad_percent");
+  assert.equal(readFileSync(saved, "utf8"), good);
+  assert.equal(reads, 2);
+  assert.deepEqual(paths, Array.from({ length: 2 }, () => ["GetCurrentPeriodUsage", "GetPlanInfo", "GetHardLimit"]).flat());
+  assertNoCanaryStored("Cursor refresh", box.dataDir);
+});
+
+for (const [debug, outcome] of [["", "ok"], ["http", "error"]] as const) {
+  test(`TP-15: a guarded Cursor child gives ${outcome} without token or reply text`, (t) => {
+    const box = makeSandbox(t);
+    enableCursor(box);
+    const preload = new URL("./fixtures/cursor-refresh-preload.mjs", import.meta.url).href;
+    const env = { ...box.env, PATH: box.path("no-bin"), NODE_DEBUG: debug };
+    assert.equal(cursorOutcome(runChild(["doctor"], env, "", [`--import=${preload}`])), outcome);
+    assertNoCanaryStored("guarded Cursor refresh", box.dataDir);
+  });
+}
+
 const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-code-env-0e4f99c69cc27850.json",
   "api.kimi.com", "api.kimi.ai", "access_token", "expires_at"];
 
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
-const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process", ...KIMI_SOURCE_WORDS];
+const KEYCHAIN_SOURCE_WORDS = ["child_process", "/usr/bin/security", "find-generic-password", "cursor-user", "cursor-access-token"];
+const CURSOR_SOURCE_WORDS = ["api2.cursor.sh", "aiserver.v1.DashboardService"] as const;
+const CURSOR_BANS = [
+  "CURSOR_API_ENDPOINT", "CURSOR_AUTH_TOKEN", "CURSOR_API_KEY", "cursor-refresh-token", "cursor-api-key",
+  "cursor-dpop-key", "cursor-bedrock", "oauth/token", "add-generic-password", "delete-generic-password", "AGENT_CLI_CREDENTIAL_STORE",
+];
+const KEYCHAIN_READER = "readCursorKeychain";
+const SPAWN_SOURCE = join("src", "spawn.ts");
+const CURSOR_SOURCE = join("src", "cursor-limits.ts");
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", ...KIMI_SOURCE_WORDS,
+  ...KEYCHAIN_SOURCE_WORDS, ...CURSOR_SOURCE_WORDS, ...CURSOR_BANS, KEYCHAIN_READER];
 const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
   [join("src", "https.ts"), ["node:https", "node:tls"]],
   [join("src", "kimi-limits.ts"), KIMI_SOURCE_WORDS],
-  [join("src", "spawn.ts"), ["child_process"]],
+  [SPAWN_SOURCE, [...KEYCHAIN_SOURCE_WORDS, KEYCHAIN_READER]],
+  [CURSOR_SOURCE, [...CURSOR_SOURCE_WORDS, KEYCHAIN_READER]],
 ]);
 
 function moduleSpecifiers(text: string): readonly string[] {
@@ -731,6 +808,31 @@ test("TP-78: only the Kimi adapter can name its credential fields, slots and hos
   assert.throws(() => assertSourceBoundary('import "node:https";', adapter), /holds node:https/);
 });
 
+test("TP-78: Cursor words pass only in their source owners", () => {
+  const owners = [
+    [SPAWN_SOURCE, KEYCHAIN_SOURCE_WORDS], [CURSOR_SOURCE, CURSOR_SOURCE_WORDS],
+  ] as const;
+  for (const [owner, words] of owners) {
+    for (const word of words) {
+      const probe = JSON.stringify(word);
+      assert.doesNotThrow(() => assertSourceBoundary(probe, owner), word);
+      for (const other of [...owners.map(([name]) => name), join("bin", "tokenmeter.js")]) {
+        if (other !== owner) assert.throws(() => assertSourceBoundary(probe, other), /holds /, word);
+      }
+    }
+  }
+  for (const word of CURSOR_BANS) {
+    for (const [owner] of owners) assert.throws(() => assertSourceBoundary(JSON.stringify(word), owner), /holds /, word);
+  }
+  for (const [owner] of owners) assert.doesNotThrow(() => assertSourceBoundary(KEYCHAIN_READER, owner));
+  assert.throws(() => assertSourceBoundary(KEYCHAIN_READER, join("src", "providers.ts")), /holds /);
+});
+
+test("TP-5: Cursor uses one fixed keychain argv", () => {
+  assert.ok(Object.isFrozen(CURSOR_KEYCHAIN_ARGS));
+  assert.deepEqual(CURSOR_KEYCHAIN_ARGS, ["find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"]);
+});
+
 test("TP-78: source files use only their own guard exceptions", () => {
   const files = readAll(sourceFiles());
   assert.ok(files.length >= 14, "the source files are found");
@@ -784,39 +886,155 @@ test("TP-57: read commands do not import provider refresh, network or credential
 
 const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;
 
-function unsafeTestChild(text: string): boolean {
-  const namesCredentialSwitch = /\b(?:kimi|cursor)_limits\b/.test(text);
-  return namesCredentialSwitch && /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/.test(text);
+const CREDENTIAL_SWITCH_LITERAL = /\b(?:kimi|cursor)_limits\b/;
+// Match property access and destructuring, even if the provider id is indirect.
+const REGISTRY_SWITCH_REFERENCE = /\bswitchKey\b/;
+const CHILD_HELPER = /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/g;
+const CHILD_MODULE = "node:child_process";
+const SUITE_GUARD_IMPORT = /^import \{ [^\n]*\binstallSuiteGuard\b[^\n]* \} from "\.\/helpers\.ts";$/m;
+const SUITE_GUARD_INSTALL = /^(?:const verifyNetworkGuard = )?installSuiteGuard\(\);$/m;
+const CANARY_TEST = join("test", "canary.test.ts");
+
+// These suites install the shared guard before any launch. runChild wraps runGuardedBin.
+// The start probes observe calls, and commandOutput runs Git, offline npm pack and tar.
+const SUITE_GUARDED_TEST_CHILDREN: ReadonlyMap<string, {
+  readonly helpers: readonly string[];
+  readonly imports: readonly string[];
+}> = new Map([
+  [CANARY_TEST, {
+    helpers: ["runChild", "probeStarts", "observeStarts", "commandOutput"],
+    imports: [
+      `import { spawnSync } from "${CHILD_MODULE}";`,
+      `    import { spawnSync } from '${CHILD_MODULE}';`, // TP-59 child probe
+    ],
+  }],
+  [join("test", "cli.test.ts"), {
+    helpers: [],
+    imports: [`import { spawn } from "${CHILD_MODULE}";`],
+  }],
+]);
+
+function unguardedTestChildren(name: string, text: string): readonly string[] {
+  const hasLiteral = CREDENTIAL_SWITCH_LITERAL.test(text);
+  if (!hasLiteral && !REGISTRY_SWITCH_REFERENCE.test(text)) return [];
+  const unguarded = new Set(text.match(CHILD_HELPER));
+  const suite = SUITE_GUARDED_TEST_CHILDREN.get(name);
+  if (!hasLiteral && suite !== undefined && SUITE_GUARD_IMPORT.test(text) && SUITE_GUARD_INSTALL.test(text)) {
+    for (const helper of suite.helpers) unguarded.delete(helper);
+    const rest = suite.imports.reduce((source, allowed) => source.replace(`\n${allowed}\n`, "\n"), `\n${text}\n`);
+    if (!moduleSpecifiers(rest).some((specifier) => /^(?:node:)?child_process$/.test(specifier))) unguarded.delete("child_process");
+  }
+  return [...unguarded];
 }
 
-test("TP-59: a test with a credential switch uses only the guarded runner for child commands", () => {
-  const key = `${CREDENTIAL_PROVIDERS[0]}_limits`;
-  assert.equal(unsafeTestChild(`writeSwitch(dir, '${key}', 'on'); import { spawn } from 'node:child_process';`), true);
-  assert.equal(unsafeTestChild(`writeSwitch(dir, '${key}', 'on'); runGuardedBin(['refresh'], env);`), false);
-  for (const [name, text] of readAll(filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts")))) {
-    assert.equal(unsafeTestChild(text), false, name);
+test("TP-59: the static switch check distinguishes guarded child launches", () => {
+  const rawLaunch = `import { spawn } from '${CHILD_MODULE}'; spawn(bin, args);`;
+  for (const key of [
+    `'${CREDENTIAL_PROVIDERS[0]}_limits'`,
+    "PROVIDERS_REGISTRY.cursor.limits.switchKey",
+    "limits.switchKey",
+  ]) {
+    const setting = `writeSwitch(dir, ${key}, 'on');`;
+    assert.deepEqual(unguardedTestChildren("probe", `${rawLaunch} ${setting}`), ["child_process"], key);
+    assert.deepEqual(unguardedTestChildren("probe", `${setting} runGuardedBin(['refresh'], env);`), [], key);
+  }
+  const guardImport = 'import { installSuiteGuard } from "./helpers.ts";';
+  const launch = "writeSwitch(dir, limits.switchKey, 'on'); runChild(['config'], env, '');";
+  const guarded = `${guardImport}\ninstallSuiteGuard();\n${launch}`;
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, `${guardImport}\n${launch}`), ["runChild"]);
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, guarded), []);
+  assert.deepEqual(unguardedTestChildren(CANARY_TEST, `${guarded}\n${rawLaunch}`), ["child_process"]);
+});
+
+test("TP-59: tests with a credential switch use only guarded child helpers", () => {
+  const tests = readAll(filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts")));
+  assert.ok(tests.some(([, text]) => CREDENTIAL_SWITCH_LITERAL.test(text)), "test files name a literal switch");
+  assert.ok(tests.some(([name, text]) => name !== CANARY_TEST && REGISTRY_SWITCH_REFERENCE.test(text)),
+    "test files use a registry switch");
+  for (const [name, text] of tests) assert.deepEqual(unguardedTestChildren(name, text), [], name);
+});
+
+test("TP-59: child launchers refuse a keychain attempt without a switch name", (t) => {
+  const box = makeSandbox(t);
+  const probe = box.path("child-probe.js");
+  // If the guard is absent, the probe only starts Node to print its version.
+  writeFileSync(probe, `#!/usr/bin/env node
+    import { spawnSync } from 'node:child_process';
+    try { spawnSync(process.execPath, ['--version', 'find-generic-password']); } catch {}
+  `, { mode: 0o700 });
+  const options = { env: box.env, encoding: "utf8", timeout: 8_000 } as const;
+  for (const [name, launch] of [
+    ["Node", () => spawnSync(process.execPath, [probe], options)],
+    ["shebang", () => spawnSync(probe, [], options)],
+    ["CLI", () => runGuardedBin(["config"], box.env, "", [`--import=${probe}`])],
+  ] as const) {
+    if (name === "shebang" && process.platform === "win32") continue;
+    const child = launch();
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, name);
+    assert.equal(child.stderr, "Keychain access is disabled in tests\n", name);
   }
 });
 
-test("TP-79: use-only providers have no limit switch, module or destination", (t) => {
-  const w = makeWorld(t);
-  const src = sourceFiles();
-  const useOnly = CREDENTIAL_PROVIDERS.filter((id) => PROVIDERS_REGISTRY[id].limits === null);
-  assert.ok(useOnly.includes("cursor"), "Cursor stays use-only");
-  for (const id of useOnly) {
-    const key = `${id}_limits`;
-    assert.ok(!switchKeys.some((entry) => entry === key));
-    const run = runGuardedBin(["config", key, "on"], w.sb.env);
-    assert.ifError(run.error);
-    assert.equal(run.signal, null);
-    assert.equal(run.status, 2);
-    assert.equal(asRow(jsonObject(run.stdout).error)?.code, "usage_error");
-    assert.equal(existsSync(w.sb.dataDir), false);
-    assert.equal(existsSync(join(REPO, "src", `${id}-limits.ts`)), false);
-    assert.equal(SOURCE_GUARD_EXCEPTIONS.has(join("src", `${id}-limits.ts`)), false);
+test("TP-79: credential providers have a switch, a module and a source guard row", (t) => {
+  const box = makeSandbox(t);
+  for (const id of CREDENTIAL_PROVIDERS) {
+    const { source, switchKey } = PROVIDERS_REGISTRY[id].limits;
+    assert.equal(source, "provider", id);
+    assert.equal(switchKey, `${id}_limits`);
+    assert.ok(switchKeys.includes(switchKey));
+    assert.equal(runChild(["config", switchKey, "on"], box.env, "").code, 0);
+    const module = join("src", `${id}-limits.ts`);
+    assert.ok(existsSync(join(REPO, module)));
+    assert.ok(SOURCE_GUARD_EXCEPTIONS.has(module));
   }
-  for (const [name, text] of readAll(src)) assert.doesNotMatch(text, /cursor\.(?:com|sh|ai)|CURSOR_DESTINATION/i, name);
+  const hosts = readAll(sourceFiles()).filter(([, text]) => text.includes("api2.cursor.sh"));
+  assert.deepEqual(hosts.map(([name]) => name), [CURSOR_SOURCE]);
 });
+
+test("TP-36: read commands and config start no child when Cursor limits are on", (t) => {
+  const box = makeSandbox(t);
+  enableCursor(box);
+  const collected = runChild(["collect"], box.env, "");
+  assert.equal(collected.code, 0);
+  const darwin = `--import=data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "darwin" });')}`;
+  for (const command of ["status", "usage", "record", "statusline", "doctor", "config"]) {
+    const input = command === "record" || command === "statusline" ? statuslineJson(false) : "";
+    const { result, starts } = observeStarts(box, command, (observer) =>
+      runChild([command], box.env, input, [darwin, observer]));
+    assert.deepEqual(starts, [], command);
+    assert.equal(result.code, 0, command);
+    assert.equal(result.stderr, "", command);
+  }
+  assert.equal(existsSync(box.path("data", "limits-state.json")), false);
+});
+
+for (const [state, setting, deferred, expected] of [
+  ["due", "on", false, 1],
+  ["not due", "on", true, 0],
+  ["off", "off", false, 0],
+] as const) {
+  test(`TP-36: HUD launch count with Cursor ${state} is ${expected}`, (t) => {
+    const box = makeSandbox(t);
+    mkdirSync(box.dataDir, { mode: 0o700 });
+    const nextRefreshAt = NOW + REFRESH_INTERVAL_MS;
+    assert.ok(writeRefreshState(box.dataDir, {
+      lastAttemptAt: NOW, nextRefreshAt, nextAppServerAt: nextRefreshAt, outcome: "missing", binKey: null, codexFound: false,
+    }, DEPS).ok);
+    assert.ok(writeSwitch(box.dataDir, CURSOR_SWITCH, setting, DEPS).ok);
+    const attempts = deferred ? { cursor: {
+      attempt_at: NOW, next_at: NOW + PROVIDERS_REGISTRY.cursor.limits.intervalMs, outcome: "missing",
+    } } : {};
+    if (deferred) assert.ok(writeLimitsState(box.dataDir, attempts, DEPS).ok);
+
+    const launches: string[] = [];
+    const hud = readHud(BIN, (_bin, dataDir) => { launches.push(dataDir); return ok(null); }, { env: box.env, deps: DEPS });
+    assert.deepEqual(launches, expected === 1 ? [box.dataDir] : []);
+    assert.equal(hud.providers.find(({ id }) => id === "cursor")?.state, "unknown");
+    assert.equal(existsSync(box.path("data", "limits-state.json")), deferred);
+    assert.deepEqual(readLimitsState(box.dataDir, DEPS), ok(attempts));
+  });
+}
 
 // Use invalid arguments so the real APIs cannot reach a host.
 const NETWORK_PROBE = `
@@ -940,10 +1158,13 @@ test("static: public code, tests and docs do not name consumer tools", () => {
   ]);
   const checked = new Set<string>();
   const files = gitFiles(REPO, ["--cached"]).filter((path) => /^(?:src|test|bin)\//.test(path) || path.endsWith(".md"));
+  // The fixed RPC service name is not a reference to a consumer tool.
+  const wireName = new RegExp(`\\b${CURSOR_SOURCE_WORDS[1].replaceAll(".", "\\.")}\\b`, "g");
   for (const [name, text] of readAll(files.map((path) => join(REPO, path)))) {
+    const prose = text.replace(wireName, " ");
     for (const size of [5, 7]) {
       const substrings = new RegExp(`(?=([a-z]{${size}}))`, "g");
-      for (const match of text.toLowerCase().matchAll(substrings)) {
+      for (const match of prose.toLowerCase().matchAll(substrings)) {
         const part = match[1];
         if (part === undefined || checked.has(part)) continue;
         assert.ok(!fingerprints.has(createHash("sha256").update(part).digest("hex")), `${name} names a consumer`);

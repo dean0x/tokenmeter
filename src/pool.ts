@@ -20,7 +20,8 @@ const WEIGHTS_VARIABLE = "TOKENMETER_POOL_WEIGHTS";
 const MIN_WEIGHT_ENTRIES = 2;
 // Keep the 100 character cap for two entries. Add the same space per extra entry.
 const CHARS_PER_ENTRY = 50;
-const MAX_WEIGHTS_CHARS = limitIds.length * CHARS_PER_ENTRY;
+const poolWeightIds = limitIds.filter((id) => PROVIDERS_REGISTRY[id].estimateBasis !== "none");
+const MAX_WEIGHTS_CHARS = poolWeightIds.length * CHARS_PER_ENTRY;
 const DECIMAL = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 
 function separateWith(reason: PoolReason): PoolConfig {
@@ -37,18 +38,18 @@ function parseWeight(text: string): number | null {
 function parseWeights(text: string): PoolWeights | null {
   if (text.length > MAX_WEIGHTS_CHARS) return null;
   const entries = text.split(",");
-  if (entries.length < MIN_WEIGHT_ENTRIES || entries.length > limitIds.length || text.length > entries.length * CHARS_PER_ENTRY) return null;
+  if (entries.length < MIN_WEIGHT_ENTRIES || entries.length > poolWeightIds.length || text.length > entries.length * CHARS_PER_ENTRY) return null;
   const found = new Map<LimitId, number>();
   for (const entry of entries) {
     const [name, value, extra] = entry.split("=", 3);
     if (name === undefined || value === undefined || extra !== undefined) return null;
     const key = name.trim();
-    const id = limitIds.find((candidate) => candidate === key);
+    const id = poolWeightIds.find((candidate) => candidate === key);
     const weight = parseWeight(value.trim());
     if (id === undefined || weight === null || found.has(id)) return null;
     found.set(id, weight);
   }
-  return Object.fromEntries(limitIds.flatMap((id) => {
+  return Object.fromEntries(poolWeightIds.flatMap((id) => {
     const weight = found.get(id);
     return weight === undefined ? [] : [[id, weight] as const];
   }));

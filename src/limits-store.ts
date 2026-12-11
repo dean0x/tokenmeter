@@ -6,7 +6,7 @@ import {
   type LimitWindow, type RefreshableId, type Result, type WindowPoint,
 } from "./core.ts";
 import {
-  appendLine, checkOwnFileReplacement, defaultDeps, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
+  appendLine, checkOwnFileReplacement, defaultDeps, existingDataDir, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
 } from "./fsafe.ts";
 
 const VERSION = 1;
@@ -95,6 +95,7 @@ function parseAttempt(id: RefreshableId, input: unknown, now: number): Result<Li
   const hold_until = ownField(row, "hold_until");
   const outcome = ownField(row, "outcome");
   const key = ownField(row, "key");
+  if (id === "cursor" && (key !== undefined || hold_until !== undefined)) return err("shape");
   const interval = PROVIDERS_REGISTRY[id].limits.intervalMs;
   if (!isTime(attempt_at, now + FUTURE_SLACK_MS) || !isTime(next_at, now + DAY_MS) || next_at < attempt_at + interval ||
       (hold_until !== undefined && !isTime(hold_until, now + DAY_MS)) || !isOutcome(outcome) ||
@@ -119,8 +120,7 @@ function parseWindow(id: RefreshableId, input: unknown, maxAt: number): Result<P
     return err("shape");
   }
   const pools: readonly { id: string; windows: readonly { key: string; unit: string }[] }[] = PROVIDERS_REGISTRY[id].limits.pools;
-  const fallback = pool === "other" && unit === "percent";
-  const allowed = pools.some((entry) => (entry.id === pool || fallback) &&
+  const allowed = pools.some((entry) => entry.id === pool &&
     entry.windows.some((w) => w.key === window && w.unit === unit));
   if (!allowed) return err("shape");
   const sample = parseSample(window, row, maxAt);
@@ -139,9 +139,14 @@ function sampleOf(point: ProviderWindow): LimitSample {
     : { at, pct, resets_at, unit: point.unit, over: point.over };
 }
 
+function sameSampleBasis(a: LimitSample, b: LimitSample): boolean {
+  if (a.unit === "usd" && b.unit === "usd") return a.limit_cents === b.limit_cents;
+  return a.unit === b.unit;
+}
+
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
   const sample = parseSample(window, input, latest.at);
-  if (!sample.ok || sample.value.unit !== latest.unit || !sameLimitPeriod(sample.value, latest)) return null;
+  if (!sample.ok || !sameSampleBasis(sample.value, latest) || !sameLimitPeriod(sample.value, latest)) return null;
   return sample.value;
 }
 
@@ -237,6 +242,13 @@ function writeFailure(error: FsError): LimitsStoreFailure {
   }
 }
 
+// A refresh can wait on a provider after it first checks the data folder.
+function writeInLimitsDir(dataDir: string, deps: FsDeps, write: () => Result<null, FsError>): Result<null, LimitsStoreFailure> {
+  if (!existingDataDir(dataDir, deps).ok) return err("unsafe");
+  const result = write();
+  return result.ok ? result : err(writeFailure(result.error));
+}
+
 // Only the refresh lock holder writes the attempt record.
 export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps = defaultDeps()): Result<null, LimitsStoreFailure> {
   const now = deps.nowMs();
@@ -244,13 +256,12 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
   if (!checked.ok) return checked;
   const body = fileBody(checked.value, STATE_CAP);
   if (!body.ok) return body;
-  const wrote = writeOwnFile(join(dataDir, STATE_FILE), body.value, deps);
-  return wrote.ok ? wrote : err(writeFailure(wrote.error));
+  return writeInLimitsDir(dataDir, deps, () => writeOwnFile(join(dataDir, STATE_FILE), body.value, deps));
 }
 
 function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
   const anchor = sampleOf(point);
-  if (before === undefined || before.unit !== point.unit || point.at < before.at) return { ...point, anchor, prev: null };
+  if (before === undefined || !sameSampleBasis(before, point) || point.at < before.at) return { ...point, anchor, prev: null };
   if (!sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
   if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, anchor, prev: before.anchor };
   if (before.prev !== null) return { ...point, anchor: before.anchor, prev: before.prev };
@@ -342,15 +353,15 @@ function appendSamples(
     if (missing) {
       const stopped = refusal(id);
       if (stopped !== null) return err(stopped);
-      const wrote = writeOwnFile(path, `${lines.join("\n")}\n`, deps);
-      if (!wrote.ok) return err(writeFailure(wrote.error));
+      const wrote = writeInLimitsDir(dataDir, deps, () => writeOwnFile(path, `${lines.join("\n")}\n`, deps));
+      if (!wrote.ok) return wrote;
       continue;
     }
     for (const line of lines) {
       const stopped = refusal(id);
       if (stopped !== null) return err(stopped);
-      const wrote = appendLine(path, line, deps, MONTH_CAP);
-      if (!wrote.ok) return err(writeFailure(wrote.error));
+      const wrote = writeInLimitsDir(dataDir, deps, () => appendLine(path, line, deps, MONTH_CAP));
+      if (!wrote.ok) return wrote;
     }
   }
   return ok(null);
@@ -393,7 +404,16 @@ export function writeProviderLimits(
     const candidate = candidates[id];
     if (candidate === undefined) continue;
     const logged = appendSamples(dataDir, id, candidate, now, deps, refusal);
-    results[id] = logged.ok ? "ok" : logged.error;
+    if (logged.ok) {
+      results[id] = "ok";
+      continue;
+    }
+    // Forecasts use the snapshot. Only task estimates need a complete sample log.
+    const logOptional = PROVIDERS_REGISTRY[id].estimateBasis === "none" &&
+      (logged.error === "too_large" || logged.error === "unsafe" || logged.error === "error");
+    if (!logOptional) delete candidates[id];
+    // Report an unsafe sample file even if the good snapshot can be saved.
+    results[id] = logOptional && logged.error !== "unsafe" ? "ok" : logged.error;
   }
   return saveAccepted(dataDir, old.value, candidates, results, deps, refusal);
 }
@@ -406,7 +426,7 @@ function saveAccepted(
   let changed = false;
   for (const id of refreshableIds) {
     const candidate = candidates[id];
-    if (candidate === undefined || results[id] !== "ok") continue;
+    if (candidate === undefined) continue;
     const stopped = refusal(id);
     if (stopped !== null) results[id] = stopped;
     else {
@@ -417,8 +437,8 @@ function saveAccepted(
   if (!changed) return ok(results);
   const body = fileBody(accepted, GOOD_CAP);
   if (!body.ok) return body;
-  const wrote = writeOwnFile(join(dataDir, GOOD_FILE), body.value, deps);
-  return wrote.ok ? ok(results) : err(writeFailure(wrote.error));
+  const wrote = writeInLimitsDir(dataDir, deps, () => writeOwnFile(join(dataDir, GOOD_FILE), body.value, deps));
+  return wrote.ok ? ok(results) : wrote;
 }
 
 type WindowAvailability = (StoredProviderWindow & { readonly state: "known" }) |

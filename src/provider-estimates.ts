@@ -16,6 +16,7 @@ import { windowId, type TaskEntry, type WindowUsage } from "./tasks.ts";
 
 const MIN_TASKS = 5;
 const MAX_SAMPLE_GAP_MS = 15 * 60_000;
+const taskSampleIds = refreshableIds.filter((id) => PROVIDERS_REGISTRY[id].estimateBasis !== "none");
 // Only providers with an estimate policy or a view of their own local use.
 export const taskEstimateIds = viewIds.filter((id) =>
   PROVIDERS_REGISTRY[id].estimateBasis !== "none" || PROVIDERS_REGISTRY[id].roles.scan);
@@ -59,7 +60,7 @@ export function readTaskSamples(dataDir: string, providers: PoolProviderInput, n
   if (month === null) return {};
   const previous = utcMonthOf(Date.parse(`${month}-01T00:00:00Z`) - 1);
   const months = previous === null ? [month] : [previous, month];
-  return Object.fromEntries(refreshableIds.flatMap((id) => poolWindowReason(id, providers, nowMs) === null
+  return Object.fromEntries(taskSampleIds.flatMap((id) => poolWindowReason(id, providers, nowMs) === null
     ? [[id, readProviderSamples(dataDir, id, months, deps)] as const] : []));
 }
 
@@ -142,7 +143,7 @@ export function taskEstimateContext(input: TaskEstimateInput) {
   const { nowMs, history, usage, providers, providerSamples } = input;
   const overlaps = overlapCheck(history, usage);
   const percent = new Map<RegistryId, PercentCosts>();
-  for (const id of refreshableIds) {
+  for (const id of taskSampleIds) {
     const available = poolWindowReason(id, providers, nowMs);
     const points = providerSamples?.[id] ?? [];
     const { pool, window } = PROVIDERS_REGISTRY[id].limits.poolWindow;
@@ -376,9 +377,9 @@ export function readProviderQueue(value: unknown): readonly ProviderQueue[] {
 }
 
 export function readTaskDeltas(value: unknown): readonly TaskDelta[] {
-  return boundedRows(value, refreshableIds.length, (value) => {
+  return boundedRows(value, taskSampleIds.length, (value) => {
     const row = asRow(value);
-    const id = refreshableIds.find((candidate) => candidate === row?.["id"]);
+    const id = taskSampleIds.find((candidate) => candidate === row?.["id"]);
     if (row === null || id === undefined) return null;
     const { pct } = row;
     const reason = reasonOf(row["reason"]);

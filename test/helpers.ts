@@ -11,11 +11,12 @@
 
 import { after } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync, type SpawnOptions } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type Result, err, ok } from "../src/core.ts";
+import { installChildGuard } from "./fixtures/child-guard.mjs";
 import { installNetworkGuard } from "./fixtures/net-guard.mjs";
 
 // Read before any env change. userInfo() uses the account database, not $HOME.
@@ -125,12 +126,43 @@ export function suiteStartSnapshot(): DirSnapshot {
   return SUITE_START;
 }
 
+const NODE_GUARDS = [
+  `--import=${new URL("./fixtures/net-guard.mjs", import.meta.url).href}`,
+  `--import=${new URL("./fixtures/child-guard.mjs", import.meta.url).href}`,
+] as const;
+
+function guardedNodeArgs(args: readonly string[]): readonly string[] {
+  return args[0] === NODE_GUARDS[0] && args[1] === NODE_GUARDS[1] ? args : [...NODE_GUARDS, ...args];
+}
+
+// Shared by the synchronous and asynchronous launchers. The tests launch Node
+// either directly or through an absolute path to an executable JavaScript file.
+function guardNodeLauncher<T extends typeof childProcess.spawn | typeof spawnSync>(launch: T): T {
+  return new Proxy(launch, {
+    apply(target, receiver, call: [file: string, second?: string[] | SpawnOptions, third?: SpawnOptions]) {
+      const [file, second, third] = call;
+      const direct = file === process.execPath;
+      if (!direct && !(isAbsolute(file) && /\.[cm]?js$/.test(file))) return Reflect.apply(target, receiver, call);
+      const args = Array.isArray(second) ? second : [];
+      const options = Array.isArray(second) ? third : second;
+      return Reflect.apply(target, receiver, [process.execPath, guardedNodeArgs(direct ? args : [file, ...args]), {
+        ...options, env: { ...(options?.env ?? process.env), TOKENMETER_TEST_NET_GUARD: "1" },
+      }]);
+    },
+  });
+}
+
 // Call once at the top of a test file. The check runs after the last test.
 export function installSuiteGuard(): (expected: number, probe: () => Promise<unknown>) => Promise<void> {
   let attempts = 0;
-  installNetworkGuard(() => { attempts += 1; });
+  const countAttempt = () => { attempts += 1; };
+  installNetworkGuard(countAttempt);
+  childProcess.spawn = guardNodeLauncher(childProcess.spawn);
+  childProcess.spawnSync = guardNodeLauncher(childProcess.spawnSync);
+  // This also synchronizes the named ESM exports with the guarded launchers.
+  installChildGuard(countAttempt);
   after((context) => {
-    assert.equal(attempts, 0, "A test tried to use the network");
+    assert.equal(attempts, 0, "A test tried to use the network or keychain");
     if ("diagnostic" in context) {
       for (const dir of touchedDataDirs(SUITE_START)) {
         context.diagnostic(`${dir} has a new mtime; a real run of the tool may have written there`);
@@ -151,9 +183,8 @@ export function runGuardedBin(
   args: readonly string[], env: NodeJS.ProcessEnv, input = "", preloads: readonly string[] = [],
 ) {
   assert.notEqual(args[0], "hud", "Use an injected HUD launcher instead of a guarded bin child");
-  const guard = new URL("./fixtures/net-guard.mjs", import.meta.url).href;
   const bin = join(REPO_ROOT, "bin", "tokenmeter.js");
-  return spawnSync(process.execPath, ["--import", guard, ...preloads, bin, ...args], {
+  return spawnSync(process.execPath, guardedNodeArgs([...preloads, bin, ...args]), {
     env: { ...env, NODE_OPTIONS: "", TOKENMETER_TEST_NET_GUARD: "1" },
     input, encoding: "utf8", timeout: 8_000, maxBuffer: 4 * 1024 * 1024,
   });

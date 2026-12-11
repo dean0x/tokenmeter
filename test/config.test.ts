@@ -3,11 +3,13 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, 
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DEFAULT_APP_SERVER, readAppServerSetting, writeAppServerSetting } from "../src/config.ts";
+import { PROVIDERS_REGISTRY } from "../src/core.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 const deps = defaultDeps();
+const CURSOR_CONFIG_OFF = { [PROVIDERS_REGISTRY.cursor.limits.switchKey]: "off" } as const;
 
 function setup(t: TestContext) {
   const box = makeSandbox(t);
@@ -25,7 +27,7 @@ test("the setter writes the schema at mode 0600 and can repair malformed private
   writeFileSync(path, "{", { mode: 0o600 });
   assert.equal(writeAppServerSetting(dir, "on", deps).ok, true);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "off", kimi_limits: "off" });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "off", kimi_limits: "off", ...CURSOR_CONFIG_OFF });
   assert.equal(readAppServerSetting(dir, deps), "on");
 });
 
@@ -38,7 +40,7 @@ test("the setter keeps another switch and only bounded, valid unknown settings",
     ...future, overflow: "on",
   }), { mode: 0o600 });
   assert.ok(writeAppServerSetting(dir, "on", deps).ok);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "on", kimi_limits: "off", ...future });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "on", kimi_limits: "off", ...CURSOR_CONFIG_OFF, ...future });
 });
 
 test("the setter refuses a held lock and leaves the config intact", (t) => {

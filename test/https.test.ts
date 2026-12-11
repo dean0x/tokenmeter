@@ -4,7 +4,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { asRow, err, ok } from "../src/core.ts";
-import { httpsGetJson, type HttpsRequest } from "../src/https.ts";
+import { httpsGetJson, httpsPostConnectJson, type HttpsRequest } from "../src/https.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
 installSuiteGuard();
@@ -18,7 +18,7 @@ function fakeTransport() {
   const req = new EventEmitter();
   const calls: Parameters<HttpsRequest>[0][] = [];
   let respond: Parameters<HttpsRequest>[1] | undefined;
-  const end = () => req.emit("sent");
+  const end = (...args: [data?: string]) => req.emit("sent", ...args);
   const destroy = () => req.emit("destroyed");
   const transport: HttpsRequest = (options, onResponse) => {
     calls.push(options);
@@ -48,6 +48,7 @@ test("TP-76: sends one GET with fixed TLS and headers", async (t) => {
   fake.req.once("sent", sent);
   const result = httpsGetJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
   assert.equal(sent.mock.callCount(), 1, "end must run before the first await");
+  assert.deepEqual(sent.mock.calls[0]?.arguments, []);
   assert.equal(fake.calls.length, 1);
   const opts = fake.calls[0];
   assert.equal(opts?.hostname, DEST.host);
@@ -63,6 +64,31 @@ test("TP-76: sends one GET with fixed TLS and headers", async (t) => {
   assert.match(String(userAgent), /^tokenmeter\/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/);
   assert.deepEqual(otherHeaders, { Authorization: AUTH, Accept: "application/json", "Accept-Encoding": "identity" });
   fake.respond(200, { "content-type": "application/json; charset=utf-8" }).end('{"used":1}');
+  assert.deepEqual(await result, ok({ used: 1 }));
+});
+
+test("sends one Connect JSON POST with fixed TLS, headers and body", async (t) => {
+  const fake = fakeTransport();
+  const sent = t.mock.fn();
+  fake.req.on("sent", sent);
+  const result = httpsPostConnectJson(DEST, AUTH, { ...CANCELLATION, transport: fake.transport });
+  assert.equal(fake.calls.length, 1);
+  const options = fake.calls[0];
+  assert.ok(options);
+  const headers = asRow(options.headers);
+  assert.ok(headers);
+  const { "User-Agent": userAgent, ...otherHeaders } = headers;
+  assert.match(String(userAgent), /^tokenmeter\/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/);
+  assert.deepEqual({ ...options, headers: otherHeaders }, {
+    protocol: "https:", hostname: DEST.host, port: 443, path: DEST.path, method: "POST",
+    agent: false, rejectUnauthorized: true,
+    headers: {
+      Authorization: AUTH, Accept: "application/json", "Accept-Encoding": "identity",
+      "Content-Type": "application/json", "Connect-Protocol-Version": "1", "Content-Length": "2",
+    },
+  });
+  assert.deepEqual(sent.mock.calls.map((call) => call.arguments), [["{}"]]);
+  fake.respond(200).end('{"used":1}');
   assert.deepEqual(await result, ok({ used: 1 }));
 });
 
