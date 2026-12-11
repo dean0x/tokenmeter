@@ -404,10 +404,16 @@ export function writeProviderLimits(
     const candidate = candidates[id];
     if (candidate === undefined) continue;
     const logged = appendSamples(dataDir, id, candidate, now, deps, refusal);
+    if (logged.ok) {
+      results[id] = "ok";
+      continue;
+    }
     // Forecasts use the snapshot. Only task estimates need a complete sample log.
-    const logOptional = PROVIDERS_REGISTRY[id].estimateBasis === "none" && !logged.ok &&
+    const logOptional = PROVIDERS_REGISTRY[id].estimateBasis === "none" &&
       (logged.error === "too_large" || logged.error === "unsafe" || logged.error === "error");
-    results[id] = logged.ok || logOptional ? "ok" : logged.error;
+    if (!logOptional) delete candidates[id];
+    // Report an unsafe sample file even if the good snapshot can be saved.
+    results[id] = logOptional && logged.error !== "unsafe" ? "ok" : logged.error;
   }
   return saveAccepted(dataDir, old.value, candidates, results, deps, refusal);
 }
@@ -420,7 +426,7 @@ function saveAccepted(
   let changed = false;
   for (const id of refreshableIds) {
     const candidate = candidates[id];
-    if (candidate === undefined || results[id] !== "ok") continue;
+    if (candidate === undefined) continue;
     const stopped = refusal(id);
     if (stopped !== null) results[id] = stopped;
     else {

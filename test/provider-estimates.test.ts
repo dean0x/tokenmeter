@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
 import { ok, PROVIDERS_REGISTRY } from "../src/core.ts";
@@ -255,8 +255,11 @@ test("TP-47: a full Cursor sample log does not prevent a fresh known snapshot", 
 
   const current = cursorMonth(NOW, 35);
   const { dataDir } = box;
-  assert.deepEqual(writeProviderLimits(dataDir, cursorUpdate(current), deps), ok({ cursor: "ok" }));
-  assert.ok(writeLimitsState(dataDir, { cursor: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "ok" } }, deps).ok);
+  const saved = writeProviderLimits(dataDir, cursorUpdate(current), deps);
+  assert.ok(saved.ok);
+  const outcome = saved.value.cursor;
+  assert.equal(outcome, "ok");
+  assert.ok(writeLimitsState(dataDir, { cursor: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome } }, deps).ok);
   const available = judgeProvider(readLimitsState(dataDir, deps), readProviderLimits(dataDir, deps),
     { id: "cursor", setting: "on" }, NOW);
   assert.partialDeepStrictEqual(available, { state: "known", last_good_at: NOW,
@@ -264,17 +267,18 @@ test("TP-47: a full Cursor sample log does not prevent a fresh known snapshot", 
   assert.deepEqual(readFileSync(log), fullLog);
 });
 
-test("A refused Cursor sample write leaves the sample target intact", { skip: process.platform === "win32" }, (t) => {
+test("A linked Cursor sample log stays intact and gives an unsafe outcome with a fresh snapshot", { skip: process.platform === "win32" }, (t) => {
   const { box, deps, log } = cursorStore(t);
   const target = box.path("target");
   writeFileSync(target, "unchanged", { mode: 0o600 });
   symlinkSync(target, log);
-  const current = cursorMonth(NOW, 35);
-  assert.deepEqual(writeProviderLimits(box.dataDir, cursorUpdate(current), deps), ok({ cursor: "ok" }));
+
+  const saved = writeProviderLimits(box.dataDir, cursorUpdate(cursorMonth(NOW, 35)), deps);
+
+  assert.equal(readlinkSync(log), target);
   assert.equal(readFileSync(target, "utf8"), "unchanged");
-  const good = readProviderLimits(box.dataDir, deps);
-  assert.ok(good.ok);
-  assert.equal(good.value.cursor?.good_at, NOW);
+  assert.partialDeepStrictEqual(readProviderLimits(box.dataDir, deps), ok({ cursor: { good_at: NOW, windows: [{ pct: 35 }] } }));
+  assert.deepEqual(saved, ok({ cursor: "unsafe" }));
 });
 
 test("A full Cursor sample log does not override a switch or deadline stop", (t) => {
