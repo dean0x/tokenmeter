@@ -335,6 +335,37 @@ for (const amount of [-1, 1.5, "1.5", "1e2", "-1", "1\n", "9007199254740992", "0
   });
 }
 
+for (const [section, field, amount] of [
+  ["planUsage", "includedSpend", -1],
+  ["planUsage", "limit", "1.5"],
+  ["spendLimitUsage", "pooledLimit", null],
+  ["spendLimitUsage", "individualLimit", -1],
+  ["spendLimitUsage", "individualUsed", "1.5"],
+] as const) {
+  test(`rejects malformed ${section}.${field} with shape`, async () => {
+    const usage = {
+      ...USAGE,
+      planUsage: { ...USAGE.planUsage, includedSpend: 100, limit: 400 },
+      spendLimitUsage: { pooledLimit: 1000, individualLimit: 0, individualUsed: 100 },
+    };
+    const fake = setup({ replies: replies({ ...usage, [section]: { ...usage[section], [field]: amount } }) });
+    assert.deepEqual(await fake.adapter.readLimits(context()), err("shape"));
+  });
+}
+
+for (const spendLimitUsage of [null, [], "x"]) {
+  test(`rejects non-object spendLimitUsage ${JSON.stringify(spendLimitUsage)} with shape`, async () => {
+    const fake = setup({ replies: replies({ ...USAGE, spendLimitUsage }) });
+    assert.deepEqual(await fake.adapter.readLimits(context()), err("shape"));
+  });
+}
+
+test("rejects a malformed includedUsageResetsAt with shape", async () => {
+  const plan = { planInfo: { ...PLAN.planInfo, includedUsageResetsAt: "1.5" } };
+  const fake = setup({ replies: replies(USAGE, plan) });
+  assert.deepEqual(await fake.adapter.readLimits(context()), err("shape"));
+});
+
 test("a malformed hard limit amount fails the reply with shape", async () => {
   assert.deepEqual(await setup({ replies: replies(USAGE, PLAN, { hardLimit: -1 }) }).adapter.readLimits(context()), err("shape"));
 });
