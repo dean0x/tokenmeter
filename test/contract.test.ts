@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
-import { asRow, ok, SCHEMA_ID } from "../src/core.ts";
+import { asRow, ok, PROVIDERS_REGISTRY, SCHEMA_ID } from "../src/core.ts";
+import { createCursorAdapter } from "../src/cursor-limits.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
 import type { HttpsRequest } from "../src/https.ts";
 import { readHud } from "../src/hud.ts";
@@ -142,21 +143,52 @@ const GEMINI_WINDOWS: readonly ProviderWindow[] = ["gemini", "claude_gpt", "othe
 
 const KIMI_WINDOWS = [["main", "five_hour"], ["main", "week"], ["main", "month"], ["code", "month"]];
 
-test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fits below 8 KiB", async (t) => {
-  const box = makeSandbox(t);
+const CURSOR_REPLIES: ReadonlyMap<string, unknown> = new Map<string, unknown>([
+  ["/aiserver.v1.DashboardService/GetCurrentPeriodUsage", {
+    billingCycleEnd: NOW + 20 * 24 * HOUR, planUsage: { totalPercentUsed: 42.5 },
+    spendLimitUsage: { individualUsed: "1234", individualLimit: "5000" },
+  }],
+  ["/aiserver.v1.DashboardService/GetPlanInfo", { planInfo: { includedUsagePeriod: "MONTHLY" } }],
+  ["/aiserver.v1.DashboardService/GetHardLimit", {}],
+]);
+
+const cursorTransport: HttpsRequest = (options, respond) => ({
+  on() {},
+  destroy() {},
+  end() {
+    const reply = CURSOR_REPLIES.get(options.path ?? "");
+    assert.ok(reply !== undefined, "Unexpected Cursor request path");
+    respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(reply))]), {
+      statusCode: 200, headers: { "content-type": "application/json" },
+    }));
+  },
+});
+
+async function seedProviderContract(box: Sandbox, cursorOn: boolean) {
   const env = { ...box.env, PATH: box.path("no-bin") };
   mkdirSync(box.dataDir, { mode: 0o700 });
   seedKimiSignIn(box);
   assert.ok(writeAppServerSetting(box.dataDir, "off", DEPS).ok);
-  assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on", DEPS).ok);
-  assert.ok(writeSwitch(box.dataDir, "kimi_limits", "on", DEPS).ok);
+  for (const { switchKey } of [PROVIDERS_REGISTRY.gemini.limits, PROVIDERS_REGISTRY.kimi.limits]) {
+    assert.ok(writeSwitch(box.dataDir, switchKey, "on", DEPS).ok);
+  }
+  if (cursorOn) assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY.cursor.limits.switchKey, "on", DEPS).ok);
+  const payload = Buffer.from(JSON.stringify({ exp: FIVE_RESET / 1_000 })).toString("base64url");
   const adapters = { kimi: createKimiAdapter(kimiTransport), gemini: {
     holdKey: () => assert.fail("A first refresh has no hold"),
     readLimits: async () => ok({ plan: "other" as const, windows: GEMINI_WINDOWS }),
-  } };
+  }, cursor: createCursorAdapter({
+    platform: "darwin", transport: cursorTransport,
+    keychain: async () => cursorOn ? ok(`test-only.${payload}.not-a-signature`) : assert.fail("Cursor is off"),
+  }) };
   assert.ok((await refresh(box.dataDir, { homeDir: box.home, env, adapters }, DEPS)).ok);
   seedLegacy(box.dataDir);
+  return env;
+}
 
+test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fits below 8 KiB", async (t) => {
+  const box = makeSandbox(t);
+  const env = await seedProviderContract(box, false);
   const hudReply = hud(env);
   assert.deepEqual(hudReply.data.providers.map(({ windows }) => windows.length), [2, 0, 6, 4]);
   assert.ok(Buffer.byteLength(`${JSON.stringify(hudReply)}\n`) < 8 * 1024);
@@ -176,4 +208,45 @@ test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fi
 
   await t.test("status matches the enabled Kimi fixture", () => assertGolden("status-kimi", status));
   await t.test("HUD matches the enabled Kimi fixture", () => assertGolden("hud-kimi", hudReply));
+});
+
+test("TP-29 and TP-30: Cursor month windows match the status and HUD fixtures", async (t) => {
+  const box = makeSandbox(t);
+  const env = await seedProviderContract(box, true);
+  const hudReply = hud(env);
+  assert.deepEqual(hudReply.data.providers.map(({ id }) => id), ["codex", "cursor", "gemini", "kimi"]);
+  assert.deepEqual(hudReply.data.providers.map(({ windows }) => windows.length), [2, 2, 6, 4]);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(hudReply)}\n`) < 8 * 1024);
+
+  await run(box, ["collect"]);
+  const status = await run(box, ["status", "--week-start", "mon"]);
+  const limits = asRow(asRow(status)?.data)?.limits;
+  assert.ok(Array.isArray(limits));
+  assert.deepEqual(limits.map((row: unknown) => asRow(row)?.id), ["claude", "codex", "cursor", "gemini", "kimi"]);
+  const cursor = asRow(limits[2]);
+  const kimi = asRow(limits[4]);
+  const [cursorHud, geminiHud] = hudReply.data.providers.slice(1);
+  assert.ok(cursor !== null && kimi !== null && cursorHud !== undefined && geminiHud !== undefined);
+  assert.deepEqual(Object.keys(cursor).sort(), Object.keys(kimi).sort());
+  assert.deepEqual(Object.keys(cursorHud).sort(), Object.keys(geminiHud).sort());
+  assert.ok(Array.isArray(cursor.windows));
+  for (const value of cursor.windows as unknown[]) {
+    const window = asRow(value);
+    assert.deepEqual([window?.source, window?.forecast, window?.forecast_reason], ["provider", null, "few_samples"]);
+  }
+  const expected = [["included", "month", "percent"], ["spend", "month", "usd"]];
+  for (const row of [hudReply.data.providers[1], cursor]) {
+    assert.equal(row?.state, "known");
+    assert.equal(row?.plan, "other");
+    assert.ok(Array.isArray(row.windows));
+    assert.deepEqual(row.windows.map((value: unknown) => {
+      const window = asRow(value);
+      return [window?.pool, window?.window, window?.unit];
+    }), expected);
+    const spend = asRow(row.windows[1]);
+    assert.deepEqual([spend?.used_cents, spend?.limit_cents, spend?.pct, spend?.over], [1234, 5000, 24.68, false]);
+  }
+
+  await t.test("status matches the enabled Cursor fixture", () => assertGolden("status-cursor", status));
+  await t.test("HUD matches the enabled Cursor fixture", () => assertGolden("hud-cursor", hudReply));
 });
