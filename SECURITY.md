@@ -13,7 +13,7 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 | Source | Files or input |
 |---|---|
 | Claude | `.jsonl` transcripts under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read rate limits from stdin. `record` also copies stdin to stdout. |
-| Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect`. `refresh` uses only the tails of recent logs at the default root. |
+| Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect` or `sessions`. `refresh` uses only the tails of recent logs at the default root. |
 | Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
 | Direct Kimi use | `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`. The reader skips lines without the literal `"usage.record"` before it parses JSON. It keeps timestamps, token counts and fixed model IDs, not session text. |
 | Cursor limits | On macOS, if `cursor_limits` is on, `refresh` can read only the keychain item `cursor-access-token` for `cursor-user`. It ignores file and memory stores. |
@@ -30,6 +30,24 @@ The data folder also supplies these tokenmeter files:
 - Cursor, Gemini and Kimi: `limits-state.json`, `provider-limits.json`, `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl`.
 - Gemini executable check: `agy-version.json`.
 - Switches: `config.json`.
+
+### Recent session reads
+
+`sessions` reads bounded tails of recent Claude transcripts, Codex rollouts and Kimi main-agent wire logs.
+It does not read or write the tokenmeter data folder. It writes no file and makes no network call.
+It reports fixed fields and numbers. It does not report paths, model names or transcript text.
+If a source ID has UUID syntax, the command reports a 12-character hexadecimal digest. Otherwise the ID is null.
+
+Claude and Codex root overrides must be absolute as typed. A relative root is `unsafe` and the command does not scan it.
+A Claude or Codex root can be a chain of links to a directory. The command does not check root or folder ownership.
+It rejects symbolic links below each canonical root. Each folder must resolve inside that root.
+When it opens a log, the command uses `O_NOFOLLOW` and requires a regular file that the current user owns.
+The device and inode must match the values from the scan. A file swap gives `unreadable` and no content.
+Claude and Codex logs can have hard links.
+
+The Kimi root, its parent and each folder below the root must be real folders that the current user owns.
+Those folders must not permit group or world writes. The Kimi wire must be private and have only one hard link.
+The wire file must not exceed 256 MiB.
 
 ### Programs and services
 
@@ -49,7 +67,7 @@ A non-private file or two slot files give unknown limits and no request.
 tokenmeter does not store, log or refresh the token. It does not read Kimi configuration or use Kimi environment overrides.
 The limits store holds fixed IDs, checked numbers, outcome codes and, for a hold, a digest of file metadata only.
 
-`status`, `usage`, `record` and `statusline` start no process.
+`status`, `usage`, `record`, `statusline` and `sessions` start no process.
 `hud` can start one detached Node process for tokenmeter's `refresh` command per call.
 Only `refresh` can start either provider CLI, and only when its switch is on.
 `refresh` reads tokenmeter's package version from `package.json` for the Codex request.
