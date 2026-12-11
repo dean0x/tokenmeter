@@ -122,14 +122,14 @@ test("legacy limits keep their sources, week pools and reset bounds", () => {
   });
 });
 
-test("Gemini limits use both percent pools with a five-minute interval", () => {
+test("Gemini limits include the other pool and use a five-minute interval", () => {
   const windows = [
     { key: "five_hour", maxAheadMs: 305 * 60_000, unit: "percent" },
     { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" },
   ];
   assert.deepEqual(registry.gemini.limits, {
     source: "provider", switchKey: "gemini_limits", intervalMs: 300_000, staleAfterMs: 600_000,
-    pools: [{ id: "gemini", windows }, { id: "claude_gpt", windows }],
+    pools: [{ id: "gemini", windows }, { id: "claude_gpt", windows }, { id: "other", windows }],
     poolWindow: { pool: "gemini", window: "week" },
   });
 });

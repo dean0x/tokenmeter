@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
 import { ok, PROVIDERS_REGISTRY } from "../src/core.ts";
@@ -285,6 +285,59 @@ test("A full Cursor sample log does not override a switch or deadline stop", (t)
     assert.deepEqual(writeProviderLimits(dataDir, update, deps, () => stop), ok({ cursor: stop }));
     assert.deepEqual(readProviderLimits(dataDir, deps), ok({}));
   }
+});
+
+test("Cursor refuses a folder that changes before a sample or snapshot write", { skip: process.platform === "win32" }, (t) => {
+  const { box: { dataDir, path }, deps, log } = cursorStore(t);
+  const update = cursorUpdate(cursorMonth(NOW, 35));
+  const changeMode = () => { chmodSync(dataDir, 0o777); return null; };
+  try {
+    assert.deepEqual(writeProviderLimits(dataDir, update, deps, changeMode), { ok: false, error: "unsafe" });
+    assert.equal(existsSync(log), false);
+    assert.equal(existsSync(path("data", "provider-limits.json")), false);
+    assert.deepEqual(writeLimitsState(dataDir, {}, deps), { ok: false, error: "unsafe" });
+    assert.equal(existsSync(path("data", "limits-state.json")), false);
+  } finally {
+    chmodSync(dataDir, 0o700);
+  }
+});
+
+test("A refused Cursor sample does not permit a snapshot in a changed folder", { skip: process.platform === "win32" }, (t) => {
+  const { box, deps, log } = cursorStore(t);
+  writeFileSync(log, Buffer.alloc(1024 * 1024, 32), { mode: 0o600 });
+  try {
+    const saved = writeProviderLimits(box.dataDir, cursorUpdate(cursorMonth(NOW, 35)), deps, () => {
+      chmodSync(box.dataDir, 0o777);
+      return null;
+    });
+    assert.deepEqual(saved, { ok: false, error: "unsafe" });
+    assert.equal(existsSync(box.path("data", "provider-limits.json")), false);
+  } finally {
+    chmodSync(box.dataDir, 0o700);
+  }
+});
+
+test("Cursor accepts no key or hold time in its saved attempt", (t) => {
+  const { box, deps } = cursorStore(t);
+  const state = box.path("data", "limits-state.json");
+  const attempt = { attempt_at: NOW, outcome: "auth", next_at: NOW + 360 * MIN };
+  for (const extra of [{ key: "a".repeat(64) }, { hold_until: attempt.next_at }]) {
+    const providers = { cursor: { ...attempt, ...extra } };
+    assert.deepEqual(writeLimitsState(box.dataDir, providers, deps), { ok: false, error: "shape" });
+    writeFileSync(state, JSON.stringify({ version: 1, providers }), { mode: 0o600 });
+    assert.deepEqual(readLimitsState(box.dataDir, deps), { ok: false, error: "shape" });
+  }
+});
+
+test("Cursor accepts only its registry pools on read and write", (t) => {
+  const { box, deps, log } = cursorStore(t);
+  const update = cursorUpdate({ ...cursorMonth(NOW, 35), pool: "other" });
+  assert.deepEqual(writeProviderLimits(box.dataDir, update, deps), ok({ cursor: "shape" }));
+  assert.equal(existsSync(log), false);
+  const good = box.path("data", "provider-limits.json");
+  assert.equal(existsSync(good), false);
+  writeFileSync(good, JSON.stringify({ version: 1, providers: update }), { mode: 0o600 });
+  assert.deepEqual(readProviderLimits(box.dataDir, deps), { ok: false, error: "shape" });
 });
 
 test("Cursor adds a sample only when the value or reset changes", (t) => {

@@ -194,6 +194,18 @@ test("starts all three fixed POSTs before any reply and keeps the token out of t
   assert.equal(capture.mock.callCount(), 0);
 });
 
+test("one refused request stops the attempt even if the switch comes back on", async () => {
+  const fake = setup();
+  let refused = false;
+  const mayContinue = () => {
+    if (fake.calls.length !== 1 || refused) return true;
+    refused = true;
+    return false;
+  };
+  assert.deepEqual(await fake.adapter.readLimits(context({ mayContinue })), err("off"));
+  assert.equal(fake.calls.length, 1);
+});
+
 test("a switch change takes priority over HTTP failures", async (t) => {
   const fake = setup({ autoReply: false, replies: [{ status: 429 }, { status: 401 }, { status: 500 }] });
   const abort = new AbortController();

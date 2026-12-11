@@ -290,7 +290,10 @@ export const PROVIDERS_REGISTRY = {
     roles: { route: false, transcript: false, view: true, scan: false },
     limits: {
       source: "provider", switchKey: "gemini_limits", intervalMs: GEMINI_INTERVAL_MS, staleAfterMs: 2 * GEMINI_INTERVAL_MS,
-      pools: [{ id: "gemini", windows: PERCENT_WINDOWS }, { id: "claude_gpt", windows: PERCENT_WINDOWS }],
+      pools: [
+        { id: "gemini", windows: PERCENT_WINDOWS }, { id: "claude_gpt", windows: PERCENT_WINDOWS },
+        { id: "other", windows: PERCENT_WINDOWS },
+      ],
       poolWindow: { pool: "gemini", window: "week" },
     },
     estimateBasis: "pct_delta",

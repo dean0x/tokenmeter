@@ -1168,7 +1168,7 @@ The `data.codex.windows` list can contain 300-minute and 10080-minute windows. E
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
 Read `data.providers` for the current Codex, Cursor, Gemini and Kimi limits, in that order.
-This list excludes Claude and omits expired windows.
+This list excludes Claude and omits expired windows. If the HUD refuses the data folder, the list is empty.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
 Each window adds `window_minutes`. This value is `null` for a `month` window.
 Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
@@ -1184,7 +1184,7 @@ No `spend` window means the spend limit is unknown. It does not mean on-demand s
 For example, the window can be absent when spend is off, unlimited or part of a team pool.
 Cursor reports `plan: "other"` and has no `five_hour` window. Accounts with no plan usage give `unsupported`.
 Cursor limits do not supply task estimates or a weight in the combined pool.
-When `cursor_limits` is off, its HUD row has `reason: "off"` and no windows.
+When `cursor_limits` is off, its HUD row has `reason: "off"` and no windows. `last_good_at` keeps the last valid snapshot time, if one exists.
 
 If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.

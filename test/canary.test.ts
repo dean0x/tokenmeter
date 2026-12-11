@@ -885,6 +885,15 @@ test("TP-57: read commands do not import provider refresh, network or credential
 
 const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;
 
+test("TP-59: tests with a credential switch use only the guarded child helper", () => {
+  const switchName = /\b(?:kimi|cursor)_limits\b/;
+  const childHelper = /\b(?:child_process|runChild|probeStarts|observeStarts|commandOutput)\b/;
+  const tests = filesUnder(join(REPO, "test")).filter((file) => file.endsWith(".test.ts"));
+  for (const [name, text] of readAll(tests)) {
+    if (switchName.test(text)) assert.doesNotMatch(text, childHelper, name);
+  }
+});
+
 test("TP-59: child launchers refuse a keychain attempt without a switch name", (t) => {
   const box = makeSandbox(t);
   const probe = box.path("child-probe.js");

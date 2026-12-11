@@ -173,7 +173,9 @@ export function createCursorAdapter({ keychain = readCursorKeychain, transport, 
   return {
     holdKey: () => err("error"),
     async readLimits(ctx) {
-      const mayStart = () => mayContinue(ctx);
+      // Once a check stops an attempt, a later switch change cannot resume it.
+      let allowed = true;
+      const mayStart = () => (allowed &&= mayContinue(ctx));
       if (!mayStart()) return err(stopCode(ctx));
       if (platform !== "darwin") return err("unsupported");
       if (!mayStart()) return err(stopCode(ctx));

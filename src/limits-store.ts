@@ -6,7 +6,7 @@ import {
   type LimitWindow, type RefreshableId, type Result, type WindowPoint,
 } from "./core.ts";
 import {
-  appendLine, checkOwnFileReplacement, defaultDeps, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
+  appendLine, checkOwnFileReplacement, defaultDeps, existingDataDir, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
 } from "./fsafe.ts";
 
 const VERSION = 1;
@@ -95,6 +95,7 @@ function parseAttempt(id: RefreshableId, input: unknown, now: number): Result<Li
   const hold_until = ownField(row, "hold_until");
   const outcome = ownField(row, "outcome");
   const key = ownField(row, "key");
+  if (id === "cursor" && (key !== undefined || hold_until !== undefined)) return err("shape");
   const interval = PROVIDERS_REGISTRY[id].limits.intervalMs;
   if (!isTime(attempt_at, now + FUTURE_SLACK_MS) || !isTime(next_at, now + DAY_MS) || next_at < attempt_at + interval ||
       (hold_until !== undefined && !isTime(hold_until, now + DAY_MS)) || !isOutcome(outcome) ||
@@ -119,8 +120,7 @@ function parseWindow(id: RefreshableId, input: unknown, maxAt: number): Result<P
     return err("shape");
   }
   const pools: readonly { id: string; windows: readonly { key: string; unit: string }[] }[] = PROVIDERS_REGISTRY[id].limits.pools;
-  const fallback = pool === "other" && unit === "percent";
-  const allowed = pools.some((entry) => (entry.id === pool || fallback) &&
+  const allowed = pools.some((entry) => entry.id === pool &&
     entry.windows.some((w) => w.key === window && w.unit === unit));
   if (!allowed) return err("shape");
   const sample = parseSample(window, row, maxAt);
@@ -242,6 +242,13 @@ function writeFailure(error: FsError): LimitsStoreFailure {
   }
 }
 
+// A refresh can wait on a provider after it first checks the data folder.
+function writeInLimitsDir(dataDir: string, deps: FsDeps, write: () => Result<null, FsError>): Result<null, LimitsStoreFailure> {
+  if (!existingDataDir(dataDir, deps).ok) return err("unsafe");
+  const result = write();
+  return result.ok ? result : err(writeFailure(result.error));
+}
+
 // Only the refresh lock holder writes the attempt record.
 export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps = defaultDeps()): Result<null, LimitsStoreFailure> {
   const now = deps.nowMs();
@@ -249,8 +256,7 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
   if (!checked.ok) return checked;
   const body = fileBody(checked.value, STATE_CAP);
   if (!body.ok) return body;
-  const wrote = writeOwnFile(join(dataDir, STATE_FILE), body.value, deps);
-  return wrote.ok ? wrote : err(writeFailure(wrote.error));
+  return writeInLimitsDir(dataDir, deps, () => writeOwnFile(join(dataDir, STATE_FILE), body.value, deps));
 }
 
 function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
@@ -347,15 +353,15 @@ function appendSamples(
     if (missing) {
       const stopped = refusal(id);
       if (stopped !== null) return err(stopped);
-      const wrote = writeOwnFile(path, `${lines.join("\n")}\n`, deps);
-      if (!wrote.ok) return err(writeFailure(wrote.error));
+      const wrote = writeInLimitsDir(dataDir, deps, () => writeOwnFile(path, `${lines.join("\n")}\n`, deps));
+      if (!wrote.ok) return wrote;
       continue;
     }
     for (const line of lines) {
       const stopped = refusal(id);
       if (stopped !== null) return err(stopped);
-      const wrote = appendLine(path, line, deps, MONTH_CAP);
-      if (!wrote.ok) return err(writeFailure(wrote.error));
+      const wrote = writeInLimitsDir(dataDir, deps, () => appendLine(path, line, deps, MONTH_CAP));
+      if (!wrote.ok) return wrote;
     }
   }
   return ok(null);
@@ -398,8 +404,8 @@ export function writeProviderLimits(
     const candidate = candidates[id];
     if (candidate === undefined) continue;
     const logged = appendSamples(dataDir, id, candidate, now, deps, refusal);
-    // Cursor forecasts use the good snapshot, not the sample log. The save still checks for a stop.
-    const logOptional = id === "cursor" && !logged.ok &&
+    // Forecasts use the snapshot. Only task estimates need a complete sample log.
+    const logOptional = PROVIDERS_REGISTRY[id].estimateBasis === "none" && !logged.ok &&
       (logged.error === "too_large" || logged.error === "unsafe" || logged.error === "error");
     results[id] = logged.ok || logOptional ? "ok" : logged.error;
   }
@@ -425,8 +431,8 @@ function saveAccepted(
   if (!changed) return ok(results);
   const body = fileBody(accepted, GOOD_CAP);
   if (!body.ok) return body;
-  const wrote = writeOwnFile(join(dataDir, GOOD_FILE), body.value, deps);
-  return wrote.ok ? ok(results) : err(writeFailure(wrote.error));
+  const wrote = writeInLimitsDir(dataDir, deps, () => writeOwnFile(join(dataDir, GOOD_FILE), body.value, deps));
+  return wrote.ok ? ok(results) : wrote;
 }
 
 type WindowAvailability = (StoredProviderWindow & { readonly state: "known" }) |
