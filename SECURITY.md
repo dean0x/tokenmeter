@@ -62,7 +62,11 @@ Each enabled folder has its own schedule, so two folders can make twice as many 
 
 The Cursor token goes only in the `Authorization` header of the fixed requests to `api2.cursor.sh`.
 tokenmeter does not store, log or refresh the token. It stores no Cursor key or digest.
-The keychain read times out after three seconds. If macOS shows a keychain prompt, choose "Deny".
+The keychain read times out after three seconds.
+The macOS keychain prompt names the `security` tool. tokenmeter starts this tool.
+If the prompt appears, choose "Deny".
+Then run `tokenmeter config cursor_limits off` for that data folder.
+If `cursor_limits` stays on, a later refresh can show the prompt again after six hours.
 "Always Allow" lets any local program of your user account read the token through `security`.
 
 ## Report a problem

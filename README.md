@@ -64,7 +64,8 @@ The token goes only in the `Authorization` header of JSON POSTs to `https://api2
 - `/aiserver.v1.DashboardService/GetPlanInfo`
 - `/aiserver.v1.DashboardService/GetHardLimit`
 
-These requests use no proxy and have no protobuf fallback. Network diagnostics stop the requests.
+These requests use no proxy and have no protobuf fallback.
+Node network diagnostics stop the requests, but not the local keychain read.
 tokenmeter does not store, log or refresh the token.
 While `hud` runs, a Cursor attempt can run every five minutes per enabled data folder.
 That is at most 288 keychain reads and 864 POSTs a day per folder.
