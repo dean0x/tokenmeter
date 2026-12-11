@@ -1,0 +1,68 @@
+{
+  "schema": "tokenmeter.v1",
+  "ok": true,
+  "data": {
+    "at": 1793707200000,
+    "live_window_ms": 1800000,
+    "providers": [
+      {
+        "id": "claude",
+        "state": "scanned"
+      },
+      {
+        "id": "codex",
+        "state": "scanned"
+      },
+      {
+        "id": "cursor",
+        "state": "no_local_figure"
+      },
+      {
+        "id": "gemini",
+        "state": "no_local_figure"
+      },
+      {
+        "id": "kimi",
+        "state": "scanned"
+      }
+    ],
+    "sessions": [
+      {
+        "provider": "claude",
+        "id": "6116e4d5f039",
+        "live_basis": "mtime",
+        "last_write_at": 1793706900000,
+        "tokens": 600,
+        "window": null,
+        "window_source": null,
+        "percent": null,
+        "over": null,
+        "reason": "window_unknown"
+      },
+      {
+        "provider": "codex",
+        "id": "d92985b15978",
+        "live_basis": "mtime",
+        "last_write_at": 1793707080000,
+        "tokens": 1250,
+        "window": 10000,
+        "window_source": "log",
+        "percent": 12.5,
+        "over": false,
+        "reason": null
+      },
+      {
+        "provider": "kimi",
+        "id": "13c780a344e2",
+        "live_basis": "mtime",
+        "last_write_at": 1793706600000,
+        "tokens": 300,
+        "window": null,
+        "window_source": null,
+        "percent": null,
+        "over": null,
+        "reason": "window_unknown"
+      }
+    ]
+  }
+}

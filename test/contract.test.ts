@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { runCli } from "../src/cli.ts";
@@ -208,6 +208,37 @@ test("TP-83 and TP-37: Kimi windows match the reply fixtures and the full HUD fi
 
   await t.test("status matches the enabled Kimi fixture", () => assertGolden("status-kimi", status));
   await t.test("HUD matches the enabled Kimi fixture", () => assertGolden("hud-kimi", hudReply));
+});
+
+function seedSessionLog(path: string, row: object, at: number): void {
+  mkdirSync(dirname(path), { mode: 0o700, recursive: true });
+  writeFileSync(path, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+  utimesSync(path, at / 1_000, at / 1_000);
+}
+
+test("sessions (TP-4): recent sessions from three providers match the fixed-clock fixture", async (t) => {
+  const box = makeSandbox(t);
+  const claude = join(box.home, ".claude", "projects", "project", "00000000-0000-0000-0000-000000000001.jsonl");
+  const codex = join(box.home, ".codex", "sessions", "2026", "11", "03", "rollout-2026-11-03T11-58-00-00000000-0000-0000-0000-000000000002.jsonl");
+  const kimi = join(box.home, ".kimi-code", "sessions", "wd_project_aabbccddeeff",
+    "session_00000000-0000-0000-0000-000000000003", "agents", "main", "wire.jsonl");
+  seedSessionLog(claude, { type: "assistant", message: { model: "claude-example", usage: {
+    input_tokens: 100, cache_creation_input_tokens: 200, cache_read_input_tokens: 300,
+  } } }, NOW - 300_000);
+  seedSessionLog(codex, { type: "event_msg", payload: { type: "token_count", info: {
+    last_token_usage: { total_tokens: 1_250 }, model_context_window: 10_000,
+  } } }, NOW - 120_000);
+  const kimiAt = NOW - 600_000;
+  seedSessionLog(kimi, { type: "usage.record", time: kimiAt, agentId: "main", usageScope: "turn", model: "kimi-code/kimi-for-coding",
+    usage: { inputOther: 50, inputCacheRead: 100, inputCacheCreation: 150, output: 200 },
+  }, kimiAt);
+
+  const reply = await run(box, ["sessions"]);
+  const rows = asRow(asRow(reply)?.data)?.sessions;
+  assert.ok(Array.isArray(rows));
+  assert.deepEqual(rows.map((value: unknown) => [asRow(value)?.provider, asRow(value)?.tokens]),
+    [["claude", 600], ["codex", 1_250], ["kimi", 300]]);
+  assertGolden("sessions-basic", reply);
 });
 
 test("TP-29 and TP-30: Cursor month windows match the status and HUD fixtures", async (t) => {
