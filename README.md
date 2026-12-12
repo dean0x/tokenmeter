@@ -71,7 +71,7 @@ While `hud` runs, a Cursor attempt can run every five minutes per enabled data f
 That is at most 288 keychain reads and 864 POSTs a day per folder.
 If macOS shows a keychain prompt, see the [prompt trust rule](SECURITY.md#cursor-keychain-access).
 
-`status`, `usage`, `record` and `statusline` start no process. `hud` can start one detached `refresh` per call.
+`status`, `usage`, `record`, `statusline` and `sessions` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
 tokenmeter does not report or store session messages. `record` still copies its stdin to stdout.
@@ -79,7 +79,7 @@ The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi
 
 ## Commands
 
-Every command except `record` and `statusline` prints one line of JSON:
+Except for `record`, `statusline` and `sessions --format table`, every public command prints one line of JSON:
 
 ```json
 {"schema":"tokenmeter.v1","ok":true,"data":{}}
@@ -94,6 +94,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
 | `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
+| `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
@@ -117,7 +118,7 @@ If another process holds `config.lock`, the command reports `lock_held` and make
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
 See [Cursor through subswitch](#cursor-through-subswitch) for the Cursor root rule.
-Every command except `record`, `statusline` and `hud` takes `--data-dir`.
+Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See "Days, weeks and months".
 An unknown command or flag gives `usage_error`.
 `tasks sync` can also write one warning line to stderr, for a folder collision. See "The folder match".
@@ -130,6 +131,31 @@ If the month changes before the re-read ends, unread rows can fall outside the h
 To estimate the number of passes, divide the Claude bytes found by the byte limit per pass and round up.
 Multiply the result by the interval between passes. The time limit or new log data can increase the wait.
 While a backlog remains, `status` shows `collect.state: counting` and a `progress_pct`.
+
+### Recent session context
+
+`tokenmeter sessions` shows context use from local Claude, Codex and Kimi logs.
+Recent means the file modification time (mtime) is within 30 minutes. The command does not check processes or locks.
+A closed session can still appear. An open session with no recent writes can be absent.
+Gemini and Cursor have no local figure. Their provider state is `no_local_figure`.
+
+Claude and Kimi sub-agents do not appear. Each recent Codex rollout has its own row, within the scan limits.
+A Codex child rollout can show a parent figure until its first request.
+Version 1 does not detect compaction. The last usage row can overstate context after compaction until the next request.
+Claude and Kimi need a documented window table entry for the exact model ID.
+The table is empty in version 1, so their window and percent are null.
+Codex takes the window from the log. Percent is the token count divided by the window, times 100.
+
+The command uses a cooperative three-second deadline and gives each provider at most one second to find files.
+A file system call can finish after the deadline. The command selects up to 64 of the newest files it finds.
+After a partial scan, these are the newest files found, not necessarily the newest overall.
+Codex checks at most 14 day folders and 200 rollout files per day.
+The command reads up to 256 KiB from each tail, with one larger attempt up to 2 MiB.
+The total read budget is 16 MiB. A partial result exits 0.
+
+Use `--claude-root` or `--codex-root` to set an absolute log root.
+The command ignores `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. It has no `--kimi-root` flag.
+It does not read or write the data folder. It starts no process and makes no network call.
 
 ## The data folder
 
@@ -1222,7 +1248,7 @@ Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
 Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
 
 For current provider limits, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
-`status` and `usage` read the saved values. They do not start a refresh or any other process.
+`status` and `usage` read the saved values. These commands and `sessions` start no process.
 
 ### Keep the numbers fresh
 

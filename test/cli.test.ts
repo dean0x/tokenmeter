@@ -28,11 +28,11 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, errorRecord, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, asRow, errorRecord, weighted } from "../src/core.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -99,10 +99,13 @@ interface Envelope {
   readonly error: { readonly code: string; readonly hint: string };
 }
 
-interface Run {
+interface TextRun {
   readonly code: number;
   readonly text: string;
   readonly stderr: string;
+}
+
+interface Run extends TextRun {
   readonly env: Envelope;
 }
 
@@ -132,24 +135,28 @@ interface CliOptions {
   readonly io?: Partial<CliIo>;
 }
 
-async function cli(w: World, args: readonly string[], options: CliOptions = {}): Promise<Run> {
+async function cliText(sb: Sandbox, args: readonly string[], options: CliOptions = {}): Promise<TextRun> {
   const out: string[] = [];
   const errs: string[] = [];
   const io: CliIo = {
     stdin: Readable.from(options.stdin === undefined ? [] : [Buffer.from(options.stdin, "utf8")]),
     stdout: { write: (text) => out.push(text) },
     stderr: { write: (text) => errs.push(text) },
-    env: w.sb.env,
+    env: sb.env,
     platform: "linux",
-    homeDir: w.sb.home,
+    homeDir: sb.home,
     deps: DEPS,
     zone: UTC,
     budget: DEFAULT_BUDGET,
     ...options.io,
   };
   const code = await runCli(args, io);
-  const text = out.join("");
-  return { code, text, stderr: errs.join(""), env: JSON.parse(text) as Envelope };
+  return { code, text: out.join(""), stderr: errs.join("") };
+}
+
+async function cli(w: World, args: readonly string[], options?: CliOptions): Promise<Run> {
+  const run = await cliText(w.sb, args, options);
+  return { ...run, env: JSON.parse(run.text) as Envelope };
 }
 
 const CURSOR_SWITCH = PROVIDERS_REGISTRY.cursor.limits.switchKey;
@@ -490,9 +497,101 @@ test("arguments: flags in both forms, before or after the command, are accepted"
   const c = parseArgs(["doctor", "--claude-root", "/c", "--codex-root=/x"]);
   assert.ok(c.ok);
   assert.equal(c.value.flags.size, 2);
-  for (const command of ["collect", "status", "usage", "tasks", "estimate", "doctor", "record", "statusline"]) {
+  for (const command of ["collect", "status", "usage", "tasks", "estimate", "doctor", "record", "statusline", "sessions"]) {
     assert.ok(parseArgs([command]).ok, command);
   }
+});
+
+test("sessions (TP-1): the default is one JSON envelope and needs no data folder", async (t) => {
+  const w = makeWorld(t);
+  const run = await cli(w, ["sessions"]);
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.stderr, "");
+  assert.match(run.text, /^[^\n]+\n$/);
+  assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: true, data: {
+    at: NOW, live_window_ms: 30 * MINUTE_MS, providers: [
+      { id: "claude", state: "absent" }, { id: "codex", state: "absent" }, { id: "cursor", state: "no_local_figure" },
+      { id: "gemini", state: "no_local_figure" }, { id: "kimi", state: "absent" },
+    ], sessions: [],
+  } });
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("sessions (TP-2): explicit JSON matches the default byte for byte", async (t) => {
+  const sb = makeSandbox(t);
+  const standard = await cliText(sb, ["sessions"]);
+  const explicit = await cliText(sb, ["--format=json", "sessions"]);
+  assert.equal(explicit.code, 0, explicit.text);
+  assert.deepEqual(explicit, standard);
+});
+
+test("sessions (TP-2): table mode prints printable text and a recent session", async (t) => {
+  const sb = makeSandbox(t);
+  put(sb.path("home", ".codex", "sessions", "2026", "11", "03", "rollout-test.jsonl"),
+    '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":50},"model_context_window":100}}}\n', NOW);
+  const run = await cliText(sb, ["sessions", "--format", "table"]);
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.stderr, "");
+  assert.match(run.text, /^Source .*\nCodex +[-] +<1m +50 +100 +50\.0% +[-]\n/);
+  assert.match(run.text, /^[\x20-\x7E\n]+\n$/);
+  assert.equal(existsSync(sb.dataDir), false);
+});
+
+test("sessions (TP-3): invalid flags and extra words give a fixed JSON error", async (t) => {
+  const w = makeWorld(t);
+  const cases = [
+    ["--format", CANARY], ["--format"], ["--format="], ["--format=json", "--format=table"], ["--json"],
+    ["--data-dir", w.sb.dataDir], ["--cursor-root", w.sb.path("cursor")], ["--kimi-root", w.sb.home],
+    ["--week-start=mon"], ["--backfill-ms=10"], [CANARY],
+  ];
+  for (const args of cases) {
+    const run = await cli(w, ["sessions", ...args]);
+    assert.equal(run.code, 2, JSON.stringify(args));
+    assert.equal(run.stderr, "");
+    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("usage_error") });
+  }
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("sessions: a reader error in table mode still gives a JSON error", async (t) => {
+  const w = makeWorld(t);
+  const run = await cli(w, ["sessions", "--format=table"], { io: { deps: { ...DEPS, nowMs: () => Number.NaN } } });
+  assert.equal(run.code, 1, run.text);
+  assert.equal(run.stderr, "");
+  assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("internal_error") });
+});
+
+test("sessions (TP-18): a relative override is unsafe without loss of the other provider", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "recent"), fixtureText("claude-basic.jsonl"), NOW);
+  put(codexFile(w, "recent"), fixtureText("codex-basic.jsonl"), NOW);
+  for (const [unsafe, scanned] of [["claude", "codex"], ["codex", "claude"]] as const) {
+    const run = await cli(w, ["sessions", `--${unsafe}-root`, relative(process.cwd(), w[unsafe]), `--${scanned}-root=${w[scanned]}`]);
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.stderr, "");
+    const data = asRow(run.env.data);
+    assert.ok(Array.isArray(data?.providers) && Array.isArray(data.sessions));
+    assert.deepEqual(data.providers.slice(0, 2), ["claude", "codex"].map((id) => ({
+      id, state: id === unsafe ? "unsafe" : "scanned",
+    })));
+    assert.deepEqual(data.sessions.map((row: unknown) => asRow(row)?.provider), [scanned]);
+  }
+});
+
+test("sessions (TP-18): a non-directory root and a capped walk give a partial result", async (t) => {
+  const w = makeWorld(t);
+  const notDirectory = w.sb.path("file");
+  writeFileSync(notDirectory, "");
+  for (let day = 1; day <= 15; day += 1) {
+    mkdirSync(join(w.codex, "2026", "10", String(day).padStart(2, "0")), { recursive: true });
+  }
+  const run = await cli(w, ["sessions", "--claude-root", notDirectory, "--codex-root", w.codex]);
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.stderr, "");
+  const data = asRow(run.env.data);
+  assert.ok(Array.isArray(data?.providers));
+  assert.deepEqual(data.providers.slice(0, 2), [{ id: "claude", state: "unsafe" }, { id: "codex", state: "incomplete" }]);
+  assert.deepEqual(data.sessions, []);
 });
 
 test("arguments: an unknown command or flag, or a bad shape, gives usage_error with the fixed hint and no input text", async (t) => {
@@ -2383,10 +2482,12 @@ test("TP-32: estimate takes no lock and writes nothing, and the commands and the
     estimate: DATA,
     record: [],
     statusline: [],
+    sessions: ["--claude-root", "--codex-root", "--format"],
   };
   for (const [command, allowed] of Object.entries(takes)) {
-    for (const flag of ROOTS) {
-      assert.equal(parseArgs([...command.split(" "), flag, "/x"]).ok, allowed.includes(flag), `${command} ${flag}`);
+    for (const flag of [...ROOTS, "--format"]) {
+      assert.equal(parseArgs([...command.split(" "), flag, flag === "--format" ? "json" : "/x"]).ok,
+        allowed.includes(flag), `${command} ${flag}`);
     }
   }
   for (const other of ["estimate-log", "self-check", "log", "recost", "unfreeze"]) {

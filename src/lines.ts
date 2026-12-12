@@ -22,6 +22,8 @@ export interface LineOptions {
   readonly offset: number;
   // Read budget for this call in bytes. Omitted means up to the file size.
   readonly maxBytes?: number;
+  // Absolute deadline in epoch milliseconds. Check it before each chunk.
+  readonly stopAtMs?: number;
   // Require a private file with one link and enforce the strict file size limit.
   readonly strict?: boolean;
   // Override the default cap for a strict read.
@@ -50,6 +52,8 @@ export interface LineScan {
   readonly filtered: number;
   // Complete lines over the cap, skipped.
   readonly skippedLong: number;
+  // The deadline stopped the scan before its next chunk.
+  readonly stopped: boolean;
 }
 
 export interface RowScan extends LineScan {
@@ -112,6 +116,7 @@ function scanOpened(
   file: OpenedFile,
   options: LineOptions,
   onLine: OnLine,
+  nowMs: FsDeps["nowMs"],
 ): Result<LineScan, FsError> {
   const lineCap = options.lineCap ?? LINE_CAP_BYTES;
   const needles = (options.prefilter ?? []).map((text) => Buffer.from(text, "utf8"));
@@ -125,9 +130,15 @@ function scanOpened(
   let pendingLen = 0;
   let skipping = false;
   let discardFirst = options.discardFirstLine === true && options.offset > 0;
+  let stopped = false;
 
+  const { stopAtMs } = options;
   const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
   for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
+    if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
+      stopped = true;
+      break;
+    }
     const want = Math.min(CHUNK_BYTES, limit - pos);
     const got = attemptFs(() => readSync(file.fd, chunk, 0, want, pos));
     if (!got.ok) return got;
@@ -181,6 +192,7 @@ function scanOpened(
     delivered: counts.delivered,
     filtered: counts.lines - counts.delivered,
     skippedLong: counts.skippedLong,
+    stopped,
   });
 }
 
@@ -191,8 +203,9 @@ export function readLines(
   onLine: OnLine,
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
-  const { lineCap } = options;
+  const { lineCap, stopAtMs } = options;
   if (!isCount(options.offset) || !isCount(options.maxBytes)) return err(BAD_INPUT);
+  if (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs)) return err(BAD_INPUT);
   if (lineCap !== undefined && (!isCount(lineCap) || lineCap === 0 || lineCap > LINE_CAP_BYTES)) return err(BAD_INPUT);
   const opened = options.strict ? openStrictRead(path, deps, options.strictFileCapBytes) : openRegularRead(path, deps);
   if (!opened.ok) return opened;
@@ -201,7 +214,7 @@ export function readLines(
     if (identity !== undefined && (opened.value.dev !== identity.dev || opened.value.ino !== identity.ino)) {
       return err({ code: "unsafe_file", sys: null });
     }
-    return scanOpened(opened.value, options, onLine);
+    return scanOpened(opened.value, options, onLine, deps.nowMs);
   } finally {
     closeFd(opened.value.fd);
   }

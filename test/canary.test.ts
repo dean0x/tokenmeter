@@ -14,8 +14,8 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { createCursorAdapter } from "../src/cursor-limits.ts";
@@ -470,6 +470,90 @@ test("TP-10: in child processes, no command prints a canary to stdout or stderr 
   assert.deepEqual(filesUnder(w.sb.home), [kimiWirePath(w.sb)], "nothing is written under the sandbox home");
 });
 
+const SESSION_UUID = "00000000-0000-0000-0000-000000000007";
+const SESSION_MODELS = [`claude-${CANARY}`, `codex-${CANARY}`, `kimi-code/${CANARY}`] as const;
+
+function markSessionName(t: TestContext, path: string, name: string, control: "ESC" | "CR"): void {
+  try {
+    renameSync(path, join(dirname(path), name));
+  } catch (error: unknown) {
+    const code = asRow(error)?.code;
+    assert.ok(code === "EINVAL" || code === "ENOENT", `Unexpected ${control} file name error: ${code}`);
+    t.diagnostic(`The file system refused ${control} in a session file name (${code}).`);
+  }
+}
+
+function plantSessions(t: TestContext, box: Sandbox, control: "ESC" | "CR"): void {
+  const at = NOW - 60_000;
+  const [claude, codex, kimi] = SESSION_MODELS;
+  for (const model of SESSION_MODELS) assert.equal(sanitizeModel(model), model);
+  const write = (path: string, row: object) => plant(path, `${JSON.stringify(row)}\n`, at);
+  const fields = { cwd: `/${CANARY}/project`, hostname: `${CANARY}.example`, text: "\0\x1b[31m\x1b]52;c;not-output\x07\r" };
+
+  const transcript = box.path("home", ".claude", "projects", CANARY, `${SESSION_UUID}.jsonl`);
+  write(transcript, { ...fields, type: "assistant", message: { model: claude, usage: { input_tokens: 60 } } });
+  if (control === "CR") markSessionName(t, transcript, `${SESSION_UUID}-${CANARY}\r.jsonl`, control);
+
+  const rollout = box.path("home", ".codex", "sessions", ...utcDate(at).split("-"), `rollout-${CANARY}-${SESSION_UUID}.jsonl`);
+  write(rollout, { ...fields, type: "event_msg", payload: { type: "token_count", info: {
+    model: codex, last_token_usage: { total_tokens: 80 }, model_context_window: 100,
+  } } });
+  if (control === "ESC") markSessionName(t, rollout, basename(rollout).replace("rollout-", "rollout-\x1b"), control);
+
+  const wire = box.path("home", ".kimi-code", "sessions", `wd_${CANARY}_012345abcdef`,
+    `session_${SESSION_UUID}`, "agents", "main", "wire.jsonl");
+  write(wire, { ...fields, type: "usage.record", agentId: "main", usageScope: "turn", time: at, model: kimi,
+    usage: { inputOther: 90, inputCacheRead: 0, inputCacheCreation: 0, output: 10 },
+  });
+  chmodSync(wire, 0o600);
+}
+
+function assertSessionRows(text: string, format: "json" | "table"): void {
+  if (format === "json") {
+    const reply = jsonObject(text);
+    const rows = asRow(reply.data)?.sessions;
+    assert.equal(reply.ok, true);
+    assert.ok(Array.isArray(rows));
+    assert.deepEqual(rows.map((row: unknown) => [asRow(row)?.provider, asRow(row)?.tokens]),
+      [["claude", 60], ["codex", 80], ["kimi", 90]]);
+  } else {
+    const rows = text.split("\n").filter((line) => /^(?:Claude|Codex|Kimi) +/.test(line));
+    assert.deepEqual(rows.map((line) => {
+      const [provider, , , tokens] = line.split(/ +/);
+      return [provider, tokens];
+    }), [["Claude", "60"], ["Codex", "80"], ["Kimi", "90"]]);
+  }
+}
+
+for (const control of ["ESC", "CR"] as const) {
+  test(`sessions (TP-26, TP-28, TP-29, TP-34, TP-35): guard both output modes with ${control} in a file name`, (t) => {
+    const box = makeSandbox(t);
+    plantSessions(t, box, control);
+    const snapshot = () => filesUnder(box.home).map((file) => [file, readFileSync(file)] as const);
+    const before = snapshot();
+    const env = { ...box.env, PATH: box.path("bin") };
+    assert.equal(existsSync(box.dataDir), false);
+
+    for (const format of ["json", "table"] as const) {
+      const flags = format === "json" ? [] : ["--format", format];
+      const { result: run, starts } = observeStarts(box, `sessions-${format}`, (preload) =>
+        runChild(["sessions", ...flags], env, "", [preload, clockAt(NOW)]));
+      assert.equal(run.code, 0, format);
+      assertSessionRows(run.stdout, format);
+      assert.equal(run.stderr, "", format);
+      for (const [stream, text] of [["stdout", run.stdout], ["stderr", run.stderr]] as const) {
+        assertCleanText(text, `${format}: ${stream}`);
+        assert.equal(text.includes(SESSION_UUID), false, `${format}: ${stream} has a raw ID`);
+        assert.doesNotMatch(text, /not-output/, `${format}: ${stream}`);
+      }
+      if (format === "table") assert.match(run.stdout, /^[\x20-\x7e\n]+\n$/);
+      assert.deepEqual(starts, [], format);
+      assert.deepEqual(snapshot(), before, format);
+      assert.equal(existsSync(box.dataDir), false, format);
+    }
+  });
+}
+
 const SIX_MINUTES = 360_000;
 const BUCKET = { id: AGY_CANARY, name: AGY_CANARY, window: "weekly", remaining_fraction: 0.75,
   reset_time: new Date(NOW + DAY_MS).toISOString().replace(".000Z", "Z") };
@@ -853,10 +937,10 @@ test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetc
 });
 
 const READ_ONLY_ENTRIES = {
-  status: "cli", usage: "cli", hud: "hud", statusline: "statusline", record: "record",
+  status: "cli", usage: "cli", sessions: "cli", hud: "hud", statusline: "statusline", record: "record",
 } as const;
 
-test("TP-57: read commands do not import provider refresh, network or credential modules", () => {
+test("TP-57 and sessions TP-33: read commands do not import refresh, network or credential modules", () => {
   const dist = join(REPO, "dist");
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
@@ -871,6 +955,7 @@ test("TP-57: read commands do not import provider refresh, network or credential
       pending.delete(file);
       seen.add(file);
       assert.doesNotMatch(file, forbidden, command);
+      if (command !== "hud") assert.notEqual(file, join(dist, "spawn.js"), `${command}: reaches spawn`);
       const imports = shipped.get(file);
       assert.ok(imports !== undefined, `${command}: module missing from build`);
       for (const specifier of imports) {
@@ -1093,6 +1178,12 @@ test("record and statusline start no process", (t) => {
   for (const command of ["record", "statusline"] as const) {
     assert.deepEqual(probeStarts(box, command, env, input).starts, [], command);
   }
+});
+
+test("sessions (TP-32): starts no process", (t) => {
+  const box = makeSandbox(t);
+  const { starts } = probeStarts(box, "sessions", { ...box.env, PATH: box.path("bin") });
+  assert.deepEqual(starts, []);
 });
 
 test("status and usage start no process or write state when Codex and Gemini refreshes are due", async (t) => {
@@ -1344,7 +1435,7 @@ test("publish probes: unexpected files, manifest fields and registry URLs fail t
 
 test("README: it names every command, every error code and the limits of what it counts", () => {
   const text = readFileSync(join(REPO, "README.md"), "utf8");
-  for (const command of ["collect", "status", "usage", "tasks sync", "tasks", "estimate", "doctor", "record", "statusline", "hud", "config", "config app_server off"]) {
+  for (const command of ["collect", "status", "usage", "sessions", "tasks sync", "tasks", "estimate", "doctor", "record", "statusline", "hud", "config", "config app_server off"]) {
     assert.ok(text.includes(`tokenmeter ${command}`), `the command ${command}`);
   }
   for (const code of ERROR_CODES) assert.ok(text.includes(code), `the error code ${code}`);

@@ -1,6 +1,7 @@
 // The tokenmeter commands (plan 3.5, 3.6, 3.10).
 //
-//   collect       the only scan: lock, scan, Codex samples, task freeze, status.json
+//   collect       lock, scan, Codex samples, task freeze, status.json
+//   sessions      context use from recent local logs; no data folder
 //   status        the snapshot plus the latest Claude quota, and the days, weeks
 //                 and months of days.json; no scan
 //   usage         the same, with every model
@@ -14,7 +15,7 @@
 //   statusline    stores the rate limits as record does, then prints one short
 //                 line (the bin runs it without this module)
 //
-// Every command prints one JSON envelope: {schema, ok, data} or
+// JSON output uses one envelope: {schema, ok, data} or
 // {schema, ok:false, error:{code, hint}}. The hints are fixed. Exit code: 0 for
 // ok, 2 for usage_error, 1 for any other error. Only a config write prints its
 // data folder. No command prints source text or the text of a failure.
@@ -75,6 +76,7 @@ import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota }
 import { recordMain } from "./record.ts";
 import { type LimitJson, type RollingJson, limitsOf, rollingOf } from "./rolling.ts";
 import { type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
+import { type SessionRoots, readSessions, renderSessions } from "./sessions.ts";
 import { statuslineMain } from "./statusline.ts";
 import {
   type BuiltStatus,
@@ -143,7 +145,7 @@ export interface CliIo {
 const EXIT_ERROR = 1;
 const EXIT_USAGE = 2;
 
-// The one place that prints.
+// Write the JSON result and return its exit code.
 function emit(out: CliOutput, result: Result<unknown, ErrorRecord>): number {
   const body = result.ok
     ? { schema: SCHEMA_ID, ok: true, data: result.value }
@@ -191,19 +193,20 @@ type CommandName =
   | "doctor"
   | "config"
   | "record"
-  | "statusline";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms";
+  | "statusline"
+  | "sessions";
+type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms" | "--format";
 
-const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms"];
+const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline", "sessions"];
+const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms", "--format"];
 const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
 const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"];
 // The periods of status and usage take the first day of the week.
 const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
-// Root flags are for the two commands that look at the sources.
 const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
   collect: [...ROOT_FLAGS, "--backfill-ms"],
   doctor: ROOT_FLAGS,
+  sessions: ["--claude-root", "--codex-root", "--format"],
   status: PERIOD_FLAGS,
   usage: PERIOD_FLAGS,
   tasks: DATA_FLAGS,
@@ -288,6 +291,15 @@ function rootsOf(ctx: Ctx): CollectRoots {
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
     cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
     kimi: resolve(ctx.io.homeDir, ".kimi-code", "sessions"),
+  };
+}
+
+function sessionRootsOf(ctx: Ctx): SessionRoots {
+  const { homeDir } = ctx.io;
+  return {
+    claude: ctx.flags.get("--claude-root") ?? join(homeDir, ".claude", "projects"),
+    codex: ctx.flags.get("--codex-root") ?? join(homeDir, ".codex", "sessions"),
+    kimi: join(homeDir, ".kimi-code", "sessions"),
   };
 }
 
@@ -715,9 +727,24 @@ function configCommand(ctx: Ctx, update: SwitchUpdate | null): Result<unknown, E
 // Entry points
 // ---------------------------------------------------------------------------
 
+function formatOf(ctx: Ctx): Result<"json" | "table", ErrorRecord> {
+  const format = ctx.flags.get("--format") ?? "json";
+  return format === "json" || format === "table" ? ok(format) : fail("usage_error");
+}
+
+function sessionsCommand(ctx: Ctx): number {
+  const { stdout, deps } = ctx.io;
+  const format = formatOf(ctx);
+  if (!format.ok) return emit(stdout, format);
+  const result = readSessions(sessionRootsOf(ctx), deps);
+  if (!result.ok || format.value === "json") return emit(stdout, result);
+  stdout.write(`${renderSessions(result.value, result.value.at)}\n`);
+  return 0;
+}
+
 type Handler = (ctx: Ctx) => Result<unknown, ErrorRecord> | Promise<Result<unknown, ErrorRecord>>;
 
-const HANDLERS: Readonly<Record<Exclude<CommandName, "record" | "statusline" | "config">, Handler>> = {
+const HANDLERS: Readonly<Record<Exclude<CommandName, "record" | "statusline" | "config" | "sessions">, Handler>> = {
   collect: collectCommand,
   status: statusCommand,
   usage: usageCommand,
@@ -743,6 +770,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       return 0;
     }
     if (command === "config") return emit(io.stdout, configCommand({ io, flags }, parsed.value.update));
+    if (command === "sessions") return sessionsCommand({ io, flags });
     return emit(io.stdout, await HANDLERS[command]({ io, flags }));
   } catch {
     return emit(io.stdout, fail("internal_error"));

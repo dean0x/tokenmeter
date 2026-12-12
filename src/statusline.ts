@@ -65,7 +65,7 @@ function percentText(percent: number): string {
 }
 
 // A span of time in its largest whole unit: 7m, 5h, 2d. Under a minute: <1m.
-function spanText(spanMs: number): string {
+export function spanText(spanMs: number): string {
   if (spanMs < MINUTE_MS) return "<1m";
   if (spanMs < HOUR_MS) return `${Math.floor(spanMs / MINUTE_MS)}m`;
   if (spanMs < HOURS_TO_DAYS * HOUR_MS) return `${Math.floor(spanMs / HOUR_MS)}h`;
@@ -74,7 +74,7 @@ function spanText(spanMs: number): string {
 }
 
 // 842, 1.5k, 123k, 45.6M, 5.5B.
-function tokensText(count: number): string {
+export function tokensText(count: number): string {
   if (count > SHOWN_MAX_TOKENS) return ">999B";
   const unit = TOKEN_UNITS.find(([, size]) => count >= size);
   if (unit === undefined) return String(Math.round(count));
