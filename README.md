@@ -17,7 +17,7 @@ Use it to:
 Use Node 22.0 or newer. Install the package at a fixed version:
 
 ```sh
-npm install --global @dean0x/tokenmeter@0.9.1
+npm install --global @dean0x/tokenmeter@0.10.0
 ```
 
 The examples below use the installed command `tokenmeter`.
