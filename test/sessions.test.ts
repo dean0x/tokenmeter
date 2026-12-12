@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, renameSync, symlinkSync, truncateSync, 
 import { dirname } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as collect from "../src/collect.ts";
-import { CHUNK_BYTES, CURSOR_ROUTE_ID_PREFIX, TOKEN_MAX, err, ok } from "../src/core.ts";
+import { CHUNK_BYTES, CURSOR_ROUTE_ID_PREFIX, LINE_CAP_BYTES, TOKEN_MAX, err, ok } from "../src/core.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { readRows } from "../src/lines.ts";
 import * as sessions from "../src/sessions.ts";
@@ -33,22 +33,19 @@ function sandbox(t: TestContext) {
 }
 
 function findClaude(root: string, deps = DEPS) {
-  assert.equal(typeof collect.findClaudeSessionFiles, "function");
   const found = collect.findClaudeSessionFiles(root, HORIZON, DEADLINE, deps);
   assert.ok(found.ok);
   return found.value;
 }
 
 function findCodex(root: string) {
-  assert.equal(typeof collect.findCodexSessionFiles, "function");
   const found = collect.findCodexSessionFiles(root, HORIZON, DEADLINE, DEPS);
   assert.ok(found.ok);
   return found.value;
 }
 
-function findKimi(root: string) {
-  assert.equal(typeof collect.findKimiSessionFiles, "function");
-  const found = collect.findKimiSessionFiles(root, HORIZON, DEADLINE, DEPS);
+function findKimi(root: string, deps = DEPS) {
+  const found = collect.findKimiSessionFiles(root, HORIZON, DEADLINE, deps);
   assert.ok(found.ok);
   return found.value;
 }
@@ -92,7 +89,6 @@ test("Claude refuses relative and non-directory roots and reports a missing root
 test("all session finders reject an unsafe deadline", (t) => {
   const root = makeSandbox(t).root;
   for (const find of [collect.findClaudeSessionFiles, collect.findKimiSessionFiles, collect.findCodexSessionFiles]) {
-    assert.equal(typeof find, "function");
     for (const deadline of [NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
       assert.deepEqual(find(root, HORIZON, deadline, DEPS), { ok: false, error: { code: "bad_input", sys: null } });
     }
@@ -221,12 +217,22 @@ test("Kimi omits subagent and stale wires", (t) => {
   assert.deepEqual(found.candidates.map(({ path }) => path), [main]);
 });
 
+test("Kimi rejects a wire after the walk deadline passes", (t) => {
+  const { path, file } = sandbox(t);
+  file(kimiWire(1), NOW, jsonl(kimiUsage()));
+  let checks = 0;
+  // Let the walk enter the main folder before the last deadline check.
+  const nowMs = () => ++checks <= 6 ? NOW : DEADLINE + 1;
+  assert.deepEqual(findKimi(path("kimi"), { ...DEPS, nowMs }), {
+    state: "scanned", incomplete: true, candidates: [],
+  });
+});
+
 function claudeContext(usage: unknown, fields = {}, message = {}) {
   return { type: "assistant", ...fields, message: { model: "claude-example", usage, ...message } };
 }
 
 function parseContext(row: ReturnType<typeof claudeContext>) {
-  assert.equal(typeof sources.parseClaudeContext, "function");
   return sources.parseClaudeContext(row);
 }
 
@@ -510,6 +516,13 @@ test("TP-24: a tail miss grows once and reports an empty or long-row miss", (t) 
   assert.deepEqual(caps, [TAIL_BYTES, TAIL_BYTES + jsonl(CLAUDE_USAGE).length, TAIL_BYTES, TAIL_BYTES * 2, TAIL_BYTES, GROWTH_BYTES / 2 + 2]);
   assert.deepEqual(data.sessions.map(({ tokens, reason }) => [tokens, reason]),
     [[60, "window_unknown"], [null, "no_recent_usage"], [null, "long_row_skipped"]]);
+});
+
+test("TP-24: Codex keeps the figure and reports a long row after growth", (t) => {
+  const { roots, file } = sandbox(t);
+  file(codexRollout("long-row"), NOW, jsonl(codexCount(25, 100)) + "x".repeat(LINE_CAP_BYTES + 1) + "\n");
+  const data = sessionData(roots);
+  assert.deepEqual(data.sessions.map(({ tokens, percent, reason }) => [tokens, percent, reason]), [[25, 25, "long_row_skipped"]]);
 });
 
 test("TP-25: a deadline between chunks discards partial usage and skips unread files", (t) => {
