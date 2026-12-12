@@ -145,7 +145,7 @@ export interface CliIo {
 const EXIT_ERROR = 1;
 const EXIT_USAGE = 2;
 
-// The one place that prints.
+// Write the JSON result and return its exit code.
 function emit(out: CliOutput, result: Result<unknown, ErrorRecord>): number {
   const body = result.ok
     ? { schema: SCHEMA_ID, ok: true, data: result.value }
