@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.10.0
+
 - Add `tokenmeter sessions` to show context use from recent local logs in JSON or table format.
 - Add Cursor included usage and individual spend limits to `hud`, `status` and `usage`. Add `limits.cursor` to `doctor`.
   The `cursor_limits` switch is off by default. It uses only the macOS keychain sign-in. Cursor limits do not change task estimates or pool weights.
