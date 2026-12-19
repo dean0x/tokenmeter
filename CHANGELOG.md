@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Add `tasks sync-source <name>` to replace one source's tasks. Plain `tasks sync` keeps all named sources.
+- Add `collect --min-age <seconds>` to skip a recent collect, and `queue_by_source` to show each source's queue.
+
 ## 0.10.0
 
 - Add `tokenmeter sessions` to show context use from recent local logs in JSON or table format.

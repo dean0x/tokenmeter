@@ -95,7 +95,8 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
-| `tokenmeter tasks sync` | Reads task windows and open items from stdin. |
+| `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
+| `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
 | `tokenmeter doctor` | Prints counters, `roots.kimi`, `limits.cursor`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
@@ -121,7 +122,13 @@ See [Cursor through subswitch](#cursor-through-subswitch) for the Cursor root ru
 Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See "Days, weeks and months".
 An unknown command or flag gives `usage_error`.
-`tasks sync` can also write one warning line to stderr, for a folder collision. See "The folder match".
+A task sync can also write one warning line to stderr for a folder collision. See "The folder match".
+
+Use `collect --min-age <seconds>` to skip a recent collect. Specify a nonnegative whole number of seconds.
+`collect` checks the last collect time after it takes the store lock.
+It runs if the last collect is older than that age, the time is missing or invalid, or the snapshot is stopped.
+Otherwise it exits 0 with `data.skipped: true` and does not change the stored data.
+If another process holds the store lock, `collect` reports `lock_held` instead.
 
 `collect` stops after a fixed amount of bytes and time.
 A large backlog takes several passes.
@@ -373,11 +380,17 @@ A task is a window of time in some folders.
 ```
 
 A window without `end` is open. Folder paths become keys at once. No path is stored.
-Each sync replaces the whole list of windows, so a window that you leave out is gone.
-Send every finished window again with each sync, as long as it ended in the current month or in the 7 days before it.
-Older windows are dropped by `tokenmeter` itself.
-A label, a key, a tag name and a tag value use only letters, digits and `. _ : -`, up to 64 characters.
-An entry with other characters is refused and counted.
+`tasks sync` replaces only windows and open items without a source.
+`tasks sync-source <name>` takes the same JSON and replaces only the windows and open items of that source.
+Send the full list for that source each time. Use `{}` to remove all its windows and open items.
+Send each finished window until it falls outside the store horizon: the current month and the 7 days before it.
+Use distinct task labels and item keys across sources so that estimates and task history can tell them apart.
+
+Labels, keys, source names, tag names and tag values use 1 to 64 ASCII letters, digits or `. _ : -`.
+A plain sync counts refused entries and stores the rest. A named sync refuses the whole input if any entry or feature is refused.
+The combined store accepts at most 500 windows and 500 open items. A sync over a combined limit makes no change.
+Both sync commands use the same store lock as `collect`. If the lock is busy, they report `lock_held` and make no change.
+Use the same version of tokenmeter for all sync commands. Versions before source sync can remove sourced entries with a plain sync.
 
 Give each task a `type` tag, for example `feature`, `bug` or `docs`.
 A task can also carry features, which are numbers. See "Features".
@@ -594,8 +607,11 @@ When fewer than 5 finished tasks cost that much, the item counts as its cost so 
 The draws use a fixed generator with a fixed start. So the same input always gives the same numbers.
 The queue uses no floor: every finished task that has a cost counts.
 
-The sum depends on the items that the input sends. The queue counts only the open items of the last `tasks sync`.
-An item that you leave out of the sync adds nothing.
+`queue` includes all stored open items, with or without a source.
+`queue_by_source` lists one row for each named source with open items, in source name order.
+Each row adds `source` to the same fields as `queue`, but counts only that source's open items.
+The six sums can be `null`. With no named sources or with an older snapshot, the list is empty.
+The queues reflect the last `collect`.
 
 - With no open item, `count` is 0 and every sum is 0.
 - When the size of the week is not known, or fewer than 3 finished tasks have a cost, `count` stays and the six sums are `null`.
@@ -724,7 +740,8 @@ Until then, all fields of `self_check` are `null`.
 After the append, `collect` deletes the month files that it does not need.
 For each of the 30 most recent finished tasks, it keeps the month of the latest line that links to the task, and the month of the latest line of each stage that links to it.
 For each open item, it keeps the month of the latest line, and the month of the latest line of each of its stages.
-It also keeps these months for each window of the last `tasks sync` that has ended and is not in the task history yet: the latest line before the end, and the latest line of each stage before the end.
+It also keeps these months for each stored window that has ended but is not in task history.
+It keeps the latest line before the end and the latest line of each stage before the end.
 Each of these also keeps the month of the latest line that has not the basis name `spent`, because the top level of the self-check reads that line.
 The freeze runs more than 1 hour after the end, and only when the scan has no backlog. After the freeze, those lines score the task.
 It deletes only month files that are older than the oldest month that it keeps. A month between two kept months stays, also when no line needs it.
