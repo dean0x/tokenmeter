@@ -155,7 +155,7 @@ test("the v0.10.0 command rejects sync-source and leaves the data folder intact"
 
   await syncOk(box, plain, batch("manual"));
   const before = snapshot(box);
-  const run = spawnSync(process.execPath, [join(box.tmp, "bin", "tokenmeter.js"), ...source("factory-0a1b2c3d")], {
+  const run = spawnSync(process.execPath, [join(box.tmp, "bin", "tokenmeter.js"), ...source("home-0a1b2c3d")], {
     ...options, encoding: "utf8", input: JSON.stringify(batch("replacement")),
   });
   assert.equal(run.status, 2, run.stdout + run.stderr);
