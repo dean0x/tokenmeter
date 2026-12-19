@@ -143,9 +143,9 @@ test("the v0.10.0 command rejects sync-source and leaves the data folder intact"
   const box = makeSandbox(t);
   const repo = join(import.meta.dirname, "..");
   const options = { cwd: repo, env: { ...box.env, GIT_NO_LAZY_FETCH: "1" }, timeout: 15_000 };
-  // Local compatibility check. A shallow checkout can lack the release commit.
   const release = "9d3f636c0477d0e5e0d4cbec3377ca434fb51df5";
   if (spawnSync("git", ["cat-file", "-e", release], options).status !== 0) {
+    if (process.env.CI !== undefined) assert.fail("CI checkout lacks the v0.10.0 commit");
     return t.skip("This checkout lacks the v0.10.0 commit");
   }
   const files = ["bin", "src", "package.json", "tsconfig.json", "tsconfig.build.json"];
