@@ -1315,13 +1315,28 @@ function runPass(
   });
 }
 
-// Takes collect.lock for the whole pass. A held lock gives lock_held and writes nothing.
+// A held store lock gives lock_held and does not run the operation.
+export function withCollectLock<T, E>(
+  dataDir: string,
+  deps: FsDeps,
+  run: (lock: Lock) => Result<T, E>,
+): Result<T, CollectError | E> {
+  const lock = acquireLock(join(dataDir, LOCK_FILE), deps);
+  if (!lock.ok) return err(lockError(lock.error));
+  try {
+    return run(lock.value);
+  } finally {
+    releaseLock(lock.value, deps);
+  }
+}
+
+export function collectLocked(input: CollectInput, deps: FsDeps, lock: Lock, startMs: number): Result<CollectReport, CollectError> {
+  if (!validInput(input)) return err({ code: "internal_error", file: null });
+  return runPass(input, deps, startMs, { lock, refreshedMs: startMs });
+}
+
 export function collect(input: CollectInput, deps: FsDeps = defaultDeps()): Result<CollectReport, CollectError> {
   if (!validInput(input)) return err({ code: "internal_error", file: null });
   const startMs = deps.nowMs();
-  const lock = acquireLock(join(input.dataDir, LOCK_FILE), deps);
-  if (!lock.ok) return err(lockError(lock.error));
-  const result = runPass(input, deps, startMs, { lock: lock.value, refreshedMs: startMs });
-  releaseLock(lock.value, deps);
-  return result;
+  return withCollectLock(input.dataDir, deps, (lock) => runPass(input, deps, startMs, { lock, refreshedMs: startMs }));
 }

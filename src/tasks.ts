@@ -76,7 +76,8 @@ import {
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
-import { type FsDeps, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
+import { withCollectLock } from "./collect.ts";
+import { type FsDeps, type Lock, defaultDeps, refreshLock, safeRead, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   FILE_CAPS,
@@ -114,6 +115,7 @@ export type Tags = Readonly<Record<string, string>>;
 export type Features = Readonly<Record<string, number>>;
 
 export interface TaskWindow {
+  readonly source?: string;
   readonly label: string;
   // Epoch milliseconds.
   readonly start: number;
@@ -125,6 +127,7 @@ export interface TaskWindow {
 }
 
 export interface OpenItem {
+  readonly source?: string;
   readonly key: string;
   readonly tags: Tags;
   readonly features: Features;
@@ -312,14 +315,18 @@ function parseFeatures(value: unknown): Parsed<Features> {
   return { item: Object.fromEntries(entries), featuresRefused: refused };
 }
 
-function parseOpenItem(value: unknown): Parsed<OpenItem> | null {
+function parseOpenItem(value: unknown, stored = false): Parsed<OpenItem> | null {
   const row = asRow(value);
   if (row === null) return null;
   const key = row["key"];
+  const source = stored ? row["source"] : undefined;
   const tags = parseTags(row["tags"]);
   const features = parseFeatures(row["features"]);
-  if (!isLabel(key) || tags === null) return null;
-  return { item: { key, tags, features: features.item }, featuresRefused: features.featuresRefused };
+  if (!isLabel(key) || tags === null || (source !== undefined && !isLabel(source))) return null;
+  return {
+    item: { key, tags, features: features.item, ...(source === undefined ? {} : { source }) },
+    featuresRefused: features.featuresRefused,
+  };
 }
 
 // A folder of a sync input: its clean path and its key. The path is kept only
@@ -499,10 +506,10 @@ function isStoredTime(value: unknown): value is number {
 function parseStoredWindow(value: unknown): Parsed<TaskWindow> | null {
   const row = asRow(value);
   if (row === null) return null;
-  const { label, start, end, folderKeys } = row;
+  const { label, start, end, folderKeys, source } = row;
   const tags = parseTags(row["tags"]);
   const features = parseFeatures(row["features"]);
-  if (!isLabel(label) || tags === null || !isStoredTime(start)) return null;
+  if (!isLabel(label) || tags === null || !isStoredTime(start) || (source !== undefined && !isLabel(source))) return null;
   if (end !== null && (!isStoredTime(end) || end <= start)) return null;
   const keysOk =
     Array.isArray(folderKeys) &&
@@ -511,7 +518,7 @@ function parseStoredWindow(value: unknown): Parsed<TaskWindow> | null {
     folderKeys.every((key) => typeof key === "string" && FOLDER_KEY_PATTERN.test(key));
   if (!keysOk) return null;
   return {
-    item: { label, start, end, folderKeys: folderKeys as string[], tags, features: features.item },
+    item: { label, start, end, folderKeys: folderKeys as string[], tags, features: features.item, ...(source === undefined ? {} : { source }) },
     featuresRefused: features.featuresRefused,
   };
 }
@@ -541,7 +548,7 @@ export function loadTaskWindows(dataDir: string, deps: FsDeps = defaultDeps()): 
   const body = openVersioned(TASK_WINDOWS_FILE, read.value);
   if (!body.ok) return body;
   const windows = parseAll(body.value["windows"], SYNC_MAX_WINDOWS, parseStoredWindow);
-  const open = parseAll(body.value["open"], SYNC_MAX_OPEN_ITEMS, parseOpenItem);
+  const open = parseAll(body.value["open"], SYNC_MAX_OPEN_ITEMS, (raw) => parseOpenItem(raw, true));
   if (windows === null || open === null) return failure("store_corrupt", TASK_WINDOWS_FILE);
   return ok({
     windows: windows.items,
@@ -639,36 +646,56 @@ function putFile(dataDir: string, name: string, text: string, cap: number, deps:
 // Sync
 // ---------------------------------------------------------------------------
 
-// The existing file is read first, so a damaged or newer file is not overwritten.
-function applySync(dataDir: string, input: SyncInput, nowMs: number, deps: FsDeps): Result<SyncReport, StoreError> {
+function replaceSource<T extends { readonly source?: string }>(
+  existing: readonly T[], incoming: readonly T[], source: string | undefined,
+): readonly T[] {
+  return [
+    ...existing.filter((entry) => entry.source !== source),
+    ...(source === undefined ? incoming : incoming.map((entry) => ({ ...entry, source }))),
+  ];
+}
+
+// Read the existing file first. Do not overwrite a damaged or newer file.
+function applySync(
+  lock: Lock, dataDir: string, text: string, nowMs: number, deps: FsDeps, source: string | undefined,
+): Result<SyncReport, ErrorRecord> {
+  const parsed = parseSyncInput(text, nowMs);
+  if (!parsed.ok) return parsed;
+  const input = parsed.value;
+  const { refused } = input;
+  if (source !== undefined && refused.windows + refused.open + refused.features > 0) return usageError();
   const existing = loadTaskWindows(dataDir, deps);
-  if (!existing.ok) return existing;
+  if (!existing.ok) return err(errorRecord(existing.error.code));
   const horizon = horizonStartMs(nowMs);
-  const windows = input.windows.filter((w) => isLive(w, horizon));
-  const text = JSON.stringify({ version: STORE_VERSION, windows, open: input.open });
-  const wrote = putFile(dataDir, TASK_WINDOWS_FILE, text, FILE_CAPS.windows, deps);
-  if (!wrote.ok) return wrote;
+  const live = input.windows.filter((w) => isLive(w, horizon));
+  const windows = replaceSource(existing.value.windows, live, source);
+  const open = replaceSource(existing.value.open, input.open, source);
+  if (windows.length > SYNC_MAX_WINDOWS || open.length > SYNC_MAX_OPEN_ITEMS) return err(errorRecord("store_too_large"));
+  const merged = JSON.stringify({ version: STORE_VERSION, windows, open });
+  if (Buffer.byteLength(merged, "utf8") > FILE_CAPS.windows) return err(errorRecord("store_too_large"));
+  const held = refreshLock(lock, deps);
+  if (!held.ok) return err(errorRecord(held.error.code === "lock_held" ? "lock_held" : "internal_error"));
+  const wrote = writeAtomic(join(dataDir, TASK_WINDOWS_FILE), merged, deps);
+  if (!wrote.ok) return err(errorRecord("internal_error"));
   return ok({
-    windows: windows.length,
+    windows: live.length,
     open: input.open.length,
-    refused: input.refused,
-    expired: input.windows.length - windows.length,
+    refused,
+    expired: input.windows.length - live.length,
     collisions: input.collisions,
   });
 }
 
-// Parse the input text, then replace windows.json with the windows that are
-// still needed: the open ones, and the ones that ended inside the horizon.
 export function sync(
   dataDir: string,
   text: string,
   nowMs: number,
   deps: FsDeps = defaultDeps(),
+  source?: string,
 ): Result<SyncReport, ErrorRecord> {
-  const parsed = parseSyncInput(text, nowMs);
-  if (!parsed.ok) return parsed;
-  const applied = applySync(dataDir, parsed.value, nowMs, deps);
-  return applied.ok ? applied : err(errorRecord(applied.error.code));
+  if (source !== undefined && !isLabel(source)) return usageError();
+  const result = withCollectLock(dataDir, deps, (lock) => applySync(lock, dataDir, text, nowMs, deps, source));
+  return result.ok ? result : err(errorRecord(result.error.code));
 }
 
 // ---------------------------------------------------------------------------

@@ -123,6 +123,7 @@ function data(subscriptions: readonly SubscriptionJson[], tasks: readonly TaskJs
     self_check: null,
     pool: { mode: "separate" },
     queue: null,
+    queue_by_source: [],
     routes: [],
   };
 }
@@ -2068,12 +2069,14 @@ test("TP-42: a count outside 0 to 500 or not a whole number, a bad sum, a broken
 test("TP-43: a snapshot from an older build has no queue key and reads queue null, with the other fields kept", () => {
   const older = data([], [task("A", [share("claude", 10)])]) as unknown as Record<string, unknown>;
   delete older["queue"];
+  delete older["queue_by_source"];
   delete older["routes"];
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
   assert.equal(read.queue, null);
-  assert.deepEqual(Object.keys(read).slice(-2), ["pool", "queue"], "the queue comes after the pool");
+  assert.deepEqual(read.queue_by_source, []);
+  assert.deepEqual(Object.keys(read).slice(-3), ["pool", "queue", "queue_by_source"], "the queues come after the pool");
   assert.equal(read.tasks.length, 1);
-  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-3), ["pool", "queue", "routes"]);
+  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-4), ["pool", "queue", "queue_by_source", "routes"]);
 });
 
 // Open items for a built status: the key only.
@@ -2083,7 +2086,7 @@ function openItems(count: number): BuildInput["openItems"] {
 
 test("TP-43: a built status has the queue right after the pool: count of the open items, and no sums while the week is not known", () => {
   const built = buildStatus({ ...buildInput([], history([100, 200, 300])), openItems: openItems(2) }).data;
-  assert.deepEqual(Object.keys(built).slice(-4), ["pool", "queue", "codex_raw", "routes"]);
+  assert.deepEqual(Object.keys(built).slice(-5), ["pool", "queue", "queue_by_source", "codex_raw", "routes"]);
   assert.deepEqual(built.queue, { count: 2, ...NO_SUMS });
   assert.deepEqual(Object.keys(built.queue ?? {}), QUEUE_KEYS);
 });
@@ -2104,12 +2107,13 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   const none = { key: "N", subscription: "claude", basis: "none", basis_name: "none" };
   const older = { ...data([], []), estimates: [ranged, none], self_check: { ...stage, stages: { plan: stage } } } as unknown as Record<string, unknown>;
   delete older["queue"];
+  delete older["queue_by_source"];
   delete older["codex_raw"];
   delete older["routes"];
 
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
 
-  assert.deepEqual(Object.keys(read), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue"]);
+  assert.deepEqual(Object.keys(read), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "queue_by_source"]);
   assert.equal(read.queue, null);
   assert.deepEqual(read.estimates, [{ ...ranged, typical_pct: null, budget_pct: null, basis_project: null }, none]);
   assert.deepEqual(Object.keys(read.estimates[0] ?? {}), [...Object.keys(ranged), "typical_pct", "budget_pct", "basis_project"]);

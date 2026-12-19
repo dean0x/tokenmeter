@@ -255,6 +255,7 @@
       "likely_high_pct": 0,
       "spent_pct": 0
     },
+    "queue_by_source": [],
     "routes": [
       {
         "id": "proxy",

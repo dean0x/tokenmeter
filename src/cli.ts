@@ -7,6 +7,7 @@
 //   usage         the same, with every model
 //   tasks sync    task windows and open items from stdin; a folder collision
 //                 also gives one fixed warning line on stderr
+//   tasks sync-source <name>  replace the task windows and open items of one source
 //   tasks         the tasks of the snapshot
 //   estimate      estimates for the open items on stdin
 //   doctor        counters and state: no text from a source reaches the output
@@ -24,6 +25,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   BACKFILL_BUDGET_MS,
+  EARLIEST_TIME_MS,
   type ErrorCode,
   type ErrorRecord,
   type Result,
@@ -36,6 +38,7 @@ import {
   ok,
   PROVIDERS_REGISTRY,
   refreshableIds,
+  isLabel,
   isTranscriptId,
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
@@ -46,9 +49,10 @@ import {
   type CollectError,
   type CollectRoots,
   DEFAULT_BUDGET,
-  collect,
+  collectLocked,
   localRootStateOf,
   rootStateOf,
+  withCollectLock,
 } from "./collect.ts";
 import {
   type EstimateLogRead,
@@ -63,6 +67,7 @@ import {
 import { type EstimateLogLine, estimateFromSignals, keepTime } from "./estimator.ts";
 import {
   type FsDeps,
+  type Lock,
   defaultDeps,
   existingDataDir,
   prepareDataDir,
@@ -188,6 +193,7 @@ type CommandName =
   | "status"
   | "usage"
   | "tasks sync"
+  | "tasks sync-source"
   | "tasks"
   | "estimate"
   | "doctor"
@@ -195,22 +201,23 @@ type CommandName =
   | "record"
   | "statusline"
   | "sessions";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms" | "--format";
+type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms" | "--min-age" | "--format";
 
 const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline", "sessions"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms", "--format"];
+const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms", "--min-age", "--format"];
 const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
 const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"];
 // The periods of status and usage take the first day of the week.
 const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
 const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
-  collect: [...ROOT_FLAGS, "--backfill-ms"],
+  collect: [...ROOT_FLAGS, "--backfill-ms", "--min-age"],
   doctor: ROOT_FLAGS,
   sessions: ["--claude-root", "--codex-root", "--format"],
   status: PERIOD_FLAGS,
   usage: PERIOD_FLAGS,
   tasks: DATA_FLAGS,
   "tasks sync": DATA_FLAGS,
+  "tasks sync-source": DATA_FLAGS,
   estimate: DATA_FLAGS,
   config: DATA_FLAGS,
   record: [],
@@ -225,7 +232,8 @@ interface SwitchUpdate {
 
 type Command =
   | { readonly command: "config"; readonly update: SwitchUpdate | null }
-  | { readonly command: Exclude<CommandName, "config"> };
+  | { readonly command: "tasks sync-source"; readonly source: string }
+  | { readonly command: Exclude<CommandName, "config" | "tasks sync-source"> };
 type Parsed = Command & { readonly flags: ReadonlyMap<string, string> };
 
 function commandOf(words: readonly string[]): Command | null {
@@ -235,13 +243,16 @@ function commandOf(words: readonly string[]): Command | null {
     if (words.length !== 3 || !isSwitchKey(second) || !isSwitchSetting(value)) return null;
     return { command: "config", update: { key: second, setting: value } };
   }
+  if (first === "tasks" && second === "sync-source") {
+    return words.length === 3 && isLabel(value) ? { command: "tasks sync-source", source: value } : null;
+  }
   if (first === undefined || words.length > 2) return null;
   if (first === "tasks") {
     if (second === undefined) return { command: "tasks" };
     return second === "sync" ? { command: "tasks sync" } : null;
   }
   if (second !== undefined || !SINGLE_WORD_COMMANDS.includes(first)) return null;
-  return { command: first as Exclude<CommandName, "config"> };
+  return { command: first as Exclude<CommandName, "config" | "tasks sync-source"> };
 }
 
 // Strict: an unknown command or flag, a flag without a value, a repeated flag
@@ -252,7 +263,8 @@ export function parseArgs(argv: readonly string[]): Result<Parsed, ErrorRecord> 
   const flags = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? "";
-    if (!token.startsWith("--")) {
+    const sourceName = words.length === 2 && words[0] === "tasks" && words[1] === "sync-source";
+    if (sourceName || !token.startsWith("--")) {
       words.push(token);
       continue;
     }
@@ -341,7 +353,7 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 // ---------------------------------------------------------------------------
 
 function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
-  const { deps, zone, budget } = ctx.io;
+  const { deps } = ctx.io;
   const flag = ctx.flags.get("--backfill-ms");
   let maxBackfillMs = BACKFILL_BUDGET_MS;
   if (flag !== undefined) {
@@ -349,12 +361,34 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     maxBackfillMs = Number(flag);
     if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return fail("usage_error");
   }
+  const age = ctx.flags.get("--min-age");
+  if (age !== undefined && !/^\d{1,13}$/.test(age)) return fail("usage_error");
+  const minAgeMs = age === undefined ? null : Number(age) * 1_000;
+  if (minAgeMs !== null && !Number.isSafeInteger(minAgeMs)) return fail("usage_error");
 
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
   const dataDir = dir.value;
+  const startMs = minAgeMs === null ? deps.nowMs() : null;
+  const result = withCollectLock(dataDir, deps, (lock) => {
+    if (minAgeMs !== null) {
+      const current = readSnapshot(dataDir, deps);
+      if (!current.ok && current.error.code !== "store_corrupt") return fail(current.error.code);
+      const last = current.ok ? current.value?.data?.collect : undefined;
+      const now = deps.nowMs();
+      if (last !== undefined && (last.state === "ok" || last.state === "counting") &&
+          Number.isSafeInteger(last.at) && last.at >= EARLIEST_TIME_MS && last.at <= now && now - last.at <= minAgeMs) {
+        return ok({ skipped: true });
+      }
+    }
+    return collectAndPublish(ctx, dataDir, lock, maxBackfillMs, startMs ?? deps.nowMs());
+  });
+  return result.ok ? result : fail(result.error.code);
+}
 
-  const scanned = collect({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps);
+function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
+  const { deps, zone, budget } = ctx.io;
+  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const report = scanned.value;
   const nowMs = deps.nowMs();
@@ -602,12 +636,12 @@ function tasksCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   return current.ok ? ok({ tasks: current.value.data.tasks }) : current;
 }
 
-async function tasksSyncCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {
+async function tasksSyncCommand(ctx: Ctx, source?: string): Promise<Result<unknown, ErrorRecord>> {
   const text = await readBounded(ctx.io.stdin, SYNC_MAX_BYTES);
   if (!text.ok) return text;
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
-  const synced = sync(dir.value, text.value, ctx.io.deps.nowMs(), ctx.io.deps);
+  const synced = sync(dir.value, text.value, ctx.io.deps.nowMs(), ctx.io.deps, source);
   if (!synced.ok) return err(synced.error);
   const warning = collisionWarning(synced.value.collisions);
   if (warning !== null) ctx.io.stderr.write(warning);
@@ -744,7 +778,7 @@ function sessionsCommand(ctx: Ctx): number {
 
 type Handler = (ctx: Ctx) => Result<unknown, ErrorRecord> | Promise<Result<unknown, ErrorRecord>>;
 
-const HANDLERS: Readonly<Record<Exclude<CommandName, "record" | "statusline" | "config" | "sessions">, Handler>> = {
+const HANDLERS: Readonly<Record<Exclude<CommandName, "record" | "statusline" | "config" | "sessions" | "tasks sync-source">, Handler>> = {
   collect: collectCommand,
   status: statusCommand,
   usage: usageCommand,
@@ -771,6 +805,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
     if (command === "config") return emit(io.stdout, configCommand({ io, flags }, parsed.value.update));
     if (command === "sessions") return sessionsCommand({ io, flags });
+    if (command === "tasks sync-source") return emit(io.stdout, await tasksSyncCommand({ io, flags }, parsed.value.source));
     return emit(io.stdout, await HANDLERS[command]({ io, flags }));
   } catch {
     return emit(io.stdout, fail("internal_error"));
