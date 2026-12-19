@@ -1,18 +1,16 @@
 // Task windows, attribution, freeze and week shares (plan 3.7, B3 of section 4).
 //
-//   windows.json   { version, windows: [{label, start, end, folderKeys, tags, features}],
-//                    open: [{key, tags, features}] }
+//   windows.json   { version, windows: [{label, start, end, folderKeys, tags, features, source?}],
+//                    open: [{key, tags, features, source?}] }
 //   tasks.jsonl    one line for each frozen task:
 //                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5], features}
 //
-// `sync` replaces windows.json with the windows of the input that are still
-// needed: the open ones, and the ones that ended inside the horizon. Folder
-// paths become folder keys at once, so no path is stored. Two different paths
-// of one input that give one key are a collision: the sync report counts it,
-// and the paths stay in memory only. A bad entry is refused
-// and counted; the rest is kept. A bad feature is refused and counted on its
-// own: its window, item or task stays. A line with no features reads as having
-// none. A bad envelope gives usage_error.
+// `sync` replaces one source under the collect lock. A plain sync replaces only
+// entries without a source. Each input keeps its open items, open windows and
+// windows that ended inside the horizon. Folder paths become keys at once.
+// The report counts collisions between paths in the input. No path is stored.
+// A named sync refuses the whole batch for one bad entry or feature. A plain
+// sync counts each refusal and keeps the rest. A bad envelope gives usage_error.
 //
 // A bucket row belongs to the windows that hold its longest known folder key
 // (its own, else the longest cut before a "-" that some window holds) and whose
@@ -76,8 +74,8 @@ import {
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
-import { withCollectLock } from "./collect.ts";
-import { type FsDeps, type Lock, defaultDeps, refreshLock, safeRead, writeAtomic } from "./fsafe.ts";
+import { refreshCollectLock, withCollectLock } from "./collect.ts";
+import { type FsDeps, type Lock, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   FILE_CAPS,
@@ -673,8 +671,8 @@ function applySync(
   if (windows.length > SYNC_MAX_WINDOWS || open.length > SYNC_MAX_OPEN_ITEMS) return err(errorRecord("store_too_large"));
   const merged = JSON.stringify({ version: STORE_VERSION, windows, open });
   if (Buffer.byteLength(merged, "utf8") > FILE_CAPS.windows) return err(errorRecord("store_too_large"));
-  const held = refreshLock(lock, deps);
-  if (!held.ok) return err(errorRecord(held.error.code === "lock_held" ? "lock_held" : "internal_error"));
+  const held = refreshCollectLock(lock, deps);
+  if (!held.ok) return err(errorRecord(held.error.code));
   const wrote = writeAtomic(join(dataDir, TASK_WINDOWS_FILE), merged, deps);
   if (!wrote.ok) return err(errorRecord("internal_error"));
   return ok({

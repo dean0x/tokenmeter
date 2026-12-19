@@ -610,6 +610,8 @@ The queue uses no floor: every finished task that has a cost counts.
 `queue` includes all stored open items, with or without a source.
 `queue_by_source` lists one row for each named source with open items, in source name order.
 Each row adds `source` to the same fields as `queue`, but counts only that source's open items.
+An item's cost so far comes only from windows of the same source, also in the total queue.
+If a snapshot has a repeated source or an invalid row, `status` omits that source and keeps the other rows.
 The six sums can be `null`. With no named sources or with an older snapshot, the list is empty.
 The queues reflect the last `collect`.
 

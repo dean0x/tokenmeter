@@ -47,10 +47,12 @@ import { isSwitchKey, isSwitchSetting, readSwitches, writeSwitch, type SwitchSet
 import {
   type CollectBudget,
   type CollectError,
+  type CollectReport,
   type CollectRoots,
   DEFAULT_BUDGET,
   collectLocked,
   localRootStateOf,
+  refreshCollectLock,
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
@@ -390,8 +392,24 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   const { deps, zone, budget } = ctx.io;
   const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
-  const report = scanned.value;
   const nowMs = deps.nowMs();
+  const update = buildPublication(ctx, dataDir, scanned.value, nowMs);
+  if (!update.ok) return update;
+  // A long estimate pass can outlast the lock. Do not overwrite a later snapshot.
+  const held = refreshCollectLock(lock, deps);
+  if (!held.ok) return fail(held.error.code);
+  const published = publishCollect(dataDir, update.value, deps);
+  if (!published.ok) return published;
+  return ok({
+    ...update.value.built.data.collect,
+    counters: update.value.counters,
+    ...published.value,
+    days_backfill: scanned.value.backfill,
+  });
+}
+
+function buildPublication(ctx: Ctx, dataDir: string, report: CollectReport, nowMs: number): Result<Publication, ErrorRecord> {
+  const { deps, zone } = ctx.io;
 
   const quota = storeCodexQuota(dataDir, report.codexQuota, deps);
   if (!quota.ok) return fail("internal_error");
@@ -434,17 +452,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   });
   const featuresRefused = tasks.value.featuresRefused + history.value.featuresRefused;
   const counters = countersOf({ report, quota: quota.value, freeze: frozen.value, featuresRefused, estimateLog: log });
-  const published = publishCollect(dataDir, { built, counters, log, providerLog, finished: history.value.entries, tasks: tasks.value }, deps);
-  if (!published.ok) return published;
-  return ok({
-    at: nowMs,
-    state,
-    progress_pct: progressPct,
-    counters,
-    estimate_log: published.value.estimate_log,
-    provider_estimate_log: published.value.provider_estimate_log,
-    days_backfill: report.backfill,
-  });
+  return ok({ built, counters, log, providerLog, finished: history.value.entries, tasks: tasks.value });
 }
 
 // What the estimate log did in a collect: lines written, lines refused at the

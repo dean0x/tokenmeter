@@ -89,7 +89,7 @@ import type { ProviderLogLine } from "./estimate-log.ts";
 import {
   buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
   readProviderEstimates, readProviderQueue, readTaskDeltas, taskEstimateContext, withCostSoFar,
-  type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
+  type CostedItem, type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
 } from "./provider-estimates.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
@@ -889,19 +889,20 @@ function queueJson(queue: QueueSum | null): QueueJson | null {
 
 function readSourceQueues(value: unknown): readonly SourceQueueJson[] {
   if (!Array.isArray(value) || value.length > SYNC_MAX_OPEN_ITEMS) return [];
-  const seen = new Set<string>();
-  return value.flatMap((entry: unknown) => {
+  // A repeated source is ambiguous, even if only one of its rows is valid.
+  const queues = new Map<string, QueueJson | null>();
+  for (const entry of value as unknown[]) {
     const source = asRow(entry)?.["source"];
-    const queue = queueOf(entry);
-    if (!isLabel(source) || queue === null || seen.has(source)) return [];
-    seen.add(source);
-    return [{ source, ...queue }];
-  });
+    if (isLabel(source)) queues.set(source, queues.has(source) ? null : queueOf(entry));
+  }
+  return [...queues].flatMap(([source, queue]) => queue === null ? [] : [{ source, ...queue }]);
 }
 
-function sourceQueues(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>): readonly SourceQueueJson[] {
-  const groups = new Map<string, OpenItem[]>();
-  for (const item of input.openItems) {
+function sourceQueues(
+  items: readonly CostedItem[], history: BuildInput["history"], calibrations: Readonly<Record<Provider, Calibration>>,
+): readonly SourceQueueJson[] {
+  const groups = new Map<string, CostedItem[]>();
+  for (const item of items) {
     const { source } = item;
     if (source === undefined) continue;
     const group = groups.get(source);
@@ -909,9 +910,7 @@ function sourceQueues(input: BuildInput, calibrations: Readonly<Record<Provider,
     else group.push(item);
   }
   return [...groups].sort(([a], [b]) => compareText(a, b)).flatMap(([source, group]) => {
-    const usage = input.usage.filter(({ window }) => window.source === source);
-    const items = withCostSoFar(group, usage, ESTIMATE_SUBSCRIPTION);
-    const queue = queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION));
+    const queue = queueJson(queueSum(group, history, calibrations, ESTIMATE_SUBSCRIPTION));
     return queue === null ? [] : [{ source, ...queue }];
   });
 }
@@ -1108,7 +1107,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
     queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
-    queue_by_source: sourceQueues(input, calibrations),
+    queue_by_source: sourceQueues(items, input.history, calibrations),
     codex_raw: {
       today: codex === undefined ? 0 : rawTokens(codex.today),
       week: codex === undefined ? 0 : rawTokens(codex.week),

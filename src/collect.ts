@@ -1058,13 +1058,19 @@ function lockError(error: FsError): CollectError {
   return { code: error.code === "lock_held" ? "lock_held" : "internal_error", file: null };
 }
 
+// Check ownership again before each store update that can follow a long pass.
+export function refreshCollectLock(lock: Lock, deps: FsDeps): Result<null, CollectError> {
+  const refreshed = refreshLock(lock, deps);
+  return refreshed.ok ? refreshed : err(lockError(refreshed.error));
+}
+
 // Refreshes the lock when its last write is LOCK_REFRESH_MS old, or at once when
 // `force` is set. A lock that another pass took over ends the pass: lock_held.
 function holdLock(hold: LockHold, deps: FsDeps, nowMs: number, force: boolean): Result<null, CollectError> {
   const age = nowMs - hold.refreshedMs;
   if (!force && age >= 0 && age < LOCK_REFRESH_MS) return ok(null);
-  const refreshed = refreshLock(hold.lock, deps);
-  if (!refreshed.ok) return err(lockError(refreshed.error));
+  const refreshed = refreshCollectLock(hold.lock, deps);
+  if (!refreshed.ok) return refreshed;
   hold.refreshedMs = nowMs;
   return ok(null);
 }
