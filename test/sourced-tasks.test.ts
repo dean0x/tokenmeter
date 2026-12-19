@@ -99,17 +99,39 @@ test("source sync rejects any refused entry or feature without changing the stor
   }
 });
 
-test("source sync refuses a combined window or open item count over its cap", async (t) => {
+for (const [name, args, retainedArgs] of [
+  ["source sync", source("alpha"), plain],
+  ["plain sync", plain, source("alpha")],
+] as const) {
+  for (const [kind, input] of [
+    ["window", { windows: Array.from({ length: SYNC_MAX_WINDOWS }, (_, index) => windowOf(`w${index}`)) }],
+    ["open item", { open: Array.from({ length: SYNC_MAX_OPEN_ITEMS }, (_, index) => item(`i${index}`)) }],
+  ] as const) {
+    test(`${name} refuses a combined ${kind} count over its cap without a write`, async (t) => {
+      const box = makeSandbox(t);
+      await syncOk(box, retainedArgs, batch("kept"));
+      const before = snapshot(box);
+      const run = await cli(box, args, input);
+      assert.equal(run.body.error?.code, "store_too_large");
+      assert.equal(run.code, 1);
+      assert.deepEqual(snapshot(box), before);
+    });
+  }
+}
+
+test("plain sync reports a held store lock without a write", async (t) => {
   const box = makeSandbox(t);
-  await syncOk(box, plain, batch("manual"));
-  const before = snapshot(box);
-  for (const input of [
-    { windows: Array.from({ length: SYNC_MAX_WINDOWS }, (_, index) => windowOf(`w${index}`)) },
-    { open: Array.from({ length: SYNC_MAX_OPEN_ITEMS }, (_, index) => item(`i${index}`)) },
-  ]) {
-    const run = await cli(box, source("alpha"), input);
-    assert.equal(run.body.error?.code, "store_too_large");
+  await syncOk(box, source("alpha"), batch("kept"));
+  const lock = acquireLock(join(box.dataDir, "collect.lock"), DEPS);
+  assert.ok(lock.ok);
+  try {
+    const before = snapshot(box);
+    const run = await cli(box, plain, batch("manual"));
+    assert.equal(run.body.error?.code, "lock_held");
+    assert.equal(run.code, 1);
     assert.deepEqual(snapshot(box), before);
+  } finally {
+    releaseLock(lock.value, DEPS);
   }
 });
 
