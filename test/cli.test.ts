@@ -502,6 +502,27 @@ test("arguments: flags in both forms, before or after the command, are accepted"
   }
 });
 
+test("tasks sync-source accepts --data-dir before and after the command", () => {
+  const args = ["tasks", "sync-source", "alpha"];
+  const flag = ["--data-dir", "/a"];
+  for (const argv of [[...flag, ...args], [...args, ...flag]]) {
+    const parsed = parseArgs(argv);
+    assert.ok(parsed.ok);
+    assert.equal(parsed.value.command, "tasks sync-source");
+    assert.equal(parsed.value.source, "alpha");
+    assert.equal(parsed.value.flags.get("--data-dir"), "/a");
+  }
+});
+
+test("tasks sync-source refuses a known flag as the source and makes no data folder", async (t) => {
+  const w = makeWorld(t);
+  const args = ["tasks", "sync-source", "--data-dir"];
+  const run = await cli(w, args, { stdin: '{"windows":[],"open":[]}' });
+  assert.equal(run.code, 2, run.text);
+  assert.equal(run.env.error.code, "usage_error");
+  assert.equal(existsSync(dataDir(w)), false);
+});
+
 test("sessions (TP-1): the default is one JSON envelope and needs no data folder", async (t) => {
   const w = makeWorld(t);
   const run = await cli(w, ["sessions"]);
@@ -602,6 +623,7 @@ test("arguments: an unknown command or flag, or a bad shape, gives usage_error w
     ["status", "extra"],
     ["tasks", "bogus"],
     ["tasks", "sync", "more"],
+    ["tasks", "sync-source", "alpha", "extra"],
     ["status", "--bogus"],
     ["status", "--data-dir"],
     ["status", "--data-dir="],
@@ -2482,14 +2504,17 @@ test("TP-32: estimate takes no lock and writes nothing, and the commands and the
     usage: DATA,
     tasks: DATA,
     "tasks sync": DATA,
+    "tasks sync-source": DATA,
     estimate: DATA,
     record: [],
     statusline: [],
     sessions: ["--claude-root", "--codex-root", "--format"],
   };
   for (const [command, allowed] of Object.entries(takes)) {
+    const words = command.split(" ");
+    const args = command === "tasks sync-source" ? [...words, "alpha"] : words;
     for (const flag of [...ROOTS, "--format"]) {
-      assert.equal(parseArgs([...command.split(" "), flag, flag === "--format" ? "json" : "/x"]).ok,
+      assert.equal(parseArgs([...args, flag, flag === "--format" ? "json" : "/x"]).ok,
         allowed.includes(flag), `${command} ${flag}`);
     }
   }

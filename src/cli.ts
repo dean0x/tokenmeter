@@ -246,7 +246,8 @@ function commandOf(words: readonly string[]): Command | null {
     return { command: "config", update: { key: second, setting: value } };
   }
   if (first === "tasks" && second === "sync-source") {
-    return words.length === 3 && isLabel(value) ? { command: "tasks sync-source", source: value } : null;
+    if (words.length !== 3 || !isLabel(value) || FLAG_NAMES.includes(value)) return null;
+    return { command: "tasks sync-source", source: value };
   }
   if (first === undefined || words.length > 2) return null;
   if (first === "tasks") {

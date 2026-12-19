@@ -4,6 +4,7 @@
 
 - Add `tasks sync-source <name>` to replace one source's tasks. Plain `tasks sync` keeps all named sources.
 - Add `collect --min-age <seconds>` to skip a recent collect, and `queue_by_source` to show each source's queue.
+- Refuse CLI flag names as task source names.
 
 ## 0.10.0
 
