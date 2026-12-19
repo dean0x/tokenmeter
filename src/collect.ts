@@ -1058,13 +1058,19 @@ function lockError(error: FsError): CollectError {
   return { code: error.code === "lock_held" ? "lock_held" : "internal_error", file: null };
 }
 
+// Check ownership again before each store update that can follow a long pass.
+export function refreshCollectLock(lock: Lock, deps: FsDeps): Result<null, CollectError> {
+  const refreshed = refreshLock(lock, deps);
+  return refreshed.ok ? refreshed : err(lockError(refreshed.error));
+}
+
 // Refreshes the lock when its last write is LOCK_REFRESH_MS old, or at once when
 // `force` is set. A lock that another pass took over ends the pass: lock_held.
 function holdLock(hold: LockHold, deps: FsDeps, nowMs: number, force: boolean): Result<null, CollectError> {
   const age = nowMs - hold.refreshedMs;
   if (!force && age >= 0 && age < LOCK_REFRESH_MS) return ok(null);
-  const refreshed = refreshLock(hold.lock, deps);
-  if (!refreshed.ok) return err(lockError(refreshed.error));
+  const refreshed = refreshCollectLock(hold.lock, deps);
+  if (!refreshed.ok) return refreshed;
   hold.refreshedMs = nowMs;
   return ok(null);
 }
@@ -1315,13 +1321,28 @@ function runPass(
   });
 }
 
-// Takes collect.lock for the whole pass. A held lock gives lock_held and writes nothing.
+// A held store lock gives lock_held and does not run the operation.
+export function withCollectLock<T, E>(
+  dataDir: string,
+  deps: FsDeps,
+  run: (lock: Lock) => Result<T, E>,
+): Result<T, CollectError | E> {
+  const lock = acquireLock(join(dataDir, LOCK_FILE), deps);
+  if (!lock.ok) return err(lockError(lock.error));
+  try {
+    return run(lock.value);
+  } finally {
+    releaseLock(lock.value, deps);
+  }
+}
+
+export function collectLocked(input: CollectInput, deps: FsDeps, lock: Lock, startMs: number): Result<CollectReport, CollectError> {
+  if (!validInput(input)) return err({ code: "internal_error", file: null });
+  return runPass(input, deps, startMs, { lock, refreshedMs: startMs });
+}
+
 export function collect(input: CollectInput, deps: FsDeps = defaultDeps()): Result<CollectReport, CollectError> {
   if (!validInput(input)) return err({ code: "internal_error", file: null });
   const startMs = deps.nowMs();
-  const lock = acquireLock(join(input.dataDir, LOCK_FILE), deps);
-  if (!lock.ok) return err(lockError(lock.error));
-  const result = runPass(input, deps, startMs, { lock: lock.value, refreshedMs: startMs });
-  releaseLock(lock.value, deps);
-  return result;
+  return withCollectLock(input.dataDir, deps, (lock) => runPass(input, deps, startMs, { lock, refreshedMs: startMs }));
 }

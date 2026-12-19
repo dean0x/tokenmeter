@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Add `tasks sync-source <name>` to replace one source's tasks. Plain `tasks sync` keeps all named sources.
+  While `collect` holds the store lock, plain `tasks sync` reports `lock_held` and makes no change. Retry after `collect` ends.
+- Add `collect --min-age <seconds>` to skip a recent collect, and `queue_by_source` to show each source's queue.
+- Refuse CLI flag names as task source names.
+
 ## 0.10.0
 
 - Add `tokenmeter sessions` to show context use from recent local logs in JSON or table format.

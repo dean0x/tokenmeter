@@ -12,7 +12,7 @@ import {
 import type { FsDeps } from "./fsafe.ts";
 import { readProviderSamples, sameLimitPeriod, type ProviderWindow } from "./limits-store.ts";
 import { providerPoolReading, type PoolProviderInput } from "./pool.ts";
-import { windowId, type TaskEntry, type WindowUsage } from "./tasks.ts";
+import { windowId, type OpenItem, type TaskEntry, type WindowUsage } from "./tasks.ts";
 
 const MIN_TASKS = 5;
 const MAX_SAMPLE_GAP_MS = 15 * 60_000;
@@ -165,16 +165,24 @@ export function deltasOf(task: TaskEntry, context: Context): readonly TaskDelta[
   return [...context.percent.values()].flatMap(({ deltas }) => deltas.get(task) ?? []);
 }
 
-// A running window carries the item key as its label. If several match, keep the largest cost.
-export function withCostSoFar(items: readonly EstimateItem[], usage: readonly WindowUsage[], subscription: TranscriptId | "kimi"): readonly EstimateItem[] {
+export type CostedItem = OpenItem & EstimateItem;
+
+// An open window and its item must have the same source. Neither name can contain "|".
+function costKey(source: string | undefined, label: string): string {
+  return `${source ?? ""}|${label}`;
+}
+
+// If several windows match one item, keep the largest cost.
+export function withCostSoFar(items: readonly OpenItem[], usage: readonly WindowUsage[], subscription: TranscriptId | "kimi"): readonly CostedItem[] {
   const spentBy = new Map<string, number>();
   for (const { window, totals, routes } of usage) {
     if (window.end !== null) continue;
     const spent = subscription === "kimi" ? routes.kimi?.weighted : totals[subscription].weighted;
-    if (spent !== undefined) spentBy.set(window.label, Math.max(spentBy.get(window.label) ?? 0, spent));
+    const key = costKey(window.source, window.label);
+    if (spent !== undefined) spentBy.set(key, Math.max(spentBy.get(key) ?? 0, spent));
   }
   return items.map((item) => {
-    const spent = spentBy.get(item.key);
+    const spent = spentBy.get(costKey(item.source, item.key));
     return spent === undefined ? item : { ...item, spent };
   });
 }

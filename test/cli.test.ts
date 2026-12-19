@@ -502,6 +502,27 @@ test("arguments: flags in both forms, before or after the command, are accepted"
   }
 });
 
+test("tasks sync-source accepts --data-dir before and after the command", () => {
+  const args = ["tasks", "sync-source", "alpha"];
+  const flag = ["--data-dir", "/a"];
+  for (const argv of [[...flag, ...args], [...args, ...flag]]) {
+    const parsed = parseArgs(argv);
+    assert.ok(parsed.ok);
+    assert.equal(parsed.value.command, "tasks sync-source");
+    assert.equal(parsed.value.source, "alpha");
+    assert.equal(parsed.value.flags.get("--data-dir"), "/a");
+  }
+});
+
+test("tasks sync-source refuses a known flag as the source and makes no data folder", async (t) => {
+  const w = makeWorld(t);
+  const args = ["tasks", "sync-source", "--data-dir"];
+  const run = await cli(w, args, { stdin: '{"windows":[],"open":[]}' });
+  assert.equal(run.code, 2, run.text);
+  assert.equal(run.env.error.code, "usage_error");
+  assert.equal(existsSync(dataDir(w)), false);
+});
+
 test("sessions (TP-1): the default is one JSON envelope and needs no data folder", async (t) => {
   const w = makeWorld(t);
   const run = await cli(w, ["sessions"]);
@@ -602,6 +623,7 @@ test("arguments: an unknown command or flag, or a bad shape, gives usage_error w
     ["status", "extra"],
     ["tasks", "bogus"],
     ["tasks", "sync", "more"],
+    ["tasks", "sync-source", "alpha", "extra"],
     ["status", "--bogus"],
     ["status", "--data-dir"],
     ["status", "--data-dir="],
@@ -1029,7 +1051,7 @@ test("status: the top level fields, the subscriptions and the token columns", as
   assert.equal(run.env.schema, SCHEMA_ID);
   const data = run.env.data;
   assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates",
-    "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "routes",
+    "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "queue_by_source", "routes",
     "rolling", "rolling_error", "limits", "periods", "periods_error"]);
   const snapshot = readSnapshot(dataDir(w), DEPS);
   assert.ok(snapshot.ok && snapshot.value?.data);
@@ -2200,7 +2222,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  const added = new Set<string>(["queue", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
+  const added = new Set<string>(["queue", "queue_by_source", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
   assert.deepEqual(top.filter((key) => !added.has(key)), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
   assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
@@ -2230,10 +2252,13 @@ test("TP-62: an older snapshot with every new key deleted reads queue null and n
   await syncCostTasks(w, THREE_COSTS, TWO_OPEN);
   await collectOk(w);
   const path = join(dataDir(w), "status.json");
-  const saved = JSON.parse(readFileSync(path, "utf8")) as { data: { estimates: Record<string, unknown>[]; self_check: unknown; queue?: unknown } };
+  const saved = JSON.parse(readFileSync(path, "utf8")) as {
+    data: { estimates: Record<string, unknown>[]; self_check: unknown; queue?: unknown; queue_by_source?: unknown };
+  };
   const stage = { n: 5, hit_rate: 0.5, error_factor: 2, bias: 1.5, band_low: 0.4, band_high: 1 };
   const older = structuredClone(saved);
   delete older.data.queue;
+  delete older.data.queue_by_source;
   for (const row of older.data.estimates) {
     delete row["typical_pct"];
     delete row["budget_pct"];
@@ -2479,14 +2504,17 @@ test("TP-32: estimate takes no lock and writes nothing, and the commands and the
     usage: DATA,
     tasks: DATA,
     "tasks sync": DATA,
+    "tasks sync-source": DATA,
     estimate: DATA,
     record: [],
     statusline: [],
     sessions: ["--claude-root", "--codex-root", "--format"],
   };
   for (const [command, allowed] of Object.entries(takes)) {
+    const words = command.split(" ");
+    const args = command === "tasks sync-source" ? [...words, "alpha"] : words;
     for (const flag of [...ROOTS, "--format"]) {
-      assert.equal(parseArgs([...command.split(" "), flag, flag === "--format" ? "json" : "/x"]).ok,
+      assert.equal(parseArgs([...args, flag, flag === "--format" ? "json" : "/x"]).ok,
         allowed.includes(flag), `${command} ${flag}`);
     }
   }
@@ -3646,7 +3674,7 @@ test("a collect that is already running gives lock_held and changes nothing", as
   const lock = acquireLock(join(dataDir(w), "collect.lock"), DEPS);
   assert.ok(lock.ok);
   const before = folderState(dataDir(w));
-  const run = await cli(w, collectArgs(w));
+  const run = await cli(w, [...collectArgs(w), "--min-age", "60"]);
   assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
   assert.equal(run.code, 1);
   assert.deepEqual(folderState(dataDir(w)), before);

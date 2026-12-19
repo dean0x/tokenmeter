@@ -89,7 +89,7 @@ import type { ProviderLogLine } from "./estimate-log.ts";
 import {
   buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
   readProviderEstimates, readProviderQueue, readTaskDeltas, taskEstimateContext, withCostSoFar,
-  type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
+  type CostedItem, type ProviderCheck, type ProviderEstimate, type ProviderQueue, type SampleIndex, type TaskDelta,
 } from "./provider-estimates.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
@@ -355,6 +355,10 @@ export interface QueueJson {
   readonly spent_pct: number | null;
 }
 
+interface SourceQueueJson extends QueueJson {
+  readonly source: string;
+}
+
 interface CodexRawJson extends Readonly<Record<PeriodName, number>> {
   readonly utc_days: Readonly<Record<string, number>>;
 }
@@ -377,6 +381,7 @@ export interface StatusData {
   // more than 500 open items. It is not part of the check of a snapshot: a bad
   // queue reads as null and never makes the snapshot corrupt.
   readonly queue: QueueJson | null;
+  readonly queue_by_source: readonly SourceQueueJson[];
   readonly routes: readonly RouteJson[];
   // The output overlay checks this optional field, not the snapshot reader.
   readonly codex_raw?: CodexRawJson;
@@ -882,6 +887,34 @@ function queueJson(queue: QueueSum | null): QueueJson | null {
   };
 }
 
+function readSourceQueues(value: unknown): readonly SourceQueueJson[] {
+  if (!Array.isArray(value) || value.length > SYNC_MAX_OPEN_ITEMS) return [];
+  // A repeated source is ambiguous, even if only one of its rows is valid.
+  const queues = new Map<string, QueueJson | null>();
+  for (const entry of value as unknown[]) {
+    const source = asRow(entry)?.["source"];
+    if (isLabel(source)) queues.set(source, queues.has(source) ? null : queueOf(entry));
+  }
+  return [...queues].flatMap(([source, queue]) => queue === null ? [] : [{ source, ...queue }]);
+}
+
+function sourceQueues(
+  items: readonly CostedItem[], history: BuildInput["history"], calibrations: Readonly<Record<Provider, Calibration>>,
+): readonly SourceQueueJson[] {
+  const groups = new Map<string, CostedItem[]>();
+  for (const item of items) {
+    const { source } = item;
+    if (source === undefined) continue;
+    const group = groups.get(source);
+    if (group === undefined) groups.set(source, [item]);
+    else group.push(item);
+  }
+  return [...groups].sort(([a], [b]) => compareText(a, b)).flatMap(([source, group]) => {
+    const queue = queueJson(queueSum(group, history, calibrations, ESTIMATE_SUBSCRIPTION));
+    return queue === null ? [] : [{ source, ...queue }];
+  });
+}
+
 // The tokens of a task inside a period: null stays null (not known).
 function periodTokens(value: number | null): number | null {
   return value === null ? null : finiteOrZero(value);
@@ -938,6 +971,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number,
       return point === null ? { pct: null, reason: sub.quota.seven_day === null ? "missing" : "reset" } : point;
     }, providers),
     queue: queueOf(data.queue),
+    queue_by_source: data.queue_by_source ?? [],
     ...(data.provider_estimates === undefined ? {} : { provider_estimates: readProviderEstimates(data.provider_estimates) }),
     ...(data.provider_queue === undefined ? {} : { provider_queue: readProviderQueue(data.provider_queue) }),
     ...(data.self_check_by_provider === undefined ? {} : { self_check_by_provider: providerChecksOf(data.self_check_by_provider) }),
@@ -1073,6 +1107,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
     queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
+    queue_by_source: sourceQueues(items, input.history, calibrations),
     codex_raw: {
       today: codex === undefined ? 0 : rawTokens(codex.today),
       week: codex === undefined ? 0 : rawTokens(codex.week),
@@ -1490,9 +1525,10 @@ function isRoutes(value: unknown, ids: readonly StatusRouteId[], extra = false):
     new Set(value.map(({ id }) => id)).size === value.length;
 }
 
-type SavedStatusData = Omit<StatusData, "routes"> & {
+type SavedStatusData = Omit<StatusData, "routes" | "queue_by_source"> & {
   readonly routes?: readonly RouteJson[];
   readonly routes_extra?: readonly RouteJson[];
+  readonly queue_by_source?: unknown;
 };
 
 // The parts that the overlay and the reads depend on are checked; the rest is
@@ -1584,7 +1620,8 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   const { routes: legacy = [], routes_extra: extra = [], ...rest } = data;
   const byId = new Map([...legacy, ...extra].map((route) => [route.id, route]));
   const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []);
-  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, routes }, report: counters });
+  const queue_by_source = readSourceQueues(rest.queue_by_source);
+  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, queue_by_source, routes }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {
