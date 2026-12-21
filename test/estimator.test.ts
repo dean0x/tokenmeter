@@ -2917,6 +2917,29 @@ test("a repo outside the project cap can shift, but keeps the shared range if th
   }
 });
 
+// Only ordered ranges get offsets. One positive factor can make costs equal, but cannot reverse their order.
+for (const field of ["weightedLow", "rawLow"] as const) {
+  test(`a repo keeps the shared range if the shifted ${field} rounds to zero`, () => {
+    const historyAt = (unit: number) => {
+      const cost = (n: number) => field === "rawLow" ? taskFrom([0, 0, 0, 0, n * unit], null) : task(n * unit, null);
+      const walk = Array.from({ length: 30 }, (_, i) => byTime(i < 20 ? cost(32 + i % 3) : tagged(cost(1), "alpha"), i));
+      const larger = Array.from({ length: MAX_PROJECTS }, (_, group) => Array.from({ length: 11 }, (_, i) =>
+        tagged(cost(32 + i % 3), `beta-${group}`))).flat();
+      return [...walk, ...larger];
+    };
+    const neutral = { ...ALPHA, tags: {} };
+    const unit = Number.MIN_VALUE;
+    const safe = historyAt(2 * unit);
+    assert.equal(scoped(neutral, safe, unit)[field], 2 * unit);
+    assert.equal(scoped(ALPHA, safe, unit)[field], unit, "the same shift works at twice the cost");
+
+    const history = historyAt(unit);
+    const base = scoped(neutral, history, unit);
+    assert.equal(base[field], unit);
+    assert.deepEqual(withoutGuide(scoped(ALPHA, history, unit)), base);
+  });
+}
+
 test("TP-107: a project uses its own range only when the blend improves on shared fits", () => {
   const history = projectFixture();
   assert.equal(ownScope(scoped(ALPHA, history)), "alpha");
