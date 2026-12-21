@@ -1672,7 +1672,9 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
     t.diagnostic(`${command}: fixed=${fixed}, fixed_with_guides=${earlier}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
-    assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES + GUIDES_OUTPUT_CEILING_BYTES, `fixed part with guides: ${earlier} bytes`);
+    const fixedWithoutGuides = earlier - guideBytes;
+    assert.ok(fixedWithoutGuides <= FIXED_OUTPUT_CEILING_BYTES, `fixed part without guides: ${fixedWithoutGuides} bytes`);
+    assert.ok(guideBytes <= GUIDES_OUTPUT_CEILING_BYTES, `guide fields: ${guideBytes} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
