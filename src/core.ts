@@ -194,10 +194,6 @@ export const SYNC_PATH_MAX_CHARS = 4096;
 export const TASK_FREEZE_DELAY_MS = HOUR_MS;
 // Line cap of tasks.jsonl.
 export const TASK_HISTORY_MAX = 5000;
-export const TASK_ARCHIVE_MAX = 16000;
-export const TASK_HISTORY_ROTATE_KEEP = 4000;
-export const TASK_HISTORY_TOTAL_MAX = TASK_HISTORY_ROTATE_KEEP + TASK_ARCHIVE_MAX;
-export const TASK_HISTORY_KEEP_DAYS = DAYS_HORIZON_DAYS;
 
 export const MADE_LABEL_PREFIX = "made:";
 export const MADE_RECORDS_MAX = 4096;

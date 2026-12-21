@@ -8,7 +8,7 @@ import "./isolate.ts";
 // The 30-task fixture is a copy of a study data set. The test never reads the
 // study folder. Tasks are labelled T01 to T30 in file order.
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { CALIBRATION_LABEL, type Calibration, NOT_READY_LABEL, totalsOf } from "../src/analysis.ts";
@@ -20,6 +20,7 @@ import {
   MODEL_BASIS_NAMES,
   SYNC_MAX_OPEN_ITEMS,
   TASK_FREEZE_DELAY_MS,
+  TASK_HISTORY_MAX,
   isFeatureName,
   percentile,
   utcMonthOf,
@@ -3348,7 +3349,23 @@ test("a project win keeps its feature and fallback ranges unshifted despite nonz
 // TP-16: time
 // ---------------------------------------------------------------------------
 
-test("TP-16: five thousand rows and five hundred items finish in about two seconds", (t) => {
+const LARGE_GATE_ROWS = 20_000;
+for (const rowCount of [TASK_HISTORY_MAX, LARGE_GATE_ROWS]) {
+  const skip = rowCount === LARGE_GATE_ROWS && process.env["TOKENMETER_TEST_LARGE_GATE"] !== "1"
+    ? "The history cap is 5,000 rows. Set TOKENMETER_TEST_LARGE_GATE=1 to repeat the 20,000-row gate."
+    : false;
+  test(`${rowCount} rows and 500 items without tags finish in under two seconds`, { skip }, (t) => {
+    checkUntaggedTime(rowCount, t);
+  });
+  test(`${rowCount} rows and 500 items with tags finish in under two seconds`, { skip }, (t) => {
+    checkTaggedTime(rowCount, t);
+  });
+  test(`the walk bounds predictions and task visits at ${rowCount} rows and 16 features`, (t) => {
+    checkWalkVisits(rowCount, t);
+  });
+}
+
+function checkUntaggedTime(rowCount: number, t: TestContext): void {
   const rand = lcg(101);
   const names = ["issue_bytes", "plan_bytes", "brief_bytes", "churn", "files", "commits"];
   const features = (): Record<string, number> => {
@@ -3356,7 +3373,7 @@ test("TP-16: five thousand rows and five hundred items finish in about two secon
     for (const name of names) if (rand() < 0.7) out[name] = Math.floor(10 ** (1 + 4 * rand()));
     return out;
   };
-  const history = Array.from({ length: 5000 }, (_, i) => {
+  const history = Array.from({ length: rowCount }, (_, i) => {
     const own = features();
     const size = Object.values(own).reduce((a, b) => a + Math.log1p(b), 0);
     return byTime(task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own), i);
@@ -3365,24 +3382,24 @@ test("TP-16: five thousand rows and five hundred items finish in about two secon
   const start = performance.now();
   const estimates = estimateFromSignals(items, history, CAL);
   const elapsed = performance.now() - start;
-  t.diagnostic(`${elapsed.toFixed(0)} ms for ${history.length} rows and ${items.length} items`);
+  t.diagnostic(`Untagged ${rowCount}: ${elapsed.toFixed(3)} ms`);
   assert.equal(estimates.length, 500);
   assert.ok(elapsed < 2000, `${elapsed} ms`);
-});
+}
 
-test("TP-131: tagged histories of five thousand rows and five hundred items finish in under two seconds", (t) => {
+function checkTaggedTime(rowCount: number, t: TestContext): void {
   const random = lcg(101);
   const names = ["issue_bytes", "plan_bytes", "brief_bytes", "churn", "files", "commits"];
   const features = () => Object.fromEntries(names.flatMap((name) =>
     random() < 0.7 ? [[name, Math.floor(10 ** (1 + 4 * random()))]] : [],
   ));
   const times = [2, 555].map((projects) => {
-    const history = Array.from({ length: 5000 }, (_, i) => {
+    const history = Array.from({ length: rowCount }, (_, i) => {
       const own = features();
       const size = Object.values(own).reduce((sum, value) => sum + Math.log1p(value), 0);
       const cost = Math.exp(4 + 0.3 * size + random() + (projects === 2 ? 3 * (i % 2) : 0));
       const entry = byTime(task(cost, `type${i % 5}`, own), i);
-      return i < projects * Math.floor(5000 / projects) ? tagged(entry, `alpha-${i % projects}`) : entry;
+      return i < projects * Math.floor(rowCount / projects) ? tagged(entry, `alpha-${i % projects}`) : entry;
     });
     const entries = Array.from({ length: 500 }, (_, i) => tagged(item(`K${i}`, `type${i % 6}`, features()), `alpha-${i % projects}`));
     const start = performance.now();
@@ -3395,18 +3412,18 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
       assert.ok(rows.some((row, i) => row.basis !== "none" && row.basisProject === undefined &&
         row.weightedHigh !== ranged(at(neutral, i)).weightedHigh), "a shared range must shift");
     }
-    t.diagnostic(`${projects} projects: ${elapsed.toFixed(1)} ms`);
+    t.diagnostic(`Tagged ${rowCount}, ${projects} projects: ${elapsed.toFixed(3)} ms`);
     return elapsed;
   });
   const maximum = Math.max(...times);
-  t.diagnostic(`TP-131 maximum: ${maximum.toFixed(1)} ms`);
+  t.diagnostic(`Tagged ${rowCount} maximum: ${maximum.toFixed(3)} ms`);
   assert.ok(maximum < 2000, `${maximum} ms`);
-});
+}
 
-test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 features", (t) => {
+function checkWalkVisits(rowCount: number, t: TestContext): void {
   const random = lcg(101);
   const names = Array.from({ length: 16 }, (_, i) => `f${i}`);
-  const history = Array.from({ length: 5000 }, (_, i) => {
+  const history = Array.from({ length: rowCount }, (_, i) => {
     const values = names.map(() => Math.floor(10 ** (1 + 4 * random())));
     const features = Object.fromEntries(names.map((name, j) => [name, at(values, j)]));
     const cost = Math.exp(3 + 0.5 * Math.log1p(at(values, 0)) + 0.7 * Math.log1p(at(values, 1)) + random());
@@ -3439,7 +3456,7 @@ test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 fea
   t.diagnostic(`Per-candidate maxima: ${maxPredictions} predictions and ${maxVisits} visits`);
   assert.ok(predictions > 0 && predictions <= WALK_TARGETS * fitted.length, `${predictions} predictions`);
   assert.ok(visits >= predictions && visits <= 2 * history.length * fitted.length, `${visits} visits`);
-});
+}
 
 // ---------------------------------------------------------------------------
 // The queue: the sum of the costs of the open items (TP-19, TP-32 to TP-40)
