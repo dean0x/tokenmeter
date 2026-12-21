@@ -413,7 +413,8 @@ An item with neither tag uses only the shared candidates.
 
 Choose a short, neutral value. tokenmeter keeps project values in task history, `status.json` and the estimate log.
 No command removes a project value from these records on its own.
-For transcript estimates, `estimate` output and `status.json` can show up to 3 past costs of the same project, without task labels.
+For transcript estimates, `estimate` output and `status.json` can show `guide_pct`.
+This field has up to 3 past costs of the same project, without task labels.
 
 ### Features
 
