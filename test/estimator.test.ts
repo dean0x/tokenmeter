@@ -1647,8 +1647,11 @@ test("version four replaces a version three basis once and ignores later numeric
   const estimates = [estimateOf("A", "all")];
   const first = newLogLines(entries, estimates, old, LOG_NOW);
   assert.deepEqual(first.map((line) => line.estimator), [4]);
-  const moved = [{ ...at(estimates, 0), weightedLow: 125, weightedHigh: 425 }];
-  assert.deepEqual(newLogLines(entries, moved, [...old, ...first], LOG_NOW + DAY_MS), []);
+  for (let pass = 1; pass <= 10; pass++) {
+    const factor = 1 + pass / 10;
+    const moved = [estimateOf("A", "all", 100 * factor, 400 * factor)];
+    assert.deepEqual(newLogLines(entries, moved, [...old, ...first], LOG_NOW + pass * DAY_MS), []);
+  }
 });
 
 test("TP-19: a second pass at the same estimator version and basis adds no line", () => {
@@ -2758,7 +2761,9 @@ test("equal feature distances merge tasks in time and label order across buckets
   const upper = Math.expm1(3);
   const history = [pastCost(10, "a", 3, lower), pastCost(20, "b", 3, lower), pastCost(30, "c", 3, lower),
     pastCost(40, "d", 3, lower), pastCost(50, "a", 4, upper), pastCost(60, "z", 3, upper)];
-  assert.deepEqual(searchGuides(history, [SIZE_QUERY]).guides, [[5, 1, 2]]);
+  for (const entries of [history, [...history].reverse()]) {
+    assert.deepEqual(searchGuides(entries, [SIZE_QUERY]).guides, [[5, 1, 2]]);
+  }
 });
 
 test("a single-feature guide prefers log distance and fills from tasks without the feature", () => {
@@ -2821,7 +2826,8 @@ function calibrationHistory(): EstimateTask[] {
 
 function assertScaledRange(base: Ranged, row: Ranged, factor: number): void {
   assert.ok(Math.abs(factor - 1) > 1e-4, "the test requires a nonzero offset");
-  assert.deepEqual([row.basisName, row.rough, ownScope(row)], [base.basisName, base.rough, undefined]);
+  assert.deepEqual([row.basis, row.basisName, row.count, row.rough, ownScope(row)],
+    [base.basis, base.basisName, base.count, base.rough, undefined]);
   ladderOf(row).forEach((value, i) => close(value, at(ladderOf(base), i) * factor));
 }
 
@@ -2843,6 +2849,14 @@ for (const pool of ["all", "type", "pooled"] as const) {
   });
 }
 
+test("Claude and Codex give the same repo shift on the same costs", () => {
+  const history = calibrationHistory().map((entry) => ({ ...entry, totals: { ...entry.totals, codex: entry.totals.claude } }));
+  const claude = scoped(ALPHA, history);
+  const codex = only(estimateFromSignals([ALPHA], history, CAL, "codex"));
+  assert.notEqual(claude.weightedHigh, scoped(ALPHA, withoutProjects(history)).weightedHigh);
+  assert.deepEqual(codex, { ...claude, subscription: "codex" });
+});
+
 test("thin, absent or untimed repo history gives no shift and a spent row stays neutral", () => {
   const history = calibrationHistory();
   const untime = ({ start: _start, end: _end, ...entry }: EstimateTask): EstimateTask => entry;
@@ -2851,7 +2865,11 @@ test("thin, absent or untimed repo history gives no shift and a spent row stays 
   for (const data of [thin, noErrors, history.map(untime)]) {
     assert.deepEqual(withoutGuide(scoped(ALPHA, data)), scoped(ALPHA, withoutProjects(data)));
   }
-  assert.deepEqual(scoped(item("alpha", null), history), scoped(item("alpha", null), withoutProjects(history)));
+  const neutral = scoped(item("alpha", null), withoutProjects(history));
+  assert.deepEqual(scoped(item("alpha", null), history), neutral);
+  for (const project of ["constructor", "toString"]) {
+    assert.deepEqual(scoped(tagged(ALPHA, project), history), neutral);
+  }
   const started = { ...ALPHA, spent: 35 };
   assert.equal(scoped(started, history).basisName, BASIS_SPENT);
   assert.deepEqual(withoutGuide(scoped(started, history)), scoped(started, withoutProjects(history)));
@@ -2883,10 +2901,20 @@ test("a repo outside the project cap can shift, but keeps the shared range if th
   assert.equal(projectFits(finite, "claude").has("alpha"), false);
   assertScaledRange(scoped(neutral, finite), scoped(ALPHA, finite), 2);
 
-  const overflow = historyAt(1e307);
-  const base = scoped(neutral, overflow);
-  assert.ok(Number.isFinite(base.weightedHigh) && !Number.isFinite(base.weightedHigh * 2));
-  assert.deepEqual(withoutGuide(scoped(ALPHA, overflow)), base);
+  // A factor of two can overflow the percent or raw high end even if the weighted high end fits.
+  const cacheReads = finite.map((entry) => ({ ...entry, totals: {
+    ...entry.totals, claude: totalsOf([0, 0, 0, entry.totals.claude.weighted * 10, 0]),
+  } }));
+  const cases = [
+    [historyAt(1e307), PER_PCT, "weightedHigh"],
+    [finite, 0.1, "highPct"],
+    [cacheReads, PER_PCT, "rawHigh"],
+  ] as const;
+  for (const [history, perPct, field] of cases) {
+    const base = scoped(neutral, history, perPct);
+    assert.ok(Number.isFinite(base[field]) && !Number.isFinite(base[field] * 2), field);
+    assert.deepEqual(withoutGuide(scoped(ALPHA, history, perPct)), base, field);
+  }
 });
 
 test("TP-107: a project uses its own range only when the blend improves on shared fits", () => {
@@ -3336,6 +3364,12 @@ test("TP-131: tagged histories of five thousand rows and five hundred items fini
     const rows = estimateFromSignals(entries, history, CAL);
     const elapsed = performance.now() - start;
     assert.equal(rows.length, 500);
+    assert.ok(rows.every((row) => row.basis !== "none" && row.guidePct?.length === 3));
+    if (projects > MAX_PROJECTS) {
+      const neutral = estimateFromSignals(entries, withoutProjects(history), CAL);
+      assert.ok(rows.some((row, i) => row.basis !== "none" && row.basisProject === undefined &&
+        row.weightedHigh !== ranged(at(neutral, i)).weightedHigh), "a shared range must shift");
+    }
     t.diagnostic(`${projects} projects: ${elapsed.toFixed(1)} ms`);
     return elapsed;
   });
@@ -3374,6 +3408,8 @@ test("TP-17: the walk bounds predictions and task visits at 5000 rows and 16 fea
     maxPredictions = Math.max(maxPredictions, walk.predictions);
     maxVisits = Math.max(maxVisits, walk.visits);
   }
+  const withTags = walkForward(history.map((entry) => tagged(entry, "alpha")), "claude", 0, fitted);
+  assert.deepEqual([withTags.predictions, withTags.visits], [predictions, visits]);
   t.diagnostic(`${predictions} predictions and ${visits} visits for ${fitted.length} candidates`);
   t.diagnostic(`Per-candidate maxima: ${maxPredictions} predictions and ${maxVisits} visits`);
   assert.ok(predictions > 0 && predictions <= WALK_TARGETS * fitted.length, `${predictions} predictions`);

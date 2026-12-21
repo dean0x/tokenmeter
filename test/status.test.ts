@@ -1066,10 +1066,10 @@ test("a guide round trips in a new array before the project key, even on an open
 test("the reader accepts only one to three positive finite guide costs and keeps the rest of the row", () => {
   const row = { ...TYPICAL_BUDGET_ROW, typical_pct: 2, budget_pct: 3, basis_project: "alpha" };
   const bad: readonly unknown[] = [[], [1, 2, 3, 4], [1, 0], [-1], ["1"], [Number.NaN],
-    [Number.POSITIVE_INFINITY], [null], Array(1), { 0: 1, length: 1 }, "[1]", 1, null];
-  const input = [row, ...bad.map((guide_pct) => ({ ...row, guide_pct })), { ...row, guide_pct: [1] }, { ...row, guide_pct: [2, 1] }];
-  assert.deepEqual(readRows(input), [...[row, ...bad].map(() => ({ ...row, guide_pct: null })),
-    { ...row, guide_pct: [1] }, { ...row, guide_pct: [2, 1] }]);
+    [Number.POSITIVE_INFINITY], [null], [1, { cost: 2 }], Array(1), { 0: 1, length: 1 }, "[1]", 1, null];
+  const valid = [{ ...row, guide_pct: [Number.MAX_VALUE] }, { ...row, guide_pct: [2, 1] }];
+  const input = [row, ...bad.map((guide_pct) => ({ ...row, guide_pct })), ...valid];
+  assert.deepEqual(readRows(input), [...[row, ...bad].map(() => ({ ...row, guide_pct: null })), ...valid]);
 });
 
 test("TP-116: a project estimate ends with its project and keeps the wide basis and all name", () => {
@@ -1867,6 +1867,32 @@ function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly Tas
   assert.ok(check !== null, "the self_check is missing");
   return check;
 }
+
+test("an extreme self-check or a damaged log cannot change a repo estimate", () => {
+  const calibration = { ready: true, perPctWeighted: 100, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
+  const entries = history(Array.from({ length: 30 }, (_, i) => 100 + i)).map((entry, i) =>
+    i % 3 === 2 ? { ...entry, tags: { repo: "alpha" } } : entry);
+  const items = [{ key: "next", tags: { repo: "alpha" }, features: {} }, { key: "shared", tags: {}, features: {} }];
+  const expected = estimateFromSignals(items, entries, { claude: calibration, codex: calibration }).map(estimateJson);
+  const [shifted, shared] = expected;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.equal(shifted.basis_project, null);
+  assert.notEqual(shifted.high_pct, shared.high_pct);
+  assert.deepEqual(Object.keys(shifted), Object.keys(shared));
+
+  const lines = entries.map((_, i) => ({ ...lineBefore(i, "plan"), basis: "wide" as const, low: 1e12, high: 2e12 }));
+  const input = buildInput(lines, entries);
+  const subscriptions = input.analysis.subscriptions.map((sub) => ({ ...sub, calibration }));
+  const build = (damaged: boolean) => buildStatus({ ...input, analysis: { ...input.analysis, subscriptions },
+    openItems: items, estimateLog: { lines, damaged } }).data;
+  const scored = build(false);
+  const damaged = build(true);
+  assert.ok((scored.self_check?.bias ?? 0) > 1e9);
+  assert.equal(damaged.self_check?.bias, null);
+  assert.deepEqual(scored.estimates, expected);
+  assert.deepEqual(damaged.estimates, expected);
+  assert.deepEqual(refreshShares({ ...scored, self_check: damaged.self_check }, SEPARATE, NOW).estimates, expected);
+});
 
 test("a built self_check leaves the tasks under the fit floor out of its numbers and counts them in under_floor", () => {
   // 1 percent of the week is 1,000 weighted tokens, so the floor is 100. The range of each line is 100 to 400.

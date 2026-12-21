@@ -1595,13 +1595,40 @@ function plantProjectChecks(path: string): object {
   return projects;
 }
 
-// The longest JSON form of an accepted cost takes 23 bytes.
-const WORST_GUIDE = [Number.MAX_VALUE, Number.MAX_VALUE, Number.MAX_VALUE] as const;
+// At 1e-6 JSON keeps five zeros before 17 significant digits: 24 bytes, one more than Number.MAX_VALUE.
+const LONGEST_COST = 1.0000000000000002e-6;
+const WORST_GUIDE = [LONGEST_COST, LONGEST_COST, LONGEST_COST] as const;
 
 function plantWorstGuides(path: string): void {
   const snapshot = JSON.parse(readFileSync(path, "utf8")) as { readonly data: StatusData };
   const estimates = snapshot.data.estimates.map((row) => ({ ...row, guide_pct: WORST_GUIDE }));
   writeFileSync(path, JSON.stringify({ ...snapshot, data: { ...snapshot.data, estimates } }), { mode: 0o600 });
+}
+
+function checkFixedOutput(run: Run, command: string) {
+  const fixedData = { ...run.env.data, periods: null, periods_error: null };
+  const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
+  const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
+  assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
+  assert.equal(provider_queue.length, 4);
+  assert.ok(Array.isArray(self_check_by_provider));
+  const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
+  assert.ok(rolling && limits, command);
+  assert.equal(rolling.d30.models.length, 16);
+  assert.equal(rolling.d30.models_other.count, 1_184);
+  const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
+  const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
+  assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
+  // Route fields extend the output at the top level and in each model and task.
+  const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
+  const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
+    ...rest,
+    models: models.map(({ route, routes, ...model }) => model),
+    tasks: tasks.map(({ routes, ...task }) => task),
+  } })) + 1;
+  const routeBytes = beforeUsage - earlier;
+  assert.ok(routeBytes <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${routeBytes} bytes`);
+  return { fixed, earlier, usageBytes, routeBytes };
 }
 
 test("TP-64/132: 500 long project estimates with full guides keep the snapshot and output within their byte budgets", async (t) => {
@@ -1636,35 +1663,16 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     const { periods, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const fixedData = { ...run.env.data, periods: null, periods_error: null };
-    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
-    const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
-    assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
-    assert.equal(provider_queue.length, 4);
-    assert.ok(Array.isArray(self_check_by_provider));
-    const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
-    assert.ok(rolling && limits, command);
-    assert.equal(rolling.d30.models.length, 16);
-    assert.equal(rolling.d30.models_other.count, 1_184);
-    const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
-    const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
-    assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
-    // Route fields extend the output at the top level and in each model and task.
-    const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
-    const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
-      ...rest,
-      models: models.map(({ route, routes, ...model }) => model),
-      tasks: tasks.map(({ routes, ...task }) => task),
-    } })) + 1;
+    const { fixed, earlier, usageBytes, routeBytes } = checkFixedOutput(run, command);
     // Keep the legacy ceiling. The total output and period room include the guides.
     const legacyEstimates = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(legacyEstimates));
+    assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
     const legacyFixed = earlier - guideBytes;
     const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, legacy_fixed=${legacyFixed}, guides=${guideBytes}, usage=${usageBytes}, routes=${beforeUsage - earlier}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    t.diagnostic(`${command}: fixed=${fixed}, legacy_fixed=${legacyFixed}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
     assert.ok(legacyFixed <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes and guides: ${legacyFixed} bytes`);
-    assert.ok(beforeUsage - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${beforeUsage - earlier} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);

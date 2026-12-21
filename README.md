@@ -574,6 +574,9 @@ An estimate with a basis has these fields, in this order, after `key`, `subscrip
 - `budget_pct`: the cost to plan with, in percent of the week. It uses the 80th percentile instead of the 50th.
 - `guide_pct`: up to 3 past costs of the same repo, in percent of the week. Use them as a guide, not as a more accurate estimate.
   The costs come from tasks at or above the fit floor. A task with a label that matches an open item key does not qualify.
+  For a single feature fit, the closest values of `log(1 + feature)` come first.
+  If fewer than 3 tasks have that feature, the newest other tasks fill the list.
+  Other models use the newest tasks first. Ties go by end time (newest first), then label, then order in the history.
   The value is `null` if no past cost qualifies. An absent or invalid guide in a snapshot also reads as `null`.
 - `basis_project`: the project value when the estimate uses the project range. Then `basis` is `wide` and `basis_name` is `all`.
   This field is `null` for a shared range, a kept fit or `spent`. tokenmeter reads an absent snapshot field as `null`.

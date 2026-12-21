@@ -814,24 +814,21 @@ function compareGuideTasks(a: Observed, b: Observed): number {
 }
 
 // At most four entries take part in a sort, no matter how large the history is.
-function keepGuideTask(best: Observed[], task: Observed): void {
-  best.push(task);
-  best.sort(compareGuideTasks);
-  if (best.length > GUIDE_SIZE) best.pop();
+function bestGuideTasks(best: readonly Observed[], task: Observed): readonly Observed[] {
+  const last = best[GUIDE_SIZE - 1];
+  if (last !== undefined && compareGuideTasks(task, last) >= 0) return best;
+  const next = [...best, task].sort(compareGuideTasks);
+  if (next.length > GUIDE_SIZE) next.pop();
+  return next;
 }
 
 function guideIndex(tasks: readonly Observed[], feature: string): GuideIndex {
-  const buckets = new Map<number, Observed[]>();
-  const missing: Observed[] = [];
+  const buckets = new Map<number, readonly Observed[]>();
+  let missing: readonly Observed[] = [];
   for (const task of tasks) {
     const value = task.z.get(feature);
-    if (value === undefined) {
-      keepGuideTask(missing, task);
-      continue;
-    }
-    const best = buckets.get(value);
-    if (best === undefined) buckets.set(value, [task]);
-    else keepGuideTask(best, task);
+    if (value === undefined) missing = bestGuideTasks(missing, task);
+    else buckets.set(value, bestGuideTasks(buckets.get(value) ?? [], task));
   }
   return { values: sortedAscending([...buckets.keys()]), buckets, missing };
 }
@@ -890,38 +887,37 @@ function guideSearch(rank: FitPass["projectGroups"]["rank"], items: readonly Est
   const floor = perPct * FIT_FLOOR_PCT;
   const repos = new Map<string, GuideRepo>();
   let visits = 0;
+  const tasksFor = (repo: GuideRepo, item: EstimateItem, model: RankedModel | null): readonly Observed[] => {
+    if (model?.kind !== "single") return repo.newest;
+    const z = featureValue(item.features, model.feature);
+    if (z === null) return repo.newest;
+    let index = repo.features.get(model.feature);
+    if (index === undefined) {
+      visits += repo.tasks.length;
+      index = guideIndex(repo.tasks, model.feature);
+      repo.features.set(model.feature, index);
+    }
+    const nearest = nearestGuideTasks(index, z);
+    visits += nearest.visits;
+    return nearest.tasks;
+  };
   const costsFor = (project: string | null, item: EstimateItem, model: RankedModel | null): readonly number[] | undefined => {
     if (project === null) return undefined;
     let repo = repos.get(project);
     if (repo === undefined) {
       const tasks: Observed[] = [];
-      const newest: Observed[] = [];
+      let newest: readonly Observed[] = [];
       for (const task of rank.get(project) ?? []) {
         visits++;
         if (task.weighted < floor || (task.label !== null && openKeys.has(task.label))) continue;
         tasks.push(task);
-        keepGuideTask(newest, task);
+        newest = bestGuideTasks(newest, task);
       }
       repo = { tasks, newest, features: new Map() };
       repos.set(project, repo);
     }
-    let chosen = repo.newest;
-    if (model?.kind === "single") {
-      const z = featureValue(item.features, model.feature);
-      if (z !== null) {
-        let index = repo.features.get(model.feature);
-        if (index === undefined) {
-          visits += repo.tasks.length;
-          index = guideIndex(repo.tasks, model.feature);
-          repo.features.set(model.feature, index);
-        }
-        const nearest = nearestGuideTasks(index, z);
-        visits += nearest.visits;
-        chosen = nearest.tasks;
-      }
-    }
     const costs: number[] = [];
-    for (const task of chosen) {
+    for (const task of tasksFor(repo, item, model)) {
       visits++;
       const pct = finitePositive(task.weighted / perPct);
       if (pct === null) return undefined;
@@ -1468,7 +1464,7 @@ function bestApplied(item: EstimateItem, candidates: readonly Candidate[]): Appl
   return best;
 }
 
-function shiftedRange(range: ItemRange, project: string | null): ItemRange {
+function shiftedRange({ range, candidate }: Applied, project: string | null, perPct: number): ItemRange {
   const offset = project === null ? undefined : range.offsets?.get(project);
   if (offset === undefined || offset === 0 || !Number.isFinite(offset)) return range;
   const factor = Math.exp(clampTo(offset, REPO_OFFSET_BAND));
@@ -1477,6 +1473,9 @@ function shiftedRange(range: ItemRange, project: string | null): ItemRange {
   const budget = range.budget * factor;
   const high = range.high * factor;
   if (!(low > 0 && low <= typical && typical <= budget && budget <= high && Number.isFinite(high))) return range;
+  // A finite weighted range can still overflow or round to zero in either output unit.
+  if (!(low / perPct > 0) || !Number.isFinite(high / perPct)) return range;
+  if (!(low * candidate.rawRatio > 0) || !Number.isFinite(high * candidate.rawRatio)) return range;
   return { ...range, low, typical, budget, high };
 }
 
@@ -1506,7 +1505,7 @@ function estimateOne(
     }
   } else {
     const shared = bestApplied(item, candidates);
-    best = shared === null ? null : { candidate: shared.candidate, range: shiftedRange(shared.range, project) };
+    best = shared === null ? null : { ...shared, range: shiftedRange(shared, project, perPct) };
   }
   if (best === null) return noBasis(item.key, subscription);
   // A running item has used some tokens already, so its low end cannot be less.
@@ -1618,9 +1617,11 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 // has a typical cost (the median) and a budget cost (the 80th percentile). The
 // percent and raw ranges have the same factors. With no ready calibration there
 // is no basis. A finished task under FIT_FLOOR_PCT of the week gives no walk
-// error and stays out of the fit. A project
-// that wins the gate uses its rank range or a better shared feature fit. A running
-// item that has used SPENT_START_PCT of the week or more takes the spent basis.
+// error and stays out of the fit. A project that wins the gate uses its rank
+// range or a better shared feature fit. Otherwise a shared walk range can shift
+// by the bounded offset of the repo. A running item that has used SPENT_START_PCT
+// of the week or more takes the spent basis. Each range can show up to GUIDE_SIZE
+// past costs of the same repo at or above the fit floor.
 export function estimateFromSignals(
   items: readonly EstimateItem[],
   history: readonly EstimateTask[],
