@@ -19,7 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
+import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { createCursorAdapter } from "../src/cursor-limits.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
@@ -383,6 +383,104 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
     if (step.name === "status" || step.name === "usage") assertKimiRows(run.stdout);
   }
   assert.ok(filesUnder(dataDir).length >= 3, "the data folder holds files");
+});
+
+function plantMadeSessions(w: World, repo: string): string {
+  const cwd = join(repo, "src");
+  const remote = `https://${CANARY}@example.invalid/sample.git`;
+  mkdirSync(assertGuarded(cwd), { recursive: true });
+  plant(join(repo, ".git", "config"), `[remote "origin"]\n\turl = ${remote}\n`, NOW);
+
+  const project = join(w.claude, "project");
+  const claudeRow = (id: string, minute: string, isSidechain: boolean) => JSON.stringify({
+    type: "assistant", timestamp: `${FIXTURE_DATE}T07:${minute}:00Z`, cwd, isSidechain,
+    sessionId: `${CANARY}-${id}`, gitBranch: `branch-${CANARY}`, requestId: `req-${id}`,
+    message: { id: `msg-${id}`, model: "claude-sonnet-5-5", usage: { input_tokens: 1000, output_tokens: 10 } },
+  }) + "\n";
+  const session = join(project, `session-${CANARY}`);
+  plant(`${session}.jsonl`, claudeRow("parent", "50", false), NOW - HOUR_MS);
+  plant(join(session, "subagents", "agent-sample.jsonl"), claudeRow("child", "51", true), NOW - HOUR_MS);
+
+  const [meta, ...rows] = fixtureText("codex-basic.jsonl").replaceAll('"/work/alpha"', JSON.stringify(cwd)).split("\n");
+  assert.ok(meta !== undefined);
+  const row = jsonObject(meta);
+  const payload = { ...asRow(row.payload), id: `codex-${CANARY}`,
+    git: { commit_hash: CANARY, branch: CANARY, repository_url: remote } };
+  plant(join(w.codex, ...FIXTURE_DATE.split("-"), "rollout-sample.jsonl"),
+    [JSON.stringify({ ...row, payload }), ...rows].join("\n"), NOW - HOUR_MS);
+  return cwd;
+}
+
+test("made tasks keep only the sanitized repo name from session folders in task files and output", async (t) => {
+  const sb = makeSandbox(t);
+  const w = { sb, claude: sb.path("home", ".claude", "projects"), codex: sb.path("home", ".codex", "sessions") };
+  const rawRepo = "Sample Répo";
+  const repo = "Sample-R-po";
+  const cwd = plantMadeSessions(w, sb.path("home", CANARY, rawRepo));
+  const tags = { made: "1", repo };
+  const label = `made:${repo}:${Date.parse(`${FIXTURE_DATE}T07:50:00Z`).toString(36)}`;
+  const read = (file: string) => readFileSync(sb.path("data", file), "utf8");
+  function clean(text: string, where: string): void {
+    assertCleanText(text, where);
+    // The sanitized repo name is the only folder name that may appear here.
+    assert.equal(text.includes(rawRepo), false, `${where}: raw repo name`);
+  }
+
+  async function check(step: Step): Promise<Output> {
+    const out = await runHere(w, step);
+    assert.equal(out.code, 0, step.name);
+    clean(out.stdout, `${step.name}: stdout`);
+    clean(out.stderr, `${step.name}: stderr`);
+    return out;
+  }
+  const collect: Step = { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" };
+  const first = await check(collect);
+  assert.partialDeepStrictEqual(countersOf(first.stdout), { made_new: 2, repo_found: 2, tasks_frozen: 2 });
+  for (const name of ["status", "usage", "tasks"]) {
+    const { stdout } = await check({ name, args: [name], stdin: "" });
+    const tasks = asRow(jsonObject(stdout).data)?.tasks;
+    assert.ok(Array.isArray(tasks));
+    assert.deepEqual(asRow(tasks.find((task: unknown) => asRow(task)?.label === label))?.tags, tags, name);
+  }
+  const history = read("tasks.jsonl").trimEnd().split("\n").map(jsonObject);
+  assert.equal(history.length, 2);
+  assert.deepEqual(history.map((row) => row.tags), [tags, tags]);
+  assert.equal(history[0]?.label, label);
+  const made = jsonObject(read("made-tasks.json")).records;
+  assert.ok(Array.isArray(made));
+  assert.deepEqual(made.map((record: unknown) => asRow(record)?.repo), [repo, repo]);
+  assert.equal(asRow(made[0])?.last, Date.parse(`${FIXTURE_DATE}T07:51:00Z`), "the subagent row reached the parent span");
+  for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
+
+  // Buckets and the Codex ledger keep folder keys by design. These files are not task records.
+  const key = folderKey(cwd);
+  assert.ok(key.includes(CANARY), "the cwd marker fits in the key");
+  for (const name of ["buckets-2026-11.json", LEDGER_FILE]) assert.ok(read(name).includes(key), name);
+
+  for (const step of [
+    { name: "sessions", args: ["sessions"], stdin: "" },
+    { name: "sessions table", args: ["sessions", "--format", "table"], stdin: "" },
+    { name: "config", args: ["config"], stdin: "" },
+    { name: "tasks sync", args: ["tasks", "sync"], stdin: syncBody(FIXTURE_DATE) },
+    { name: "tasks sync-source", args: ["tasks", "sync-source", "sample"], stdin: "{}" },
+    { ...collect, name: "collect after sync" },
+    { name: "estimate", args: ["estimate"], stdin: ESTIMATE_BODY },
+    { name: "doctor", args: ["doctor", ...collect.args.slice(1)], stdin: "" },
+  ]) await check(step);
+  for (const name of ["estimates-2026-11.jsonl", "provider-estimates-2026-11.jsonl"]) {
+    const text = read(name);
+    assert.ok(text.includes('"key":"I-1"'), `${name}: estimate was logged`);
+    clean(text, name);
+  }
+  for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
+
+  for (const name of ["record", "statusline"]) {
+    const out = runChild([name], sb.env, statuslineJson(false), [clockAt(NOW)]);
+    assert.equal(out.code, 0, name);
+    clean(out.stdout, `${name}: stdout`);
+    clean(out.stderr, `${name}: stderr`);
+  }
+  clean(JSON.stringify(readHud(BIN, () => ok(null), { env: sb.env, deps: DEPS })), "hud");
 });
 
 test("proxy collection and parser re-read keep reply text out of output and the store", async (t) => {
