@@ -360,7 +360,9 @@ test("TP-10: the fixtures carry the canary in their text fields", () => {
 test("TP-10: the JSON commands print and store no canary, and the bad lines were really read and counted", async (t) => {
   const w = makeWorld(t);
   plantSources(w, NOW - HOUR_MS);
-  const cursor = join(w.sb.home, ".cache", "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
+  const cache = w.sb.env.XDG_CACHE_HOME;
+  assert.ok(cache !== undefined);
+  const cursor = join(cache, "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
   mkdirSync(dirname(assertGuarded(cursor)), { recursive: true, mode: 0o700 });
   plant(cursor, fixtureText("cursor-usage.jsonl"), NOW - HOUR_MS);
   chmodSync(cursor, 0o600);
@@ -666,7 +668,7 @@ test("TP-10: the folder collision warning of tasks sync holds no path, no folder
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 
-function commandOutput(command: string, args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv): string {
+function commandOutput(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv): string {
   const run = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 15_000, maxBuffer: MAX_FILE_BYTES });
   // A full buffer can leave status 0 and set run.error.
   const cause = `status ${run.status}, signal ${run.signal}, error ${run.error?.name ?? "none"}`;
@@ -674,7 +676,7 @@ function commandOutput(command: string, args: readonly string[], cwd: string, en
   return run.stdout;
 }
 
-function gitFiles(root: string, args: readonly string[], env?: NodeJS.ProcessEnv): readonly string[] {
+function gitFiles(root: string, args: readonly string[], env: NodeJS.ProcessEnv): readonly string[] {
   return commandOutput("git", ["ls-files", "-z", ...args], root, env).split("\0").filter(Boolean);
 }
 
@@ -686,8 +688,9 @@ function readAll(files: readonly string[]): readonly (readonly [string, string])
   return files.map((file): [string, string] => [relative(REPO, file), readFileSync(file, "utf8")]);
 }
 
-test("static: no .jsonl file in the repo outside test/fixtures", () => {
-  const all = gitFiles(REPO, ["--cached", "--others", "--exclude-standard"]).filter((name) => name.endsWith(".jsonl"));
+test("static: no .jsonl file in the repo outside test/fixtures", (t) => {
+  const { env } = makeSandbox(t);
+  const all = gitFiles(REPO, ["--cached", "--others", "--exclude-standard"], env).filter((name) => name.endsWith(".jsonl"));
   assert.ok(all.length >= 4, "the fixtures are found");
   for (const name of all) assert.ok(name.startsWith("test/fixtures/"), `${name} is outside test/fixtures`);
 });
@@ -1242,7 +1245,8 @@ test("static: no console output in src or bin", () => {
   for (const [name, text] of readAll(sourceFiles())) assert.equal(text.includes("console."), false, `${name} holds console.`);
 });
 
-test("static: public code, tests and docs do not name consumer tools", () => {
+test("static: public code, tests and docs do not name consumer tools", (t) => {
+  const { env } = makeSandbox(t);
   // Use SHA-256 fingerprints so the public test does not list the names it checks.
   const fingerprints = new Set([
     "5898b9896e0d8147631dc1e22b7ed6a0c6cd1440fc4400fc1b08fbaafb1930ab",
@@ -1250,7 +1254,7 @@ test("static: public code, tests and docs do not name consumer tools", () => {
     "859169b38185780daa5497983ff20d2994390058d8a71f2847ac7846f970971e",
   ]);
   const checked = new Set<string>();
-  const files = gitFiles(REPO, ["--cached"]).filter((path) => /^(?:src|test|bin)\//.test(path) || path.endsWith(".md"));
+  const files = gitFiles(REPO, ["--cached"], env).filter((path) => /^(?:src|test|bin)\//.test(path) || path.endsWith(".md"));
   // The fixed RPC service name is not a reference to a consumer tool.
   const wireName = new RegExp(`\\b${CURSOR_SOURCE_WORDS[1].replaceAll(".", "\\.")}\\b`, "g");
   for (const [name, text] of readAll(files.map((path) => join(REPO, path)))) {
@@ -1279,7 +1283,7 @@ function assertNoPrivatePaths(name: string, text: string): void {
   assert.equal(TEMP_PATH.test(text), false, `${name} holds a temp path`);
 }
 
-function assertTrackedText(root: string, env?: NodeJS.ProcessEnv): void {
+function assertTrackedText(root: string, env: NodeJS.ProcessEnv): void {
   const files = gitFiles(root, ["--cached"], env);
   assert.ok(files.length > 0, "tracked files are found");
   for (const name of files) {
@@ -1292,8 +1296,9 @@ function assertTrackedText(root: string, env?: NodeJS.ProcessEnv): void {
   }
 }
 
-test("publish: no home or temp paths in any tracked file", () => {
-  assertTrackedText(REPO);
+test("publish: no home or temp paths in any tracked file", (t) => {
+  const { env } = makeSandbox(t);
+  assertTrackedText(REPO, env);
 });
 
 function packReport(root: string, sb: Sandbox, mode: readonly string[]): { filename: string; files: readonly string[] } {
@@ -1370,7 +1375,7 @@ function assertRegistryUrls(text: string): void {
 test("publish: the file list, archive contents and manifest meet the package contract", (t) => {
   const sb = makeSandbox(t);
   // A clean build emits one .js file for each tracked TypeScript source.
-  const dist = gitFiles(REPO, ["--cached", "--", "src"]).filter((name) => name.endsWith(".ts"))
+  const dist = gitFiles(REPO, ["--cached", "--", "src"], sb.env).filter((name) => name.endsWith(".ts"))
     .map((name) => `dist/${name.slice("src/".length, -".ts".length)}.js`);
   assert.ok(dist.length > 0, "compiled modules are expected");
   const expected = ["bin/tokenmeter.js", ...dist, "README.md", "LICENSE", "package.json"];
