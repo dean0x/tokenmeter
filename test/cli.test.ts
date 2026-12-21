@@ -174,7 +174,7 @@ test("config reports all defaults without creation of a data folder", async (t) 
   const w = makeWorld(t);
   const run = await cli(w, ["config"]);
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
@@ -186,7 +186,7 @@ test("config writes to the selected folder, reports it, and reads the saved valu
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { app_server, data_dir: dataDir });
     const read = await cli(w, ["config", "--data-dir", dataDir]);
-    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
@@ -198,10 +198,10 @@ test("TP-1: config saves and reports each Cursor switch value", async (t) => {
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { [CURSOR_SWITCH]: setting, data_dir: w.sb.dataDir });
     const saved = JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8"));
-    assert.deepEqual(saved, { version: 1, app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(saved, { version: 1, app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });
     const read = await cli(w, ["config"]);
     assert.equal(read.code, 0, read.text);
-    assert.deepEqual(read.env.data, { app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(read.env.data, { app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });
   }
 });
 
@@ -211,7 +211,7 @@ test("a Gemini write to a missing config keeps app_server on", async (t) => {
   assert.equal(set.code, 0, set.text);
   assert.deepEqual(set.env.data, { gemini_limits: "on", data_dir: w.sb.dataDir });
   assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8")), {
-    version: 1, app_server: "on", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF,
+    version: 1, app_server: "on", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on",
   });
 });
 
@@ -222,21 +222,40 @@ test("a Gemini write keeps app_server off in an old config", async (t) => {
   writeFileSync(path, '{"version":1,"app_server":"off"}', { mode: 0o600 });
   const set = await cli(w, ["config", "gemini_limits", "on"]);
   assert.equal(set.code, 0, set.text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("config reports Gemini off when an old writer omits its key", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"app_server":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("a valid config without app_server keeps it off", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"gemini_limits":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
+});
+
+test("config sets repo_tags and keeps it off after another switch changes", async (t) => {
+  const w = makeWorld(t);
+  const off = await cli(w, ["config", "repo_tags", "off"]);
+  assert.equal(off.code, 0, off.text);
+  assert.deepEqual(off.env.data, { repo_tags: "off", data_dir: w.sb.dataDir });
+  assert.equal((await cli(w, ["config", "app_server", "off"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "off");
+  assert.equal((await cli(w, ["config", "repo_tags", "on"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "on");
+});
+
+test("a write over a damaged config does not enable repo tags", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), "{", { mode: 0o600 });
+  assert.equal((await cli(w, ["config", "app_server", "on"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "off");
 });
 
 test("config rejects invalid keys and values without creation of a data folder", async (t) => {
@@ -266,7 +285,7 @@ test("config rejects a held write lock but still reads all saved switches", asyn
   assert.equal(set.code, 1, set.text);
   assert.deepEqual(set.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
   assert.equal(readFileSync(path, "utf8"), text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("config reports all switches off for an invalid version or setting", async (t) => {
@@ -277,9 +296,10 @@ test("config reports all switches off for an invalid version or setting", async 
     '{"version":2,"app_server":"on","gemini_limits":"on"}',
     '{"version":1,"app_server":true,"gemini_limits":"on"}',
     '{"version":1,"app_server":"on","gemini_limits":true}',
+    '{"version":1,"app_server":"on","repo_tags":true}',
   ]) {
     writeFileSync(path, text, { mode: 0o600 });
-    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "off" });
   }
 });
 
@@ -291,7 +311,7 @@ test("config reports off for a damaged, group-readable, or linked file", async (
   const expectOff = async () => {
     const run = await cli(w, ["config"]);
     assert.equal(run.code, 0, run.text);
-    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "off" });
   };
   await expectOff();
   writeFileSync(config, '{"version":1,"app_server":"on"}');
@@ -3528,8 +3548,20 @@ test("doctor: a quota month file at its cap shows in codex_quota_full, apart fro
 
 const SESSION_CWD = "/work/session";
 
-function sessionLine(id: string, at: number): string {
-  return claudeLine({ id, at: new Date(at).toISOString(), cwd: SESSION_CWD, model: "claude-sonnet-5-5", input: 195 });
+function sessionLine(id: string, at: number, cwd = SESSION_CWD): string {
+  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-sonnet-5-5", input: 195 });
+}
+
+function sessionRepo(w: World, name: string): string {
+  const root = w.sb.path("home", name);
+  mkdirSync(join(root, ".git"), { recursive: true });
+  return root;
+}
+
+function putCostSession(w: World, id: string, start: number, cost: number, root: string): void {
+  const cwd = join(root, id);
+  mkdirSync(cwd, { recursive: true });
+  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-sonnet-5-5", input: cost, output: 0 }));
 }
 
 function collectAt(w: World, nowMs: number): Promise<Envelope> {
@@ -3566,34 +3598,41 @@ function seedMadeHistory(w: World, lines: readonly string[]): void {
 test("a Claude session shows week shares, freezes once, and never enters the synced windows", async (t) => {
   const w = makeWorld(t);
   const start = NOW - 30 * MINUTE_MS;
-  put(claudeFile(w, "session"), sessionLine("recent", start));
+  const cwd = join(sessionRepo(w, "my Répo"), "src");
+  mkdirSync(cwd);
+  put(claudeFile(w, "session"), sessionLine("recent", start, cwd));
   recordPoints(w, 5, 40);
   await syncSessionFixture(w, []);
 
   const first = await collectOk(w);
-  assert.equal(first.data.counters.made_new, 1);
+  assert.partialDeepStrictEqual(first.data.counters, { made_new: 1, repo_found: 1 });
   const { tasks } = await dataOf(w, "status");
   assert.equal(tasks.length, 1);
-  assert.partialDeepStrictEqual(tasks[0], { label: `made:${start.toString(36)}`, tags: { made: "1" }, start, open: true,
+  const tags = { made: "1", repo: "my-R-po" };
+  const label = `made:my-R-po:${start.toString(36)}`;
+  assert.partialDeepStrictEqual(tasks[0], { label, start, open: true,
     shares: [{ subscription: "claude", weighted: 200, week_weighted: 200, week_pct: 40 }] });
+  assert.deepEqual(tasks[0].tags, tags);
   assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "windows.json"), "utf8")).windows, []);
 
   const closed = await collectAt(w, start + HOUR_MS + 2);
   assert.equal(closed.data.counters.tasks_frozen, 1);
-  assert.partialDeepStrictEqual(at(sessionHistory(w), 0), { start, end: start + 1, tags: { made: "1" }, totals: { claude: { weighted: 200 } } });
+  const entry = at(sessionHistory(w), 0);
+  assert.partialDeepStrictEqual(entry, { label, start, end: start + 1, totals: { claude: { weighted: 200 } } });
+  assert.deepEqual(entry.tags, tags);
   assert.equal((await collectAt(w, start + 2 * HOUR_MS)).data.counters.tasks_frozen, 0);
   assert.equal(sessionHistory(w).length, 1);
 });
 
 test("status and estimate use the same ranges after made history and the first open item sync", async (t) => {
   const w = makeWorld(t);
-  const items = [{ key: "queued", tags: {} }];
+  const root = sessionRepo(w, "alpha");
+  const items = [{ key: "queued", tags: { repo: "alpha" } }];
   for (const [i, { cost }] of THREE_COSTS.entries()) {
-    const at = NOW - (i + 2) * HOUR_MS;
-    put(claudeFile(w, `session-${i}`), claudeLine({ id: `fit${i}`, at: new Date(at).toISOString(), model: "claude-sonnet-5-5", input: cost }));
+    putCostSession(w, `fit${i}`, NOW - (i + 2) * HOUR_MS, cost, root);
   }
   recordPoints(w, 5, 10);
-  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 3, repo_found: 3 });
   await syncSessionFixture(w, [], items);
   await collectOk(w);
 
@@ -3609,12 +3648,13 @@ test("made history with a repo adjusts the shared range and supplies past costs"
   const older = [1000, 2000, 4000];
   const repoCosts = [4000, 2000, 1000, 1000, 2000, 2000, 4000, 4000, 4000];
   const sharedCosts = [...Array<number>(8).fill(1000), ...Array<number>(4).fill(2000), ...Array<number>(6).fill(4000)];
-  seedMadeHistory(w, [...older, ...repoCosts, ...sharedCosts].map((cost, i) => {
-    const start = NOW - (i < 3 ? 4 : 2) * HOUR_MS;
-    const tags = i >= 3 && i < 12 ? { made: "1", repo: "alpha" } : { made: "1" };
-    return savedMadeTask(`made:T${String(i).padStart(2, "0")}`, start, cost, tags);
-  }));
-  await collectOk(w);
+  const alpha = sessionRepo(w, "alpha");
+  const plain = w.sb.path("home", "plain");
+  for (const [i, cost] of [...older, ...repoCosts, ...sharedCosts].entries()) {
+    const start = NOW - (i < older.length ? 4 : 2) * HOUR_MS - i;
+    putCostSession(w, `shift-${i}`, start, cost, i >= older.length && i < older.length + repoCosts.length ? alpha : plain);
+  }
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 30, repo_found: 9, repo_none: 21 });
 
   const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
   const [shifted, shared]: StatusData["estimates"] = (await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates;
@@ -3635,18 +3675,29 @@ test("made history keeps repo tags and takes the project range without the share
   const repos = ["__proto__", "constructor"];
   const items = repos.map((repo, i) => ({ key: `queued${i}`, tags: { repo } }));
   const start = NOW - 2 * HOUR_MS;
-  const data = projectCosts("__proto__", "constructor");
-  await syncSessionFixture(w, [], items);
-  seedMadeHistory(w, data.map(({ label, cost, tags }) => savedMadeTask(`made:${label}`, start, cost, { made: "1", repo: tags?.project ?? "" })));
-  put(claudeFile(w, "session"), sessionLine("calibration", NOW - 5 * MINUTE_MS));
-  recordPoints(w, 5, 10);
-  await collectOk(w);
+  const roots = new Map(repos.map((repo) => [repo, sessionRepo(w, repo)]));
+  for (const [i, { label, cost, tags }] of projectCosts("__proto__", "constructor").entries()) {
+    const root = roots.get(tags?.project ?? "");
+    assert.ok(root !== undefined);
+    putCostSession(w, label, start - i, cost, root);
+  }
+  for (const [repo, root] of roots) {
+    putCostSession(w, `${repo}-active`, NOW - 5 * MINUTE_MS, 200, root);
+  }
+  recordPoints(w, 5, 100);
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 18, repo_found: 20 });
 
   const history = sessionHistory(w);
-  assert.deepEqual([...new Set(history.map(({ tags }) => tags.repo))], repos);
+  assert.deepEqual([...new Set(history.map(({ tags }) => tags.repo))].sort(), repos);
   assert.ok(history.every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
-  const { estimates, tasks } = await dataOf(w, "status");
-  assert.ok((tasks as StatusData["tasks"]).every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+  const { tasks } = await dataOf(w, "status");
+  const tagged = (tasks as StatusData["tasks"]).filter(({ tags }) => tags.repo !== undefined);
+  assert.deepEqual([...new Set(tagged.map(({ tags }) => tags.repo))].sort(), repos);
+  assert.ok(tagged.every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+
+  await syncSessionFixture(w, [], items);
+  await collectOk(w);
+  const { estimates } = await dataOf(w, "status");
   assert.deepEqual((await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates, estimates);
   const perPct = await perPctOf(w);
   const ranges: StatusData["estimates"] = estimates;
@@ -3663,12 +3714,79 @@ test("made history keeps repo tags and takes the project range without the share
 
 test("Codex logs alone give a finished session task", async (t) => {
   const w = makeWorld(t);
-  put(codexFile(w, "parent"), fixtureText("codex-basic.jsonl"));
-  await collectOk(w);
+  const cwd = sessionRepo(w, "codex-repo");
+  put(codexFile(w, "parent"), fixtureText("codex-basic.jsonl").replaceAll('"/work/alpha"', JSON.stringify(cwd)));
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 1, repo_found: 1 });
   const entry = at(sessionHistory(w), 0);
-  assert.ok(entry.label.startsWith("made:"));
+  assert.deepEqual(entry.tags, { made: "1", repo: "codex-repo" });
+  assert.ok(entry.label.startsWith("made:codex-repo:"));
   assert.equal(entry.totals.codex.input, 1300);
   assert.equal(entry.totals.claude.weighted, 0);
+});
+
+const NO_REPO_LOOKUPS = { repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 };
+
+function watchGitProbes(t: TestContext, w: World) {
+  const paths: string[] = [];
+  const original = fs.lstatSync;
+  const spy = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof original>) => {
+    const path = String(args[0]);
+    if (path.includes("/.git")) {
+      paths.push(path);
+      assert.ok(path.startsWith(`${w.sb.root}/`), "repo probe left the sandbox");
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return paths;
+}
+
+test("repo_tags off keeps saved identity and makes new spans without repo tags or probes", async (t) => {
+  const w = makeWorld(t);
+  const cwd = sessionRepo(w, "alpha");
+  const paths = watchGitProbes(t, w);
+  const first = NOW - 30 * MINUTE_MS;
+  const file = claudeFile(w, "repeat");
+  put(file, sessionLine("first", first, cwd));
+  assert.equal((await collectOk(w)).data.counters.repo_found, 1);
+  assert.deepEqual(paths, [join(cwd, ".git")]);
+
+  assert.equal((await cli(w, ["config", "repo_tags", "off"])).code, 0);
+  const same = first + 2 * HOUR_MS;
+  put(file, sessionLine("first", first, cwd) + sessionLine("same", same, cwd));
+  put(claudeFile(w, "new"), sessionLine("new", same, sessionRepo(w, "beta")));
+  const pass = await collectAt(w, same + HOUR_MS + 2);
+  assert.partialDeepStrictEqual(pass.data.counters, { ...NO_REPO_LOOKUPS, made_new: 2, tasks_frozen: 3 });
+  assert.deepEqual(paths, [join(cwd, ".git")]);
+  assert.deepEqual(tasksByStart(w).map(({ label, start, tags }) => [label, start, tags]), [
+    [`made:alpha:${first.toString(36)}`, first, { made: "1", repo: "alpha" }],
+    [`made:${same.toString(36)}`, same, { made: "1" }],
+    [`made:${same.toString(36)}:1`, same, { made: "1" }],
+  ]);
+});
+
+test("repo lookup uses the injected home and reports refusals without path text", async (t) => {
+  const w = makeWorld(t);
+  const home = w.sb.path("repo-home");
+  const inside = join(home, "inside");
+  const outside = sessionRepo(w, "outside");
+  mkdirSync(join(inside, ".git"), { recursive: true });
+  const paths = watchGitProbes(t, w);
+  put(claudeFile(w, "inside"), sessionLine("inside", NOW - 30 * MINUTE_MS, inside));
+  put(claudeFile(w, "outside"), sessionLine("outside", NOW - 30 * MINUTE_MS, outside));
+  put(claudeFile(w, "network"), sessionLine("network", NOW - 30 * MINUTE_MS, "/Volumes/fixture"));
+
+  const run = await cli(w, collectArgs(w), { io: { homeDir: home } });
+  assert.equal(run.code, 0, run.text);
+  assert.partialDeepStrictEqual(run.env.data.counters, { ...NO_REPO_LOOKUPS, repo_found: 1, repo_refused: 1, repo_skipped: 1 });
+  assert.deepEqual(paths, [join(inside, ".git")]);
+  assert.equal(run.stderr, "");
+  const doctor = await dataOf(w, "doctor");
+  assert.deepEqual(doctor.counters, run.env.data.counters);
+  for (const forbidden of [home, outside, "outside", "inside"]) {
+    assert.equal(JSON.stringify(doctor.counters).includes(forbidden), false);
+  }
 });
 
 test("a two-hour gap in one session gives two tasks with separate bucket totals", async (t) => {
@@ -3830,6 +3948,23 @@ async function collectDamaged(w: World, nowMs: number): Promise<void> {
   assert.deepEqual(taskFiles(), before);
   assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
 }
+
+test("a damaged task file still saves spans and respects repo_tags", async (t) => {
+  for (const enabled of [true, false]) {
+    const w = makeWorld(t);
+    const cwd = sessionRepo(w, "retry");
+    await syncSessionFixture(w, []);
+    if (!enabled) assert.equal((await cli(w, ["config", "repo_tags", "off"])).code, 0);
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "{bad\n", { mode: 0o600 });
+    put(claudeFile(w, "new"), sessionLine("pending", NOW - 30 * MINUTE_MS, cwd));
+
+    await collectDamaged(w, NOW);
+    const made = loadMadeRecords(dataDir(w), DEPS);
+    assert.equal(made.state, "ready");
+    assert.deepEqual(made.records.map(({ repo }) => repo), [enabled ? "retry" : null]);
+    assert.equal(savedTokens(w), 195);
+  }
+});
 
 for (const file of TASK_FILES) {
   for (const runs of [1, 2]) {

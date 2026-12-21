@@ -28,7 +28,7 @@ export interface MadeRecord {
   readonly frozen: boolean;
 }
 
-export type RepoLookup = (cwd: string) => string | null;
+export type RepoLookup = (cwd: string, folderDigest: string) => string | null;
 
 export interface MadeRow {
   readonly key: string;
@@ -243,7 +243,8 @@ export function captureMadeTasks(
         skipped += 1;
         return;
       }
-      const repo = cwd === undefined ? session.repo : repoLookup?.(cwd);
+      let repo: string | null = null;
+      if (repoLookup !== null) repo = cwd === undefined ? session.repo : repoLookup(cwd, folder);
       const record: MadeRecord = { key, folder, start: at, last: at, repo: isLabel(repo) ? repo : null, frozen: false };
       session.repo ??= record.repo;
       active.splice(index, 0, { record, saved: false });

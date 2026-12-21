@@ -59,6 +59,13 @@ test("a saved start stays fixed and its last time does not move back", () => {
   assert.equal(initial[0]?.last, START + 10);
 });
 
+test("with no repo lookup a new span does not reuse the saved repo when the cwd is absent", () => {
+  const saved = record({ repo: "fixture-repo" });
+  const second = START + 2 * G;
+  const { records } = feed([second], [saved]);
+  assert.deepEqual(records, [saved, record({ start: second, last: second })]);
+});
+
 test("the span stays in its first folder and no row without a folder opens a span", () => {
   const cap = captureMadeTasks([], NOW);
   cap.capture({ key: KEY, folderKey: "", at: START });

@@ -1,9 +1,11 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
+import { DEFAULT_BUDGET, collect } from "../src/collect.ts";
 import { defaultDeps, lstatEntry, readStrictText } from "../src/fsafe.ts";
+import { loadMadeRecords } from "../src/made-tasks.ts";
 import { createRepoLookup, sanitizeRepoName, type RepoFs, type RepoLookupOptions } from "../src/repo.ts";
 import { makeSandbox } from "./sandbox.ts";
 
@@ -28,7 +30,7 @@ function fixture(t: TestContext, override?: (path: string) => ReturnType<RepoFs[
     },
   };
   return {
-    sb, probes, reads,
+    sb, probes, reads, fs,
     pass(options: Partial<Pick<RepoLookupOptions, "home" | "deadlineMs" | "budget" | "knownByFolder">> = {}) {
       return createRepoLookup({ home: sb.home, deps, fs, deadlineMs: 2000, ...options });
     },
@@ -63,6 +65,51 @@ test("uses only the sanitized repo folder name and does not read config", (t) =>
   assert.deepEqual(f.pass()(root, digest(1)), found("my-R-po"));
   assert.ok(!f.probes.includes(config));
   assert.deepEqual(f.reads, []);
+});
+
+test("collect saves the root name once per new span and reuses a saved folder name", (t) => {
+  const f = fixture(t);
+  const root = f.repo("my Répo");
+  const cwd = join(root, "src");
+  mkdirSync(cwd);
+  const claude = f.sb.path("logs");
+  const project = join(claude, "project");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(f.sb.dataDir, { mode: 0o700 });
+  const at = Date.parse("2026-11-03T08:00:00Z");
+  const deps = { ...defaultDeps(), nowMs: () => at + 60_000 };
+  const repo = { home: f.sb.home, fs: f.fs };
+  const options = { dataDir: f.sb.dataDir, roots: { claude, codex: null }, budget: DEFAULT_BUDGET };
+  const add = (id: string, offset: number) => {
+    const path = join(project, `${id}.jsonl`);
+    const row = { type: "assistant", timestamp: new Date(at + offset).toISOString(), cwd, requestId: id,
+      message: { id, model: "claude-sonnet-5-5", usage: { input_tokens: 1, output_tokens: 1 } } };
+    writeFileSync(path, `${JSON.stringify(row)}\n`);
+    utimesSync(path, at / 1000, at / 1000);
+  };
+  const make = { mode: "make", frozen: new Set<string>() } as const;
+  add("a", 0);
+  const first = collect({ ...options, made: { ...make, repo } }, deps);
+  assert.ok(first.ok);
+  assert.equal(first.value.made?.repo.found, 1);
+  const probes = [f.sb.home, root, cwd, join(cwd, ".git"), join(root, ".git")];
+  assert.deepEqual(f.probes, probes);
+
+  add("b", 1);
+  const saved = collect({ ...options, made: { ...make, repo } }, deps);
+  assert.ok(saved.ok);
+  assert.equal(saved.value.made?.repo.found, 1);
+  const records = loadMadeRecords(f.sb.dataDir, deps);
+  assert.equal(records.state, "ready");
+  assert.deepEqual(records.records.map((record) => record.repo), ["my-R-po", "my-R-po"]);
+  assert.deepEqual(f.probes, probes);
+
+  add("c", 2);
+  const clear = collect({ ...options, made: { mode: "clear", repo } }, deps);
+  assert.ok(clear.ok);
+  assert.equal(clear.value.made?.repo.found, 0);
+  assert.deepEqual(loadMadeRecords(f.sb.dataDir, deps), { state: "ready", records: [] });
+  assert.deepEqual(f.probes, probes);
 });
 
 test("checks ancestors from home down and finds the nearest repo", (t) => {

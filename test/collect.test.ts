@@ -2155,6 +2155,23 @@ function rewriteLedgerEntry(
 }
 
 const MADE = { mode: "make", frozen: new Set<string>(), repo: null } as const;
+const NO_REPO_RESULTS = { found: 0, none: 0, refused: 0, skipped: 0 };
+
+function madeRepo(w: World) {
+  const cwd = w.sb.path("home", "repo");
+  const git = join(cwd, ".git");
+  mkdirSync(git, { recursive: true });
+  const probes: string[] = [];
+  const repo = { home: w.sb.home, fs: {
+    lstat(path: string) {
+      assert.ok(path === w.sb.home || path.startsWith(`${w.sb.home}/`), "repo probe left the sandbox home");
+      if (path === git) probes.push(path);
+      return lstatEntry(path);
+    },
+    openSmall() { return assert.fail("unexpected repo file read"); },
+  } };
+  return { cwd, git, made: { ...MADE, repo }, probes };
+}
 
 function madeRecords(w: World) {
   const made = loadMadeRecords(w.data, DEPS);
@@ -2167,21 +2184,20 @@ test("Claude parent and subagent use one fixed start and repeat copies do not ex
   const parent = claudeFile(w, "parent");
   const child = join(w.claude, PROJECT, "parent", "subagents", "agent.jsonl");
   const at = "2026-11-03T08:01:00Z";
-  const cwd = w.sb.path("repo");
+  const { cwd, git, made, probes } = madeRepo(w);
   const first = claudeLines({ id: "first", at, cwd });
   put(parent, claudeLines({ id: "later", at: minuteIso(at, 10), cwd }));
   put(child, first, NOW - 10 * MINUTE_MS);
-  const calls: string[] = [];
-  const made = { ...MADE, repo: (path: string) => { calls.push(path); return "repo"; } };
-  assert.equal(passOk(w, { made }).made?.added, 1);
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 1, repo: { ...NO_REPO_RESULTS, found: 1 } });
   assert.deepEqual(madeRecords(w), [{
     key: fileKeyOf(parent), folder: fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-")),
     start: Date.parse(at), last: Date.parse(minuteIso(at, 10)), repo: "repo", frozen: false,
   }]);
-  assert.deepEqual(calls, [cwd]);
+  assert.deepEqual(probes, [git]);
   put(claudeFile(w, "copy"), first);
   append(parent, claudeLines({ id: "before", at: minuteIso(at, -1), cwd }));
-  assert.equal(passOk(w, { made }).made?.added, 0);
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 0, repo: NO_REPO_RESULTS });
+  assert.deepEqual(probes, [git]);
   assert.equal(madeRecords(w)[0]?.start, Date.parse(at));
 });
 
@@ -2203,7 +2219,7 @@ test("Claude replay keeps its old extent across passes and excludes appended rep
   assert.equal(openTestStore(w).ledgerGet(fileKeyOf(path))?.replayEnd, Buffer.byteLength(a + b));
 
   const next = passOk(w, { made: MADE });
-  assert.deepEqual(next.made, { added: 1, skipped: 0, refused: 0, complete: true });
+  assert.deepEqual(next.made, { added: 1, skipped: 0, refused: 0, complete: true, repo: NO_REPO_RESULTS });
   assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]), [
     [Date.parse("2026-11-03T07:00:00Z"), Date.parse("2026-11-03T07:00:00Z")],
     [Date.parse("2026-11-03T09:00:00Z"), Date.parse("2026-11-03T09:00:00Z")],
@@ -2243,7 +2259,7 @@ test("only new Codex files capture and the mark survives a metadata-only pass", 
   const parent = codexFile(w, "parent-new");
   const child = codexFile(w, "child-new");
   const at = "2026-11-03T08:00:00Z";
-  const cwd = w.sb.path("repo");
+  const { cwd, git, made, probes } = madeRepo(w);
   put(legacy, codexMeta(at, "legacy", cwd) + codexEvent({ at, n: 1 }));
   passOk(w);
   assert.equal(openTestStore(w).ledgerGet(fileKeyOf(legacy))?.made, undefined);
@@ -2255,13 +2271,11 @@ test("only new Codex files capture and the mark survives a metadata-only pass", 
   assert.equal(passOk(w, { made: MADE }).made?.added, 1);
   append(parent, codexEvent({ at: minuteIso(at, 120), n: 4 }));
   put(child, codexMeta(at, "child", cwd) + codexEvent({ at, n: 5 }));
-  const calls: string[] = [];
-  const made = { ...MADE, repo: (path: string) => { calls.push(path); return "repo"; } };
-  assert.equal(passOk(w, { made }).made?.added, 2);
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 2, repo: { ...NO_REPO_RESULTS, found: 1 } });
   const records = madeRecords(w);
   assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(parent)).map(({ repo }) => repo), [null, null]);
   assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(child)).map(({ repo }) => repo), ["repo"]);
-  assert.deepEqual(calls, [cwd]);
+  assert.deepEqual(probes, [git]);
   assert.equal(readFileSync(join(w.data, LEDGER_FILE), "utf8").includes(cwd), false);
 });
 
@@ -2314,7 +2328,7 @@ test("an optional stage failure drops only the made file and counts the lost spa
   try {
     const report = passOk(w, { made: MADE });
     assert.equal(report.rows.counted, 1);
-    assert.deepEqual(report.made, { added: 0, skipped: 1, refused: 1, complete: false });
+    assert.deepEqual(report.made, { added: 0, skipped: 1, refused: 1, complete: false, repo: NO_REPO_RESULTS });
     assert.equal(existsSync(join(w.data, MADE_TASKS_FILE)), false);
   } finally {
     mock.mock.restore();

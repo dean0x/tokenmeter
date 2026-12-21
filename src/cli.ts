@@ -11,7 +11,7 @@
 //   tasks         the tasks of the snapshot
 //   estimate      estimates for the open items on stdin
 //   doctor        counters and state: no text from a source reaches the output
-//   config        reads or sets provider switches
+//   config        reads or sets switches
 //   record        the statusline filter (the bin runs it without this module)
 //   statusline    stores the rate limits as record does, then prints one short
 //                 line (the bin runs it without this module)
@@ -32,7 +32,6 @@ import {
   SCHEMA_ID,
   STATUS_OUTPUT_MAX_BYTES,
   SYNC_MAX_BYTES,
-  type SwitchKey,
   err,
   errorRecord,
   ok,
@@ -45,7 +44,7 @@ import {
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
 import { type BucketRow, type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
-import { isSwitchKey, isSwitchSetting, readSwitches, writeSwitch, type SwitchSetting } from "./config.ts";
+import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, type ConfigKey, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
   type CollectError,
@@ -235,7 +234,7 @@ const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
 const MAX_ARGS = 16;
 
 interface SwitchUpdate {
-  readonly key: SwitchKey;
+  readonly key: ConfigKey;
   readonly setting: SwitchSetting;
 }
 
@@ -249,7 +248,7 @@ function commandOf(words: readonly string[]): Command | null {
   const [first, second, value] = words;
   if (first === "config") {
     if (words.length === 1) return { command: "config", update: null };
-    if (words.length !== 3 || !isSwitchKey(second) || !isSwitchSetting(value)) return null;
+    if (words.length !== 3 || !isConfigKey(second) || !isSwitchSetting(value)) return null;
     return { command: "config", update: { key: second, setting: value } };
   }
   if (first === "tasks" && second === "sync-source") {
@@ -410,12 +409,13 @@ function madeModeOf(tasks: StoredTasks | null, history: TaskHistory | null): Mad
 }
 
 function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
-  const { deps, zone, budget } = ctx.io;
+  const { deps, zone, budget, homeDir } = ctx.io;
   const tasks = loadTaskWindows(dataDir, deps);
   const history = loadTaskHistory(dataDir, deps);
   const mode = madeModeOf(tasks.ok ? tasks.value : null, history.ok ? history.value : null);
+  const repo = mode.mode === "make" && readSwitch(dataDir, "repo_tags", deps) === "on" ? { home: homeDir } : null;
   // With an unreadable task file, only the capture of new spans may touch the session store.
-  const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo: null } } : {};
+  const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo } } : {};
   const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made }, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();

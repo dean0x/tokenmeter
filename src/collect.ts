@@ -45,8 +45,9 @@ import {
   releaseLock,
 } from "./fsafe.ts";
 import { CURSOR_LINE_CAP_BYTES, type RowScan, readRows } from "./lines.ts";
-import { type MadeCapture, type RepoLookup, captureMadeTasks, loadMadeRecords, madeTasksText } from "./made-tasks.ts";
+import { type MadeCapture, type MadeRecord, type RepoLookup, captureMadeTasks, loadMadeRecords, madeTasksText } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
+import { type RepoLookupOptions, type RepoResult, createRepoLookup } from "./repo.ts";
 import {
   CLAUDE_PARSER_REV,
   CODEX_INITIAL_STATE,
@@ -123,7 +124,7 @@ export interface CollectInput {
   readonly maxBackfillBytes?: number;
   readonly maxBackfillMs?: number;
   readonly maxBackfillKeys?: number;
-  readonly made?: MadeMode & { readonly repo: RepoLookup | null };
+  readonly made?: MadeMode & { readonly repo: RepoInput | null };
 }
 
 export interface CollectError {
@@ -165,11 +166,15 @@ export interface BackfillReport {
   readonly cut: boolean;
 }
 
+type RepoInput = Pick<RepoLookupOptions, "home" | "fs">;
+type RepoCounts = Record<RepoResult["reason"], number>;
+
 export interface MadeCollectReport {
   readonly added: number;
   readonly skipped: number;
   readonly refused: number;
   readonly complete: boolean;
+  readonly repo: Readonly<RepoCounts>;
 }
 
 export interface CollectReport {
@@ -1251,6 +1256,22 @@ function runBackfill(
   return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldCursorUnreadable, oldCursorRows: oldCursorPass.tally });
 }
 
+function repoLookupOf(
+  options: RepoInput | null, records: readonly MadeRecord[], deadlineMs: number, deps: FsDeps, counts: RepoCounts,
+): RepoLookup | null {
+  if (options === null) return null;
+  const knownByFolder = new Map<string, string>();
+  for (const { folder, repo } of records) {
+    if (repo !== null) knownByFolder.set(folder, repo);
+  }
+  const lookup = createRepoLookup({ ...options, knownByFolder, deadlineMs, deps });
+  return (cwd, folder) => {
+    const { reason, repo } = lookup(cwd, folder);
+    counts[reason] += 1;
+    return repo;
+  };
+}
+
 function runPass(
   input: CollectInput,
   deps: FsDeps,
@@ -1276,10 +1297,13 @@ function runPass(
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
-  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
+  const deadlineMs = scanStartMs + input.budget.ms;
+  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps.uid, null);
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
+  const repoCounts: RepoCounts = { found: 0, none: 0, refused: 0, skipped: 0 };
   const capture = input.made?.mode === "make" && made?.state === "ready"
-    ? captureMadeTasks(made.records, startMs, input.made.repo, input.made.frozen, made.heldFrom) : undefined;
+    ? captureMadeTasks(made.records, startMs, repoLookupOf(input.made.repo, made.records, deadlineMs, deps, repoCounts),
+      input.made.frozen, made.heldFrom) : undefined;
   const pass: Pass = {
     store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
@@ -1384,6 +1408,7 @@ function runPass(
     skipped: (result?.skipped ?? 0) + (flushed.value.madeRefused ? result?.added ?? 0 : 0),
     refused: Number(refused),
     complete: discoveryComplete && backlogBytes === 0 && !refused,
+    repo: repoCounts,
   };
   const { tally } = pass;
   return ok({

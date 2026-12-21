@@ -1662,7 +1662,8 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
   const data = legacyStatusFixture();
-  const expected = { made_new: 3, made_skipped: 2, made_store_refused: 1 };
+  const expected = { made_new: 3, made_skipped: 2, made_store_refused: 1,
+    repo_found: 4, repo_none: 5, repo_refused: 6, repo_skipped: 7 };
   const save = (saved: Record<string, unknown>) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1675,9 +1676,11 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const old = Object.fromEntries(Object.entries(report).filter(([key]) => !Object.hasOwn(expected, key)));
   const legacy = save(old);
   assert.ok(legacy.ok);
-  assert.partialDeepStrictEqual(legacy.value?.report, { made_new: 0, made_skipped: 0, made_store_refused: 0 });
+  assert.partialDeepStrictEqual(legacy.value?.report, { made_new: 0, made_skipped: 0, made_store_refused: 0,
+    repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 });
 
-  for (const [key, value] of [["made_new", -1], ["made_skipped", "1"], ["made_store_refused", 0.5]] as const) {
+  for (const [key, value] of [["made_new", -1], ["made_skipped", "1"], ["made_store_refused", 0.5],
+    ["repo_found", -1], ["repo_none", "1"], ["repo_refused", 0.5], ["repo_skipped", null]] as const) {
     const bad = save({ ...report, [key]: value });
     assert.equal(bad.ok ? null : bad.error.code, "store_corrupt", key);
   }

@@ -1376,6 +1376,10 @@ const COUNTER_FIELDS = [
   "made_new",
   "made_skipped",
   "made_store_refused",
+  "repo_found",
+  "repo_none",
+  "repo_refused",
+  "repo_skipped",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1403,6 +1407,7 @@ export interface CounterInput {
 
 export function countersOf(input: CounterInput): Counters {
   const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false } = input;
+  const repo = report.made?.repo;
   const skipped = Object.entries(report.rows.skipped)
     .filter(([code]) => SKIP_CODE.test(code))
     .slice(0, MAX_SKIP_CODES);
@@ -1447,6 +1452,10 @@ export function countersOf(input: CounterInput): Counters {
     made_new: report.made?.added ?? 0,
     made_skipped: (report.made?.skipped ?? 0) + madeWindowsSkipped,
     made_store_refused: madeReadRefused ? 1 : report.made?.refused ?? 0,
+    repo_found: repo?.found ?? 0,
+    repo_none: repo?.none ?? 0,
+    repo_refused: repo?.refused ?? 0,
+    repo_skipped: repo?.skipped ?? 0,
   };
 }
 
@@ -1631,6 +1640,10 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "made_new",
   "made_skipped",
   "made_store_refused",
+  "repo_found",
+  "repo_none",
+  "repo_refused",
+  "repo_skipped",
 ];
 
 function readCounters(value: unknown): Counters | null {
