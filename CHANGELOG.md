@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Make tasks from Claude and Codex sessions when the data folder has no synced task data.
+  Use `estimate` to get the cost of one session from finished task history.
+- Save the cleaned repo folder name for made tasks on this machine only. Use `tokenmeter config repo_tags off` to stop new repo tags.
+- Reserve the `made:` prefix and `made` tag. Both sync commands and `estimate` refuse them in input.
+- Read Claude logs in the store horizon once more after the update to make tasks from past sessions.
+- Save tokens and available session spans before a damaged `tasks.jsonl` or `windows.json` stops `collect`. No task freezes.
+
 ## 0.12.0
 
 - Adjust shared Claude and Codex ranges with task history from the same repo. The range width stays the same.
