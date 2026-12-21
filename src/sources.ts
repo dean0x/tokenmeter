@@ -92,8 +92,8 @@ export interface ClaudeEntry {
   readonly tokens: TokenRecord;
 }
 
-// Bump this when the Claude parser rule changes. Each bump re-reads all discovered Claude data once.
-export const CLAUDE_PARSER_REV = 2;
+// Each bump re-reads the Claude data in the horizon once.
+export const CLAUDE_PARSER_REV = 3;
 
 const SHARED_PROXY_ID = /^msg_[a-z]+$/;
 

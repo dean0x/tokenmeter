@@ -534,7 +534,7 @@ test("TP-25: a deadline between chunks discards partial usage and skips unread f
   let now = NOW;
   const data = sessionData(roots, { readRows: (path, options, onRow, deps) => {
     assert.equal(path, first);
-    return readRows(path, options, (row, raw) => { onRow(row, raw); now = NOW + 3_000; }, deps);
+    return readRows(path, options, (row, raw, end) => { onRow(row, raw, end); now = NOW + 3_000; }, deps);
   } }, { ...DEPS, nowMs: () => now });
   assert.deepEqual(data.sessions.map(({ tokens, reason }) => [tokens, reason]), [[null, "read_budget"], [null, "read_budget"]]);
 });

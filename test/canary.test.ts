@@ -413,7 +413,7 @@ test("proxy collection and parser re-read keep reply text out of output and the 
   const [[key, value] = []] = Object.entries(files);
   const entry = asRow(value);
   assert.ok(key !== undefined && entry !== null);
-  assert.equal(entry.rev, 2);
+  assert.equal(entry.rev, 3);
   writeFileSync(path, JSON.stringify({ ...ledger, files: { [key]: { ...entry, rev: 1 } } }));
 
   const replay = await collectWithoutText("re-read");

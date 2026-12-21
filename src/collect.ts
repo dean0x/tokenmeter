@@ -22,6 +22,7 @@ import {
   MAX_ENTRIES_PER_FOLDER,
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
+  asRow,
   err,
   ok,
   routeOfClaudeKey,
@@ -44,6 +45,7 @@ import {
   releaseLock,
 } from "./fsafe.ts";
 import { CURSOR_LINE_CAP_BYTES, type RowScan, readRows } from "./lines.ts";
+import { type MadeCapture, type RepoLookup, captureMadeTasks, loadMadeRecords, madeTasksText } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import {
   CLAUDE_PARSER_REV,
@@ -51,6 +53,7 @@ import {
   type CodexFileState,
   type CodexQuotaSample,
   type QuotaWindow,
+  UNKNOWN_FOLDER,
   parseClaudeRow,
   parseCursorRow,
   parseKimiRow,
@@ -115,6 +118,7 @@ export interface CollectInput {
   readonly maxBackfillBytes?: number;
   readonly maxBackfillMs?: number;
   readonly maxBackfillKeys?: number;
+  readonly made?: { readonly mode: "make" | "clear"; readonly frozen: ReadonlySet<string>; readonly repo: RepoLookup | null };
 }
 
 export interface CollectError {
@@ -156,7 +160,15 @@ export interface BackfillReport {
   readonly cut: boolean;
 }
 
+export interface MadeCollectReport {
+  readonly added: number;
+  readonly skipped: number;
+  readonly refused: number;
+  readonly complete: boolean;
+}
+
 export interface CollectReport {
+  readonly made?: MadeCollectReport;
   readonly stoppedBy: "none" | "bytes" | "time";
   readonly roots: RootStates;
   // Files inside the horizon.
@@ -212,7 +224,10 @@ const TWO_DIGITS = /^\d{2}$/;
 // Discovery
 // ---------------------------------------------------------------------------
 
-type Source = { readonly provider: Exclude<ScanId, "cursor"> } | { readonly provider: "cursor"; readonly port: number };
+type Source =
+  | { readonly provider: "claude"; readonly parent?: string }
+  | { readonly provider: Exclude<ScanId, "claude" | "cursor"> }
+  | { readonly provider: "cursor"; readonly port: number };
 type ScanSource = Source["provider"];
 
 export type Candidate = Source & {
@@ -350,7 +365,10 @@ function enterFolder(finder: Finder, provider: Provider, realRoot: string, path:
     finder.skippedLinks += 1;
     return false;
   }
-  return info.value.isDirectory() && isInside(realRoot, path);
+  if (!info.value.isDirectory()) return false;
+  if (isInside(realRoot, path)) return true;
+  finder.incomplete.add(provider);
+  return false;
 }
 
 // A regular file that is not a link. A link is counted and skipped. At the file
@@ -391,10 +409,14 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   finder.foundBy.add(provider);
 }
 
-function addFolderFiles(finder: Finder, provider: Provider, folder: string, wanted: (name: string) => boolean): void {
+function addFolderFiles(
+  finder: Finder, source: Source & { readonly provider: Provider },
+  folder: string, wanted: (name: string) => boolean,
+): void {
+  const { provider } = source;
   for (const name of listFolder(finder, provider, folder)) {
     if (finder.halted.has(provider)) return;
-    if (wanted(name)) addFile(finder, { provider }, join(folder, name), provider === "claude");
+    if (wanted(name)) addFile(finder, source, join(folder, name), provider === "claude");
   }
 }
 
@@ -418,7 +440,9 @@ function findClaude(finder: Finder, realRoot: string): void {
       // checked first: a path through a link would be followed otherwise.
       if (!enterFolder(finder, "claude", realRoot, path)) continue;
       const subagents = join(path, SUBAGENTS_FOLDER);
-      if (enterFolder(finder, "claude", realRoot, subagents)) addFolderFiles(finder, "claude", subagents, isClaudeFile);
+      if (enterFolder(finder, "claude", realRoot, subagents)) {
+        addFolderFiles(finder, { provider: "claude", parent: `${path}${JSONL_SUFFIX}` }, subagents, isClaudeFile);
+      }
     }
   }
 }
@@ -460,7 +484,7 @@ function findCodex(finder: Finder, realRoot: string): void {
         if (y * 10_000 + m * 100 + d < floorStamp) continue;
         const dayPath = join(monthPath, day);
         if (!enterFolder(finder, "codex", realRoot, dayPath)) continue;
-        addFolderFiles(finder, "codex", dayPath, (name) => CODEX_FILE.test(name));
+        addFolderFiles(finder, { provider: "codex" }, dayPath, (name) => CODEX_FILE.test(name));
       }
     }
   }
@@ -836,6 +860,7 @@ interface Pass {
   readonly horizonMs: number;
   readonly tally: Tally;
   readonly quota: CodexQuotaSample[];
+  readonly made?: MadeCapture;
   // The backfill counts these routes before the horizon. Null means a normal
   // scan, which counts all routes from the horizon on.
   readonly backfill: Store["pendingBackfillRoutes"] | null;
@@ -849,8 +874,17 @@ interface FileScan {
   readonly codex: CodexFileState;
 }
 
-function scanClaude(pass: Pass, file: Candidate, start: number, maxBytes: number): Result<FileScan, FsError> {
-  const scanned = readRows(file.path, { offset: start, maxBytes, prefilter: CLAUDE_PREFILTER }, (row) => {
+interface CapturePosition {
+  readonly replayEnd?: number;
+  readonly made?: true;
+}
+
+function scanClaude(
+  pass: Pass, file: Candidate & { readonly provider: "claude" }, start: number, maxBytes: number, replayEnd = 0,
+): Result<FileScan, FsError> {
+  const capture = pass.made;
+  const key = capture === undefined ? "" : fileKeyOf(file.parent ?? file.path);
+  const scanned = readRows(file.path, { offset: start, maxBytes, prefilter: CLAUDE_PREFILTER }, (row, _raw, lineEnd) => {
     if (pass.failure !== null) return;
     const parsed = parseClaudeRow(row, pass.nowMs);
     if (!parsed.ok) {
@@ -868,7 +902,16 @@ function scanClaude(pass: Pass, file: Candidate, start: number, maxBytes: number
       pass.tally.beforeHorizon += 1;
       return;
     }
-    const applied = pass.store.applyClaude(entry.key, entryOf(entry.at, entry.model, entry.folderKey, entry.tokens));
+    const captureRow = capture !== undefined && entry.folderKey !== UNKNOWN_FOLDER;
+    const incoming = entryOf(entry.at, entry.model, entry.folderKey, entry.tokens);
+    const applied = pass.store.applyClaude(entry.key, incoming, captureRow ? (outcome, stored, claimed) => {
+      const replay = lineEnd <= replayEnd;
+      if (stored[0] !== incoming[0] || stored[2] !== incoming[2]) return false;
+      if ((outcome === "repeat" && !replay) || (replay && claimed)) return false;
+      const cwd = row["cwd"];
+      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, ...(typeof cwd === "string" ? { cwd } : {}) });
+      return true;
+    } : undefined);
     if (!applied.ok) {
       pass.failure = applied.error;
       return;
@@ -884,11 +927,19 @@ function scanCodex(
   start: number,
   maxBytes: number,
   initial: CodexFileState,
+  made = false,
 ): Result<FileScan, FsError> {
   let state = initial;
+  const capture = made ? pass.made : undefined;
+  const key = capture === undefined ? "" : fileKeyOf(file.path);
+  let cwd: string | undefined;
   const runs = new QuotaRuns(pass.quota);
   const scanned = readRows(file.path, { offset: start, maxBytes, prefilter: CODEX_PREFILTER }, (row) => {
     if (pass.failure !== null) return;
+    if (capture !== undefined && !state.metaSeen && row["type"] === "session_meta") {
+      const value = asRow(row["payload"])?.["cwd"];
+      if (typeof value === "string") cwd = value;
+    }
     const step = stepCodexRow(state, row, pass.nowMs);
     state = step.state;
     for (const reason of step.skips) noteSkip(pass.tally, reason);
@@ -909,6 +960,10 @@ function scanCodex(
       return;
     }
     noteApplied(pass.tally, applied.value);
+    if (capture !== undefined && entry.folderKey !== UNKNOWN_FOLDER && (applied.value === "added" || applied.value === "moved")) {
+      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, ...(cwd === undefined ? {} : { cwd }) });
+      cwd = undefined;
+    }
     // Only the first count of an event: a copy in another file or a later pass is a repeat.
     if (entry.cacheInvalid && applied.value === "added") pass.tally.codexCacheInvalid += 1;
   }, pass.deps);
@@ -978,10 +1033,12 @@ function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number):
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
 
-function scanFile(pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState): Result<FileScan, FsError> {
+function scanFile(
+  pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState, marks: CapturePosition = {},
+): Result<FileScan, FsError> {
   if (file.provider === "cursor") return scanCursor(pass, file, start, maxBytes);
-  if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes);
-  return file.provider === "kimi" ? scanKimi(pass, file, start, maxBytes) : scanCodex(pass, file, start, maxBytes, codex);
+  if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes, marks.replayEnd);
+  return file.provider === "kimi" ? scanKimi(pass, file, start, maxBytes) : scanCodex(pass, file, start, maxBytes, codex, marks.made);
 }
 
 // A file is read again from 0 after a change in identity or a shrink past the
@@ -1004,7 +1061,17 @@ interface Position {
   readonly offset: number;
 }
 
-function ledgerEntryFor(file: Candidate, at: Position, codex: CodexFileState): LedgerEntry {
+function capturePosition(file: Candidate, saved: LedgerEntry | undefined, start: number, make: boolean): CapturePosition {
+  const sameFile = saved?.provider === file.provider && saved.dev === file.dev && saved.ino === file.ino;
+  if (file.provider === "claude" && sameFile) {
+    const oldEnd = make && (saved.rev ?? 0) < CLAUDE_PARSER_REV ? saved.offset : saved.replayEnd ?? 0;
+    if (oldEnd <= file.size && start < oldEnd) return { replayEnd: oldEnd };
+  }
+  if (file.provider === "codex" && ((sameFile && saved.made === true) || (make && start === 0))) return { made: true };
+  return {};
+}
+
+function ledgerEntryFor(file: Candidate, at: Position, codex: CodexFileState, marks: CapturePosition): LedgerEntry {
   // The file shrank between the stat and the open: read it again from 0 next time.
   const lost = at.offset > at.size;
   const position = {
@@ -1014,9 +1081,13 @@ function ledgerEntryFor(file: Candidate, at: Position, codex: CodexFileState): L
     offset: lost ? 0 : at.offset,
     mtimeMs: file.mtimeMs,
   };
-  if (file.provider === "claude") return { ...position, provider: "claude", rev: CLAUDE_PARSER_REV, codex: null };
+  if (file.provider === "claude") {
+    const { replayEnd } = marks;
+    const replay = !lost && replayEnd !== undefined && at.offset < replayEnd && replayEnd <= at.size ? { replayEnd } : {};
+    return { ...position, provider: "claude", rev: CLAUDE_PARSER_REV, codex: null, ...replay };
+  }
   if (file.provider === "cursor" || file.provider === "kimi") return { ...position, provider: file.provider, codex: null };
-  return { ...position, provider: "codex", codex: snapshotOf(lost ? CODEX_INITIAL_STATE : codex) };
+  return { ...position, provider: "codex", codex: snapshotOf(lost ? CODEX_INITIAL_STATE : codex), ...(marks.made ? { made: true } : {}) };
 }
 
 // The Codex state to go on with: the saved one, or a fresh one when the file starts at 0.
@@ -1201,7 +1272,14 @@ function runPass(
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
-  const pass: Pass = { store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null };
+  const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
+  const capture = input.made?.mode === "make" && made?.state === "ready"
+    ? captureMadeTasks(made.records, startMs, input.made.repo, input.made.frozen) : undefined;
+  const pass: Pass = {
+    store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null,
+    ...(capture === undefined ? {} : { made: capture }),
+  };
+  let discoveryComplete = found.finder.incomplete.size === 0 && !Object.values(found.roots).includes("unsafe");
   if (found.finder.invalidCursorPorts > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidCursorPorts;
   const seen = new Map(SCAN_SOURCES.map((source) => [source, new Set<string>()]));
 
@@ -1228,8 +1306,9 @@ function runPass(
       continue;
     }
     const codexStart = codexStateAt(saved, start);
+    const marks = capturePosition(file, saved, start, input.made?.mode === "make");
     if (remaining === 0) {
-      store.ledgerSet(fileKey, ledgerEntryFor(file, { dev: file.dev, ino: file.ino, size: file.size, offset: start }, codexStart));
+      store.ledgerSet(fileKey, ledgerEntryFor(file, { dev: file.dev, ino: file.ino, size: file.size, offset: start }, codexStart, marks));
       continue;
     }
     if (bytesLeft <= 0) {
@@ -1249,9 +1328,10 @@ function runPass(
     }
 
     const allowed = Math.min(remaining, bytesLeft);
-    const scanned = scanFile(pass, file, start, allowed, codexStart);
+    const scanned = scanFile(pass, file, start, allowed, codexStart, marks);
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
+      discoveryComplete = false;
       unreadable += 1;
       continue;
     }
@@ -1259,8 +1339,10 @@ function runPass(
     bytesRead += allowed;
     bytesLeft -= allowed;
     backlogBytes += remaining - allowed;
-    noteScan(pass.tally, scanned.value.scan);
-    store.ledgerSet(fileKey, ledgerEntryFor(file, scanned.value.scan, scanned.value.codex));
+    const { scan } = scanned.value;
+    if (scan.offset < (marks.replayEnd ?? 0)) discoveryComplete = false;
+    noteScan(pass.tally, scan);
+    store.ledgerSet(fileKey, ledgerEntryFor(file, scan, scanned.value.codex, marks));
   }
 
   // A provider's ledger drops every file that left the root when its whole
@@ -1278,14 +1360,27 @@ function runPass(
     }
   }
 
+  const result = capture?.finish();
+  const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
+  const madeText = nextRecords === undefined ? undefined : madeTasksText(nextRecords);
+  const changedText = made?.state === "ready" && madeText !== madeTasksText(made.records) ? madeText : undefined;
+
   // Right before the write: the pass must still hold the lock, or it writes nothing.
   const held = holdLock(hold, deps, deps.nowMs(), true);
   if (!held.ok) return held;
-  const flushed = store.flush();
+  const flushed = store.flush(changedText);
   if (!flushed.ok) return err(toCollectError(flushed.error));
 
+  const refused = flushed.value.madeRefused || made?.state === "refused";
+  const madeReport: MadeCollectReport | undefined = made === undefined ? undefined : {
+    added: flushed.value.madeRefused ? 0 : result?.added ?? 0,
+    skipped: (result?.skipped ?? 0) + (flushed.value.madeRefused ? result?.added ?? 0 : 0),
+    refused: Number(refused),
+    complete: discoveryComplete && backlogBytes === 0 && !refused,
+  };
   const { tally } = pass;
   return ok({
+    ...(madeReport === undefined ? {} : { made: madeReport }),
     // A budget cut in the last file leaves backlog without a next file to stop at.
     stoppedBy: stoppedBy === "none" && backlogBytes > 0 ? "bytes" : stoppedBy,
     roots: found.roots,
