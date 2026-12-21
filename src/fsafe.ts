@@ -34,6 +34,10 @@ import {
   ok,
 } from "./core.ts";
 
+export {
+  REPO_CWD_MAX_BYTES, REPO_GIT_FILE_MAX_BYTES, REPO_LOOKUPS_PER_PASS, REPO_WALK_LEVELS, type Result,
+} from "./core.ts";
+
 export type FsErrorCode =
   | "data_dir_unsafe"
   | "not_found"
@@ -396,6 +400,19 @@ function readAll(fd: number, size: number): Result<Buffer, FsError> {
     filled += got.value;
   }
   return ok(filled === size ? buffer : buffer.subarray(0, filled));
+}
+
+// Read a strict file's descriptor within the cap and close it on all paths.
+export function readStrictText(path: string, capBytes: number, deps: FsDeps = defaultDeps()): Result<string, FsError> {
+  const opened = openStrictRead(path, deps, capBytes);
+  if (!opened.ok) return opened;
+  const { fd, size } = opened.value;
+  try {
+    const body = readAll(fd, size);
+    return body.ok ? ok(DECODER.decode(body.value)) : body;
+  } finally {
+    closeFd(fd);
+  }
 }
 
 // Text with invalid UTF-8 replaced. A file over the cap is refused, not cut.

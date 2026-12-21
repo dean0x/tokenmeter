@@ -200,6 +200,10 @@ export const MADE_RECORDS_MAX = 4096;
 export const MADE_NEW_PER_PASS = 1024;
 export const MADE_TASKS_FILE = "made-tasks.json";
 export const MADE_TASKS_MAX_BYTES = 2 * MIB;
+export const REPO_LOOKUPS_PER_PASS = 256;
+export const REPO_WALK_LEVELS = 32;
+export const REPO_GIT_FILE_MAX_BYTES = KIB;
+export const REPO_CWD_MAX_BYTES = 4 * KIB;
 
 // Store (3.8)
 export const SLOT_MS = 15 * MINUTE_MS;
