@@ -51,6 +51,7 @@ export interface EstimateTask {
   readonly tags: Readonly<Record<string, string>>;
   readonly features: Readonly<Record<string, number>>;
   readonly totals: Readonly<Record<Subscription, TokenTotals>>;
+  readonly label?: string;
   // Epoch milliseconds. The walk uses a task only when both times are valid.
   readonly start?: number;
   readonly end?: number;
@@ -89,6 +90,7 @@ const SPENT_START_PCT = 0.5;
 const SPENT_MIN_TASKS = 5;
 // The stage of the log lines on the spent basis, whatever stage tag the item has.
 const SPENT_STAGE = "run";
+export const GUIDE_SIZE = 3;
 
 // The weighted tokens of 1 percent of the week. Null while the calibration of
 // the subscription is not ready, and null unless the value is a finite number
@@ -435,6 +437,7 @@ interface Observed {
   readonly ratio: number;
   readonly type: string | null;
   readonly project: string | null;
+  readonly label: string | null;
   readonly start: number | null;
   readonly end: number | null;
   readonly index: number;
@@ -473,15 +476,17 @@ function observedOf(history: readonly EstimateTask[], subscription: Subscription
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
     }
     const { start, end } = entry;
-    const timed = start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) && start <= end;
+    const finishedAt = end !== undefined && Number.isFinite(end) ? end : null;
+    const timed = start !== undefined && Number.isFinite(start) && finishedAt !== null && start <= finishedAt;
     observed.push({
       y: Math.log(weightedTokens),
       weighted: weightedTokens,
       ratio: rawTokens(totals) / weightedTokens,
       type: typeOf(entry.tags),
       project: projectOf(entry.tags),
+      label: entry.label ?? null,
       start: timed ? start : null,
-      end: timed ? end : null,
+      end: finishedAt,
       index,
       z,
     });
@@ -787,6 +792,154 @@ export function fitAll(history: readonly EstimateTask[], subscription: Subscript
   const singles = singleCandidates(samples);
   const fitted = [...allCandidates(samples), ...typeCandidates(samples), ...singles, ...pairCandidates(samples, singles)];
   return { samples, fitted, observed, projectGroups: { fit: groupByProject(samples), rank: groupByProject(observed) } };
+}
+
+// ---------------------------------------------------------------------------
+// The guide: past costs of the same repo
+// ---------------------------------------------------------------------------
+
+interface GuideIndex {
+  readonly values: readonly number[];
+  readonly buckets: ReadonlyMap<number, readonly Observed[]>;
+  readonly missing: readonly Observed[];
+}
+
+function compareGuideTasks(a: Observed, b: Observed): number {
+  if (a.end !== b.end) {
+    if (a.end === null) return 1;
+    if (b.end === null) return -1;
+    return b.end - a.end;
+  }
+  return compareText(a.label ?? "", b.label ?? "") || a.index - b.index;
+}
+
+// At most four entries take part in a sort, no matter how large the history is.
+function keepGuideTask(best: Observed[], task: Observed): void {
+  best.push(task);
+  best.sort(compareGuideTasks);
+  if (best.length > GUIDE_SIZE) best.pop();
+}
+
+function guideIndex(tasks: readonly Observed[], feature: string): GuideIndex {
+  const buckets = new Map<number, Observed[]>();
+  const missing: Observed[] = [];
+  for (const task of tasks) {
+    const value = task.z.get(feature);
+    if (value === undefined) {
+      keepGuideTask(missing, task);
+      continue;
+    }
+    const best = buckets.get(value);
+    if (best === undefined) buckets.set(value, [task]);
+    else keepGuideTask(best, task);
+  }
+  return { values: sortedAscending([...buckets.keys()]), buckets, missing };
+}
+
+// Merge the two sides of the value index. At equal distance, take the best
+// remaining task across both buckets, not the whole of one bucket first.
+function nearestGuideTasks(index: GuideIndex, z: number): { tasks: readonly Observed[]; visits: number } {
+  let right = firstAtOrAbove(index.values, z);
+  let left = right - 1;
+  let leftAt = 0;
+  let rightAt = 0;
+  let visits = 0;
+  const tasks: Observed[] = [];
+  for (let i = 0; i < GUIDE_SIZE; i++) {
+    const below = index.values[left];
+    const above = index.values[right];
+    const leftTasks = below === undefined ? undefined : index.buckets.get(below);
+    const rightTasks = above === undefined ? undefined : index.buckets.get(above);
+    const a = leftTasks?.[leftAt];
+    const b = rightTasks?.[rightAt];
+    if (a !== undefined) visits++;
+    if (b !== undefined) visits++;
+    const distanceOrder = (z - (below ?? z)) - ((above ?? z) - z);
+    if (a !== undefined && (b === undefined || (distanceOrder || compareGuideTasks(a, b)) <= 0)) {
+      tasks.push(a);
+      if (++leftAt === leftTasks?.length) {
+        left--;
+        leftAt = 0;
+      }
+    } else if (b !== undefined) {
+      tasks.push(b);
+      if (++rightAt === rightTasks?.length) {
+        right++;
+        rightAt = 0;
+      }
+    } else {
+      break;
+    }
+  }
+  return { tasks: [...tasks, ...index.missing.slice(0, GUIDE_SIZE - tasks.length)], visits };
+}
+
+interface GuideQuery {
+  readonly item: EstimateItem;
+  readonly model: RankedModel | null;
+}
+
+interface GuideRepo {
+  readonly tasks: readonly Observed[];
+  readonly newest: readonly Observed[];
+  readonly features: Map<string, GuideIndex>;
+}
+
+function guideSearch(rank: FitPass["projectGroups"]["rank"], items: readonly EstimateItem[], perPct: number) {
+  const openKeys = new Set(items.map(({ key }) => key));
+  const floor = perPct * FIT_FLOOR_PCT;
+  const repos = new Map<string, GuideRepo>();
+  let visits = 0;
+  const costsFor = (project: string | null, item: EstimateItem, model: RankedModel | null): readonly number[] | undefined => {
+    if (project === null) return undefined;
+    let repo = repos.get(project);
+    if (repo === undefined) {
+      const tasks: Observed[] = [];
+      const newest: Observed[] = [];
+      for (const task of rank.get(project) ?? []) {
+        visits++;
+        if (task.weighted < floor || (task.label !== null && openKeys.has(task.label))) continue;
+        tasks.push(task);
+        keepGuideTask(newest, task);
+      }
+      repo = { tasks, newest, features: new Map() };
+      repos.set(project, repo);
+    }
+    let chosen = repo.newest;
+    if (model?.kind === "single") {
+      const z = featureValue(item.features, model.feature);
+      if (z !== null) {
+        let index = repo.features.get(model.feature);
+        if (index === undefined) {
+          visits += repo.tasks.length;
+          index = guideIndex(repo.tasks, model.feature);
+          repo.features.set(model.feature, index);
+        }
+        const nearest = nearestGuideTasks(index, z);
+        visits += nearest.visits;
+        chosen = nearest.tasks;
+      }
+    }
+    const costs: number[] = [];
+    for (const task of chosen) {
+      visits++;
+      const pct = finitePositive(task.weighted / perPct);
+      if (pct === null) return undefined;
+      costs.push(pct);
+    }
+    return costs.length === 0 ? undefined : costs;
+  };
+  return { costsFor, get visits() { return visits; } };
+}
+
+// Counts task visits in the repo and feature indexes and at query time. The
+// binary search reads only numeric keys, and does not visit history tasks.
+export function similarCosts(queries: readonly GuideQuery[], rank: FitPass["projectGroups"]["rank"], calibration: Calibration) {
+  const perPct = perPctOf(calibration);
+  if (perPct === null) return { guides: queries.map(() => undefined), visits: 0 };
+  const search = guideSearch(rank, queries.map(({ item }) => item), perPct);
+  const guides = queries.map(({ item, model }) => search.costsFor(projectOf(item.tags), item, model));
+  return { guides, visits: search.visits };
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,6 +1396,7 @@ export type SignalEstimate =
       // finite number above 0. Low end <= typical <= budget <= high end.
       readonly typicalPct: number | null;
       readonly budgetPct: number | null;
+      readonly guidePct?: readonly number[];
       readonly basisProject?: string;
     }
   | {
@@ -1280,7 +1434,9 @@ interface Shown {
   readonly basisProject?: string;
 }
 
-function rangedEstimate(key: string, subscription: Subscription, perPct: number, shown: Shown): SignalEstimate {
+function rangedEstimate(
+  key: string, subscription: Subscription, perPct: number, shown: Shown, guidePct: readonly number[] | undefined,
+): SignalEstimate {
   const { basis, rawRatio, low, high, open, rough } = shown;
   return {
     key,
@@ -1298,6 +1454,7 @@ function rangedEstimate(key: string, subscription: Subscription, perPct: number,
     open,
     rough,
     ...costsOf(shown.range, low, open, perPct),
+    ...(guidePct === undefined ? {} : { guidePct }),
     ...(shown.basisProject === undefined ? {} : { basisProject: shown.basisProject }),
   };
 }
@@ -1330,10 +1487,11 @@ function estimateOne(
   candidates: readonly Candidate[],
   projects: ReadonlyMap<string, ProjectFit>,
   spentBase: SpentBase,
+  guideFor: ReturnType<typeof guideSearch>["costsFor"],
 ): SignalEstimate {
-  const started = spentRange(item, perPct, spentBase);
-  if (started !== null) return rangedEstimate(item.key, subscription, perPct, { ...started, rough: true });
   const project = projectOf(item.tags);
+  const started = spentRange(item, perPct, spentBase);
+  if (started !== null) return rangedEstimate(item.key, subscription, perPct, { ...started, rough: true }, guideFor(project, item, null));
   const blend = project === null ? undefined : projects.get(project);
   let basisProject: string | undefined;
   let best: Applied | null;
@@ -1367,7 +1525,7 @@ function estimateOne(
     open,
     rough: open || best.range.clamped || best.range.pooled,
     ...(basisProject === undefined ? {} : { basisProject }),
-  });
+  }, guideFor(project, item, best.candidate.model));
 }
 
 // The typical cost is at least the low end. The budget is at least the typical
@@ -1476,7 +1634,8 @@ export function estimateFromSignals(
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
   const spentBase = spentBaseOf(pass.observed);
-  return items.map((item) => estimateOne(item, subscription, perPct, candidates, projects, spentBase));
+  const { costsFor } = guideSearch(pass.projectGroups.rank, items, perPct);
+  return items.map((item) => estimateOne(item, subscription, perPct, candidates, projects, spentBase, costsFor));
 }
 
 

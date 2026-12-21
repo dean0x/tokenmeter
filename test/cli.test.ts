@@ -1639,7 +1639,10 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
       models: models.map(({ route, routes, ...model }) => model),
       tasks: tasks.map(({ routes, ...task }) => task),
     } })) + 1;
-    assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes: ${earlier} bytes`);
+    // Keep the legacy ceiling. The total output and period room still include the guide.
+    const legacyEstimates = estimates.map(({ guide_pct: _guide, ...row }: Record<string, unknown>) => row);
+    const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(legacyEstimates));
+    assert.ok(earlier - guideBytes <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes and guides: ${earlier - guideBytes} bytes`);
     assert.ok(beforeUsage - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${beforeUsage - earlier} bytes`);
     const output = Buffer.byteLength(run.text);
     t.diagnostic(`${command}: fixed=${fixed}, usage=${usageBytes}, routes=${beforeUsage - earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
@@ -2231,7 +2234,7 @@ test("TP-60: three finished tasks and two open items: each row keeps its old key
   // = 3605. P50 is at 1: 2005. P80 is at 1.6: 2005 + 0.6 * 2000 = 3205.
   assert.deepEqual(estimates.map((row: { key: string }) => row.key), ["A", "B"]);
   for (const row of estimates) {
-    assert.deepEqual(Object.keys(row), [...OLD_ESTIMATE_KEYS, "typical_pct", "budget_pct", "basis_project"], row.key);
+    assert.deepEqual(Object.keys(row), [...OLD_ESTIMATE_KEYS, "typical_pct", "budget_pct", "guide_pct", "basis_project"], row.key);
     assert.deepEqual([row.subscription, row.basis, row.basis_name, row.count], ["claude", "wide", "all", 3], row.key);
     near(row.low_pct, 1205 / perPct, `${row.key} low`);
     near(row.high_pct, 3605 / perPct, `${row.key} high`);
@@ -2420,7 +2423,7 @@ test("estimate: three finished tasks of different costs give a wide range over a
     near(estimate.budget_pct, 3205 / perPct, `${estimate.key} budget`);
     assert.deepEqual(
       Object.keys(estimate),
-      ["key", "subscription", "basis", "basis_name", "low_pct", "high_pct", "raw_low", "raw_high", "count", "typical_pct", "budget_pct", "basis_project"],
+      ["key", "subscription", "basis", "basis_name", "low_pct", "high_pct", "raw_low", "raw_high", "count", "typical_pct", "budget_pct", "guide_pct", "basis_project"],
       estimate.key,
     );
   }

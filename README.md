@@ -211,7 +211,7 @@ The folder holds no log file path, session ID or text from a session.
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
-| `status` and `usage` output | 900 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
@@ -1008,14 +1008,14 @@ Without the flag it is the first weekday of the locale of the process (`Intl.Loc
 Any other value of the flag gives `usage_error`.
 
 The lists have caps: 410 days, 60 weeks and 15 months, the newest rows.
-The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 900 KiB.
+The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 950 KiB.
 The other fields of the output take their bytes first. The periods get the bytes that are left.
 If the newest day row fits, the reply keeps it first.
 If space is short, the reply omits older day rows first, then week rows, then month rows.
 Each list loses its oldest rows first.
 `periods.cut` gives the number of rows that the byte budget left out of each list: `days`, `weeks` and `months`.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
-In the largest cases, the 900 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
+In the largest cases, the 950 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
 A week or month row omits extra family names after the first 16. `periods.cut` does not count those names.
 
 ## Time

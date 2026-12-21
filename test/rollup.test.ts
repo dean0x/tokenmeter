@@ -540,7 +540,7 @@ function wideUsageFields() {
     basis_name: "feature".padEnd(FEATURE_NAME_MAX, "x"),
     basis_project: "project".padEnd(64, "x"), count: 5,
     low_pct: 0.123_456_789_012_345_67, typical_pct: 0.234_567_890_123_456_7,
-    budget_pct: 0.345_678_901_234_567_8, high_pct: 0.456_789_012_345_678_9,
+    budget_pct: 0.345_678_901_234_567_8, guide_pct: null, high_pct: 0.456_789_012_345_678_9,
     raw_low: 123_456_789, raw_high: 456_789_012,
   }));
   return { models, estimates };

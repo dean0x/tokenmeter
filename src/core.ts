@@ -173,9 +173,10 @@ export const PERIODS_MAX_MONTHS = 15;
 // periods.cut.weeks counts the omitted weeks.
 export const PERIODS_LONG_ROW_MODELS = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
-// caps its input at 1 MiB. Reserve room for the newest day if it fits.
-// Use the rest for months, weeks and older days. Drop the oldest rows first.
-export const STATUS_OUTPUT_MAX_BYTES = 900 * KIB;
+// caps its input at 1 MiB. Allow 50 KiB for up to 500 three-cost guides.
+// Reserve room for the newest day if it fits. Use the rest for months, weeks
+// and older days. Drop the oldest rows first.
+export const STATUS_OUTPUT_MAX_BYTES = 950 * KIB;
 
 // Tasks sync (3.7)
 export const SYNC_MAX_BYTES = MIB;

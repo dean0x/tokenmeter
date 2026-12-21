@@ -70,6 +70,7 @@ import {
   type SelfCheck,
   type SignalEstimate,
   type StageCheck,
+  GUIDE_SIZE,
   MAX_PROJECTS,
   MAX_STAGES,
   SELF_CHECK_MIN_SCORED,
@@ -285,6 +286,7 @@ export type EstimateJson =
       readonly count: number;
       readonly typical_pct: number | null;
       readonly budget_pct: number | null;
+      readonly guide_pct: readonly number[] | null;
       readonly basis_project: string | null;
     }
   | { readonly key: string; readonly subscription: Provider; readonly basis: "none"; readonly basis_name: string | null };
@@ -523,6 +525,7 @@ export function estimateJson(item: SignalEstimate): EstimateJson {
     count: item.count,
     typical_pct: item.typicalPct,
     budget_pct: item.budgetPct,
+    guide_pct: item.guidePct ?? null,
     basis_project: item.basisProject ?? null,
   };
 }
@@ -695,9 +698,22 @@ function typicalBudgetOf(
   return valid ? { typical_pct: typical, budget_pct: budget } : NO_COSTS;
 }
 
+function guidePctOf(value: unknown): readonly number[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > GUIDE_SIZE) return null;
+  const costs: number[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) return null;
+    const cost: unknown = value[i];
+    if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) return null;
+    costs.push(cost);
+  }
+  return costs;
+}
+
 // Fields from later builds read as null when absent. A name that is not text
 // or a project that is not a label reads as null. Typical and budget costs read
-// as null when invalid, outside the range, or part of an open range.
+// as null when invalid, outside the range, or part of an open range. An invalid
+// guide reads as null and the rest of the row stays.
 function withLaterFields(item: EstimateJson): EstimateJson {
   const basisName: unknown = item.basis_name;
   const name = typeof basisName === "string" ? basisName : null;
@@ -715,6 +731,7 @@ function withLaterFields(item: EstimateJson): EstimateJson {
     count: item.count,
     typical_pct: costs.typical_pct,
     budget_pct: costs.budget_pct,
+    guide_pct: guidePctOf(item.guide_pct ?? null),
     basis_project: isLabel(item.basis_project) ? item.basis_project : null,
   };
 }
