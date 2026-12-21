@@ -1373,6 +1373,9 @@ const COUNTER_FIELDS = [
   "cursor_estimates",
   "cursor_day_full",
   "cursor_ports_capped",
+  "made_new",
+  "made_skipped",
+  "made_store_refused",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1394,9 +1397,12 @@ export interface CounterInput {
   // What the read of the estimate log found: the month files that were not safe to
   // read, and the month files at the cap.
   readonly estimateLog: { readonly damaged: number; readonly atCap: number };
+  readonly madeWindowsSkipped?: number;
+  readonly madeReadRefused?: boolean;
 }
 
-export function countersOf({ report, quota, freeze, featuresRefused, estimateLog }: CounterInput): Counters {
+export function countersOf(input: CounterInput): Counters {
+  const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false } = input;
   const skipped = Object.entries(report.rows.skipped)
     .filter(([code]) => SKIP_CODE.test(code))
     .slice(0, MAX_SKIP_CODES);
@@ -1438,6 +1444,9 @@ export function countersOf({ report, quota, freeze, featuresRefused, estimateLog
     cursor_estimates: report.rows.cursorEstimates,
     cursor_day_full: report.rows.cursorDayFull,
     cursor_ports_capped: report.cursorPortsCapped,
+    made_new: report.made?.added ?? 0,
+    made_skipped: (report.made?.skipped ?? 0) + madeWindowsSkipped,
+    made_store_refused: madeReadRefused ? 1 : report.made?.refused ?? 0,
   };
 }
 
@@ -1619,6 +1628,9 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "cursor_estimates",
   "cursor_day_full",
   "cursor_ports_capped",
+  "made_new",
+  "made_skipped",
+  "made_store_refused",
 ];
 
 function readCounters(value: unknown): Counters | null {
