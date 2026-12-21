@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { ChildProcess, exec, execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -135,7 +137,7 @@ function nodeKeychain(t: TestContext, script: string) {
       shell: false, detached: true, cwd: "/", stdio: ["ignore", "pipe", "ignore"],
       env: { PATH: "/usr/bin:/bin", HOME: box.home },
     });
-    return spawn(process.execPath, [fake], { ...options, cwd: box.root });
+    return spawn(process.execPath, [fake], { ...options, cwd: box.root, env: { ...box.env, ...options.env } });
   };
   return { box, deps: { platform: "darwin", lstat: stockMetadata, spawn: fakeSpawn } as const };
 }
@@ -287,7 +289,8 @@ test("the three-second keychain timeout kills a descendant and clears stdout", p
   const { box, deps } = nodeKeychain(t, `
     import { spawn } from "node:child_process";
     process.stdout.write(${JSON.stringify(REPLY)});
-    spawn(process.execPath, ["descendant.mjs"], { stdio: "ignore" });
+    const { HOME, TOKENMETER_DATA_DIR, TMPDIR } = process.env;
+    spawn(process.execPath, ["descendant.mjs"], { env: { HOME, TOKENMETER_DATA_DIR, TMPDIR }, stdio: "ignore" });
     setTimeout(() => {}, 6_000);
   `);
   writeFileSync(box.path("descendant.mjs"), `
@@ -486,7 +489,7 @@ test("a child error after the abort does not call the stop hook again", posix, a
   const { box, codex, cwd, env } = fake(t);
   const controller = new AbortController();
   const reasons: string[] = [];
-  const stopped = runCodex({ ...codex, path: box.path("missing-codex") }, ["app-server"], { cwd, env, signal: controller.signal }, {
+  const stopped = runCodex({ ...codex, path: box.path("missing", "codex") }, ["app-server"], { cwd, env, signal: controller.signal }, {
     onLine: () => undefined, onExit: () => err("early_exit"),
     onStop: (reason) => { reasons.push(reason); return ok(reason); },
   });

@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";

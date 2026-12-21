@@ -2,8 +2,8 @@
 //
 //   status.json   { version, stopped, data, report }, written by collect only
 //
-// `data` is the status JSON as collect saw it, with every model. `report` holds
-// the counters of the last pass, for the doctor. `stopped` is null, or the code
+// `data` is the status JSON as collect saw it, with the model rows that fit.
+// `report` holds the last pass counters for the doctor. `stopped` is null, or the code
 // of the store error that ended the last collect: then `data` and `report` are
 // null and every read of the snapshot answers with that code.
 //
@@ -70,6 +70,7 @@ import {
   type SelfCheck,
   type SignalEstimate,
   type StageCheck,
+  GUIDE_SIZE,
   MAX_PROJECTS,
   MAX_STAGES,
   SELF_CHECK_MIN_SCORED,
@@ -285,6 +286,7 @@ export type EstimateJson =
       readonly count: number;
       readonly typical_pct: number | null;
       readonly budget_pct: number | null;
+      readonly guide_pct: readonly number[] | null;
       readonly basis_project: string | null;
     }
   | { readonly key: string; readonly subscription: Provider; readonly basis: "none"; readonly basis_name: string | null };
@@ -523,6 +525,7 @@ export function estimateJson(item: SignalEstimate): EstimateJson {
     count: item.count,
     typical_pct: item.typicalPct,
     budget_pct: item.budgetPct,
+    guide_pct: item.guidePct ?? null,
     basis_project: item.basisProject ?? null,
   };
 }
@@ -695,9 +698,22 @@ function typicalBudgetOf(
   return valid ? { typical_pct: typical, budget_pct: budget } : NO_COSTS;
 }
 
+function guidePctOf(value: unknown): readonly number[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > GUIDE_SIZE) return null;
+  const costs: number[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) return null;
+    const cost: unknown = value[i];
+    if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) return null;
+    costs.push(cost);
+  }
+  return costs;
+}
+
 // Fields from later builds read as null when absent. A name that is not text
 // or a project that is not a label reads as null. Typical and budget costs read
-// as null when invalid, outside the range, or part of an open range.
+// as null when invalid, outside the range, or part of an open range. An invalid
+// guide reads as null and the rest of the row stays.
 function withLaterFields(item: EstimateJson): EstimateJson {
   const basisName: unknown = item.basis_name;
   const name = typeof basisName === "string" ? basisName : null;
@@ -715,6 +731,7 @@ function withLaterFields(item: EstimateJson): EstimateJson {
     count: item.count,
     typical_pct: costs.typical_pct,
     budget_pct: costs.budget_pct,
+    guide_pct: guidePctOf(item.guide_pct ?? null),
     basis_project: isLabel(item.basis_project) ? item.basis_project : null,
   };
 }
@@ -1288,6 +1305,19 @@ export function withTopModels(data: StatusData): StatusData {
   return { ...data, models: data.models.slice(0, STATUS_TOP_MODELS) };
 }
 
+// Keep the longest ranked prefix that fits. The frame already has the brackets.
+export function fitModelRows(models: readonly ModelJson[], room: number): { models: readonly ModelJson[]; bytes: number } {
+  let bytes = 0;
+  let count = 0;
+  for (const model of models) {
+    const next = bytes + Buffer.byteLength(JSON.stringify(model)) + (count === 0 ? 0 : 1);
+    if (next > room) break;
+    bytes = next;
+    count += 1;
+  }
+  return { models: count === models.length ? models : models.slice(0, count), bytes };
+}
+
 // The calibrations of the snapshot, for the estimate command.
 export function calibrationsOf(data: StatusData): Readonly<Record<Provider, Calibration>> {
   const find = (provider: Provider): Calibration => {
@@ -1551,7 +1581,7 @@ function isStatusData(value: unknown): value is SavedStatusData {
     Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
-    Array.isArray(estimates) &&
+    Array.isArray(estimates) && estimates.length <= SYNC_MAX_OPEN_ITEMS &&
     estimates.every((item) => asRow(item) !== null)
   );
 }
@@ -1631,8 +1661,12 @@ export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps 
     routes: data.routes.filter(({ id }) => snapshotRoute[id] === "legacy"),
     routes_extra: data.routes.filter(({ id }) => snapshotRoute[id] === "extra"),
   };
-  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot, data: saved });
-  if (Buffer.byteLength(text, "utf8") > FILE_CAPS.status) return failure("internal_error", STATUS_FILE);
+  const body = { version: STORE_VERSION, ...snapshot, data: saved };
+  const frame = JSON.stringify({ ...body, data: saved === null ? null : { ...saved, models: [] } });
+  const room = FILE_CAPS.status - Buffer.byteLength(frame);
+  if (room < 0) return failure("internal_error", STATUS_FILE);
+  const models = saved === null ? [] : fitModelRows(saved.models, room).models;
+  const text = models.length === 0 ? frame : JSON.stringify({ ...body, data: { ...saved, models } });
   const wrote = writeAtomic(join(dataDir, STATUS_FILE), text, deps);
   return wrote.ok ? ok(null) : failure("internal_error", STATUS_FILE);
 }

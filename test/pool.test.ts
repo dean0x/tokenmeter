@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the pool setting that comes from the environment (T3).
 //
 // The setting is parsed at the boundary: a bad value never throws and never

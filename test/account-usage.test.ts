@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";

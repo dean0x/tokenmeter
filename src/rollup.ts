@@ -309,7 +309,7 @@ export function datesInHorizon(rows: DayRows, zone: Zone, nowMs: number): { toda
 }
 
 // Reserve the JSON frame with the largest possible cut count in each list.
-const FRAME_BYTES = Buffer.byteLength(JSON.stringify({
+export const PERIODS_FRAME_BYTES = Buffer.byteLength(JSON.stringify({
   week_start: "sun", ...EMPTY_LISTS,
   cut: { days: PERIODS_MAX_DAYS, weeks: PERIODS_MAX_WEEKS, months: PERIODS_MAX_MONTHS },
 }));
@@ -368,7 +368,7 @@ export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxB
   const monthRows = [...months].map(([start, sum]) =>
     rowOf(clock, start, nextMonthStartDate(start), sum, PERIODS_LONG_ROW_MODELS),
   );
-  const room = Math.max(0, maxBytes - FRAME_BYTES);
+  const room = Math.max(0, maxBytes - PERIODS_FRAME_BYTES);
   // Keep the newest day visible when the fixed status fields leave less room.
   const dayRoom = newestWithin(dayRows.slice(-1), room).bytes;
   const fitMonths = newestWithin(monthRows.slice(-PERIODS_MAX_MONTHS), room - dayRoom);

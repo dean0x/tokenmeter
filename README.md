@@ -93,7 +93,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
 | `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
-| `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
+| `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
@@ -211,7 +211,7 @@ The folder holds no log file path, session ID or text from a session.
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
-| `status` and `usage` output | 900 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
+| `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
@@ -413,6 +413,8 @@ An item with neither tag uses only the shared candidates.
 
 Choose a short, neutral value. tokenmeter keeps project values in task history, `status.json` and the estimate log.
 No command removes a project value from these records on its own.
+For transcript estimates, `estimate` output and `status.json` can show `guide_pct`.
+This field has up to 3 past costs of the same project, without task labels.
 
 ### Features
 
@@ -520,6 +522,20 @@ The 80% rank rule applies only to items on the project basis. A kept fit uses it
 The rank rule does not account for the gate or changes in task costs over time.
 The `spent` basis and the queue sum stay shared.
 
+A repo shift applies to a shared walk-forward range if the repo has at least 9 finished fit tasks.
+Here, the repo is the `project` tag, or the `repo` tag if there is no `project` tag.
+The rule uses the pool that set the range. The pool has errors from at most the 100 newest targets for its candidate.
+The offset is the mean of the repo errors minus the pool median, times `n / (n + 9)`.
+Here, `n` counts the repo errors in that pool.
+The factor is `exp(offset)`, limited to the interval from 0.5 to 2.
+The same factor applies to both ends, the typical cost and the budget.
+The ratio between the ends does not change. No estimate field shows the shift.
+
+A project range, a kept fit, a `spent` range and a cold-start range do not shift.
+An item without a repo tag or project tag does not shift. A repo with no error in the pool does not shift.
+If the offset or shifted range is invalid, the range stays the same.
+The shift uses only task history, not the self-check or the estimate log. Codex uses the same rule.
+
 A fit does not predict outside the feature values that it learned from.
 When a feature value of an item is above the largest or under the smallest value of the finished tasks of the fit, the range is the range at that largest or smallest value.
 A pair does this for each of its two features.
@@ -557,6 +573,12 @@ An estimate with a basis has these fields, in this order, after `key`, `subscrip
   For a cold-start type or all range, or for `spent`, it is the median of the costs of the basis.
   For a cold-start feature or pair fit, the prediction shifts by the median leave-one-out error.
 - `budget_pct`: the cost to plan with, in percent of the week. It uses the 80th percentile instead of the 50th.
+- `guide_pct`: up to 3 past costs of the same repo, in percent of the week. Use them as a guide, not as a more accurate estimate.
+  The costs come from tasks at or above the fit floor. A task with a label that matches an open item key does not qualify.
+  For a single feature fit, the closest values of `log(1 + feature)` come first.
+  If fewer than 3 tasks have that feature, the newest other tasks fill the list.
+  Other models use the newest tasks first. Ties go by end time (newest first), then label, then order in the history.
+  The value is `null` if no past cost qualifies. An absent or invalid guide in a snapshot also reads as `null`.
 - `basis_project`: the project value when the estimate uses the project range. Then `basis` is `wide` and `basis_name` is `all`.
   This field is `null` for a shared range, a kept fit or `spent`. tokenmeter reads an absent snapshot field as `null`.
 
@@ -681,8 +703,8 @@ A line has these fields:
 - `stage`: the `stage` tag of the item, or `null` when the item has none. A line with the basis name `spent` has the stage `run`.
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
-- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 write `3`.
-  An absent or `null` value means version 1.
+- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 wrote `3`.
+  The per-repo shift writes `4`. An absent or `null` value means version 1.
 - `typical`: the typical cost in weighted tokens, at least as high as `low`.
   This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 
@@ -756,6 +778,7 @@ For a recent finished task, an open item and an ended window, the prune keeps th
 So an old line of an early stage can keep an old month file.
 Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month files that `collect` reads.
 The self-check can use lines from different estimator versions for its 30 most recent tasks.
+After a rule change, the self-check can mix versions until 30 more tasks finish.
 
 `status` shows `self_check` in `data`:
 `{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"under_floor":2,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.
@@ -1008,14 +1031,16 @@ Without the flag it is the first weekday of the locale of the process (`Intl.Loc
 Any other value of the flag gives `usage_error`.
 
 The lists have caps: 410 days, 60 weeks and 15 months, the newest rows.
-The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 900 KiB.
-The other fields of the output take their bytes first. The periods get the bytes that are left.
+The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays within 950 KiB.
+The snapshot and the reply can omit the least active families from `models` to fit their byte limits.
+This cut does not change totals, estimates or guides. `periods.cut` does not count these families.
+The reply reserves space for the period lists and their cut counts first. Period rows get the bytes that are left.
 If the newest day row fits, the reply keeps it first.
 If space is short, the reply omits older day rows first, then week rows, then month rows.
 Each list loses its oldest rows first.
 `periods.cut` gives the number of rows that the byte budget left out of each list: `days`, `weeks` and `months`.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
-In the largest cases, the 900 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
+In the largest cases, the 950 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
 A week or month row omits extra family names after the first 16. `periods.cut` does not count those names.
 
 ## Time

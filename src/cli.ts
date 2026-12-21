@@ -82,7 +82,7 @@ import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider
 import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
 import { type LimitJson, type RollingJson, limitsOf, rollingOf } from "./rolling.ts";
-import { type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
+import { PERIODS_FRAME_BYTES, type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
 import { type SessionRoots, readSessions, renderSessions } from "./sessions.ts";
 import { statuslineMain } from "./statusline.ts";
 import {
@@ -96,6 +96,7 @@ import {
   claudeQuotaJson,
   countersOf,
   estimateJson,
+  fitModelRows,
   overlayCodexAccount,
   overlayLatestQuota,
   progressPercent,
@@ -586,12 +587,14 @@ type StatusWithRolling = StatusData & {
   readonly limits: readonly LimitJson[];
 };
 
-// The bytes that the periods may take: the budget of the whole output less the
-// output without them.
-function periodsBudget(rest: StatusWithRolling): number {
-  const framed = JSON.stringify({ schema: SCHEMA_ID, ok: true, data: { ...rest, periods: null, periods_error: null } });
-  // One more byte for the line end.
-  return Math.max(0, STATUS_OUTPUT_MAX_BYTES - Buffer.byteLength(framed) - 1);
+const NULL_PERIODS_BYTES = "null".length;
+
+// The room shared by model rows and periods. The frame has the empty model
+// brackets but not the periods value. Count one byte for the line end.
+function statusRowsBudget(rest: StatusWithRolling): number {
+  const framed = JSON.stringify({ schema: SCHEMA_ID, ok: true,
+    data: { ...rest, models: [], periods: null, periods_error: rest.rolling_error } });
+  return STATUS_OUTPUT_MAX_BYTES - Buffer.byteLength(framed) + NULL_PERIODS_BYTES - 1;
 }
 
 interface PeriodsPart {
@@ -601,6 +604,7 @@ interface PeriodsPart {
 
 function periodsPart(
   ctx: Ctx, current: Current, rows: ReturnType<typeof loadDayRows>, shaped: StatusWithRolling, weekStart: Weekday,
+  maxBytes: number,
 ): PeriodsPart {
   if (!rows.ok) return { periods: null, periods_error: shaped.rolling_error };
   const periods = periodsOf({
@@ -610,7 +614,7 @@ function periodsPart(
     weekStart,
     collect: { at: shaped.collect.at, complete: shaped.collect.state === "ok" },
     account: current.account,
-    maxBytes: periodsBudget(shaped),
+    maxBytes,
   });
   return { periods, periods_error: null };
 }
@@ -628,7 +632,11 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect }) : null;
   const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs });
   const shaped = { ...shape(data), rolling, rolling_error, limits };
-  return ok({ ...shaped, ...periodsPart(ctx, current.value, rows, shaped, weekStart.value) });
+  const room = statusRowsBudget(shaped);
+  const frame = rows.ok ? PERIODS_FRAME_BYTES : NULL_PERIODS_BYTES;
+  if (room < frame) return fail("internal_error");
+  const { models, bytes } = fitModelRows(shaped.models, room - frame);
+  return ok({ ...shaped, models, ...periodsPart(ctx, current.value, rows, shaped, weekStart.value, room - bytes) });
 }
 
 function statusCommand(ctx: Ctx): Result<unknown, ErrorRecord> {

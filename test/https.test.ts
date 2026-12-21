@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { IncomingHttpHeaders } from "node:http";

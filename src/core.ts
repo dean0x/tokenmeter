@@ -143,7 +143,7 @@ export const STATUS_TOP_MODELS = 8;
 export const STATUS_FINISHED_TASKS = 8;
 // Open tasks in the status: one for each parallel session, and a few more.
 export const STATUS_OPEN_TASKS = 20;
-// The snapshot keeps every model up to this many; `usage` shows them all.
+// The snapshot and `usage` keep up to this many models, within their byte caps.
 export const SNAPSHOT_MAX_MODELS = 200;
 // The snapshot keeps the Codex raw sums of at most this many UTC dates, and its
 // reader refuses more. The writer keeps the dates from the store horizon through
@@ -173,9 +173,10 @@ export const PERIODS_MAX_MONTHS = 15;
 // periods.cut.weeks counts the omitted weeks.
 export const PERIODS_LONG_ROW_MODELS = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
-// caps its input at 1 MiB. Reserve room for the newest day if it fits.
-// Use the rest for months, weeks and older days. Drop the oldest rows first.
-export const STATUS_OUTPUT_MAX_BYTES = 900 * KIB;
+// caps its input at 1 MiB. Allow 50 KiB for up to 500 three-cost guides.
+// Reserve room for the newest day if it fits. Use the rest for months, weeks
+// and older days. Drop the oldest rows first.
+export const STATUS_OUTPUT_MAX_BYTES = 950 * KIB;
 
 // Tasks sync (3.7)
 export const SYNC_MAX_BYTES = MIB;

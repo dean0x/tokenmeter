@@ -41,6 +41,8 @@ const MIN_PROJECT_TASKS = 9;
 export const MAX_PROJECTS = 8;
 const PROJECT_BLEND_TASKS = 9;
 const PROJECT_GAIN = 0.9;
+export const REPO_OFFSET_LIMIT = Math.log(2);
+const REPO_OFFSET_BAND = { low: -REPO_OFFSET_LIMIT, high: REPO_OFFSET_LIMIT };
 // The tag that names the work stage of an open item.
 const STAGE_TAG = "stage";
 
@@ -49,6 +51,7 @@ export interface EstimateTask {
   readonly tags: Readonly<Record<string, string>>;
   readonly features: Readonly<Record<string, number>>;
   readonly totals: Readonly<Record<Subscription, TokenTotals>>;
+  readonly label?: string;
   // Epoch milliseconds. The walk uses a task only when both times are valid.
   readonly start?: number;
   readonly end?: number;
@@ -87,6 +90,7 @@ const SPENT_START_PCT = 0.5;
 const SPENT_MIN_TASKS = 5;
 // The stage of the log lines on the spent basis, whatever stage tag the item has.
 const SPENT_STAGE = "run";
+export const GUIDE_SIZE = 3;
 
 // The weighted tokens of 1 percent of the week. Null while the calibration of
 // the subscription is not ready, and null unless the value is a finite number
@@ -189,6 +193,7 @@ interface ItemRange extends Span {
   readonly clamped: boolean;
   // True when the prediction uses the errors of the shared all candidate.
   readonly pooled: boolean;
+  readonly offsets?: ReadonlyMap<string, number>;
 }
 
 export interface Candidate extends Scored {
@@ -432,6 +437,7 @@ interface Observed {
   readonly ratio: number;
   readonly type: string | null;
   readonly project: string | null;
+  readonly label: string | null;
   readonly start: number | null;
   readonly end: number | null;
   readonly index: number;
@@ -470,15 +476,17 @@ function observedOf(history: readonly EstimateTask[], subscription: Subscription
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
     }
     const { start, end } = entry;
-    const timed = start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) && start <= end;
+    const finishedAt = end !== undefined && Number.isFinite(end) ? end : null;
+    const timed = start !== undefined && Number.isFinite(start) && finishedAt !== null && start <= finishedAt;
     observed.push({
       y: Math.log(weightedTokens),
       weighted: weightedTokens,
       ratio: rawTokens(totals) / weightedTokens,
       type: typeOf(entry.tags),
       project: projectOf(entry.tags),
+      label: entry.label ?? null,
       start: timed ? start : null,
-      end: timed ? end : null,
+      end: finishedAt,
       index,
       z,
     });
@@ -787,11 +795,155 @@ export function fitAll(history: readonly EstimateTask[], subscription: Subscript
 }
 
 // ---------------------------------------------------------------------------
+// The guide: past costs of the same repo
+// ---------------------------------------------------------------------------
+
+interface GuideIndex {
+  readonly values: readonly number[];
+  readonly buckets: ReadonlyMap<number, readonly Observed[]>;
+  readonly missing: readonly Observed[];
+}
+
+function compareGuideTasks(a: Observed, b: Observed): number {
+  if (a.end !== b.end) {
+    if (a.end === null) return 1;
+    if (b.end === null) return -1;
+    return b.end - a.end;
+  }
+  return compareText(a.label ?? "", b.label ?? "") || a.index - b.index;
+}
+
+// At most four entries take part in a sort, no matter how large the history is.
+function bestGuideTasks(best: readonly Observed[], task: Observed): readonly Observed[] {
+  const last = best[GUIDE_SIZE - 1];
+  if (last !== undefined && compareGuideTasks(task, last) >= 0) return best;
+  const next = [...best, task].sort(compareGuideTasks);
+  if (next.length > GUIDE_SIZE) next.pop();
+  return next;
+}
+
+function guideIndex(tasks: readonly Observed[], feature: string): GuideIndex {
+  const buckets = new Map<number, readonly Observed[]>();
+  let missing: readonly Observed[] = [];
+  for (const task of tasks) {
+    const value = task.z.get(feature);
+    if (value === undefined) missing = bestGuideTasks(missing, task);
+    else buckets.set(value, bestGuideTasks(buckets.get(value) ?? [], task));
+  }
+  return { values: sortedAscending([...buckets.keys()]), buckets, missing };
+}
+
+// Merge the two sides of the value index. At equal distance, take the best
+// remaining task across both buckets, not the whole of one bucket first.
+function nearestGuideTasks(index: GuideIndex, z: number): { tasks: readonly Observed[]; visits: number } {
+  let right = firstAtOrAbove(index.values, z);
+  let left = right - 1;
+  let leftAt = 0;
+  let rightAt = 0;
+  let visits = 0;
+  const tasks: Observed[] = [];
+  for (let i = 0; i < GUIDE_SIZE; i++) {
+    const below = index.values[left];
+    const above = index.values[right];
+    const leftTasks = below === undefined ? undefined : index.buckets.get(below);
+    const rightTasks = above === undefined ? undefined : index.buckets.get(above);
+    const a = leftTasks?.[leftAt];
+    const b = rightTasks?.[rightAt];
+    if (a !== undefined) visits++;
+    if (b !== undefined) visits++;
+    const distanceOrder = (z - (below ?? z)) - ((above ?? z) - z);
+    if (a !== undefined && (b === undefined || (distanceOrder || compareGuideTasks(a, b)) <= 0)) {
+      tasks.push(a);
+      if (++leftAt === leftTasks?.length) {
+        left--;
+        leftAt = 0;
+      }
+    } else if (b !== undefined) {
+      tasks.push(b);
+      if (++rightAt === rightTasks?.length) {
+        right++;
+        rightAt = 0;
+      }
+    } else {
+      break;
+    }
+  }
+  return { tasks: [...tasks, ...index.missing.slice(0, GUIDE_SIZE - tasks.length)], visits };
+}
+
+interface GuideQuery {
+  readonly item: EstimateItem;
+  readonly model: RankedModel | null;
+}
+
+interface GuideRepo {
+  readonly tasks: readonly Observed[];
+  readonly newest: readonly Observed[];
+  readonly features: Map<string, GuideIndex>;
+}
+
+function guideSearch(rank: FitPass["projectGroups"]["rank"], items: readonly EstimateItem[], perPct: number) {
+  const openKeys = new Set(items.map(({ key }) => key));
+  const floor = perPct * FIT_FLOOR_PCT;
+  const repos = new Map<string, GuideRepo>();
+  let visits = 0;
+  const tasksFor = (repo: GuideRepo, item: EstimateItem, model: RankedModel | null): readonly Observed[] => {
+    if (model?.kind !== "single") return repo.newest;
+    const z = featureValue(item.features, model.feature);
+    if (z === null) return repo.newest;
+    let index = repo.features.get(model.feature);
+    if (index === undefined) {
+      visits += repo.tasks.length;
+      index = guideIndex(repo.tasks, model.feature);
+      repo.features.set(model.feature, index);
+    }
+    const nearest = nearestGuideTasks(index, z);
+    visits += nearest.visits;
+    return nearest.tasks;
+  };
+  const costsFor = (project: string | null, item: EstimateItem, model: RankedModel | null): readonly number[] | undefined => {
+    if (project === null) return undefined;
+    let repo = repos.get(project);
+    if (repo === undefined) {
+      const tasks: Observed[] = [];
+      let newest: readonly Observed[] = [];
+      for (const task of rank.get(project) ?? []) {
+        visits++;
+        if (task.weighted < floor || (task.label !== null && openKeys.has(task.label))) continue;
+        tasks.push(task);
+        newest = bestGuideTasks(newest, task);
+      }
+      repo = { tasks, newest, features: new Map() };
+      repos.set(project, repo);
+    }
+    const costs: number[] = [];
+    for (const task of tasksFor(repo, item, model)) {
+      visits++;
+      const pct = finitePositive(task.weighted / perPct);
+      if (pct === null) return undefined;
+      costs.push(pct);
+    }
+    return costs.length === 0 ? undefined : costs;
+  };
+  return { costsFor, get visits() { return visits; } };
+}
+
+// Counts task visits in the repo and feature indexes and at query time. The
+// binary search reads only numeric keys, and does not visit history tasks.
+export function similarCosts(queries: readonly GuideQuery[], rank: FitPass["projectGroups"]["rank"], calibration: Calibration) {
+  const perPct = perPctOf(calibration);
+  if (perPct === null) return { guides: queries.map(() => undefined), visits: 0 };
+  const search = guideSearch(rank, queries.map(({ item }) => item), perPct);
+  const guides = queries.map(({ item, model }) => search.costsFor(projectOf(item.tags), item, model));
+  return { guides, visits: search.visits };
+}
+
+// ---------------------------------------------------------------------------
 // Signal estimate: walk-forward errors
 // ---------------------------------------------------------------------------
 
 type TimedObserved = Observed & { readonly start: number; readonly end: number };
-type WalkPoint = Pick<TimedObserved, "start" | "y" | "z">;
+type WalkPoint = Pick<TimedObserved, "start" | "y" | "z" | "project">;
 
 interface WalkPrefix {
   readonly add: (point: WalkPoint) => void;
@@ -884,11 +1036,12 @@ function walkCandidate(model: RankedModel, newest: readonly TimedObserved[], mem
   for (const task of newest) {
     visits += 1;
     if (!appliesTo(model, task)) continue;
-    targets.push({ start: task.start, y: task.y, z: task.z });
+    targets.push({ start: task.start, y: task.y, z: task.z, project: task.project });
     if (targets.length === WALK_TARGETS) break;
   }
   const errors: number[] = [];
-  if (targets.length === 0) return { errors, predictions: 0, visits };
+  const projects: (string | null)[] = [];
+  if (targets.length === 0) return { errors, projects, predictions: 0, visits };
   const prefix = prefixOf(model);
   let predictions = 0;
   const record = (target: WalkPoint): void => {
@@ -896,7 +1049,9 @@ function walkCandidate(model: RankedModel, newest: readonly TimedObserved[], mem
     const prediction = prefix.predict(target);
     if (prediction === null) return;
     const error = target.y - prediction;
-    if (Number.isFinite(error)) errors.push(error);
+    if (!Number.isFinite(error)) return;
+    errors.push(error);
+    projects.push(target.project);
   };
   // Merge in time order. Each iteration removes one of at most WALK_TARGETS targets.
   let target = targets.pop();
@@ -907,14 +1062,22 @@ function walkCandidate(model: RankedModel, newest: readonly TimedObserved[], mem
     if (appliesTo(model, member)) prefix.add(member);
   }
   for (; target !== undefined; target = targets.pop()) record(target);
-  return { errors, predictions, visits };
+  return { errors, projects, predictions, visits };
 }
 
-function walkForwardOf(observed: readonly Observed[], floor: number, fitted: readonly Fitted[]) {
+interface WalkForward {
+  readonly pools: ReadonlyMap<Candidate, readonly number[]>;
+  readonly projects: ReadonlyMap<Candidate, readonly (string | null)[]>;
+  readonly predictions: number;
+  readonly visits: number;
+}
+
+function walkForwardOf(observed: readonly Observed[], floor: number, fitted: readonly Fitted[]): WalkForward {
   const pools = new Map<Candidate, readonly number[]>();
+  const projects = new Map<Candidate, readonly (string | null)[]>();
   let predictions = 0;
   let visits = 0;
-  if (fitted.length === 0) return { pools, predictions, visits };
+  if (fitted.length === 0) return { pools, projects, predictions, visits };
   // A task below the floor is in no fit, so it is no target and no prefix member.
   const timed = observed.filter(
     (task): task is TimedObserved => task.start !== null && task.end !== null && task.weighted >= floor,
@@ -924,29 +1087,59 @@ function walkForwardOf(observed: readonly Observed[], floor: number, fitted: rea
   for (const { candidate } of fitted) {
     const walk = walkCandidate(candidate.model, newest, members);
     pools.set(candidate, walk.errors);
+    projects.set(candidate, walk.projects);
     predictions += walk.predictions;
     visits += walk.visits;
   }
-  return { pools, predictions, visits };
+  return { pools, projects, predictions, visits };
 }
 
-// Signed errors from the timed history, keyed by the candidates of the same fit pass.
+// Signed errors and their target projects, keyed by the candidates of the same fit pass.
 export function walkForward(
   history: readonly EstimateTask[], subscription: Subscription, floor: number, fitted: readonly Fitted[],
-): { pools: ReadonlyMap<Candidate, readonly number[]>; predictions: number; visits: number } {
+): WalkForward {
   return walkForwardOf(observedOf(history, subscription), floor, fitted);
 }
 
-function honestRange(point: ItemPoint, shifts: Shifts | undefined, pooled: boolean): ItemRange | null {
+// Compare each repo with the median of the pool that sets the range.
+export function repoOffsets(
+  errors: readonly number[], projects: readonly (string | null)[], median: number, fitCounts: ReadonlyMap<string, number>,
+): ReadonlyMap<string, number> {
+  const offsets = new Map<string, number>();
+  if (errors.length !== projects.length || !Number.isFinite(median)) return offsets;
+  const sums = new Map<string, { sum: number; count: number }>();
+  for (let i = 0; i < projects.length; i += 1) {
+    const project = projects[i];
+    if (typeof project !== "string") continue;
+    const fitCount = fitCounts.get(project);
+    if (fitCount === undefined || !Number.isSafeInteger(fitCount) || fitCount < MIN_PROJECT_TASKS) continue;
+    const error = errors[i];
+    const aggregate = sums.get(project) ?? { sum: 0, count: 0 };
+    aggregate.sum += error !== undefined && Number.isFinite(error) ? error : NaN;
+    aggregate.count += 1;
+    sums.set(project, aggregate);
+  }
+  for (const [project, { sum, count }] of sums) {
+    const offset = (count / (count + PROJECT_BLEND_TASKS)) * (sum / count - median);
+    if (Number.isFinite(offset)) offsets.set(project, clampTo(offset, REPO_OFFSET_BAND));
+  }
+  return offsets;
+}
+
+interface PoolShifts extends Shifts {
+  readonly offsets: ReadonlyMap<string, number>;
+}
+
+function honestRange(point: ItemPoint, shifts: PoolShifts | undefined, pooled: boolean): ItemRange | null {
   if (shifts === undefined) return null;
   const range = rangeAt(point.prediction, shifts, point.clamped);
   if (range === null) return null;
   const { low, typical, budget, high } = range;
   if (!(Number.isFinite(low) && low <= typical && typical <= budget && budget <= high)) return null;
-  return pooled ? { ...range, pooled } : range;
+  return { ...range, pooled, offsets: shifts.offsets };
 }
 
-function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: Shifts | undefined): FitCandidate {
+function honestCandidate(candidate: FitCandidate, own: PoolShifts | undefined, all: PoolShifts | undefined): FitCandidate {
   if (own === undefined && all === undefined) return candidate;
   return {
     ...candidate,
@@ -964,7 +1157,7 @@ function honestCandidate(candidate: FitCandidate, own: Shifts | undefined, all: 
 // range is narrower than the range that the item gets from its type or from all.
 // An item that gets no range from type or all has nothing to fall back on: the
 // fit then keeps its range, from its own walk errors or from the cold rule.
-function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups: readonly Candidate[]): FitCandidate {
+function honestFeature(candidate: FitCandidate, own: PoolShifts | undefined, groups: readonly Candidate[]): FitCandidate {
   return {
     ...candidate,
     rangeFor: (item) => {
@@ -979,12 +1172,16 @@ function honestFeature(candidate: FitCandidate, own: Shifts | undefined, groups:
 }
 
 function honestPass(pass: FitPass, floor: number): FitPass {
-  const { pools } = walkForwardOf(pass.observed, floor, pass.fitted);
-  const shifts = new Map<Candidate, Shifts>();
-  let all: Shifts | undefined;
+  const { pools, projects } = walkForwardOf(pass.observed, floor, pass.fitted);
+  const fitCounts = new Map<string, number>();
+  for (const [project, group] of pass.projectGroups.fit) fitCounts.set(project, group.length);
+  const shifts = new Map<Candidate, PoolShifts>();
+  let all: PoolShifts | undefined;
   for (const [candidate, errors] of pools) {
     if (errors.length < (isFeatureFit(candidate.model) ? MIN_FEATURE_ERRORS : MIN_ERRORS)) continue;
-    const value = shiftsOf(errors);
+    const base = shiftsOf(errors);
+    const offsets = repoOffsets(errors, projects.get(candidate) ?? [], base.typical, fitCounts);
+    const value = { ...base, offsets };
     shifts.set(candidate, value);
     if (candidate.model.kind === "all") all = value;
   }
@@ -1195,6 +1392,7 @@ export type SignalEstimate =
       // finite number above 0. Low end <= typical <= budget <= high end.
       readonly typicalPct: number | null;
       readonly budgetPct: number | null;
+      readonly guidePct?: readonly number[];
       readonly basisProject?: string;
     }
   | {
@@ -1232,7 +1430,9 @@ interface Shown {
   readonly basisProject?: string;
 }
 
-function rangedEstimate(key: string, subscription: Subscription, perPct: number, shown: Shown): SignalEstimate {
+function rangedEstimate(
+  key: string, subscription: Subscription, perPct: number, shown: Shown, guidePct: readonly number[] | undefined,
+): SignalEstimate {
   const { basis, rawRatio, low, high, open, rough } = shown;
   return {
     key,
@@ -1250,6 +1450,7 @@ function rangedEstimate(key: string, subscription: Subscription, perPct: number,
     open,
     rough,
     ...costsOf(shown.range, low, open, perPct),
+    ...(guidePct === undefined ? {} : { guidePct }),
     ...(shown.basisProject === undefined ? {} : { basisProject: shown.basisProject }),
   };
 }
@@ -1263,6 +1464,21 @@ function bestApplied(item: EstimateItem, candidates: readonly Candidate[]): Appl
   return best;
 }
 
+function shiftedRange({ range, candidate }: Applied, project: string | null, perPct: number): ItemRange {
+  const offset = project === null ? undefined : range.offsets?.get(project);
+  if (offset === undefined || offset === 0 || !Number.isFinite(offset)) return range;
+  const factor = Math.exp(clampTo(offset, REPO_OFFSET_BAND));
+  const low = range.low * factor;
+  const typical = range.typical * factor;
+  const budget = range.budget * factor;
+  const high = range.high * factor;
+  if (!(low > 0 && low <= typical && typical <= budget && budget <= high && Number.isFinite(high))) return range;
+  // A finite weighted range can still overflow or round to zero in either output unit.
+  if (!(low / perPct > 0) || !Number.isFinite(high / perPct)) return range;
+  if (!(low * candidate.rawRatio > 0) || !Number.isFinite(high * candidate.rawRatio)) return range;
+  return { ...range, low, typical, budget, high };
+}
+
 function estimateOne(
   item: EstimateItem,
   subscription: Subscription,
@@ -1270,10 +1486,11 @@ function estimateOne(
   candidates: readonly Candidate[],
   projects: ReadonlyMap<string, ProjectFit>,
   spentBase: SpentBase,
+  guideFor: ReturnType<typeof guideSearch>["costsFor"],
 ): SignalEstimate {
-  const started = spentRange(item, perPct, spentBase);
-  if (started !== null) return rangedEstimate(item.key, subscription, perPct, { ...started, rough: true });
   const project = projectOf(item.tags);
+  const started = spentRange(item, perPct, spentBase);
+  if (started !== null) return rangedEstimate(item.key, subscription, perPct, { ...started, rough: true }, guideFor(project, item, null));
   const blend = project === null ? undefined : projects.get(project);
   let basisProject: string | undefined;
   let best: Applied | null;
@@ -1287,7 +1504,8 @@ function estimateOne(
       }
     }
   } else {
-    best = bestApplied(item, candidates);
+    const shared = bestApplied(item, candidates);
+    best = shared === null ? null : { ...shared, range: shiftedRange(shared, project, perPct) };
   }
   if (best === null) return noBasis(item.key, subscription);
   // A running item has used some tokens already, so its low end cannot be less.
@@ -1306,7 +1524,7 @@ function estimateOne(
     open,
     rough: open || best.range.clamped || best.range.pooled,
     ...(basisProject === undefined ? {} : { basisProject }),
-  });
+  }, guideFor(project, item, best.candidate.model));
 }
 
 // The typical cost is at least the low end. The budget is at least the typical
@@ -1399,9 +1617,11 @@ function spentRange(item: EstimateItem, perPct: number, base: SpentBase): Omit<S
 // has a typical cost (the median) and a budget cost (the 80th percentile). The
 // percent and raw ranges have the same factors. With no ready calibration there
 // is no basis. A finished task under FIT_FLOOR_PCT of the week gives no walk
-// error and stays out of the fit. A project
-// that wins the gate uses its rank range or a better shared feature fit. A running
-// item that has used SPENT_START_PCT of the week or more takes the spent basis.
+// error and stays out of the fit. A project that wins the gate uses its rank
+// range or a better shared feature fit. Otherwise a shared walk range can shift
+// by the bounded offset of the repo. A running item that has used SPENT_START_PCT
+// of the week or more takes the spent basis. Each range can show up to GUIDE_SIZE
+// past costs of the same repo at or above the fit floor.
 export function estimateFromSignals(
   items: readonly EstimateItem[],
   history: readonly EstimateTask[],
@@ -1415,7 +1635,8 @@ export function estimateFromSignals(
   const candidates = pass.fitted.map(({ candidate }) => candidate);
   const projects = projectFitsOf(pass);
   const spentBase = spentBaseOf(pass.observed);
-  return items.map((item) => estimateOne(item, subscription, perPct, candidates, projects, spentBase));
+  const { costsFor } = guideSearch(pass.projectGroups.rank, items, perPct);
+  return items.map((item) => estimateOne(item, subscription, perPct, candidates, projects, spentBase, costsFor));
 }
 
 
@@ -1604,7 +1825,7 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
-export const ESTIMATOR_VERSION = 3;
+export const ESTIMATOR_VERSION = 4;
 
 interface EstimateLogLineBase {
   // Epoch milliseconds.

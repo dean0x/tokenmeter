@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
@@ -446,17 +448,45 @@ test("failed or stale limits do not qualify a percent bracket", () => {
   });
 });
 
+test("Codex shared token estimates use the repo offset from their own history", () => {
+  const history = Array.from({ length: 30 }, (_, i) => {
+    const entry = task(i, START - (30 - i) * 120 * MIN);
+    const codex = totalsOf([100 + i]);
+    return { ...entry, tags: i % 3 === 2 ? { repo: "alpha" } : {}, totals: { claude: zero, codex } };
+  });
+  const configured = input(history, []);
+  const calibration: Calibration = { ready: true, perPctWeighted: 100, intervals: 5, confidence: "high", label: CALIBRATION_LABEL };
+  const analysis = { ...configured.analysis, subscriptions: configured.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
+  const openItems = [item, { ...item, key: "scoped", tags: { repo: "alpha" } }];
+  const { data } = buildStatus({ ...configured, analysis, openItems });
+  const [base, shifted] = data.provider_estimates?.filter(({ subscription }) => subscription === "codex") ?? [];
+  assert.ok(base?.typical && shifted?.typical && base.low && shifted.low && base.high && shifted.high);
+  assert.equal(shifted.basis, "tokens");
+  const factor = shifted.typical / base.typical;
+  assert.ok(Math.abs(factor - 1) > 1e-4);
+  assert.ok(Math.abs(shifted.low / base.low - factor) < 1e-9);
+  assert.ok(Math.abs(shifted.high / base.high - factor) < 1e-9);
+});
+
 test("TP-49/50/93: Codex shows the token median and the queue mean without a change to Claude bytes", () => {
   const history = [100, 200, 300, 400, 1000].map((value, i) => {
     const entry = task(i);
     const totals = totalsOf([value]);
-    return { ...entry, totals: { claude: totals, codex: totals } };
+    return { ...entry, tags: { ...entry.tags, repo: "alpha" }, totals: { claude: totals, codex: totals } };
   });
   const configured = input(history, brackets(history));
   const calibration: Calibration = { ready: true, perPctWeighted: 100, intervals: 5, confidence: "high", label: CALIBRATION_LABEL };
   const analysis = { ...configured.analysis, subscriptions: configured.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
-  const before = buildStatus({ ...configured, analysis, providers: { ...configured.providers, switches: {} } });
-  const after = buildStatus({ ...configured, analysis });
+  const openItems = [{ ...item, tags: { ...item.tags, repo: "alpha" } }];
+  const before = buildStatus({ ...configured, openItems, analysis, providers: { ...configured.providers, switches: {} } });
+  const after = buildStatus({ ...configured, openItems, analysis });
+  assert.partialDeepStrictEqual(after.data.estimates[0], { guide_pct: [10, 4, 3] });
+  const codex = after.data.provider_estimates?.find(({ subscription }) => subscription === "codex");
+  assert.ok(codex);
+  assert.equal(Object.hasOwn(codex, "guide_pct"), false);
+  assert.equal(Object.hasOwn(codex, "guidePct"), false);
+  assert.ok(after.logLines.length > 0);
+  assert.ok(after.logLines.every((line) => !Object.hasOwn(line, "guidePct") && !Object.hasOwn(line, "guide_pct")));
   const legacy = (built: typeof before) => JSON.stringify([built.data.estimates, built.data.queue, built.data.self_check, built.logLines]);
   assert.equal(legacy(after), legacy(before));
   assert.partialDeepStrictEqual(after.data.provider_estimates?.find(({ subscription }) => subscription === "codex"), {

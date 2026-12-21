@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { ROUTES, ok } from "../src/core.ts";

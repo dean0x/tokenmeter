@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the commands (plan 3.5, 3.6, 3.10). TP-1 (the status side), TP-14,
 // TP-17 (flags and the data folder) and TP-18 (the error and empty states). The
 // estimate log and the self-check in collect: TP-19 to TP-22, TP-27 to TP-29,
@@ -1580,6 +1582,8 @@ const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
 const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
 // Three windows with 16 long family names each, plus the limits.
 const USAGE_FIELDS_OUTPUT_CEILING_BYTES = 18 * 1024;
+// Up to three guide costs of the longest accepted form in each of 500 rows.
+const GUIDES_OUTPUT_CEILING_BYTES = 44 * 1024;
 const MIN_PERIOD_ROOM_BYTES = 60 * 1024;
 const LONG_PROJECTS = Array.from({ length: 8 }, (_, i) => `alpha${i}`.padEnd(64, "a"));
 
@@ -1595,7 +1599,43 @@ function plantProjectChecks(path: string): object {
   return projects;
 }
 
-test("TP-64/132: 500 long project estimates keep the snapshot and output within their byte budgets", async (t) => {
+// At 1e-6 JSON keeps five zeros before 17 significant digits: 24 bytes, one more than Number.MAX_VALUE.
+const LONGEST_COST = 1.0000000000000002e-6;
+const WORST_GUIDE = [LONGEST_COST, LONGEST_COST, LONGEST_COST] as const;
+
+function plantWorstGuides(path: string): void {
+  const snapshot = JSON.parse(readFileSync(path, "utf8")) as { readonly data: StatusData };
+  const estimates = snapshot.data.estimates.map((row) => ({ ...row, guide_pct: WORST_GUIDE }));
+  writeFileSync(path, JSON.stringify({ ...snapshot, data: { ...snapshot.data, estimates } }), { mode: 0o600 });
+}
+
+function checkFixedOutput(run: Run, command: string) {
+  const fixedData = { ...run.env.data, periods: null, periods_error: null };
+  const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
+  const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
+  assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
+  assert.equal(provider_queue.length, 4);
+  assert.ok(Array.isArray(self_check_by_provider));
+  const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
+  assert.ok(rolling && limits, command);
+  assert.equal(rolling.d30.models.length, 16);
+  assert.equal(rolling.d30.models_other.count, 1_184);
+  const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
+  const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
+  assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
+  // Route fields extend the output at the top level and in each model and task.
+  const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
+  const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
+    ...rest,
+    models: models.map(({ route, routes, ...model }) => model),
+    tasks: tasks.map(({ routes, ...task }) => task),
+  } })) + 1;
+  const routeBytes = beforeUsage - earlier;
+  assert.ok(routeBytes <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${routeBytes} bytes`);
+  return { fixed, earlier, usageBytes, routeBytes };
+}
+
+test("TP-64/132: 500 long project estimates with full guides keep the snapshot and output within their byte budgets", async (t) => {
   const w = makeWorld(t);
   const alpha = "alpha".padEnd(64, "a");
   const beta = "beta".padEnd(64, "b");
@@ -1608,51 +1648,46 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
   const path = join(dataDir(w), "status.json");
   const collected = statSync(path).size;
   const projects = plantProjectChecks(path);
+  const checked = statSync(path).size;
+  plantWorstGuides(path);
   const stored = statSync(path).size;
-  t.diagnostic(`status.json: ${collected} bytes collected, ${stored} bytes with project checks`);
-  assert.ok(collected <= MIB && stored <= MIB, `status.json is ${stored} bytes`);
+  t.diagnostic(`status.json: ${collected} bytes collected, ${checked} with project checks, ${stored} with full guides`);
   plantWorstPeriods(w);
 
   for (const command of ["status", "usage"] as const) {
     const run = await cli(w, [command]);
     assert.equal(run.code, 0, run.text.slice(0, 200));
-    const { periods, estimates, queue, self_check, subscriptions: [, codex] } = run.env.data;
+    const { estimates: rows }: StatusData = run.env.data;
+    assert.equal(rows.length, SYNC_MAX_OPEN_ITEMS);
+    const estimates = rows.map((row) => {
+      assert.ok(row.basis !== "none", `${command}: ${row.key} has a range`);
+      assert.deepEqual(row.guide_pct, WORST_GUIDE, `${command}: ${row.key} keeps its full guide`);
+      return row;
+    });
+    const { periods, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const fixedData = { ...run.env.data, periods: null, periods_error: null };
-    const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
-    const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
-    assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
-    assert.equal(provider_queue.length, 4);
-    assert.ok(Array.isArray(self_check_by_provider));
-    const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
-    assert.ok(rolling && limits, command);
-    assert.equal(rolling.d30.models.length, 16);
-    assert.equal(rolling.d30.models_other.count, 1_184);
-    const beforeUsage = Buffer.byteLength(JSON.stringify({ ...run.env, data: withoutUsage })) + 1;
-    const usageBytes = Buffer.byteLength(JSON.stringify(legacyData)) - Buffer.byteLength(JSON.stringify(withoutUsage));
-    assert.ok(usageBytes <= USAGE_FIELDS_OUTPUT_CEILING_BYTES, `usage fields: ${usageBytes} bytes`);
-    // Route fields extend the output at the top level and in each model and task.
-    const { routes, models, tasks, ...rest }: StatusOutputData = withoutUsage;
-    const earlier = Buffer.byteLength(JSON.stringify({ ...run.env, data: {
-      ...rest,
-      models: models.map(({ route, routes, ...model }) => model),
-      tasks: tasks.map(({ routes, ...task }) => task),
-    } })) + 1;
-    assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes: ${earlier} bytes`);
-    assert.ok(beforeUsage - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${beforeUsage - earlier} bytes`);
+    const { fixed, earlier, usageBytes, routeBytes } = checkFixedOutput(run, command);
+    const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
+    const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
+    assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
+    const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, usage=${usageBytes}, routes=${beforeUsage - earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    t.diagnostic(`${command}: fixed=${fixed}, fixed_with_guides=${earlier}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    const fixedWithoutGuides = earlier - guideBytes;
+    assert.ok(fixedWithoutGuides <= FIXED_OUTPUT_CEILING_BYTES, `fixed part without guides: ${fixedWithoutGuides} bytes`);
+    assert.ok(guideBytes <= GUIDES_OUTPUT_CEILING_BYTES, `guide fields: ${guideBytes} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
     assert.equal(periods.cut.months, 0);
     assert.ok(periods.weeks.length > 0, "the output keeps recent weeks");
-    assert.ok(STATUS_OUTPUT_MAX_BYTES - fixed >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${STATUS_OUTPUT_MAX_BYTES - fixed} bytes`);
+    assert.ok(periodRoom >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${periodRoom} bytes`);
     assert.deepEqual(self_check.projects, projects);
-    assert.deepEqual(estimates.map((row: Record<string, unknown>) => [row.key, row.basis_project]), open.map((item) => [item.key, item.tags.project]));
+    assert.deepEqual(estimates.map(({ key, basis_project }) => [key, basis_project]), open.map((item) => [item.key, item.tags.project]));
     assert.equal(queue.count, SYNC_MAX_OPEN_ITEMS, "the queue counts every item");
   }
+  assert.ok(collected <= MIB && stored <= MIB, `status.json is ${stored} bytes`);
 });
 
 // Days 2026-11-01 and 2026-11-02 beside the collected 2026-11-03.
@@ -2081,6 +2116,8 @@ interface CostTask {
   readonly features?: Readonly<Record<string, number>>;
   // A running task has an open window.
   readonly running?: boolean;
+  // When the window starts, if not at 07:00.
+  readonly startAt?: string;
   // When the window ends, if not at 09:00. A window that ended less than the
   // freeze delay before NOW is not frozen by the collect.
   readonly endAt?: string;
@@ -2095,13 +2132,14 @@ function weightedOf(task: CostTask): number {
 // One Claude row and one window for each task, each in its own folder, so the
 // tasks share no tokens. Returns the windows to sync.
 function seedCostTasks(w: World, tasks: readonly CostTask[]): object[] {
-  const rows = tasks.map((task, index) =>
-    claudeLine({ id: `cost${index}`, at: "2026-11-03T08:00:00Z", model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost }),
-  );
+  const rows = tasks.map((task, index) => {
+    const at = task.startAt === undefined ? "2026-11-03T08:00:00Z" : new Date(Date.parse(task.startAt) + MINUTE_MS).toISOString();
+    return claudeLine({ id: `cost${index}`, at, model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost });
+  });
   put(claudeFile(w, "sess-costs"), rows.join(""));
   return tasks.map((task, index) => ({
     label: task.label,
-    start: "2026-11-03T07:00:00Z",
+    start: task.startAt ?? "2026-11-03T07:00:00Z",
     ...(task.running === true ? {} : { end: task.endAt ?? "2026-11-03T09:00:00Z" }),
     match: { folders: [`/work/c${index}`] },
     tags: task.tags ?? {},
@@ -2146,6 +2184,52 @@ test("TP-116/118/123: status and estimate show the project basis, and an unchang
   assert.deepEqual(lines.map((line) => line["basis_project"]), ["alpha", "beta", null]);
   await collectOk(w);
   assert.deepEqual(storedLines(w), lines);
+});
+
+test("status and estimate show the same shifted shared range and past costs", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
+  const [low, middle, high] = [1000, 2000, 4000];
+  const seed = [low, middle, high];
+  const tagged = [high, middle, low, low, middle, middle, high, high, high];
+  const untagged = [
+    low, low, low, low, low, low, low, low,
+    middle, middle, middle, middle,
+    high, high, high, high, high, high,
+  ];
+  const tasks = [...seed, ...tagged, ...untagged].map((cost, i): CostTask => {
+    const start = NOW - (i < seed.length ? 4 : 2) * HOUR_MS;
+    return {
+      label: `T${String(i).padStart(2, "0")}`, cost: cost - ROW_OUTPUT_WEIGHTED,
+      tags: i >= seed.length && i < seed.length + tagged.length ? { repo: "alpha" } : {},
+      startAt: new Date(start).toISOString(), endAt: new Date(start + 5 * MINUTE_MS).toISOString(),
+    };
+  });
+  await syncCostTasks(w, tasks, items, 100);
+  await collectOk(w);
+
+  const status = await dataOf(w, "status");
+  const estimate = await cli(w, ["estimate"], { stdin: JSON.stringify({ items }) });
+  assert.equal(estimate.code, 0, estimate.text);
+  const [shifted, shared]: StatusData["estimates"] = status.estimates;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.deepEqual([shifted.basis_name, shared.basis_name, shifted.basis_project], ["all", "all", null]);
+
+  // All targets use only the three seeds and predict middle. The pool median
+  // error is zero. Alpha has two low and four high errors, for a sum of log(4).
+  const factor = (high / middle) ** (2 / (tagged.length + 9));
+  for (const field of ["low_pct", "typical_pct", "budget_pct", "high_pct"] as const) {
+    const base = shared[field];
+    const value = shifted[field];
+    assert.ok(base !== null && value !== null, field);
+    near(value / base, factor, field);
+  }
+  const perPct = status.subscriptions[0].calibration.per_pct_weighted;
+  assert.deepEqual(shifted.guide_pct, tagged.slice(0, 3).map((cost) => cost / perPct));
+  const [direct]: StatusData["estimates"] = estimate.env.data.estimates;
+  assert.ok(direct?.basis === "wide");
+  assert.deepEqual(direct.guide_pct, shifted.guide_pct);
+  assert.deepEqual(estimate.env.data.estimates, status.estimates);
 });
 
 function near(actual: number, expected: number, message: string): void {
@@ -2204,7 +2288,7 @@ test("TP-60: three finished tasks and two open items: each row keeps its old key
   // = 3605. P50 is at 1: 2005. P80 is at 1.6: 2005 + 0.6 * 2000 = 3205.
   assert.deepEqual(estimates.map((row: { key: string }) => row.key), ["A", "B"]);
   for (const row of estimates) {
-    assert.deepEqual(Object.keys(row), [...OLD_ESTIMATE_KEYS, "typical_pct", "budget_pct", "basis_project"], row.key);
+    assert.deepEqual(Object.keys(row), [...OLD_ESTIMATE_KEYS, "typical_pct", "budget_pct", "guide_pct", "basis_project"], row.key);
     assert.deepEqual([row.subscription, row.basis, row.basis_name, row.count], ["claude", "wide", "all", 3], row.key);
     near(row.low_pct, 1205 / perPct, `${row.key} low`);
     near(row.high_pct, 3605 / perPct, `${row.key} high`);
@@ -2393,7 +2477,7 @@ test("estimate: three finished tasks of different costs give a wide range over a
     near(estimate.budget_pct, 3205 / perPct, `${estimate.key} budget`);
     assert.deepEqual(
       Object.keys(estimate),
-      ["key", "subscription", "basis", "basis_name", "low_pct", "high_pct", "raw_low", "raw_high", "count", "typical_pct", "budget_pct", "basis_project"],
+      ["key", "subscription", "basis", "basis_name", "low_pct", "high_pct", "raw_low", "raw_high", "count", "typical_pct", "budget_pct", "guide_pct", "basis_project"],
       estimate.key,
     );
   }

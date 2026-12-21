@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the shares of a task in the status JSON (T2, T3): the tokens inside
 // today, the week and the month, the part of the subscription's week, and the
 // pool. The function under test is pure: it takes the status data and the pool
@@ -884,6 +886,7 @@ test("TP-18: an estimate carries the basis name next to the basis word", () => {
     count: 9,
     typical_pct: 2,
     budget_pct: 3,
+    guide_pct: null,
     basis_project: null,
   });
   assert.deepEqual(Object.keys(json), [
@@ -898,6 +901,7 @@ test("TP-18: an estimate carries the basis name next to the basis word", () => {
     "count",
     "typical_pct",
     "budget_pct",
+    "guide_pct",
     "basis_project",
   ]);
 });
@@ -926,6 +930,7 @@ test("TP-14: an open range shows its low end and no high end, and reads rough wi
     count: 9,
     typical_pct: null,
     budget_pct: null,
+    guide_pct: null,
     basis_project: null,
   });
 });
@@ -944,6 +949,7 @@ test("a clamped range reads rough: basis wide, the basis name and both ends kept
     count: 9,
     typical_pct: 2,
     budget_pct: 3,
+    guide_pct: null,
     basis_project: null,
   });
   assert.equal(estimateJson(RANGED).basis, "similar", "the control: a range that is not rough keeps its word");
@@ -983,13 +989,14 @@ test("TP-18: an estimate from an older snapshot reads its basis name as null and
     count: 3,
     typical_pct: null,
     budget_pct: null,
+    guide_pct: null,
     basis_project: null,
   });
 });
 
 test("TP-29: a ranged row has typical_pct and budget_pct after count, a no basis row has neither key, an open row has both null", () => {
   const json = estimateJson(RANGED);
-  assert.deepEqual(Object.keys(json).slice(-4), ["count", "typical_pct", "budget_pct", "basis_project"]);
+  assert.deepEqual(Object.keys(json).slice(-5), ["count", "typical_pct", "budget_pct", "guide_pct", "basis_project"]);
   assert.deepEqual([json.basis !== "none" && json.typical_pct, json.basis !== "none" && json.budget_pct], [2, 3]);
 
   const none = estimateJson({ key: "N", subscription: "claude", basis: "none", basisName: "none", label: "no basis yet" });
@@ -1028,6 +1035,7 @@ test("TP-45: an item on the spent basis with fewer than 5 tasks at or over its c
     count: 1,
     typical_pct: null,
     budget_pct: null,
+    guide_pct: null,
     basis_project: null,
   });
 });
@@ -1046,6 +1054,26 @@ function readRows(rows: readonly object[]): readonly EstimateJson[] {
   return refreshShares({ ...data([], []), estimates: rows as unknown as readonly EstimateJson[] }, SEPARATE, NOW).estimates;
 }
 
+test("a guide round trips in a new array before the project key, even on an open range", () => {
+  const guide = [8, 0.2, 8];
+  const row = estimateJson({ ...RANGED, open: true, rough: true, guidePct: guide, basisProject: "alpha" });
+  const [read] = readRows([row]);
+  assert.ok(read?.basis !== undefined && read.basis !== "none");
+  assert.deepEqual(Object.keys(read).slice(-3), ["budget_pct", "guide_pct", "basis_project"]);
+  assert.deepEqual(read.guide_pct, guide);
+  assert.notEqual(read.guide_pct, guide);
+  assert.equal(read.basis_project, "alpha");
+});
+
+test("the reader accepts only one to three positive finite guide costs and keeps the rest of the row", () => {
+  const row = { ...TYPICAL_BUDGET_ROW, typical_pct: 2, budget_pct: 3, basis_project: "alpha" };
+  const bad: readonly unknown[] = [[], [1, 2, 3, 4], [1, 0], [-1], ["1"], [Number.NaN],
+    [Number.POSITIVE_INFINITY], [null], [1, { cost: 2 }], Array(1), { 0: 1, length: 1 }, "[1]", 1, null];
+  const valid = [{ ...row, guide_pct: [Number.MAX_VALUE] }, { ...row, guide_pct: [2, 1] }];
+  const input = [row, ...bad.map((guide_pct) => ({ ...row, guide_pct })), ...valid];
+  assert.deepEqual(readRows(input), [...[row, ...bad].map(() => ({ ...row, guide_pct: null })), ...valid]);
+});
+
 test("TP-116: a project estimate ends with its project and keeps the wide basis and all name", () => {
   const row = estimateJson({ ...RANGED, basis: "wide", basisName: "all", basisProject: "alpha" });
   assert.deepEqual([row.basis, row.basis_name, Object.entries(row).at(-1)], ["wide", "all", ["basis_project", "alpha"]]);
@@ -1054,7 +1082,7 @@ test("TP-116: a project estimate ends with its project and keeps the wide basis 
 test("TP-117: the snapshot reader keeps a valid project and replaces an absent or invalid project with null", () => {
   const row = { ...TYPICAL_BUDGET_ROW, typical_pct: 2, budget_pct: 3 };
   const input = [row, { ...row, basis_project: "alpha" }, { ...row, basis_project: "has space" }, { ...row, basis_project: 7 }];
-  assert.deepEqual(readRows(input), [null, "alpha", null, null].map((basis_project) => ({ ...row, basis_project })));
+  assert.deepEqual(readRows(input), [null, "alpha", null, null].map((basis_project) => ({ ...row, guide_pct: null, basis_project })));
 });
 
 function pairOf(row: EstimateJson | undefined): readonly unknown[] {
@@ -1093,7 +1121,7 @@ test("a typical cost under low_pct, or a budget cost over high_pct, reads both c
   ];
   const read = readRows(rows);
   assert.deepEqual(read.map(pairOf), rows.map(() => [null, null]));
-  assert.deepEqual(read, rows.map((row) => ({ ...row, typical_pct: null, budget_pct: null, basis_project: null })));
+  assert.deepEqual(read, rows.map((row) => ({ ...row, typical_pct: null, budget_pct: null, guide_pct: null, basis_project: null })));
 });
 
 test("a typical and a budget cost in full order with the range keep both, also when they equal an end of the range", () => {
@@ -1105,7 +1133,7 @@ test("a typical and a budget cost in full order with the range keep both, also w
   ];
   const rows = pairs.map(([typical, budget]) => ({ ...TYPICAL_BUDGET_ROW, typical_pct: typical, budget_pct: budget }));
   assert.deepEqual(readRows(rows).map(pairOf), pairs);
-  assert.deepEqual(readRows(rows), rows.map((row) => ({ ...row, basis_project: null })));
+  assert.deepEqual(readRows(rows), rows.map((row) => ({ ...row, guide_pct: null, basis_project: null })));
 });
 
 test("TP-30: an open row, with high_pct null, reads both typical_pct and budget_pct as null whatever they hold", () => {
@@ -1115,11 +1143,11 @@ test("TP-30: an open row, with high_pct null, reads both typical_pct and budget_
 
 test("TP-31: a row from an older build, with neither field, reads both as null and keeps its other values", () => {
   const read = readRows([TYPICAL_BUDGET_ROW]);
-  assert.deepEqual(read[0], { ...TYPICAL_BUDGET_ROW, typical_pct: null, budget_pct: null, basis_project: null });
+  assert.deepEqual(read[0], { ...TYPICAL_BUDGET_ROW, typical_pct: null, budget_pct: null, guide_pct: null, basis_project: null });
 });
 
 test("TP-30: a no basis row stays without the two keys after a refresh", () => {
-  const read = readRows([{ key: "N", subscription: "claude", basis: "none", basis_name: "none", typical_pct: 2, budget_pct: 3 }]);
+  const read = readRows([{ key: "N", subscription: "claude", basis: "none", basis_name: "none", typical_pct: 2, budget_pct: 3, guide_pct: [1] }]);
   assert.deepEqual(read[0], { key: "N", subscription: "claude", basis: "none", basis_name: "none" });
 });
 
@@ -1694,6 +1722,30 @@ test("the snapshot reader accepts exactly the model limit and refuses one more v
   assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
 });
 
+test("the snapshot reader accepts 500 estimates and refuses 501", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = legacyStatusFixture();
+  const estimates = Array.from({ length: SYNC_MAX_OPEN_ITEMS + 1 }, (_, i) => ({
+    key: `estimate-${i}`, subscription: "claude", basis: "wide", basis_name: "all",
+    low_pct: 1, high_pct: 4, raw_low: 10, raw_high: 40, count: 18,
+    typical_pct: 2, budget_pct: 3, guide_pct: [-1], basis_project: null,
+  }));
+  const read = (rows: typeof estimates) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, stopped: null, report,
+      data: { ...data, estimates: rows } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  const allowed = read(estimates.slice(0, SYNC_MAX_OPEN_ITEMS));
+  assert.ok(allowed.ok && allowed.value?.data);
+  const normalized = refreshShares(allowed.value.data, SEPARATE, NOW);
+  assert.deepEqual(normalized.estimates, estimates.slice(0, SYNC_MAX_OPEN_ITEMS).map((row) => ({ ...row, guide_pct: null })));
+
+  const excess = read(estimates);
+  assert.equal(excess.ok ? null : excess.error.code, "store_corrupt");
+});
+
 const SAVED_PROVIDER_FIELDS = {
   provider_estimates: [{ key: "next", subscription: "kimi", main: true, reason: null, basis: "tokens",
     unit: "weighted_tokens", low: 100, typical: 200, high: 300, spent: null, n: 5 }],
@@ -1841,6 +1893,32 @@ function builtSelfCheck(lines: readonly EstimateLogLine[], entries: readonly Tas
   assert.ok(check !== null, "the self_check is missing");
   return check;
 }
+
+test("an extreme self-check or a damaged log cannot change a repo estimate", () => {
+  const calibration = { ready: true, perPctWeighted: 100, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
+  const entries = history(Array.from({ length: 30 }, (_, i) => 100 + i)).map((entry, i) =>
+    i % 3 === 2 ? { ...entry, tags: { repo: "alpha" } } : entry);
+  const items = [{ key: "next", tags: { repo: "alpha" }, features: {} }, { key: "shared", tags: {}, features: {} }];
+  const expected = estimateFromSignals(items, entries, { claude: calibration, codex: calibration }).map(estimateJson);
+  const [shifted, shared] = expected;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.equal(shifted.basis_project, null);
+  assert.notEqual(shifted.high_pct, shared.high_pct);
+  assert.deepEqual(Object.keys(shifted), Object.keys(shared));
+
+  const lines = entries.map((_, i) => ({ ...lineBefore(i, "plan"), basis: "wide" as const, low: 1e12, high: 2e12 }));
+  const input = buildInput(lines, entries);
+  const subscriptions = input.analysis.subscriptions.map((sub) => ({ ...sub, calibration }));
+  const build = (damaged: boolean) => buildStatus({ ...input, analysis: { ...input.analysis, subscriptions },
+    openItems: items, estimateLog: { lines, damaged } }).data;
+  const scored = build(false);
+  const damaged = build(true);
+  assert.ok((scored.self_check?.bias ?? 0) > 1e9);
+  assert.equal(damaged.self_check?.bias, null);
+  assert.deepEqual(scored.estimates, expected);
+  assert.deepEqual(damaged.estimates, expected);
+  assert.deepEqual(refreshShares({ ...scored, self_check: damaged.self_check }, SEPARATE, NOW).estimates, expected);
+});
 
 test("a built self_check leaves the tasks under the fit floor out of its numbers and counts them in under_floor", () => {
   // 1 percent of the week is 1,000 weighted tokens, so the floor is 100. The range of each line is 100 to 400.
@@ -2115,8 +2193,8 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
 
   assert.deepEqual(Object.keys(read), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates", "self_check", "pool", "queue", "queue_by_source"]);
   assert.equal(read.queue, null);
-  assert.deepEqual(read.estimates, [{ ...ranged, typical_pct: null, budget_pct: null, basis_project: null }, none]);
-  assert.deepEqual(Object.keys(read.estimates[0] ?? {}), [...Object.keys(ranged), "typical_pct", "budget_pct", "basis_project"]);
+  assert.deepEqual(read.estimates, [{ ...ranged, typical_pct: null, budget_pct: null, guide_pct: null, basis_project: null }, none]);
+  assert.deepEqual(Object.keys(read.estimates[0] ?? {}), [...Object.keys(ranged), "typical_pct", "budget_pct", "guide_pct", "basis_project"]);
   assert.deepEqual(read.self_check, { ...stage, width: null, useful_rate: null, under_floor: null, stages: { plan: { ...stage, width: null, useful_rate: null } }, projects: null });
   assert.deepEqual(Object.keys(read.self_check ?? {}), SELF_CHECK_KEYS);
   assert.deepEqual([read.version, read.written_at, read.pool], [1, START + HOUR, { mode: "separate" }]);

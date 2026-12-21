@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the per-day totals: the day rows that collect keeps next to the 15
 // minute rows, the one-time backfill from the logs, and the days file.
 //

@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the periods, the token totals, the calibration and the forecast
 // (plan 3.5, section 4, step 6). TP-2, TP-3 (the period and model split) and TP-5,
 // with the time zone cases for the two DST changes of Europe/Berlin in 2026.

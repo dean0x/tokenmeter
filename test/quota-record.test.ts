@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the quota samples, the record pass-through and the bin shim
 // (plan 3.1, 3.8, section 6). TP-15, and the record side of TP-1.
 //

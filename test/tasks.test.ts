@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the task windows, the attribution, the freeze, the week shares and
 // the open-item estimates (plan 3.7, B3, B1, step 7). TP-6, TP-7 and the tasks
 // part of TP-17.

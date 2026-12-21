@@ -1,10 +1,12 @@
+import "./isolate.ts";
+
 // Tests for the periods of the status output: the day rows added into days,
 // weeks and months. The zone is injected, so no test changes the TZ of the test
 // process.
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import {
@@ -30,7 +32,10 @@ import { DAYS_FILE, DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
-import { type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
+import { GUIDE_SIZE } from "../src/estimator.ts";
+import type { ProviderEstimate } from "../src/provider-estimates.ts";
+import { STATUS_FILE, type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
+import { FILE_CAPS } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -502,8 +507,58 @@ test("TP-24: worst-case usage output fits its cap and counts omitted weeks", asy
   assert.deepEqual(weeks.map((row: unknown) => asRow(row)?.["start"]), starts(whole.weeks.slice(omitted)));
 });
 
+test("the snapshot and usage keep all estimates and guides at the combined row limits", async (t) => {
+  const { dataDir, io, output, snapshot } = await usageWorld(t);
+  const fields = fullEstimateFields();
+
+  assert.deepEqual(writeSnapshot(dataDir, { ...snapshot, data: { ...snapshot.data, ...fields } }, io.deps), { ok: true, value: null });
+  assert.ok(statSync(join(dataDir, STATUS_FILE)).size <= FILE_CAPS.status);
+  const saved = must(readSnapshot(dataDir, io.deps));
+  assert.ok(saved?.data);
+  assertRankedPrefix(saved.data.models, fields.models);
+  assert.ok(saved.data.models.length < fields.models.length);
+  assert.deepEqual(saved.data.estimates, fields.estimates);
+  assert.deepEqual(saved.data.provider_estimates, fields.provider_estimates);
+
+  await assertSizedUsage(io, output, fields, saved.data.models);
+});
+
+test("usage fits models from a snapshot that fits on disk but not in the reply", async (t) => {
+  const { dataDir, io, output, snapshot } = await usageWorld(t);
+  const fields = fullEstimateFields(123_456_789);
+  must(writeSnapshot(dataDir, { ...snapshot, data: { ...snapshot.data, ...fields } }, io.deps));
+  const saved = must(readSnapshot(dataDir, io.deps));
+  assert.equal(saved?.data?.models.length, SNAPSHOT_MAX_MODELS);
+
+  await assertSizedUsage(io, output, fields, fields.models);
+});
+
+function assertRankedPrefix(kept: readonly unknown[], ranked: readonly ModelJson[]): void {
+  assert.ok(kept.length > 0);
+  assert.deepEqual(kept, ranked.slice(0, kept.length));
+}
+
+async function assertSizedUsage(io: CliIo, output: string[], fields: ReturnType<typeof fullEstimateFields>, ranked: readonly ModelJson[]) {
+  assert.equal(await runCli(["usage", "--week-start", "sun"], io), 0, output.join("").slice(0, 200));
+  const text = output.join("");
+  const bytes = Buffer.byteLength(text);
+  assert.ok(bytes <= STATUS_OUTPUT_MAX_BYTES, `usage: ${bytes} bytes`);
+  const data = asRow(asRow(must(parseJson(text)))?.["data"]);
+  const models: unknown = data?.["models"];
+  assert.ok(Array.isArray(models) && models.length < ranked.length);
+  assertRankedPrefix(models, ranked);
+  assert.deepEqual(data?.["estimates"], fields.estimates);
+  assert.deepEqual(data?.["provider_estimates"], fields.provider_estimates);
+}
+
 // Use the full model list and the full set of long project estimates together.
 async function wideUsageSnapshot(t: TestContext) {
+  const { dataDir, io, output, snapshot } = await usageWorld(t);
+  must(writeSnapshot(dataDir, { ...snapshot, data: { ...snapshot.data, ...wideUsageFields() } }, io.deps));
+  return { dataDir, io, output };
+}
+
+async function usageWorld(t: TestContext) {
   const sb = makeSandbox(t);
   const claude = sb.path("src-claude");
   const codex = sb.path("src-codex");
@@ -520,12 +575,10 @@ async function wideUsageSnapshot(t: TestContext) {
   output.length = 0;
   const snapshot = must(readSnapshot(sb.dataDir, deps));
   assert.ok(snapshot?.data);
-  must(writeSnapshot(sb.dataDir, { ...snapshot, data: { ...snapshot.data, ...wideUsageFields() } }, deps));
-  return { dataDir: sb.dataDir, io, output };
+  return { dataDir: sb.dataDir, io, output, snapshot: { ...snapshot, data: snapshot.data } };
 }
 
-function wideUsageFields() {
-  const max = Number.MAX_SAFE_INTEGER;
+function wideUsageFields(max = Number.MAX_SAFE_INTEGER) {
   const columns = {
     input: max, cache_write: max, cache_write_1h: max, cache_read: max, output: max, weighted: 9_349_999_962.6,
   };
@@ -535,15 +588,39 @@ function wideUsageFields() {
     today: columns, week: columns, month: columns,
     routes: Object.fromEntries(ROUTES.map((id) => [id, routeRaw])),
   }));
-  const estimates: EstimateJson[] = Array.from({ length: SYNC_MAX_OPEN_ITEMS }, (_, i) => ({
+  const estimates = Array.from({ length: SYNC_MAX_OPEN_ITEMS }, (_, i) => ({
     key: `estimate-${i}`.padEnd(64, "x"), subscription: "claude", basis: "similar",
     basis_name: "feature".padEnd(FEATURE_NAME_MAX, "x"),
     basis_project: "project".padEnd(64, "x"), count: 5,
     low_pct: 0.123_456_789_012_345_67, typical_pct: 0.234_567_890_123_456_7,
-    budget_pct: 0.345_678_901_234_567_8, high_pct: 0.456_789_012_345_678_9,
+    budget_pct: 0.345_678_901_234_567_8, guide_pct: null, high_pct: 0.456_789_012_345_678_9,
     raw_low: 123_456_789, raw_high: 456_789_012,
-  }));
+  } satisfies EstimateJson));
   return { models, estimates };
+}
+
+function fullEstimateFields(modelTokens?: number) {
+  const { models, estimates } = wideUsageFields(modelTokens);
+  const cost = 1.0000000000000002e-6;
+  const guide = Array.from({ length: GUIDE_SIZE }, () => cost);
+  const raw = 1_234_567_890_123_456;
+  const tokens = { main: false, basis: "tokens", unit: "weighted_tokens", reason: null,
+    low: raw, typical: raw, high: raw, spent: null, n: 18 } as const;
+  return {
+    models,
+    estimates: estimates.map((row) => ({
+      ...row, basis: "wide" as const, basis_name: "all", count: 18, low_pct: cost, high_pct: cost,
+      raw_low: raw, raw_high: raw, typical_pct: cost, budget_pct: cost, guide_pct: guide,
+    })),
+    provider_estimates: estimates.flatMap(({ key }): ProviderEstimate[] => [
+      { ...tokens, key, subscription: "claude", main: true },
+      { ...tokens, key, subscription: "codex" },
+      ...(["cursor", "gemini", "kimi"] as const).map((subscription): ProviderEstimate => ({
+        key, subscription, main: false, basis: "none", unit: subscription === "kimi" ? "weighted_tokens" : "pct",
+        reason: "no_limits", low: null, typical: null, high: null, spent: null, n: 0,
+      })),
+    ]),
+  };
 }
 
 test("the newest day stays if it fits, and older days drop first, then weeks, then months", () => {

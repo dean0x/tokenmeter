@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MAX_RATIO_TO_BASELINE, NOISE_MS, judgeTiming, median } from "./timing.ts";
