@@ -1,0 +1,281 @@
+import {
+  EARLIEST_TIME_MS,
+  FOLDER_KEY_MAX,
+  MADE_LABEL_PREFIX,
+  MADE_NEW_PER_PASS,
+  MADE_RECORDS_MAX,
+  MADE_TASKS_MAX_BYTES,
+  STORE_VERSION,
+  TASK_FREEZE_DELAY_MS,
+  asRow,
+  isLabel,
+  sanitizeEpochMs,
+  windowId,
+} from "./core.ts";
+import { type FsDeps, defaultDeps } from "./fsafe.ts";
+import { type StoreError, fileKeyOf, horizonStartMs, isCount, openVersioned, readJson } from "./store.ts";
+import type { Tags, TaskWindow } from "./tasks.ts";
+
+export const MADE_TASKS_FILE = "made-tasks.json";
+
+export interface MadeRecord {
+  readonly key: string;
+  readonly folder: string;
+  readonly start: number;
+  readonly last: number;
+  readonly repo: string | null;
+  readonly frozen: boolean;
+}
+
+export type RepoLookup = (cwd: string) => string | null;
+
+export interface MadeRow {
+  readonly key: string;
+  readonly folderKey: string;
+  readonly at: number;
+  readonly cwd?: string;
+}
+
+export interface MadeCaptureResult {
+  readonly records: readonly MadeRecord[];
+  readonly added: number;
+  readonly skipped: number;
+}
+
+export interface MadeCapture {
+  capture(row: MadeRow): void;
+  finish(): MadeCaptureResult;
+}
+
+export type MadeRead =
+  | { readonly state: "ready"; readonly records: readonly MadeRecord[] }
+  | { readonly state: "refused"; readonly error: StoreError };
+
+export interface MadeWindow {
+  readonly record: MadeRecord;
+  readonly window: TaskWindow;
+}
+
+export interface MadeWindows {
+  readonly entries: readonly MadeWindow[];
+  readonly skipped: number;
+}
+
+const DIGEST = /^[a-f0-9]{64}$/;
+const FOLDER_KEY = new RegExp(`^[A-Za-z0-9-]{1,${FOLDER_KEY_MAX}}$`);
+const RECORDS_PER_KEY = 64;
+const REPO_LABEL_CHARS = 40;
+const LABEL_RETRIES = 8;
+const GAP = TASK_FREEZE_DELAY_MS;
+
+function parseRecord(value: unknown): MadeRecord | null {
+  const row = asRow(value);
+  if (row === null || Object.keys(row).length !== 6) return null;
+  const { key, folder, start, last, repo, frozen } = row;
+  if (typeof key !== "string" || !DIGEST.test(key) || typeof folder !== "string" || !DIGEST.test(folder)) return null;
+  if (!isCount(start) || start < EARLIEST_TIME_MS || !isCount(last) || last < start || last >= Number.MAX_SAFE_INTEGER) return null;
+  if ((repo !== null && !isLabel(repo)) || typeof frozen !== "boolean") return null;
+  return { key, folder, start, last, repo, frozen };
+}
+
+function parseRecords(value: unknown): readonly MadeRecord[] | null {
+  if (!Array.isArray(value) || value.length > MADE_RECORDS_MAX) return null;
+  const records: MadeRecord[] = [];
+  const ids = new Set<string>();
+  const groups = new Map<string, { folder: string; size: number }>();
+  for (const raw of value as readonly unknown[]) {
+    const record = parseRecord(raw);
+    if (record === null) return null;
+    const id = windowId(record.key, record.start);
+    const group = groups.get(record.key);
+    const size = (group?.size ?? 0) + 1;
+    if (ids.has(id) || size > RECORDS_PER_KEY || (group !== undefined && group.folder !== record.folder)) return null;
+    ids.add(id);
+    groups.set(record.key, { folder: record.folder, size });
+    records.push(record);
+  }
+  return records;
+}
+
+// Call only after Store.open completes journal recovery.
+export function loadMadeRecords(dataDir: string, deps: FsDeps = defaultDeps()): MadeRead {
+  const read = readJson(dataDir, MADE_TASKS_FILE, MADE_TASKS_MAX_BYTES, deps);
+  if (!read.ok) return { state: "refused", error: read.error };
+  if (read.value === undefined) return { state: "ready", records: [] };
+  const body = openVersioned(MADE_TASKS_FILE, read.value);
+  if (!body.ok) return { state: "refused", error: body.error };
+  const records = parseRecords(body.value["records"]);
+  return records === null
+    ? { state: "refused", error: { code: "store_corrupt", file: MADE_TASKS_FILE } }
+    : { state: "ready", records };
+}
+
+// Project only the fields of the disk record. The store owns the write.
+export function madeTasksText(records: readonly MadeRecord[]): string {
+  return JSON.stringify({ version: STORE_VERSION, records: records.map(({ key, folder, start, last, repo, frozen }) => (
+    { key, folder, start, last, repo, frozen }
+  )) });
+}
+
+function byStart(a: MadeRecord, b: MadeRecord): number {
+  if (a.start !== b.start) return a.start - b.start;
+  if (a.key === b.key) return 0;
+  return a.key < b.key ? -1 : 1;
+}
+
+interface Span {
+  readonly record: MadeRecord;
+  readonly saved: boolean;
+}
+
+interface Session {
+  readonly folder: string;
+  repo: string | null;
+  readonly active: Span[];
+  readonly frozen: MadeRecord[];
+}
+
+function sessionOf(folder: string, repo: string | null): Session {
+  return { folder, repo, active: [], frozen: [] };
+}
+
+// Join only drafts on the right. Never move or merge a saved start.
+function extend(active: Span[], index: number, span: Span): void {
+  let last = span.record.last;
+  let count = 1;
+  for (let i = index + 1; i < active.length; i += 1) {
+    const next = active[i];
+    if (next === undefined || next.saved || next.record.start - last > GAP) break;
+    last = Math.max(last, next.record.last);
+    count += 1;
+  }
+  active.splice(index, count, { ...span, record: { ...span.record, last } });
+}
+
+function isOpen(record: MadeRecord, nowMs: number): boolean {
+  return !record.frozen && nowMs - record.last <= GAP;
+}
+
+function trimRank(span: Span, nowMs: number): number {
+  if (span.record.frozen) return 0;
+  if (!isOpen(span.record, nowMs)) return 1;
+  return span.saved ? 3 : 2;
+}
+
+function trimSpans(spans: readonly Span[], nowMs: number, skipped: number): MadeCaptureResult {
+  const excess = Math.max(0, spans.length - MADE_RECORDS_MAX);
+  const survivors = excess === 0 ? [...spans] : [...spans].sort((a, b) => {
+    const rank = trimRank(a, nowMs);
+    const delta = rank - trimRank(b, nowMs);
+    if (delta !== 0) return delta;
+    // If only open spans remain, keep the saved ones and the earliest drafts.
+    return rank >= 2 ? byStart(b.record, a.record) : a.record.last - b.record.last || byStart(a.record, b.record);
+  }).slice(excess);
+  survivors.sort((a, b) => byStart(a.record, b.record));
+  return {
+    records: survivors.map(({ record }) => record),
+    added: survivors.filter(({ saved }) => !saved).length,
+    skipped: skipped + excess,
+  };
+}
+
+export function captureMadeTasks(
+  records: readonly MadeRecord[], nowMs: number, repoLookup: RepoLookup | null = null,
+): MadeCapture {
+  const horizon = horizonStartMs(nowMs);
+  const sessions = new Map<string, Session>();
+  let opened = 0;
+  let skipped = 0;
+  for (const record of [...records].sort(byStart)) {
+    if (record.last < horizon) {
+      skipped += 1;
+      continue;
+    }
+    const session = sessions.get(record.key) ?? sessionOf(record.folder, record.repo);
+    if (record.frozen) session.frozen.push(record);
+    else session.active.push({ record, saved: true });
+    session.repo ??= record.repo;
+    sessions.set(record.key, session);
+  }
+
+  return {
+    capture({ key, folderKey, at, cwd }) {
+      if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok || at < horizon) return;
+      const folder = fileKeyOf(folderKey);
+      const session = sessions.get(key) ?? sessionOf(folder, null);
+      if (session.folder !== folder) return;
+      const { active, frozen } = session;
+      const prevIndex = active.findLastIndex(({ record }) => record.start <= at);
+      const prev = active[prevIndex];
+      if (prev !== undefined && at - prev.record.last <= GAP) {
+        if (at > prev.record.last) extend(active, prevIndex, { ...prev, record: { ...prev.record, last: at } });
+        return;
+      }
+      const index = prevIndex + 1;
+      const next = active[index];
+      if (next?.saved) return;
+      if (frozen.some(({ start }) => start === at)) {
+        skipped += 1;
+        return;
+      }
+      if (next !== undefined && next.record.start - at <= GAP) {
+        active[index] = { ...next, record: { ...next.record, start: at } };
+        return;
+      }
+      if (opened >= MADE_NEW_PER_PASS || active.length + frozen.length >= RECORDS_PER_KEY) {
+        skipped += 1;
+        return;
+      }
+      const repo = cwd === undefined ? session.repo : repoLookup?.(cwd);
+      const record: MadeRecord = { key, folder, start: at, last: at, repo: isLabel(repo) ? repo : null, frozen: false };
+      session.repo ??= record.repo;
+      active.splice(index, 0, { record, saved: false });
+      sessions.set(key, session);
+      opened += 1;
+    },
+    finish() {
+      const spans: Span[] = [];
+      for (const session of sessions.values()) {
+        spans.push(...session.active, ...session.frozen.map((record) => ({ record, saved: true })));
+      }
+      return trimSpans(spans, nowMs, skipped);
+    },
+  };
+}
+
+function labelOf(record: MadeRecord, used: ReadonlySet<string>, history: ReadonlySet<string>): string | null {
+  const repo = record.repo === null ? "" : `${record.repo.slice(0, REPO_LABEL_CHARS)}:`;
+  const base = `${MADE_LABEL_PREFIX}${repo}${record.start.toString(36)}`;
+  for (let retry = 0; retry <= LABEL_RETRIES; retry += 1) {
+    const label = retry === 0 ? base : `${base}:${retry.toString(36)}`;
+    const id = windowId(label, record.start);
+    if (isLabel(label) && !used.has(id) && (record.frozen || !history.has(id))) return label;
+  }
+  return null;
+}
+
+// Frozen entries still split bucket costs. Only unfrozen entries can freeze.
+export function madeWindows(
+  records: readonly MadeRecord[], folders: ReadonlyMap<string, string>, nowMs: number,
+  history: ReadonlySet<string> = new Set(),
+): MadeWindows {
+  const entries: MadeWindow[] = [];
+  const used = new Set<string>();
+  let skipped = 0;
+  for (const record of [...records].sort(byStart)) {
+    const folder = folders.get(record.folder);
+    if (folder === undefined) continue;
+    const label = labelOf(record, used, history);
+    if (label === null) {
+      skipped += 1;
+      continue;
+    }
+    used.add(windowId(label, record.start));
+    const tags: Tags = record.repo === null ? { made: "1" } : { made: "1", repo: record.repo };
+    entries.push({ record, window: {
+      label, start: record.start, end: isOpen(record, nowMs) ? null : record.last + 1,
+      folderKeys: [folder], tags, features: {},
+    } });
+  }
+  return { entries, skipped };
+}
