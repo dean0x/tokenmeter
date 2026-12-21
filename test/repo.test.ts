@@ -156,7 +156,7 @@ test("uses the local folder for a gitdir line outside the linked worktree format
 test("refuses a malformed git file or a main root outside the permitted tree", (t) => {
   const f = fixture(t);
   const inputs = ["other: .git", "gitdir: ", "gitdir: relative\nextra", ...[
-    f.sb.home, f.sb.root, "/Users/example", "/home/example", "",
+    f.sb.home, f.sb.root, ...["Users", "home"].map((root) => `/${root}/example`), "",
   ].map((root) => `gitdir: ${root}/.git/worktrees/linked\n`)];
   const lookup = f.pass();
   for (const [index, text] of inputs.entries()) {

@@ -1072,6 +1072,45 @@ test("TP-57 and sessions TP-33: read commands do not import refresh, network or 
   }
 });
 
+test("static: network and process modules do not reach task data", () => {
+  const dist = join(REPO, "dist");
+  const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
+    moduleSpecifiers(readFileSync(file, "utf8")),
+  ]));
+  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "gemini-limits", "appserver", "limits-refresh", "refresh"];
+  const taskData = new Set(["tasks", "made-tasks", "repo", "status", "estimate-log", "provider-estimates", "estimator", "store", "collect"]
+    .map((name) => join(dist, `${name}.js`)));
+  // The Codex limits read shares the log discovery of collect, and nothing else.
+  const tail = join(dist, "codex-tail.js");
+  const collect = join(dist, "collect.js");
+  assert.match(readFileSync(tail, "utf8"), /^import \{ CODEX_PREFILTER, findCodexFiles \} from "\.\/collect\.js";$/m);
+  assert.equal(shipped.get(tail)?.filter((specifier) => specifier === "./collect.js").length, 1);
+  const paths: string[] = [];
+  // Only the build has runtime imports without type-only imports.
+  for (const entry of entries) {
+    const pending = new Map([[join(dist, `${entry}.js`), entry]]);
+    const seen = new Set(pending.keys());
+    for (let i = 0; i < shipped.size && pending.size > 0; i += 1) {
+      const next = pending.entries().next().value;
+      assert.ok(next !== undefined);
+      const [file, path] = next;
+      pending.delete(file);
+      if (taskData.has(file)) paths.push(path);
+      const imports = shipped.get(file);
+      assert.ok(imports !== undefined, `${path}: module missing from build`);
+      for (const specifier of imports) {
+        if (!specifier.startsWith(".")) continue;
+        const target = resolve(dirname(file), specifier);
+        if (seen.has(target) || (file === tail && target === collect)) continue;
+        seen.add(target);
+        pending.set(target, `${path} -> ${basename(target, ".js")}`);
+      }
+    }
+    assert.equal(pending.size, 0, `${entry}: import graph exceeds the build`);
+  }
+  assert.deepEqual(paths, [], "outbound modules reach task data");
+});
+
 const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;
 
 const CREDENTIAL_SWITCH_LITERAL = /\b(?:kimi|cursor)_limits\b/;
