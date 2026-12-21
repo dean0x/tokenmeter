@@ -4,11 +4,11 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
-import { ok, PROVIDERS_REGISTRY } from "../src/core.ts";
+import { ok, PROVIDERS_REGISTRY, TASK_HISTORY_MAX } from "../src/core.ts";
 import { acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits, readProviderSamples, writeLimitsState, writeProviderLimits,
   type ProviderWindow } from "../src/limits-store.ts";
-import { newProviderLogLines, readTaskDeltas, readTaskSamples, type ProviderEstimate } from "../src/provider-estimates.ts";
+import { newProviderLogLines, readProviderEstimates, readTaskDeltas, readTaskSamples, type ProviderEstimate } from "../src/provider-estimates.ts";
 import { readLatestQuotas } from "../src/quota.ts";
 import { limitsOf } from "../src/rolling.ts";
 import { buildStatus, type BuildInput } from "../src/status.ts";
@@ -67,6 +67,14 @@ function kimiRelayHistory(): readonly TaskEntry[] {
     return { ...entry, routes: { ...entry.routes, kimi: totalsOf([(i + 1) * 100]) } };
   });
 }
+
+test("the provider reader accepts the task history cap and refuses one more", () => {
+  const atCap: ProviderEstimate = {
+    key: item.key, subscription: "kimi", main: true, basis: "tokens", unit: "weighted_tokens",
+    reason: null, low: 100, typical: 200, high: 300, spent: null, n: TASK_HISTORY_MAX,
+  };
+  assert.deepEqual(readProviderEstimates([atCap, { ...atCap, n: TASK_HISTORY_MAX + 1 }]), [atCap]);
+});
 
 test("TP-47/49/50/93: five isolated tasks give quartiles, no open spent, and a sum of medians", () => {
   const history = Array.from({ length: 5 }, (_, i) => task(i));

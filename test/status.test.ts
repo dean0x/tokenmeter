@@ -2293,7 +2293,7 @@ test("TP-98: five frozen relay tasks keep raw Kimi columns across a fresh histor
     shared: false, tags: {}, claude: [0, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] })}\n`, { mode: 0o600 });
 
   const frozen = freezeTasks(dataDir, NOW, true);
-  assert.deepEqual(frozen, { ok: true, value: { frozen: 5, total: 6 } });
+  assert.partialDeepStrictEqual(frozen, { ok: true, value: { frozen: 5, total: 6, featuresRefused: { windows: 0, history: 0 } } });
   const loaded = loadTaskHistory(dataDir);
   assert.ok(loaded.ok);
   assert.equal(Object.hasOwn(loaded.value.entries.find(({ label }) => label === "old")?.routes ?? {}, "kimi"), false);

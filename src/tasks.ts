@@ -76,7 +76,7 @@ import {
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
-import { refreshCollectLock, withCollectLock } from "./collect.ts";
+import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
 import { type FsDeps, type Lock, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
@@ -224,6 +224,23 @@ export interface FreezeReport {
   readonly frozen: number;
   // Entries in the history after the call.
   readonly total: number;
+}
+
+export interface FreezeOptions {
+  readonly lock?: Lock;
+  readonly extraWindows?: readonly TaskWindow[];
+  // Use the inputs from the same collect pass under its lock.
+  readonly preloaded?: {
+    readonly windows: StoredTasks;
+    readonly history: TaskHistory;
+    readonly rows: readonly BucketRow[];
+  };
+}
+
+export interface FreezeResult extends FreezeReport {
+  readonly history: readonly TaskEntry[];
+  // Refusals in the inputs, even if a write removes the bad features.
+  readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
 
 export type ShareValue =
@@ -636,12 +653,6 @@ export function loadTaskHistory(dataDir: string, deps: FsDeps = defaultDeps()): 
   return ok({ entries, featuresRefused });
 }
 
-function putFile(dataDir: string, name: string, text: string, cap: number, deps: FsDeps): Result<null, StoreError> {
-  if (Buffer.byteLength(text, "utf8") > cap) return failure("internal_error", name);
-  const wrote = writeAtomic(join(dataDir, name), text, deps);
-  return wrote.ok ? ok(null) : failure("internal_error", name);
-}
-
 // ---------------------------------------------------------------------------
 // Sync
 // ---------------------------------------------------------------------------
@@ -874,29 +885,41 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   return entries.sort((a, b) => a.end - b.end);
 }
 
-// Freezes the due windows into tasks.jsonl. It does nothing while the scan has
-// a backlog. The history keeps the newest TASK_HISTORY_MAX entries.
+// Write due windows to tasks.jsonl only after a complete scan.
+// Keep the newest TASK_HISTORY_MAX entries.
 export function freezeTasks(
   dataDir: string,
   nowMs: number,
   scanComplete: boolean,
   deps: FsDeps = defaultDeps(),
-): Result<FreezeReport, StoreError> {
-  const stored = loadTaskWindows(dataDir, deps);
+  options: FreezeOptions = {},
+): Result<FreezeResult, CollectError> {
+  const { lock, extraWindows, preloaded } = options;
+  const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
-  const history = loadTaskHistory(dataDir, deps);
+  const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
-  const input = { windows: stored.value.windows, history: history.value.entries, nowMs };
-  if (!scanComplete || dueWindows(input).length === 0) return ok({ frozen: 0, total: history.value.entries.length });
+  const entries = history.value.entries;
+  const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
+  const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
+  const input = { windows, history: entries, nowMs };
+  if (!scanComplete || dueWindows(input).length === 0) {
+    return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
+  }
 
-  const rows = loadBucketRows(dataDir, nowMs, deps);
+  const rows = preloaded === undefined ? loadBucketRows(dataDir, nowMs, deps) : ok(preloaded.rows);
   if (!rows.ok) return rows;
   const fresh = freezeDue({ ...input, rows: rows.value });
-  const all = [...history.value.entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
+  const all = [...entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
   const text = `${all.map(entryLine).join("\n")}\n`;
-  const wrote = putFile(dataDir, TASK_HISTORY_FILE, text, FILE_CAPS.tasks, deps);
-  if (!wrote.ok) return wrote;
-  return ok({ frozen: fresh.length, total: all.length });
+  if (Buffer.byteLength(text, "utf8") > FILE_CAPS.tasks) return failure("internal_error", TASK_HISTORY_FILE);
+  if (lock !== undefined) {
+    const held = refreshCollectLock(lock, deps);
+    if (!held.ok) return held;
+  }
+  const wrote = writeAtomic(join(dataDir, TASK_HISTORY_FILE), text, deps);
+  if (!wrote.ok) return failure("internal_error", TASK_HISTORY_FILE);
+  return ok({ frozen: fresh.length, total: all.length, history: all, featuresRefused });
 }
 
 // ---------------------------------------------------------------------------
