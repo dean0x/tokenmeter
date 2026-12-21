@@ -37,10 +37,12 @@ import {
   type StageCheck,
   type WindowSpan,
   ESTIMATOR_VERSION,
+  MAX_PROJECTS,
   MIN_ERRORS,
   MIN_FEATURE_ERRORS,
   QUEUE_DRAWS,
   QUEUE_SEED,
+  REPO_OFFSET_LIMIT,
   SELF_CHECK_TASKS,
   WALK_TARGETS,
   checkOf,
@@ -58,6 +60,7 @@ import {
   projectOf,
   queueSum,
   rangeShifts,
+  repoOffsets,
   scoreCandidates,
   scoreRatio,
   selfCheck,
@@ -224,6 +227,19 @@ test("TP-4: the prefix includes only tasks past the freeze delay", () => {
   assert.equal(errors.length, 2);
   close(at(errors, 0), Math.log(80) - Math.log(20));
   close(at(errors, 1), Math.log(2000) - (Math.log(20) + Math.log(40)) / 2);
+});
+
+test("walk errors keep the project of each scored target in the same order", () => {
+  const history = [10, 20, 40, 80, 0, 160, 320].map((cost, i) => byTime(task(cost, null), i));
+  const tags = new Map([[3, { project: "alpha", repo: "beta" }], [5, { repo: "beta" }]]);
+  const taggedHistory = history.map((entry, i) => ({ ...entry, tags: tags.get(i) ?? {} }));
+  const { fitted } = fitAll(taggedHistory, "claude", 0);
+  const { candidate } = at(fitted, 0);
+  const walk = walkForward(taggedHistory, "claude", 0, fitted);
+  const errors = walk.pools.get(candidate) ?? [];
+  assert.equal(errors.length, 3);
+  groupWalkErrors(history.filter((_, i) => i !== 4)).forEach((error, i) => close(at(errors, i), error));
+  assert.deepEqual(walk.projects.get(candidate), ["alpha", "beta", null]);
 });
 
 test("TP-5: a cost below the fit floor is no target and no prefix member", () => {
@@ -1618,6 +1634,16 @@ test("TP-18: absent, null and explicit version 1 count as one basis until the ve
   assert.deepEqual(settledLines([...old, ...fresh]), [legacy, ...fresh]);
 });
 
+test("version four replaces a version three basis once and ignores later numeric changes", () => {
+  const entries = [item("A", null)];
+  const old = [{ ...logged("A", day(1)), estimator: 3, basisProject: null }];
+  const estimates = [estimateOf("A", "all")];
+  const first = newLogLines(entries, estimates, old, LOG_NOW);
+  assert.deepEqual(first.map((line) => line.estimator), [4]);
+  const moved = [{ ...at(estimates, 0), weightedLow: 125, weightedHigh: 425 }];
+  assert.deepEqual(newLogLines(entries, moved, [...old, ...first], LOG_NOW + DAY_MS), []);
+});
+
 test("TP-19: a second pass at the same estimator version and basis adds no line", () => {
   const items = [item("A", null)];
   const estimates = [estimateOf("A", "all")];
@@ -2686,6 +2712,99 @@ test("TP-103: an item with no project keeps its shared estimate", () => {
   assert.ok(!Object.hasOwn(row, "basisProject"));
 });
 
+test("repo offsets use the error count, pool median and nine-task fit gate", () => {
+  const counts = new Map([["alpha", 20], ["beta", 8], ["gamma", 9], ["delta", 9]]);
+  const offsets = repoOffsets([1, 2, 30, -30, 4], ["alpha", "alpha", "beta", null, "gamma"], 0.5, counts);
+  assert.deepEqual([...offsets.keys()], ["alpha", "gamma"]);
+  close(offsets.get("alpha") ?? NaN, 2 / 11);
+  close(offsets.get("gamma") ?? NaN, 3.5 / 10);
+});
+
+test("repo offsets clamp both signs and leave bad inputs neutral", () => {
+  const counts = new Map([["__proto__", 9], ["constructor", 9], ["gamma", 9], ["delta", Infinity], ["eta", 9]]);
+  const projects = ["__proto__", "constructor", "gamma", "gamma", "delta", "eta", "eta"];
+  const errors = [100, -100, 3, NaN, 5, Number.MAX_VALUE, Number.MAX_VALUE];
+  assert.equal(REPO_OFFSET_LIMIT, Math.log(2));
+  assert.deepEqual(repoOffsets(errors, projects, 0, counts), new Map([["__proto__", Math.log(2)], ["constructor", -Math.log(2)]]));
+  assert.equal(repoOffsets(errors, projects.slice(1), 0, counts).size, 0);
+  assert.equal(repoOffsets(errors, projects, Infinity, counts).size, 0);
+  assert.equal(repoOffsets([Number.MAX_VALUE], ["gamma"], -Number.MAX_VALUE, counts).size, 0);
+});
+
+function calibrationHistory(): EstimateTask[] {
+  return costSeries(30, 30).map((entry, i) => byTime(i % 3 === 2 ? tagged(entry, "alpha") : entry, i));
+}
+
+function assertScaledRange(base: Ranged, row: Ranged, factor: number): void {
+  assert.ok(Math.abs(factor - 1) > 1e-4, "the test requires a nonzero offset");
+  assert.deepEqual([row.basisName, row.rough, ownScope(row)], [base.basisName, base.rough, undefined]);
+  ladderOf(row).forEach((value, i) => close(value, at(ladderOf(base), i) * factor));
+}
+
+for (const pool of ["all", "type", "pooled"] as const) {
+  test(`a shared ${pool} range shifts all four costs with its own pool factor`, () => {
+    const typed = pool !== "all";
+    const own = calibrationHistory().map((entry, i) => typed && (pool === "type" || i < 17)
+      ? { ...entry, tags: { ...entry.tags, type: "fix" } } : entry);
+    const other = costSeries(20, 400).map((entry, i) => byTime(entry, i + own.length));
+    const history = typed ? [...own, ...other] : own;
+    const entry = { ...ALPHA, tags: typed ? { repo: "alpha", type: "fix" } : { repo: "alpha" } };
+    const errors = groupWalkErrors(pool === "type" ? own : history);
+    const alpha = errors.filter((_, i) => i + 3 < own.length && (i + 3) % 3 === 2);
+    const mean = alpha.reduce((sum, error) => sum + error, 0) / alpha.length;
+    const factor = Math.exp((mean - median(errors)) * alpha.length / (alpha.length + 9));
+    const base = scoped(entry, withoutProjects(history));
+    assert.deepEqual([base.basisName, base.rough], [typed ? BASIS_TYPE : BASIS_ALL, pool === "pooled"]);
+    assertScaledRange(base, scoped(entry, history), factor);
+  });
+}
+
+test("thin, absent or untimed repo history gives no shift and a spent row stays neutral", () => {
+  const history = calibrationHistory();
+  const untime = ({ start: _start, end: _end, ...entry }: EstimateTask): EstimateTask => entry;
+  const thin = history.map((entry, i) => i < 6 ? { ...entry, tags: {} } : entry);
+  const noErrors = [...history.map((entry) => entry.tags.project === "alpha" ? untime(entry) : entry), ...costSeries(30, 30).map(byTime)];
+  for (const data of [thin, noErrors, history.map(untime)]) {
+    assert.deepEqual(scoped(ALPHA, data), scoped(ALPHA, withoutProjects(data)));
+  }
+  assert.deepEqual(scoped(item("alpha", null), history), scoped(item("alpha", null), withoutProjects(history)));
+  const started = { ...ALPHA, spent: 35 };
+  assert.equal(scoped(started, history).basisName, BASIS_SPENT);
+  assert.deepEqual(scoped(started, history), scoped(started, withoutProjects(history)));
+});
+
+test("the shifted shared upper end decides when a low-spend range is open", () => {
+  const history = calibrationHistory();
+  const perPct = 200;
+  const base = scoped({ ...ALPHA, tags: {} }, history, perPct);
+  const shifted = scoped(ALPHA, history, perPct);
+  assert.ok(shifted.weightedHigh < base.weightedHigh);
+  const spent = (shifted.weightedHigh + base.weightedHigh) / 2;
+  const opened = scoped({ ...ALPHA, spent }, history, perPct);
+  assert.deepEqual([opened.basisName, opened.open, opened.weightedLow, opened.typicalPct, opened.budgetPct],
+    [BASIS_ALL, true, spent, null, null]);
+  assert.equal(scoped({ ...ALPHA, spent, tags: {} }, history, perPct).open, false);
+});
+
+test("a repo outside the project cap can shift, but keeps the shared range if the shift overflows", () => {
+  const historyAt = (unit: number) => {
+    const shared = Array.from({ length: 20 }, (_, i) => task((1 + i / 100) * unit, null));
+    const alpha = Array.from({ length: 10 }, (_, i) => tagged(task((9 + i / 100) * unit, null), "alpha"));
+    const larger = Array.from({ length: MAX_PROJECTS }, (_, group) => Array.from({ length: 11 }, (_, i) =>
+      tagged(task((1.4 + i / 100) * unit, null), `beta-${group}`))).flat();
+    return [...[...shared, ...alpha].map(byTime), ...larger];
+  };
+  const neutral = { ...ALPHA, tags: {} };
+  const finite = historyAt(1e306);
+  assert.equal(projectFits(finite, "claude").has("alpha"), false);
+  assertScaledRange(scoped(neutral, finite), scoped(ALPHA, finite), 2);
+
+  const overflow = historyAt(1e307);
+  const base = scoped(neutral, overflow);
+  assert.ok(Number.isFinite(base.weightedHigh) && !Number.isFinite(base.weightedHigh * 2));
+  assert.deepEqual(scoped(ALPHA, overflow), base);
+});
+
 test("TP-107: a project uses its own range only when the blend improves on shared fits", () => {
   const history = projectFixture();
   assert.equal(ownScope(scoped(ALPHA, history)), "alpha");
@@ -3057,6 +3176,35 @@ test("TP-145: a project win keeps a shared feature only when it is better on its
   assert.equal(ownScope(scoped(ALPHA, timedHistory)), "alpha");
   assert.equal(ownScope(scoped(good, timedHistory)), "alpha");
   assert.equal(scoped(good, withoutProjects(timedHistory)).basisName, BASIS_ALL);
+});
+
+test("a project win keeps its feature and fallback ranges unshifted despite nonzero offsets", () => {
+  const beta = costSeries(75, 10, "beta").map((entry, i) => ({
+    ...entry, features: { size: (9 + i) * (1 + (i % 3) * 0.0001) },
+  }));
+  const alpha = costSeries(20, 500, "alpha").map((entry, i) => ({
+    ...entry, features: i < 8 ? { size: (499 + i) * 0.998 } : {},
+  }));
+  const history = [...beta, ...alpha].map(byTime);
+  const { fitted } = fitAll(history, "claude", 0);
+  const feature = candidateOf(fitted.map(({ candidate }) => candidate), SIZE_MODEL);
+  assert.ok(feature);
+  const walk = walkForward(history, "claude", 0, fitted);
+  const errors = walk.pools.get(feature) ?? [];
+  const tags = walk.projects.get(feature) ?? [];
+  assert.ok(errors.length >= MIN_FEATURE_ERRORS);
+  const offsets = repoOffsets(errors, tags, median(errors), new Map([["alpha", alpha.length], ["beta", beta.length]]));
+  assert.ok(Math.abs(offsets.get("alpha") ?? 0) > 1e-4);
+
+  const itemWithFeature = { ...ALPHA, features: { size: 502 } };
+  const kept = scoped(itemWithFeature, history);
+  const neutral = scoped({ ...itemWithFeature, tags: {} }, history);
+  assert.equal(kept.basisName, "size");
+  assert.deepEqual(kept, neutral);
+  assertScaledRange(neutral, scoped(tagged(itemWithFeature, "beta"), history), Math.exp(offsets.get("beta") ?? 0));
+  const projectRange = scoped(ALPHA, history);
+  assert.equal(ownScope(projectRange), "alpha");
+  assert.deepEqual(projectRange, scoped(ALPHA, [...beta, ...alpha]));
 });
 
 // ---------------------------------------------------------------------------

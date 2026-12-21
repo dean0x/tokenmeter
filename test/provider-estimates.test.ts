@@ -446,6 +446,26 @@ test("failed or stale limits do not qualify a percent bracket", () => {
   });
 });
 
+test("Codex shared token estimates use the repo offset from their own history", () => {
+  const history = Array.from({ length: 30 }, (_, i) => {
+    const entry = task(i, START - (30 - i) * 120 * MIN);
+    const codex = totalsOf([100 + i]);
+    return { ...entry, tags: i % 3 === 2 ? { repo: "alpha" } : {}, totals: { claude: zero, codex } };
+  });
+  const configured = input(history, []);
+  const calibration: Calibration = { ready: true, perPctWeighted: 100, intervals: 5, confidence: "high", label: CALIBRATION_LABEL };
+  const analysis = { ...configured.analysis, subscriptions: configured.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
+  const openItems = [item, { ...item, key: "scoped", tags: { repo: "alpha" } }];
+  const { data } = buildStatus({ ...configured, analysis, openItems });
+  const [base, shifted] = data.provider_estimates?.filter(({ subscription }) => subscription === "codex") ?? [];
+  assert.ok(base?.typical && shifted?.typical && base.low && shifted.low && base.high && shifted.high);
+  assert.equal(shifted.basis, "tokens");
+  const factor = shifted.typical / base.typical;
+  assert.ok(Math.abs(factor - 1) > 1e-4);
+  assert.ok(Math.abs(shifted.low / base.low - factor) < 1e-9);
+  assert.ok(Math.abs(shifted.high / base.high - factor) < 1e-9);
+});
+
 test("TP-49/50/93: Codex shows the token median and the queue mean without a change to Claude bytes", () => {
   const history = [100, 200, 300, 400, 1000].map((value, i) => {
     const entry = task(i);

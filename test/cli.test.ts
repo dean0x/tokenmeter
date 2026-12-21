@@ -2081,6 +2081,8 @@ interface CostTask {
   readonly features?: Readonly<Record<string, number>>;
   // A running task has an open window.
   readonly running?: boolean;
+  // When the window starts, if not at 07:00.
+  readonly startAt?: string;
   // When the window ends, if not at 09:00. A window that ended less than the
   // freeze delay before NOW is not frozen by the collect.
   readonly endAt?: string;
@@ -2095,13 +2097,14 @@ function weightedOf(task: CostTask): number {
 // One Claude row and one window for each task, each in its own folder, so the
 // tasks share no tokens. Returns the windows to sync.
 function seedCostTasks(w: World, tasks: readonly CostTask[]): object[] {
-  const rows = tasks.map((task, index) =>
-    claudeLine({ id: `cost${index}`, at: "2026-11-03T08:00:00Z", model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost }),
-  );
+  const rows = tasks.map((task, index) => {
+    const at = task.startAt === undefined ? "2026-11-03T08:00:00Z" : new Date(Date.parse(task.startAt) + MINUTE_MS).toISOString();
+    return claudeLine({ id: `cost${index}`, at, model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost });
+  });
   put(claudeFile(w, "sess-costs"), rows.join(""));
   return tasks.map((task, index) => ({
     label: task.label,
-    start: "2026-11-03T07:00:00Z",
+    start: task.startAt ?? "2026-11-03T07:00:00Z",
     ...(task.running === true ? {} : { end: task.endAt ?? "2026-11-03T09:00:00Z" }),
     match: { folders: [`/work/c${index}`] },
     tags: task.tags ?? {},
@@ -2146,6 +2149,30 @@ test("TP-116/118/123: status and estimate show the project basis, and an unchang
   assert.deepEqual(lines.map((line) => line["basis_project"]), ["alpha", "beta", null]);
   await collectOk(w);
   assert.deepEqual(storedLines(w), lines);
+});
+
+test("status and estimate show the same shifted shared range", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
+  const tasks = Array.from({ length: 30 }, (_, i) => {
+    const start = NOW - (31 - i) * 2 * HOUR_MS;
+    return {
+      label: `T${i}`, cost: 1000 + i * 10, tags: i % 3 === 2 ? { repo: "alpha" } : {},
+      startAt: new Date(start).toISOString(), endAt: new Date(start + 5 * MINUTE_MS).toISOString(),
+    };
+  });
+  await syncCostTasks(w, tasks, items, 100);
+  await collectOk(w);
+
+  const status = await dataOf(w, "status");
+  const estimate = await cli(w, ["estimate"], { stdin: JSON.stringify({ items }) });
+  assert.equal(estimate.code, 0, estimate.text);
+  assert.deepEqual(estimate.env.data.estimates, status.estimates);
+  const [shifted, shared] = status.estimates;
+  assert.equal(shifted.basis_project, null);
+  assert.equal(shifted.basis_name, shared.basis_name);
+  assert.equal(typeof shifted.typical_pct, "number");
+  assert.notEqual(shifted.typical_pct, shared.typical_pct);
 });
 
 function near(actual: number, expected: number, message: string): void {
