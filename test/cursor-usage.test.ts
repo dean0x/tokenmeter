@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs, { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";

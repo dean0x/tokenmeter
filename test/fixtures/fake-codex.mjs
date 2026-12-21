@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { assertChildEnv } from "../sandbox.ts";
 
 const script = fileURLToPath(import.meta.url);
 const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
@@ -61,20 +62,26 @@ function rpc() {
   });
 }
 
+function startFixture(mode, stdio) {
+  const env = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, TOKENMETER_DATA_DIR: process.cwd() };
+  assertChildEnv(env);
+  return spawn(process.execPath, [script, mode], { env, stdio });
+}
+
 function main(mode, arg) {
   if (arg === "--version") version(mode);
   else if (arg === "app-server" && (mode === "rpc" || mode === "rpc-old" || mode === "rpc-switch-off")) rpc();
   else if (mode === "env") process.stdout.write(JSON.stringify({ env: process.env, cwd: process.cwd() }) + "\n");
   else if (mode === "eof") {
     // In Codex 0.165.0, the wrapper and its only child exit cleanly within 20 ms of EOF.
-    const child = spawn(process.execPath, [script, "native"], { stdio: ["inherit", "inherit", "ignore"] });
+    const child = startFixture("native", ["inherit", "inherit", "ignore"]);
     child.once("close", (code) => { process.exitCode = code ?? 1; });
   } else if (mode === "native") {
     process.stdin.on("end", () => process.stdout.write("eof\n"));
     process.stdin.resume();
   } else if (mode === "descendant") descendant();
   else if (mode === "hang" || mode === "wide") {
-    const child = spawn(process.execPath, [script, "descendant"], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = startFixture("descendant", ["ignore", "pipe", "ignore"]);
     child.stdout.once("data", (ready) => {
       process.stdout.write(ready);
       if (mode === "wide") process.stdout.write("é".repeat(32_769) + "\n");

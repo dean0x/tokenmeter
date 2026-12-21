@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the estimate log files: TP-23 to TP-26, TP-45 to TP-47, TP-63 and
 // TP-69. The log is one month file for each UTC month, estimates-YYYY-MM.jsonl,
 // in the data folder. The scoring and the keep time are pure and are tested in

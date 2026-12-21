@@ -1,6 +1,7 @@
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { win32 } from "node:path";
+import { assertBinPaths, assertChildEnv, isSandboxPath } from "../sandbox.ts";
 
 const MESSAGE = "Keychain access is disabled in tests";
 const METHODS = ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"];
@@ -24,6 +25,14 @@ export function installChildGuard(onAttempt = () => {}) {
         onAttempt();
         throw new Error(MESSAGE);
       }
+      const toolFixture = name === "spawn" && options?.shell === false && options.detached === true &&
+        typeof fileName === "string" && ["codex", "agy"].includes(win32.basename(fileName)) &&
+        isSandboxPath(fileName) && isSandboxPath(options.cwd);
+      assertChildEnv(options?.env, {}, toolFixture);
+      const isBin = (value) => typeof value === "string" && /[/\\]bin[/\\]tokenmeter\.js$/.test(value);
+      const binIndex = args.findIndex(isBin);
+      if (isBin(fileName)) assertBinPaths(args);
+      else if (binIndex >= 0) assertBinPaths(args.slice(binIndex + 1));
       return Reflect.apply(method, this, call);
     };
   }

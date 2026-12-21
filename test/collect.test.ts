@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the store and the collect pass (plan 3.3, 3.4, 3.8, 3.10).
 // TP-3, TP-4, TP-13 and the store part of TP-18.
 //

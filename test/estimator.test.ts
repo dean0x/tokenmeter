@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the pure estimator: one-signal and two-signal fits, the candidate
 // selector, the ranges from signed walk errors, the lines of the estimate
 // log and the self-check, and the queue sum. TP-8 to TP-16, TP-19, TP-23, TP-27,

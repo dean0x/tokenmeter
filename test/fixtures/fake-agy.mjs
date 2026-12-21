@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertChildEnv } from "../sandbox.ts";
 
 const script = fileURLToPath(import.meta.url);
 const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
@@ -56,7 +57,9 @@ function main(mode, repliesScope, args) {
     if (mode === "env") {
       process.stdout.write(JSON.stringify({ env: process.env, cwd: process.cwd() }));
     } else if (mode === "hang") {
-      const child = spawn(process.execPath, [script, "descendant", repliesScope], { stdio: ["ignore", "inherit", "ignore"] });
+      const env = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, TOKENMETER_DATA_DIR: process.cwd() };
+      assertChildEnv(env);
+      const child = spawn(process.execPath, [script, "descendant", repliesScope], { env, stdio: ["ignore", "inherit", "ignore"] });
       child.once("close", (code) => { process.exitCode = code ?? 1; });
     } else {
       const path = repliesScope === "parent" ? "../agy-replies.json" : "agy-replies.json";

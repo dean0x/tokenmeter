@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // TP-10 and the static checks of step 8.
 //
 // The canary is a marker that sits in every text field of the fixtures. This file

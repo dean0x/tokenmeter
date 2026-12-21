@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the shares of a task in the status JSON (T2, T3): the tokens inside
 // today, the week and the month, the part of the subscription's week, and the
 // pool. The function under test is pure: it takes the status data and the pool

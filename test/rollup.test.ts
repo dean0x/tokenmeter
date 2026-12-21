@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the periods of the status output: the day rows added into days,
 // weeks and months. The zone is injected, so no test changes the TZ of the test
 // process.

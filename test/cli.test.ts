@@ -1,3 +1,5 @@
+import "./isolate.ts";
+
 // Tests for the commands (plan 3.5, 3.6, 3.10). TP-1 (the status side), TP-14,
 // TP-17 (flags and the data folder) and TP-18 (the error and empty states). The
 // estimate log and the self-check in collect: TP-19 to TP-22, TP-27 to TP-29,
