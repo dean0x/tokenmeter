@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Adjust shared Claude and Codex ranges with task history from the same repo. The range width stays the same.
+- Show up to three past costs from the same repo as a guide in `status.json` and `estimate` output.
+
 ## 0.11.0
 
 - Add `tasks sync-source <name>` to replace one source's tasks. Plain `tasks sync` keeps all named sources.

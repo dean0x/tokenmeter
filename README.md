@@ -413,6 +413,7 @@ An item with neither tag uses only the shared candidates.
 
 Choose a short, neutral value. tokenmeter keeps project values in task history, `status.json` and the estimate log.
 No command removes a project value from these records on its own.
+For transcript estimates, `estimate` output and `status.json` can show up to 3 past costs of the same project, without task labels.
 
 ### Features
 
@@ -520,6 +521,20 @@ The 80% rank rule applies only to items on the project basis. A kept fit uses it
 The rank rule does not account for the gate or changes in task costs over time.
 The `spent` basis and the queue sum stay shared.
 
+A repo shift applies to a shared walk-forward range if the repo has at least 9 finished fit tasks.
+Here, the repo is the `project` tag, or the `repo` tag if there is no `project` tag.
+The rule uses the pool that set the range. The pool has errors from at most the 100 newest targets for its candidate.
+The offset is the mean of the repo errors minus the pool median, times `n / (n + 9)`.
+Here, `n` counts the repo errors in that pool.
+The factor is `exp(offset)`, limited to the interval from 0.5 to 2.
+The same factor applies to both ends, the typical cost and the budget.
+The ratio between the ends does not change. No estimate field shows the shift.
+
+A project range, a kept fit, a `spent` range and a cold-start range do not shift.
+An item without a repo tag or project tag does not shift. A repo with no error in the pool does not shift.
+If the offset or shifted range is invalid, the range stays the same.
+The shift uses only task history, not the self-check or the estimate log. Codex uses the same rule.
+
 A fit does not predict outside the feature values that it learned from.
 When a feature value of an item is above the largest or under the smallest value of the finished tasks of the fit, the range is the range at that largest or smallest value.
 A pair does this for each of its two features.
@@ -557,6 +572,9 @@ An estimate with a basis has these fields, in this order, after `key`, `subscrip
   For a cold-start type or all range, or for `spent`, it is the median of the costs of the basis.
   For a cold-start feature or pair fit, the prediction shifts by the median leave-one-out error.
 - `budget_pct`: the cost to plan with, in percent of the week. It uses the 80th percentile instead of the 50th.
+- `guide_pct`: up to 3 past costs of the same repo, in percent of the week. Use them as a guide, not as a more accurate estimate.
+  The costs come from tasks at or above the fit floor. A task with a label that matches an open item key does not qualify.
+  The value is `null` if no past cost qualifies. An absent or invalid guide in a snapshot also reads as `null`.
 - `basis_project`: the project value when the estimate uses the project range. Then `basis` is `wide` and `basis_name` is `all`.
   This field is `null` for a shared range, a kept fit or `spent`. tokenmeter reads an absent snapshot field as `null`.
 
@@ -681,8 +699,8 @@ A line has these fields:
 - `stage`: the `stage` tag of the item, or `null` when the item has none. A line with the basis name `spent` has the stage `run`.
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
-- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 write `3`.
-  An absent or `null` value means version 1.
+- `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 wrote `3`.
+  The per-repo shift writes `4`. An absent or `null` value means version 1.
 - `typical`: the typical cost in weighted tokens, at least as high as `low`.
   This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 
@@ -756,6 +774,7 @@ For a recent finished task, an open item and an ended window, the prune keeps th
 So an old line of an early stage can keep an old month file.
 Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month files that `collect` reads.
 The self-check can use lines from different estimator versions for its 30 most recent tasks.
+After a rule change, the self-check can mix versions until 30 more tasks finish.
 
 `status` shows `self_check` in `data`:
 `{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"under_floor":2,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.

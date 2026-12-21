@@ -1595,7 +1595,16 @@ function plantProjectChecks(path: string): object {
   return projects;
 }
 
-test("TP-64/132: 500 long project estimates keep the snapshot and output within their byte budgets", async (t) => {
+// The longest JSON form of an accepted cost takes 23 bytes.
+const WORST_GUIDE = [Number.MAX_VALUE, Number.MAX_VALUE, Number.MAX_VALUE] as const;
+
+function plantWorstGuides(path: string): void {
+  const snapshot = JSON.parse(readFileSync(path, "utf8")) as { readonly data: StatusData };
+  const estimates = snapshot.data.estimates.map((row) => ({ ...row, guide_pct: WORST_GUIDE }));
+  writeFileSync(path, JSON.stringify({ ...snapshot, data: { ...snapshot.data, estimates } }), { mode: 0o600 });
+}
+
+test("TP-64/132: 500 long project estimates with full guides keep the snapshot and output within their byte budgets", async (t) => {
   const w = makeWorld(t);
   const alpha = "alpha".padEnd(64, "a");
   const beta = "beta".padEnd(64, "b");
@@ -1608,15 +1617,23 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
   const path = join(dataDir(w), "status.json");
   const collected = statSync(path).size;
   const projects = plantProjectChecks(path);
+  const checked = statSync(path).size;
+  plantWorstGuides(path);
   const stored = statSync(path).size;
-  t.diagnostic(`status.json: ${collected} bytes collected, ${stored} bytes with project checks`);
-  assert.ok(collected <= MIB && stored <= MIB, `status.json is ${stored} bytes`);
+  t.diagnostic(`status.json: ${collected} bytes collected, ${checked} with project checks, ${stored} with full guides`);
   plantWorstPeriods(w);
 
   for (const command of ["status", "usage"] as const) {
     const run = await cli(w, [command]);
     assert.equal(run.code, 0, run.text.slice(0, 200));
-    const { periods, estimates, queue, self_check, subscriptions: [, codex] } = run.env.data;
+    const { estimates: rows }: StatusData = run.env.data;
+    assert.equal(rows.length, SYNC_MAX_OPEN_ITEMS);
+    const estimates = rows.map((row) => {
+      assert.ok(row.basis !== "none", `${command}: ${row.key} has a range`);
+      assert.deepEqual(row.guide_pct, WORST_GUIDE, `${command}: ${row.key} keeps its full guide`);
+      return row;
+    });
+    const { periods, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const fixedData = { ...run.env.data, periods: null, periods_error: null };
@@ -1639,23 +1656,26 @@ test("TP-64/132: 500 long project estimates keep the snapshot and output within 
       models: models.map(({ route, routes, ...model }) => model),
       tasks: tasks.map(({ routes, ...task }) => task),
     } })) + 1;
-    // Keep the legacy ceiling. The total output and period room still include the guide.
-    const legacyEstimates = estimates.map(({ guide_pct: _guide, ...row }: Record<string, unknown>) => row);
+    // Keep the legacy ceiling. The total output and period room include the guides.
+    const legacyEstimates = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(legacyEstimates));
-    assert.ok(earlier - guideBytes <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes and guides: ${earlier - guideBytes} bytes`);
-    assert.ok(beforeUsage - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${beforeUsage - earlier} bytes`);
+    const legacyFixed = earlier - guideBytes;
+    const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, usage=${usageBytes}, routes=${beforeUsage - earlier}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    t.diagnostic(`${command}: fixed=${fixed}, legacy_fixed=${legacyFixed}, guides=${guideBytes}, usage=${usageBytes}, routes=${beforeUsage - earlier}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    assert.ok(legacyFixed <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes and guides: ${legacyFixed} bytes`);
+    assert.ok(beforeUsage - earlier <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${beforeUsage - earlier} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
     assert.equal(periods.cut.months, 0);
     assert.ok(periods.weeks.length > 0, "the output keeps recent weeks");
-    assert.ok(STATUS_OUTPUT_MAX_BYTES - fixed >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${STATUS_OUTPUT_MAX_BYTES - fixed} bytes`);
+    assert.ok(periodRoom >= MIN_PERIOD_ROOM_BYTES, `${command} period room: ${periodRoom} bytes`);
     assert.deepEqual(self_check.projects, projects);
-    assert.deepEqual(estimates.map((row: Record<string, unknown>) => [row.key, row.basis_project]), open.map((item) => [item.key, item.tags.project]));
+    assert.deepEqual(estimates.map(({ key, basis_project }) => [key, basis_project]), open.map((item) => [item.key, item.tags.project]));
     assert.equal(queue.count, SYNC_MAX_OPEN_ITEMS, "the queue counts every item");
   }
+  assert.ok(collected <= MIB && stored <= MIB, `status.json is ${stored} bytes`);
 });
 
 // Days 2026-11-01 and 2026-11-02 beside the collected 2026-11-03.
@@ -2154,13 +2174,22 @@ test("TP-116/118/123: status and estimate show the project basis, and an unchang
   assert.deepEqual(storedLines(w), lines);
 });
 
-test("status and estimate show the same shifted shared range", async (t) => {
+test("status and estimate show the same shifted shared range and past costs", async (t) => {
   const w = makeWorld(t);
   const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
-  const tasks = Array.from({ length: 30 }, (_, i) => {
-    const start = NOW - (31 - i) * 2 * HOUR_MS;
+  const [low, middle, high] = [1000, 2000, 4000];
+  const seed = [low, middle, high];
+  const tagged = [high, middle, low, low, middle, middle, high, high, high];
+  const untagged = [
+    low, low, low, low, low, low, low, low,
+    middle, middle, middle, middle,
+    high, high, high, high, high, high,
+  ];
+  const tasks = [...seed, ...tagged, ...untagged].map((cost, i): CostTask => {
+    const start = NOW - (i < seed.length ? 4 : 2) * HOUR_MS;
     return {
-      label: `T${i}`, cost: 1000 + i * 10, tags: i % 3 === 2 ? { repo: "alpha" } : {},
+      label: `T${String(i).padStart(2, "0")}`, cost: cost - ROW_OUTPUT_WEIGHTED,
+      tags: i >= seed.length && i < seed.length + tagged.length ? { repo: "alpha" } : {},
       startAt: new Date(start).toISOString(), endAt: new Date(start + 5 * MINUTE_MS).toISOString(),
     };
   });
@@ -2170,12 +2199,25 @@ test("status and estimate show the same shifted shared range", async (t) => {
   const status = await dataOf(w, "status");
   const estimate = await cli(w, ["estimate"], { stdin: JSON.stringify({ items }) });
   assert.equal(estimate.code, 0, estimate.text);
+  const [shifted, shared]: StatusData["estimates"] = status.estimates;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.deepEqual([shifted.basis_name, shared.basis_name, shifted.basis_project], ["all", "all", null]);
+
+  // All targets use only the three seeds and predict middle. The pool median
+  // error is zero. Alpha has two low and four high errors, for a sum of log(4).
+  const factor = (high / middle) ** (2 / (tagged.length + 9));
+  for (const field of ["low_pct", "typical_pct", "budget_pct", "high_pct"] as const) {
+    const base = shared[field];
+    const value = shifted[field];
+    assert.ok(base !== null && value !== null, field);
+    near(value / base, factor, field);
+  }
+  const perPct = status.subscriptions[0].calibration.per_pct_weighted;
+  assert.deepEqual(shifted.guide_pct, tagged.slice(0, 3).map((cost) => cost / perPct));
+  const [direct]: StatusData["estimates"] = estimate.env.data.estimates;
+  assert.ok(direct?.basis === "wide");
+  assert.deepEqual(direct.guide_pct, shifted.guide_pct);
   assert.deepEqual(estimate.env.data.estimates, status.estimates);
-  const [shifted, shared] = status.estimates;
-  assert.equal(shifted.basis_project, null);
-  assert.equal(shifted.basis_name, shared.basis_name);
-  assert.equal(typeof shifted.typical_pct, "number");
-  assert.notEqual(shifted.typical_pct, shared.typical_pct);
 });
 
 function near(actual: number, expected: number, message: string): void {
