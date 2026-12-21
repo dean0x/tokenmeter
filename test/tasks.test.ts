@@ -592,6 +592,58 @@ test("a window file that is absent reads as empty", (t) => {
   assert.deepEqual(must(loadTaskHistory(dataDir)), { entries: [], featuresRefused: 0 });
 });
 
+test("plain sync counts reserved labels and tags and stores the other entries", (t) => {
+  const dataDir = prepare(t);
+  const report = must(sync(dataDir, input(
+    [win(), win({ label: "made:past" }), win({ label: "tagged", tags: { made: "0" } })],
+    [{ key: "keep", tags: {} }, { key: "made:open", tags: {} }, { key: "tagged", tags: { made: "yes" } }],
+  ), NOW));
+  assert.deepEqual(report.refused, { windows: 2, open: 2, features: 0 });
+  const stored = must(loadTaskWindows(dataDir));
+  assert.deepEqual(stored.windows.map(({ label }) => label), ["B-1"]);
+  assert.deepEqual(stored.open.map(({ key }) => key), ["keep"]);
+});
+
+test("named sync refuses the whole input for a reserved label or tag", (t) => {
+  const dataDir = prepare(t);
+  const path = join(dataDir, TASK_WINDOWS_FILE);
+  must(sync(dataDir, input([win()]), NOW, undefined, "feed"));
+  const before = readFileSync(path, "utf8");
+  const replacement = win({ label: "replacement" });
+  const cases = [
+    input([replacement, win({ label: "made:past" })]),
+    input([replacement, win({ tags: { made: "1" } })]),
+    input([replacement], [{ key: "made:open", tags: {} }]),
+    input([replacement], [{ key: "tagged", tags: { made: "1" } }]),
+  ];
+  for (const text of cases) {
+    assert.equal(code(sync(dataDir, text, NOW, undefined, "feed")), "usage_error");
+    assert.equal(readFileSync(path, "utf8"), before);
+  }
+});
+
+test("estimate counts reserved item keys and tags and keeps the other items", () => {
+  const parsed = must(parseEstimateInput(JSON.stringify({ items: [
+    { key: "keep", tags: {} },
+    { key: "made:open", tags: {} },
+    { key: "tagged", tags: { made: "1" } },
+  ] })));
+  assert.equal(parsed.refused, 2);
+  assert.deepEqual(parsed.items.map(({ key }) => key), ["keep"]);
+});
+
+test("stored windows and open items still read reserved labels and tags", (t) => {
+  const dataDir = prepare(t);
+  const window = { label: "made:old", start: T8, end: null, folderKeys: ["folder"], tags: { made: "1" } };
+  const item = { key: "made:open", tags: { made: "1" } };
+  writeFileSync(join(dataDir, TASK_WINDOWS_FILE), JSON.stringify({ version: 1, windows: [window], open: [item] }), {
+    mode: 0o600,
+  });
+  const stored = must(loadTaskWindows(dataDir));
+  assert.deepEqual(stored.windows, [{ ...window, features: {} }]);
+  assert.deepEqual(stored.open, [{ ...item, features: {} }]);
+});
+
 test("sync refuses a bad input and writes nothing", (t) => {
   const dataDir = prepare(t);
   const result = sync(dataDir, "{bad", NOW);

@@ -50,6 +50,7 @@ import {
   folderKey,
   isFeatureName,
   isLabel,
+  isMadeLabel,
   isRegistryId,
   type RegistryId,
   ok,
@@ -58,6 +59,7 @@ import {
   sanitizeFeature,
   sanitizeTime,
   transcriptIds,
+  windowId,
 } from "./core.ts";
 import {
   type BucketRow,
@@ -321,6 +323,7 @@ function parseOpenItem(value: unknown, stored = false): Parsed<OpenItem> | null 
   const tags = parseTags(row["tags"]);
   const features = parseFeatures(row["features"]);
   if (!isLabel(key) || tags === null || (source !== undefined && !isLabel(source))) return null;
+  if (!stored && (isMadeLabel(key) || Object.hasOwn(tags, "made"))) return null;
   return {
     item: { key, tags, features: features.item, ...(source === undefined ? {} : { source }) },
     featuresRefused: features.featuresRefused,
@@ -371,6 +374,7 @@ function parseWindow(value: unknown, nowMs: number): Parsed<WindowDraft> | null 
   const features = parseFeatures(row["features"]);
   const folders = foldersOf(asRow(row["match"])?.["folders"]);
   if (!isLabel(label) || !start.ok || !end.ok || tags === null || folders === null) return null;
+  if (isMadeLabel(label) || Object.hasOwn(tags, "made")) return null;
   if (end.value !== null && end.value <= start.value) return null;
   const folderKeys = [...new Set(folders.map((folder) => folder.key))];
   return {
@@ -419,9 +423,7 @@ export function collisionWarning(collisions: Collisions): string | null {
   );
 }
 
-export function windowId(label: string, start: number): string {
-  return `${label}|${start}`;
-}
+export { windowId } from "./core.ts";
 
 interface Kept<T> {
   readonly kept: readonly T[];
