@@ -202,6 +202,7 @@ export const TASK_HISTORY_KEEP_DAYS = DAYS_HORIZON_DAYS;
 export const MADE_LABEL_PREFIX = "made:";
 export const MADE_RECORDS_MAX = 4096;
 export const MADE_NEW_PER_PASS = 1024;
+export const MADE_TASKS_FILE = "made-tasks.json";
 export const MADE_TASKS_MAX_BYTES = 2 * MIB;
 
 // Store (3.8)

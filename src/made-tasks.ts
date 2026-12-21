@@ -4,6 +4,7 @@ import {
   MADE_LABEL_PREFIX,
   MADE_NEW_PER_PASS,
   MADE_RECORDS_MAX,
+  MADE_TASKS_FILE,
   MADE_TASKS_MAX_BYTES,
   STORE_VERSION,
   TASK_FREEZE_DELAY_MS,
@@ -16,7 +17,7 @@ import { type FsDeps, defaultDeps } from "./fsafe.ts";
 import { type StoreError, fileKeyOf, horizonStartMs, isCount, openVersioned, readJson } from "./store.ts";
 import type { Tags, TaskWindow } from "./tasks.ts";
 
-export const MADE_TASKS_FILE = "made-tasks.json";
+export { MADE_TASKS_FILE } from "./core.ts";
 
 export interface MadeRecord {
   readonly key: string;
@@ -181,16 +182,14 @@ function trimSpans(spans: readonly Span[], nowMs: number, skipped: number): Made
 
 export function captureMadeTasks(
   records: readonly MadeRecord[], nowMs: number, repoLookup: RepoLookup | null = null,
+  history: ReadonlySet<string> = new Set(),
 ): MadeCapture {
   const horizon = horizonStartMs(nowMs);
   const sessions = new Map<string, Session>();
   let opened = 0;
   let skipped = 0;
-  for (const record of [...records].sort(byStart)) {
-    if (record.last < horizon) {
-      skipped += 1;
-      continue;
-    }
+  for (const record of reconcileFrozen(records, nowMs, history).sort(byStart)) {
+    if (record.last < horizon) continue;
     const session = sessions.get(record.key) ?? sessionOf(record.folder, record.repo);
     if (record.frozen) session.frozen.push(record);
     else session.active.push({ record, saved: true });
@@ -214,10 +213,7 @@ export function captureMadeTasks(
       const index = prevIndex + 1;
       const next = active[index];
       if (next?.saved) return;
-      if (frozen.some(({ start }) => start === at)) {
-        skipped += 1;
-        return;
-      }
+      if (frozen.some(({ start }) => start === at)) return;
       if (next !== undefined && next.record.start - at <= GAP) {
         active[index] = { ...next, record: { ...next.record, start: at } };
         return;
@@ -243,6 +239,26 @@ export function captureMadeTasks(
   };
 }
 
+function byLabelPriority(a: MadeRecord, b: MadeRecord): number {
+  return a.start - b.start || Number(b.frozen) - Number(a.frozen) || a.last - b.last || byStart(a, b);
+}
+
+// Use the saved cohort before any row can change its order. A history ID
+// alone cannot identify its owner if a prior holder has left this cohort.
+function reconcileFrozen(records: readonly MadeRecord[], nowMs: number, history: ReadonlySet<string>): MadeRecord[] {
+  if (history.size === 0) return [...records];
+  const used = new Set<string>();
+  const empty = new Set<string>();
+  return [...records].sort(byLabelPriority).map((record) => {
+    const label = labelOf(record, used, empty);
+    if (label === null) return record;
+    const id = windowId(label, record.start);
+    used.add(id);
+    if (record.frozen || nowMs - (record.last + 1) <= GAP || !history.has(id)) return record;
+    return { ...record, frozen: true };
+  });
+}
+
 function labelOf(record: MadeRecord, used: ReadonlySet<string>, history: ReadonlySet<string>): string | null {
   const repo = record.repo === null ? "" : `${record.repo.slice(0, REPO_LABEL_CHARS)}:`;
   const base = `${MADE_LABEL_PREFIX}${repo}${record.start.toString(36)}`;
@@ -262,15 +278,15 @@ export function madeWindows(
   const entries: MadeWindow[] = [];
   const used = new Set<string>();
   let skipped = 0;
-  for (const record of [...records].sort(byStart)) {
+  for (const record of [...records].sort(byLabelPriority)) {
     const folder = folders.get(record.folder);
-    if (folder === undefined) continue;
     const label = labelOf(record, used, history);
     if (label === null) {
-      skipped += 1;
+      if (folder !== undefined) skipped += 1;
       continue;
     }
     used.add(windowId(label, record.start));
+    if (folder === undefined) continue;
     const tags: Tags = record.repo === null ? { made: "1" } : { made: "1", repo: record.repo };
     entries.push({ record, window: {
       label, start: record.start, end: isOpen(record, nowMs) ? null : record.last + 1,

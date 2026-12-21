@@ -123,6 +123,13 @@ test("a file at the record cap fits the byte cap and reads back whole", (t) => {
   assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records });
 });
 
+test("normal horizon expiry does not count as a loss", () => {
+  const last = horizonStartMs(NOW) - 1;
+  assert.deepEqual(captureMadeTasks([record({ start: last, last })], NOW).finish(), {
+    records: [], added: 0, skipped: 0,
+  });
+});
+
 test("expiry and the total cap drop the oldest frozen spans before the oldest closed spans", () => {
   const horizon = horizonStartMs(NOW);
   const expired = record({ key: fileKeyOf("expired"), start: horizon - 1, last: horizon - 1 });
@@ -137,7 +144,7 @@ test("expiry and the total cap drop the oldest frozen spans before the oldest cl
   const { records, added, skipped } = cap.finish();
   assert.equal(records.length, MADE_RECORDS_MAX);
   assert.equal(added, 3);
-  assert.equal(skipped, 3);
+  assert.equal(skipped, 2);
   assert.deepEqual(records.filter((r) => r.last < NOW), [newer]);
 });
 
@@ -148,6 +155,25 @@ test("new spans past the per-pass cap are skipped and counted", () => {
   }
   const { records, added, skipped } = cap.finish();
   assert.deepEqual([records.length, added, skipped], [MADE_NEW_PER_PASS, MADE_NEW_PER_PASS, 1]);
+});
+
+test("history reconciles two colliding spans that freeze in separate passes", () => {
+  const repo = "fixture-repo";
+  const first = record({ key: "f".repeat(64), repo });
+  const second = record({ key: "e".repeat(64), repo, last: NOW });
+  const history = new Set<string>();
+  const freezeAt = (records: readonly MadeRecord[], nowMs: number) => {
+    const { entries } = madeWindows(records, FOLDERS, nowMs, history);
+    const windows = entries.filter(({ record: span }) => !span.frozen).map(({ window }) => window);
+    const frozen = freezeDue({ windows, rows: [], history: [], nowMs });
+    assert.equal(frozen.length, 1);
+    for (const entry of frozen) history.add(windowId(entry.label, entry.start));
+    return captureMadeTasks(records, nowMs, null, history).finish().records;
+  };
+  const afterFirst = freezeAt([second, first], NOW);
+  assert.deepEqual(afterFirst.map(({ key, frozen }) => [key, frozen]), [[second.key, false], [first.key, true]]);
+  const afterSecond = freezeAt(afterFirst, NOW + 2 * G);
+  assert.ok(afterSecond.every(({ frozen }) => frozen));
 });
 
 test("a late row opens a new span without a change to the frozen span", () => {
@@ -164,7 +190,7 @@ test("a late row opens a new span without a change to the frozen span", () => {
 
 test("the file holds only digests, times, the repo value and the frozen flag", () => {
   const cap = captureMadeTasks([], NOW, () => "fixture-repo");
-  cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START, cwd: "/fixture/home/project" });
+  cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START, cwd: "/fixture/projects/demo" });
   const { records } = cap.finish();
   assert.deepEqual(JSON.parse(madeTasksText(records)), {
     version: STORE_VERSION, records: [record({ repo: "fixture-repo" })],
