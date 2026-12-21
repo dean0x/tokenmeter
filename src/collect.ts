@@ -1301,9 +1301,11 @@ function runPass(
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps.uid, null);
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
   const repoCounts: RepoCounts = { found: 0, none: 0, refused: 0, skipped: 0 };
+  const savedHeld = made?.state === "ready" ? made.heldFrom : undefined;
+  const nextHeld = input.made?.mode === "make" && input.made.frozen === null ? savedHeld ?? startMs : undefined;
   const capture = input.made?.mode === "make" && made?.state === "ready"
-    ? captureMadeTasks(made.records, startMs, repoLookupOf(input.made.repo, made.records, deadlineMs, deps, repoCounts),
-      input.made.frozen, made.heldFrom) : undefined;
+    ? captureMadeTasks(made.records, scanStartMs, repoLookupOf(input.made.repo, made.records, deadlineMs, deps, repoCounts),
+      input.made.frozen, savedHeld ?? nextHeld) : undefined;
   const pass: Pass = {
     store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
@@ -1391,8 +1393,6 @@ function runPass(
 
   const result = capture?.finish();
   const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
-  const savedHeld = made?.state === "ready" ? made.heldFrom : undefined;
-  const nextHeld = input.made?.mode === "make" && input.made.frozen === null ? savedHeld ?? startMs : undefined;
   const madeText = nextRecords === undefined ? undefined : madeTasksText(nextRecords, nextHeld);
   const changedText = made?.state === "ready" && madeText !== madeTasksText(made.records, savedHeld) ? madeText : undefined;
 

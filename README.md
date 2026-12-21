@@ -752,6 +752,7 @@ These limits are known. tokenmeter does not fix them:
 A made task can freeze after more than 1 hour without a new row. It also needs a complete scan of the source folders.
 The history keeps the totals and the features that the task had at that time.
 A frozen row keeps its stored values. Tasks that froze before the update keep their old totals.
+If a late session shares a slot with a frozen session, its saved cost cannot include tokens that already froze.
 The freeze waits until the one-time re-read is complete.
 A feature that you send after the freeze does not reach the frozen task.
 There is no command to cost a frozen row again, and no command to unfreeze it.

@@ -46,6 +46,10 @@ export function sanitizeRepoName(name: string): string | null {
   return /^-*$/.test(clean) || clean === "." || clean === ".." ? null : clean;
 }
 
+export function isRepoName(value: unknown): value is string {
+  return typeof value === "string" && sanitizeRepoName(value) === value;
+}
+
 function repoOf(root: string): RepoResult {
   const repo = sanitizeRepoName(posix.basename(root));
   return repo === null ? noRepo("none") : { reason: "found", repo };
@@ -54,6 +58,8 @@ function repoOf(root: string): RepoResult {
 function absolutePath(path: string): string | null {
   if (path.length > REPO_CWD_MAX_BYTES || !posix.isAbsolute(path) || CONTROLS.test(path)
     || Buffer.byteLength(path) > REPO_CWD_MAX_BYTES || posix.normalize(path) !== path) return null;
+  // Never walk into Git metadata, even if the session names it as a folder.
+  if (/\/\.git(?:\/|$)/i.test(path)) return null;
   // A trailing slash can cause lstat to follow a directory link.
   return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
 }
@@ -139,7 +145,7 @@ export function createRepoLookup({
     if (home === null || home === "/" || path === null || !path.startsWith(`${home}/`)) return noRepo("refused");
 
     const known = knownByFolder?.get(folderDigest);
-    if (known !== undefined && sanitizeRepoName(known) === known) return { reason: "found", repo: known };
+    if (isRepoName(known)) return { reason: "found", repo: known };
     const cached = cache.get(folderDigest);
     if (cached !== undefined) return cached;
     if (cache.size >= cap) return noRepo("skipped");

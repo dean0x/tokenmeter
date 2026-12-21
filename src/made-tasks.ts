@@ -14,6 +14,7 @@ import {
   windowId,
 } from "./core.ts";
 import { type FsDeps, defaultDeps } from "./fsafe.ts";
+import { isRepoName } from "./repo.ts";
 import { type StoreError, fileKeyOf, horizonStartMs, isCount, openVersioned, readJson } from "./store.ts";
 import type { Tags, TaskWindow } from "./tasks.ts";
 
@@ -76,7 +77,7 @@ function parseRecord(value: unknown): MadeRecord | null {
   const { key, folder, start, last, repo, frozen } = row;
   if (typeof key !== "string" || !DIGEST.test(key) || typeof folder !== "string" || !DIGEST.test(folder)) return null;
   if (!isCount(start) || start < EARLIEST_TIME_MS || !isCount(last) || last < start || last >= Number.MAX_SAFE_INTEGER) return null;
-  if ((repo !== null && !isLabel(repo)) || typeof frozen !== "boolean") return null;
+  if ((repo !== null && !isRepoName(repo)) || typeof frozen !== "boolean") return null;
   return { key, folder, start, last, repo, frozen };
 }
 
@@ -108,7 +109,8 @@ export function loadMadeRecords(dataDir: string, deps: FsDeps = defaultDeps()): 
   if (!body.ok) return { state: "refused", error: body.error };
   const { records: saved, heldFrom } = body.value;
   const records = parseRecords(saved);
-  if (records === null || (heldFrom !== undefined && (!isCount(heldFrom) || heldFrom < EARLIEST_TIME_MS))) {
+  const extra = Object.keys(body.value).some((key) => key !== "version" && key !== "records" && key !== "heldFrom");
+  if (extra || records === null || (heldFrom !== undefined && (!isCount(heldFrom) || heldFrom < EARLIEST_TIME_MS))) {
     return { state: "refused", error: { code: "store_corrupt", file: MADE_TASKS_FILE } };
   }
   return { state: "ready", records, ...(heldFrom === undefined ? {} : { heldFrom }) };
@@ -192,17 +194,14 @@ function trimSpans(spans: readonly Span[], nowMs: number, skipped: number): Made
 // A null history could not be read. Then a span that closed before heldFrom may
 // be frozen already, so a row near it opens a new span. The first pass that
 // reads the history again joins the spans that did not freeze.
-export function captureMadeTasks(
-  records: readonly MadeRecord[], nowMs: number, repoLookup: RepoLookup | null = null,
-  history: ReadonlySet<string> | null = new Set(), heldFrom?: number,
-): MadeCapture {
+function savedSessions(
+  records: readonly MadeRecord[], nowMs: number, history: ReadonlySet<string> | null, heldFrom?: number,
+): Map<string, Session> {
   const horizon = horizonStartMs(nowMs);
   const sessions = new Map<string, Session>();
-  let opened = 0;
-  let skipped = 0;
   const held = history === null ? heldFrom ?? nowMs : null;
   const rejoin = history !== null && heldFrom !== undefined;
-  for (const record of reconcileFrozen(records, nowMs, history ?? new Set()).sort(byStart)) {
+  for (const record of reconcileFrozen(records, history ?? new Set()).sort(byStart)) {
     if (record.last < horizon) continue;
     const session = sessions.get(record.key) ?? sessionOf(record.folder, record.repo);
     const prev = rejoin ? session.active.at(-1)?.record : undefined;
@@ -216,7 +215,17 @@ export function captureMadeTasks(
     session.repo ??= record.repo;
     sessions.set(record.key, session);
   }
+  return sessions;
+}
 
+export function captureMadeTasks(
+  records: readonly MadeRecord[], nowMs: number, repoLookup: RepoLookup | null = null,
+  history: ReadonlySet<string> | null = new Set(), heldFrom?: number,
+): MadeCapture {
+  const horizon = horizonStartMs(nowMs);
+  const sessions = savedSessions(records, nowMs, history, heldFrom);
+  let opened = 0;
+  let skipped = 0;
   return {
     capture({ key, folderKey, at, cwd }) {
       if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok || at < horizon) return;
@@ -245,7 +254,7 @@ export function captureMadeTasks(
       }
       let repo: string | null = null;
       if (repoLookup !== null) repo = cwd === undefined ? session.repo : repoLookup(cwd, folder);
-      const record: MadeRecord = { key, folder, start: at, last: at, repo: isLabel(repo) ? repo : null, frozen: false };
+      const record: MadeRecord = { key, folder, start: at, last: at, repo: isRepoName(repo) ? repo : null, frozen: false };
       session.repo ??= record.repo;
       active.splice(index, 0, { record, saved: false });
       sessions.set(key, session);
@@ -267,7 +276,7 @@ function byLabelPriority(a: MadeRecord, b: MadeRecord): number {
 
 // Use the saved cohort before any row can change its order. A history ID
 // alone cannot identify its owner if a prior holder has left this cohort.
-function reconcileFrozen(records: readonly MadeRecord[], nowMs: number, history: ReadonlySet<string>): MadeRecord[] {
+function reconcileFrozen(records: readonly MadeRecord[], history: ReadonlySet<string>): MadeRecord[] {
   if (history.size === 0) return [...records];
   const used = new Set<string>();
   const empty = new Set<string>();
@@ -276,7 +285,8 @@ function reconcileFrozen(records: readonly MadeRecord[], nowMs: number, history:
     if (label === null) return record;
     const id = windowId(label, record.start);
     used.add(id);
-    if (record.frozen || !isClosed(record, nowMs) || !history.has(id)) return record;
+    // A saved history ID stays frozen even if the system clock moves back.
+    if (record.frozen || !history.has(id)) return record;
     return { ...record, frozen: true };
   });
 }

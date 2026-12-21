@@ -183,6 +183,14 @@ test("history reconciles two colliding spans that freeze in separate passes", ()
   assert.ok(afterSecond.every(({ frozen }) => frozen));
 });
 
+test("a clock change cannot reopen a span that already has a history entry", () => {
+  const history = new Set([windowId(`made:${START.toString(36)}`, START)]);
+  const cap = captureMadeTasks([record()], START + G, null, history);
+  cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START + 1 });
+  const { records } = cap.finish();
+  assert.deepEqual(records, [record({ frozen: true }), record({ start: START + 1, last: START + 1 })]);
+});
+
 test("a late row opens a new span without a change to the frozen span", () => {
   const frozen = record({ frozen: true });
   const late = START + 1;
@@ -248,7 +256,8 @@ test("a reader refuses the whole file on a bad shape, newer version or cap breac
     text([record(), record({ key: "/fixture/session" })]),
     text([record(), record({ folder: FOLDER_KEY })]),
     text([record(), record({ last: START - 1 })]),
-    text([record(), record({ repo: "/fixture/path" })]),
+    ...["/fixture/path", "bad:repo", "--", ".", ".."].map((repo) => text([record({ repo })])),
+    JSON.stringify({ version: STORE_VERSION, records: [], cwd: "/fixture/path" }),
     text([record(), { ...record(), frozen: 0 }]),
     ...[-1, "1", null].map((heldFrom) => JSON.stringify({ version: STORE_VERSION, heldFrom, records: [] })),
   ];

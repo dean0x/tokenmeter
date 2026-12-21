@@ -1349,17 +1349,27 @@ export class Store {
       const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(this.#readRoutes));
       if (!added.ok) return added;
     }
+    let madeRefused = false;
     if (this.#ledgerDirty) {
       const files = Object.fromEntries([...this.#ledger].map(([key, entry]) => [key, "unread" in entry ? entry.unread : entry]));
       const added = add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files });
-      if (!added.ok) return added;
+      if (!added.ok) {
+        // Optional capture marks must not displace token offsets at the cap.
+        for (const [key, entry] of this.#ledger) {
+          if ("unread" in entry || (entry.made === undefined && entry.replayEnd === undefined)) continue;
+          const { made, replayEnd, ...position } = entry;
+          files[key] = position;
+          madeRefused = true;
+        }
+        if (!madeRefused || !add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files }).ok) return added;
+      }
     }
     if (this.#needsStoreFile) {
       const added = add(STORE_FILE, FILE_CAPS.store, { version: STORE_VERSION });
       if (!added.ok) return added;
     }
 
-    let madeRefused = madeText !== undefined &&
+    madeRefused ||= madeText !== undefined &&
       (pending.length >= MAX_COMMIT_FILES || Buffer.byteLength(madeText, "utf8") > FILE_CAPS.made);
     const canAdd = madeText !== undefined && !madeRefused;
     if (canAdd) pending.push({ name: MADE_TASKS_FILE, text: madeText });

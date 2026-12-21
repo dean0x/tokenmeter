@@ -787,6 +787,53 @@ function roundedTotals(columns: readonly number[]): TokenTotals {
   return totalsOf(columns.map((value) => Math.round(value)));
 }
 
+// A late session can reduce a frozen window's share of a slot. Its saved
+// cost cannot change. Limit the new shares to what the group still has.
+function reserveFrozen(group: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
+  const saved = group.map(({ window }) => history.get(windowId(window.label, window.start)));
+  if (!saved.some((entry) => entry !== undefined)) return;
+  for (const route of ["claude", "codex", "proxy", "kimi"] as const) {
+    const shares = group.map((acc) => route === "kimi" ? acc.kimi : acc.routes.get(route)?.total);
+    const costs = saved.map((entry) => isSubscriptionRoute(route) ? entry?.totals[route] : entry?.routes[route]);
+    TOKEN_BUCKETS.forEach((bucket, column) => {
+      let reserved = 0;
+      let available = 0;
+      for (const [i, share] of shares.entries()) {
+        const amount = share?.[column] ?? 0;
+        if (saved[i] === undefined) available += amount;
+        else reserved += (costs[i]?.[bucket] ?? 0) - amount;
+      }
+      if (reserved <= 0 || available === 0) return;
+      const factor = Math.max(0, 1 - reserved / available);
+      let sum = 0;
+      for (const [i, share] of shares.entries()) {
+        if (!share || saved[i] !== undefined) continue;
+        const next = sum + (share[column] ?? 0) * factor;
+        share[column] = Math.round(next) - Math.round(sum);
+        sum = next;
+      }
+    });
+  }
+}
+
+// Made windows have one folder key. Only windows connected by a common
+// 15-minute slot can affect each other's cost.
+function limitSharedCosts(windows: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
+  const ordered = windows.filter((acc) => acc.shared).sort((a, b) => a.window.start - b.window.start);
+  let group: Acc[] = [];
+  let through = -1;
+  for (const acc of ordered) {
+    const { start, end } = acc.window;
+    if (Math.floor(start / SLOT_MS) > through) {
+      if (group.length > 1) reserveFrozen(group, history);
+      group = [];
+    }
+    group.push(acc);
+    through = Math.max(through, end === null ? Infinity : Math.floor((end - 1) / SLOT_MS));
+  }
+  if (group.length > 1) reserveFrozen(group, history);
+}
+
 // The tokens of each window, in the order of `windows`. A row that several
 // windows match is split evenly, and each of them is marked shared. Tokens of a
 // slot outside every window stay unassigned. The totals are whole tokens. The
@@ -796,6 +843,7 @@ export function attribute(
   windows: readonly TaskWindow[],
   rows: readonly BucketRow[],
   slots: PeriodSlots = NO_PERIOD_SLOTS,
+  madeHistory?: ReadonlyMap<string, TaskEntry>,
 ): readonly WindowUsage[] {
   const accs = windows.map(
     (window): Acc => ({
@@ -833,6 +881,9 @@ export function attribute(
       for (const period of inside) addColumns(columns.periods[period], tokens);
       if (matched.length > 1) acc.shared = true;
     }
+  }
+  if (madeHistory !== undefined) {
+    for (const list of byFolder.values()) limitSharedCosts(list, madeHistory);
   }
   return accs.map((acc) => {
     const claude = routeUsage(acc.routes.get("claude"));
@@ -880,7 +931,9 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   const due = new Set(dueWindows(input));
   if (due.size === 0) return [];
   const entries: TaskEntry[] = [];
-  for (const usage of attribute(input.windows, input.rows)) {
+  const madeHistory = input.attributionOnly?.size
+    ? new Map(input.history.map((entry) => [windowId(entry.label, entry.start), entry])) : undefined;
+  for (const usage of attribute(input.windows, input.rows, NO_PERIOD_SLOTS, madeHistory)) {
     const entry = due.has(usage.window) ? entryOf(usage) : null;
     if (entry !== null) entries.push(entry);
   }

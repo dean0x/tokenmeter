@@ -42,6 +42,7 @@ import {
   SLOT_MS,
   STATUS_OUTPUT_MAX_BYTES,
   weighted,
+  windowId,
 } from "../src/core.ts";
 import { loadBucketRows, readAnalysis } from "../src/analysis.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
@@ -82,7 +83,6 @@ import { periodsOf } from "../src/rollup.ts";
 import { CLAUDE_PARSER_REV, CODEX_INITIAL_STATE, type CodexQuotaSample, stepCodexRow } from "../src/sources.ts";
 import { buildStatus } from "../src/status.ts";
 import { MADE_TASKS_FILE, loadMadeRecords } from "../src/made-tasks.ts";
-import { windowId } from "../src/core.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -2289,6 +2289,16 @@ test("a row without a folder gives no record and a capped walk is incomplete", (
   assert.equal(passOk(w, { made: MADE, maxFilesPerPass: 1 }).made?.complete, false);
 });
 
+test("capture accepts the same row times as the scan after a backfill", (t) => {
+  const w = makeWorld(t);
+  const at = NOW + 2 * MINUTE_MS;
+  put(claudeFile(w, "recent"), claudeLines({ id: "recent", at: new Date(at).toISOString() }));
+  let calls = 0;
+  const report = passOk(w, { made: MADE }, { ...DEPS, nowMs: () => calls++ === 0 ? NOW : at });
+  assert.equal(report.rows.counted, 1);
+  assert.equal(madeRecords(w)[0]?.start, at);
+});
+
 test("a committed history ID protects a frozen span before late rows apply", (t) => {
   const w = makeWorld(t);
   const path = claudeFile(w, "late");
@@ -2674,6 +2684,29 @@ test("a listing that stays incomplete still drops the ledger entries of files ol
 
   passOk(w);
   assert.equal(Object.keys((readJson(ledgerPath) as { files: Record<string, unknown> }).files).length, 5);
+});
+
+test("optional capture marks cannot stop a token save at the ledger cap", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "new");
+  put(path, fixtureText("codex-basic.jsonl"));
+  const plain = must(prepareDataDir(w.sb.path("plain"), DEPS));
+  const baseline = passOk(w, { dataDir: plain });
+  const current = readJson(join(plain, LEDGER_FILE)) as LedgerFile;
+  const other = { provider: "other", dev: 1, ino: 1, size: 0, offset: 0, codex: null, padding: "" };
+  const files = { [fileKeyOf("other")]: other };
+  const ledger = (body: object) => JSON.stringify({ version: 2, files: body });
+  other.padding = "x".repeat(FILE_CAPS.ledger - ledger({ ...files, ...current.files }).length);
+  const ledgerPath = join(w.data, LEDGER_FILE);
+  writeFileSync(ledgerPath, ledger(files), { mode: 0o600 });
+
+  const saved = passOk(w, { made: MADE });
+  assert.equal(saved.made?.refused, 1);
+  assert.equal(saved.rows.counted, baseline.rows.counted);
+  assert.ok(saved.rows.counted > 0);
+  assert.equal(statSync(ledgerPath).size, FILE_CAPS.ledger);
+  assert.equal(ledgerOffset(w, path), statSync(path).size);
+  assert.equal(passOk(w, { made: MADE }).rows.counted, 0);
 });
 
 test("a ledger that would pass its read cap stops the flush with store_too_large and writes nothing", (t) => {

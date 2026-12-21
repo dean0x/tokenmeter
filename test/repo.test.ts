@@ -1,6 +1,6 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DEFAULT_BUDGET, collect } from "../src/collect.ts";
@@ -145,6 +145,14 @@ test("a 0644 worktree file gives no repo", (t) => {
   assert.ok(!f.probes.includes(target));
 });
 
+test("a private git file with a second hard link gives no repo", (t) => {
+  const f = fixture(t);
+  const cwd = f.worktree("linked", "gitdir: ../.git/modules/linked\n");
+  linkSync(join(cwd, ".git"), f.sb.path("home", "other"));
+  assert.deepEqual(f.pass()(cwd, digest(1)), refused);
+  assert.deepEqual(f.reads, [join(cwd, ".git")]);
+});
+
 test("uses the local folder for a gitdir line outside the linked worktree format", (t) => {
   const f = fixture(t);
   const cwd = f.worktree("submodule", "gitdir: ../.git/modules/submodule\n");
@@ -185,6 +193,7 @@ test("refuses invalid paths before any probe", (t) => {
   const home = f.sb.home;
   const lookup = f.pass();
   const paths = ["relative", "/", f.sb.root, `${home}-sibling/repo`, `${home}/a//b`,
+    `${home}/repo/.git/config`, `${home}/repo/.GIT/HEAD`,
     `${home}/a/../b`, `${home}/a\u0000b`, `${home}/a\u007fb`, `${home}/${"é".repeat(2048)}`];
   for (const [index, path] of paths.entries()) assert.deepEqual(lookup(path, digest(index)), refused);
   assert.deepEqual(f.pass({ home: "/" })(home, digest(1)), refused);

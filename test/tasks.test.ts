@@ -1110,6 +1110,19 @@ test("extra windows split their rows but do not enter the saved windows", (t) =>
   assert.deepEqual(must(loadTaskWindows(dataDir)).windows, []);
 });
 
+test("a late session in the same slot cannot reuse the cost of a frozen task", () => {
+  const start = T8;
+  const first = window({ label: "made:first", start, end: start + 1, tags: { made: "1" } });
+  const late = window({ label: "made:late", start: start + 2, end: start + 3, tags: { made: "1" } });
+  const other = window({ label: "made:other", start: start + HOUR, end: start + HOUR + 1, tags: { made: "1" } });
+  const rows = [row(start, "-a-b", { input: 100 }), row(start, "-a-b", { output: 60 }, "codex")];
+  const history = freezeDue({ windows: [first], history: [], rows, nowMs: NOW });
+  const next = freezeDue({ windows: [late, first, other], history, nowMs: NOW, attributionOnly: new Set([first]),
+    rows: [...rows, row(start, "-a-b", { input: 10 }), row(start + HOUR, "-a-b", { input: 20 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => [totals.claude.input, totals.codex.output]),
+    [[100, 60], [10, 0], [20, 0]]);
+});
+
 test("the history write refreshes the collect lock before it starts", (t) => {
   const dataDir = seeded(t);
   const deps = { ...defaultDeps(), nowMs: () => NOW };
