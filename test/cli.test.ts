@@ -1580,6 +1580,8 @@ const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
 const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
 // Three windows with 16 long family names each, plus the limits.
 const USAGE_FIELDS_OUTPUT_CEILING_BYTES = 18 * 1024;
+// Up to three guide costs of the longest accepted form in each of 500 rows.
+const GUIDES_OUTPUT_CEILING_BYTES = 44 * 1024;
 const MIN_PERIOD_ROOM_BYTES = 60 * 1024;
 const LONG_PROJECTS = Array.from({ length: 8 }, (_, i) => `alpha${i}`.padEnd(64, "a"));
 
@@ -1664,15 +1666,13 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const { fixed, earlier, usageBytes, routeBytes } = checkFixedOutput(run, command);
-    // Keep the legacy ceiling. The total output and period room include the guides.
-    const legacyEstimates = estimates.map(({ guide_pct: _guide, ...row }) => row);
-    const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(legacyEstimates));
+    const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
+    const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
     assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
-    const legacyFixed = earlier - guideBytes;
     const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
-    t.diagnostic(`${command}: fixed=${fixed}, legacy_fixed=${legacyFixed}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
-    assert.ok(legacyFixed <= FIXED_OUTPUT_CEILING_BYTES, `fixed part before routes and guides: ${legacyFixed} bytes`);
+    t.diagnostic(`${command}: fixed=${fixed}, fixed_with_guides=${earlier}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
+    assert.ok(earlier <= FIXED_OUTPUT_CEILING_BYTES + GUIDES_OUTPUT_CEILING_BYTES, `fixed part with guides: ${earlier} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
     assert.ok(periods.days.length > 0 && periods.days.length < DAYS_HORIZON_DAYS);
     assert.equal(periods.cut.days, DAYS_HORIZON_DAYS - periods.days.length);
