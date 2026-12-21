@@ -39,10 +39,12 @@ import {
   PROVIDERS_REGISTRY,
   refreshableIds,
   isLabel,
+  isMadeLabel,
   isTranscriptId,
+  windowId,
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
-import { type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
+import { type BucketRow, type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
 import { isSwitchKey, isSwitchSetting, readSwitches, writeSwitch, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
@@ -76,6 +78,7 @@ import {
   resolveDataDirPath,
 } from "./fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
+import { loadMadeRecords, madeWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
@@ -109,6 +112,7 @@ import {
   STORE_FILE,
   type StoreError,
   crossDayClaudeKeys,
+  fileKeyOf,
   loadDayRows,
   openVersioned,
   readJson,
@@ -116,6 +120,7 @@ import {
 import {
   type StoredTasks,
   type TaskEntry,
+  type TaskHistory,
   attribute,
   collisionWarning,
   freezeTasks,
@@ -390,12 +395,29 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   return result.ok ? result : fail(result.error.code);
 }
 
+// A stored window or item is synced. In history, both marks identify a made task.
+function madeIdsOf(tasks: StoredTasks, history: TaskHistory): ReadonlySet<string> | null {
+  if (tasks.windows.length > 0 || tasks.open.length > 0) return null;
+  const ids = new Set<string>();
+  for (const { label, start, tags } of history.entries) {
+    if (!isMadeLabel(label) || !Object.hasOwn(tags, "made") || tags.made !== "1") return null;
+    ids.add(windowId(label, start));
+  }
+  return ids;
+}
+
 function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
   const { deps, zone, budget } = ctx.io;
-  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs }, deps, lock, startMs);
+  const tasks = loadTaskWindows(dataDir, deps);
+  if (!tasks.ok) return err(stopOn(dataDir, tasks.error, deps));
+  const history = loadTaskHistory(dataDir, deps);
+  if (!history.ok) return err(stopOn(dataDir, history.error, deps));
+  const madeIds = madeIdsOf(tasks.value, history.value);
+  const made = { mode: madeIds === null ? "clear" : "make", frozen: madeIds ?? new Set<string>(), repo: null } as const;
+  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, made }, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();
-  const update = buildPublication(ctx, dataDir, scanned.value, nowMs);
+  const update = buildPublication(ctx, dataDir, scanned.value, { tasks: tasks.value, history: history.value, madeIds, lock, nowMs });
   if (!update.ok) return update;
   // A long estimate pass can outlast the lock. Do not overwrite a later snapshot.
   const held = refreshCollectLock(lock, deps);
@@ -410,27 +432,48 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   });
 }
 
-function buildPublication(ctx: Ctx, dataDir: string, report: CollectReport, nowMs: number): Result<Publication, ErrorRecord> {
-  const { deps, zone } = ctx.io;
+interface PublicationInput {
+  readonly tasks: StoredTasks;
+  readonly history: TaskHistory;
+  readonly madeIds: ReadonlySet<string> | null;
+  readonly lock: Lock;
+  readonly nowMs: number;
+}
 
+function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> {
+  const folders = new Map<string, string>();
+  for (const key of new Set(rows.map((row) => row.folderKey))) folders.set(fileKeyOf(key), key);
+  return folders;
+}
+
+function buildPublication(
+  ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, madeIds, lock, nowMs }: PublicationInput,
+): Result<Publication, ErrorRecord> {
+  const { deps, zone } = ctx.io;
   const quota = storeCodexQuota(dataDir, report.codexQuota, deps);
   if (!quota.ok) return fail("internal_error");
+
+  // Read the bucket rows once for the freeze, analysis and period shares.
+  const rows = loadBucketRows(dataDir, nowMs, deps);
+  if (!rows.ok) return err(stopOn(dataDir, rows.error, deps));
+  const saved = madeIds !== null && report.made?.refused === 0 ? loadMadeRecords(dataDir, deps) : null;
+  const made = madeIds !== null && saved?.state === "ready" && saved.records.length > 0
+    ? madeWindows(saved.records, folderDigests(rows.value), nowMs, madeIds) : { entries: [], skipped: 0 };
+  const extraWindows = made.entries.map(({ window }) => window);
+  const attributionOnly = new Set(made.entries.filter(({ record }) => record.frozen).map(({ window }) => window));
   const complete = report.backlogBytes === 0;
-  const frozen = freezeTasks(dataDir, nowMs, complete, deps);
+  // Keep the synced freeze rule. A made freeze also needs complete discovery and a ready store.
+  const freezeComplete = madeIds === null ? complete : report.made?.complete === true && saved?.state === "ready";
+  const frozen = freezeTasks(dataDir, nowMs, freezeComplete, deps, {
+    lock, extraWindows, attributionOnly, preloaded: { windows: tasks, history, rows: rows.value },
+  });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
 
   const state: CollectState = complete ? "ok" : "counting";
-  // The bucket rows are read once, for the analysis and for the task windows.
-  const rows = loadBucketRows(dataDir, nowMs, deps);
-  if (!rows.ok) return err(stopOn(dataDir, rows.error, deps));
   const analysis = readAnalysis(dataDir, nowMs, zone, state, rows.value, deps);
-  const tasks = loadTaskWindows(dataDir, deps);
-  if (!tasks.ok) return err(stopOn(dataDir, tasks.error, deps));
-  const history = loadTaskHistory(dataDir, deps);
-  if (!history.ok) return err(stopOn(dataDir, history.error, deps));
-  // Every known window splits its rows with every other known window. The
-  // finished windows give the tokens of a finished task inside the periods.
-  const usage = tasks.value.windows.length > 0 ? attribute(tasks.value.windows, rows.value, periodSlots(analysis)) : [];
+  // Made and synced windows never split a row with each other.
+  const windows = madeIds === null ? tasks.windows : extraWindows;
+  const usage = windows.length === 0 ? [] : attribute(windows, rows.value, periodSlots(analysis));
 
   const progressPct = progressPercent(report.totalBytes, report.backlogBytes);
   const log = readEstimateLog(dataDir, nowMs, deps);
@@ -444,17 +487,19 @@ function buildPublication(ctx: Ctx, dataDir: string, report: CollectReport, nowM
     progressPct,
     roots: report.roots,
     usage,
-    history: history.value.entries,
-    openItems: tasks.value.open,
+    history: frozen.value.history,
+    openItems: tasks.open,
     pool,
     providers,
     providerSamples: readTaskSamples(dataDir, providers, nowMs, deps),
     providerLog: { lines: providerLog.lines, damaged: providerLog.damaged > 0 },
     estimateLog: { lines: log.lines, damaged: log.damaged > 0 },
   });
-  const featuresRefused = tasks.value.featuresRefused + history.value.featuresRefused;
-  const counters = countersOf({ report, quota: quota.value, freeze: frozen.value, featuresRefused, estimateLog: log });
-  return ok({ built, counters, log, providerLog, finished: history.value.entries, tasks: tasks.value });
+  // A history write leaves no bad features in the saved entries.
+  const featuresRefused = tasks.featuresRefused + (frozen.value.frozen === 0 ? history.featuresRefused : 0);
+  const counters = countersOf({ report, quota: quota.value, freeze: frozen.value, featuresRefused, estimateLog: log,
+    madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused" });
+  return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
 }
 
 // What the estimate log did in a collect: lines written, lines refused at the

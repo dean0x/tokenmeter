@@ -34,7 +34,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, asRow, errorRecord, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -50,7 +50,9 @@ import {
   type StatuslineQuota,
   recordStatuslineQuota,
 } from "../src/quota.ts";
-import { FILE_CAPS, bucketKey, loadDayRows, slotOf } from "../src/store.ts";
+import { madeTasksText } from "../src/made-tasks.ts";
+import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
+import { TASK_HISTORY_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import type { PeriodsJson } from "../src/rollup.ts";
@@ -1097,7 +1099,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
       ["claude", "claude-sonnet-5-5"],
     ],
   );
-  assert.deepEqual(data.tasks, []);
+  const taskRows: StatusData["tasks"] = data.tasks;
+  assert.equal(taskRows.length, 2);
+  assert.ok(taskRows.every(({ tags, open }) => tags.made === "1" && !open));
   assert.deepEqual(data.estimates, []);
 });
 
@@ -2160,6 +2164,37 @@ async function syncCostTasks(w: World, tasks: readonly CostTask[], open: readonl
 
 const THREE_COSTS: readonly CostTask[] = [1000, 2000, 4000].map((cost, index): CostTask => ({ label: `T${index + 1}`, cost }));
 
+test("synced task and estimate rows match the pre-session-task release", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, THREE_COSTS, items);
+  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-sonnet-5-5", input: 100 }));
+  await collectOk(w);
+
+  const { tasks, estimates } = await dataOf(w, "status");
+  const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  // These rows come from the same fixture on main before session tasks.
+  const baselineTasks = [1.4115168539325842, 2.816011235955056, 5.625].map((pct, i) => {
+    const { label, cost } = at(THREE_COSTS, i);
+    const weighted = cost + 5;
+    return {
+      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false,
+      shares: [{ subscription: "claude", weighted, raw: cost + 1, pct,
+        today_weighted: weighted, week_weighted: weighted, month_weighted: weighted, week_pct: pct }],
+      pool_pct: null, routes: { proxy: { today_weighted: 0, week_weighted: 0, month_weighted: 0 } },
+    };
+  });
+  const baselineEstimates = [{
+    key: "queued", subscription: "claude", basis: "wide", basis_name: "all", count: 3,
+    low_pct: 1.6924157303370786, high_pct: 5.063202247191011,
+    raw_low: 1202.5960099750623, raw_high: 3597.8079800498754,
+    typical_pct: 2.816011235955056, budget_pct: 4.501404494382022, guide_pct: null, basis_project: null,
+  }];
+  assert.deepEqual(tasks, baselineTasks);
+  assert.deepEqual(estimates, baselineEstimates);
+  assert.deepEqual(direct.estimates, baselineEstimates);
+});
+
 function projectCosts(alpha: string, beta: string): readonly CostTask[] {
   return [alpha, beta].flatMap((project, group) => Array.from({ length: 9 }, (_, index) => ({
     label: `T${group}-${index}`, cost: (1_000 + 10 * index) * (group === 0 ? 1 : 100), tags: { project },
@@ -2458,10 +2493,11 @@ test("estimate: three finished tasks of different costs give a wide range over a
     { key: "B", tags: { type: "doc" } },
     { key: "C", tags: {} },
     { key: "bad key!", tags: {} },
+    { key: "made:reserved", tags: {} },
   ];
   const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ items }) });
   assert.equal(run.code, 0, run.text);
-  assert.equal(run.env.data.refused, 1);
+  assert.equal(run.env.data.refused, 2);
   assert.equal(run.env.data.refused_features, 0);
   assert.equal(run.env.data.estimates.length, 3);
   // No task has a type or a feature, so every item reads the 10th to 90th
@@ -3483,6 +3519,331 @@ test("doctor: a quota month file at its cap shows in codex_quota_full, apart fro
   assert.equal(run.env.data.counters.codex_quota_appended, 0);
   assert.equal(run.env.data.counters.codex_quota_skipped, 1);
   assert.equal(run.env.data.counters.codex_quota_full, 7);
+});
+
+// ---------------------------------------------------------------------------
+// Session tasks
+// ---------------------------------------------------------------------------
+
+const SESSION_CWD = "/work/session";
+
+function sessionLine(id: string, at: number): string {
+  return claudeLine({ id, at: new Date(at).toISOString(), cwd: SESSION_CWD, model: "claude-sonnet-5-5", input: 195 });
+}
+
+function collectAt(w: World, nowMs: number): Promise<Envelope> {
+  return collectOk(w, { io: { deps: { ...DEPS, nowMs: () => nowMs } } });
+}
+
+function sessionHistory(w: World) {
+  const history = loadTaskHistory(dataDir(w), DEPS);
+  assert.ok(history.ok);
+  return history.value.entries;
+}
+
+async function syncSessionFixture(w: World, windows: readonly object[], open: readonly object[] = []): Promise<void> {
+  const run = await cli(w, ["tasks", "sync"], { stdin: JSON.stringify({ windows, open }) });
+  assert.equal(run.code, 0, run.text);
+}
+
+function syncedSessionWindow(start: number) {
+  return { label: "synced", start: new Date(start - MINUTE_MS).toISOString(),
+    end: new Date(start + MINUTE_MS).toISOString(), tags: {}, match: { folders: [SESSION_CWD] } };
+}
+
+function savedMadeTask(label: string, start: number, cost: number, tags: Readonly<Record<string, string>>) {
+  return JSON.stringify({ version: 2, label, start, end: start + 1, tags, shared: false,
+    claude: [cost, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], features: {} });
+}
+
+function seedMadeHistory(w: World, lines: readonly string[]): void {
+  const dir = prepareDataDir(dataDir(w), DEPS);
+  assert.ok(dir.ok);
+  writeFileSync(join(dir.value, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
+}
+
+test("a Claude session shows week shares, freezes once, and never enters the synced windows", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  put(claudeFile(w, "session"), sessionLine("recent", start));
+  recordPoints(w, 5, 40);
+  await syncSessionFixture(w, []);
+
+  const first = await collectOk(w);
+  assert.equal(first.data.counters.made_new, 1);
+  const { tasks } = await dataOf(w, "status");
+  assert.equal(tasks.length, 1);
+  assert.partialDeepStrictEqual(tasks[0], { label: `made:${start.toString(36)}`, tags: { made: "1" }, start, open: true,
+    shares: [{ subscription: "claude", weighted: 200, week_weighted: 200, week_pct: 40 }] });
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "windows.json"), "utf8")).windows, []);
+
+  const closed = await collectAt(w, start + HOUR_MS + 2);
+  assert.equal(closed.data.counters.tasks_frozen, 1);
+  assert.partialDeepStrictEqual(at(sessionHistory(w), 0), { start, end: start + 1, tags: { made: "1" }, totals: { claude: { weighted: 200 } } });
+  assert.equal((await collectAt(w, start + 2 * HOUR_MS)).data.counters.tasks_frozen, 0);
+  assert.equal(sessionHistory(w).length, 1);
+});
+
+test("status and estimate use the same ranges after made history and the first open item sync", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  for (const [i, { cost }] of THREE_COSTS.entries()) {
+    const at = NOW - (i + 2) * HOUR_MS;
+    put(claudeFile(w, `session-${i}`), claudeLine({ id: `fit${i}`, at: new Date(at).toISOString(), model: "claude-sonnet-5-5", input: cost }));
+  }
+  recordPoints(w, 5, 10);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  await syncSessionFixture(w, [], items);
+  await collectOk(w);
+
+  const { estimates } = await dataOf(w, "status");
+  assert.partialDeepStrictEqual(estimates, [{ key: "queued", basis: "wide", basis_name: "all", count: 3 }]);
+  assert.deepEqual((await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates, estimates);
+});
+
+test("made history with a repo adjusts the shared range and supplies past costs", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "session"), sessionLine("calibration", NOW - 5 * MINUTE_MS));
+  recordPoints(w, 5, 10);
+  const older = [1000, 2000, 4000];
+  const repoCosts = [4000, 2000, 1000, 1000, 2000, 2000, 4000, 4000, 4000];
+  const sharedCosts = [...Array<number>(8).fill(1000), ...Array<number>(4).fill(2000), ...Array<number>(6).fill(4000)];
+  seedMadeHistory(w, [...older, ...repoCosts, ...sharedCosts].map((cost, i) => {
+    const start = NOW - (i < 3 ? 4 : 2) * HOUR_MS;
+    const tags = i >= 3 && i < 12 ? { made: "1", repo: "alpha" } : { made: "1" };
+    return savedMadeTask(`made:T${String(i).padStart(2, "0")}`, start, cost, tags);
+  }));
+  await collectOk(w);
+
+  const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
+  const [shifted, shared]: StatusData["estimates"] = (await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.equal(shifted.basis_project, null);
+  for (const field of ["low_pct", "typical_pct", "budget_pct", "high_pct"] as const) {
+    const base = shared[field];
+    const value = shifted[field];
+    assert.ok(base !== null && value !== null, field);
+    near(value / base, 2 ** (2 / 18), field);
+  }
+  const perPct = await perPctOf(w);
+  assert.deepEqual(shifted.guide_pct, repoCosts.slice(0, 3).map((cost) => cost / perPct));
+});
+
+test("made history keeps repo tags and takes the project range without the shared shift", async (t) => {
+  const w = makeWorld(t);
+  const repos = ["__proto__", "constructor"];
+  const items = repos.map((repo, i) => ({ key: `queued${i}`, tags: { repo } }));
+  const start = NOW - 2 * HOUR_MS;
+  const data = projectCosts("__proto__", "constructor");
+  await syncSessionFixture(w, [], items);
+  seedMadeHistory(w, data.map(({ label, cost, tags }) => savedMadeTask(`made:${label}`, start, cost, { made: "1", repo: tags?.project ?? "" })));
+  put(claudeFile(w, "session"), sessionLine("calibration", NOW - 5 * MINUTE_MS));
+  recordPoints(w, 5, 10);
+  await collectOk(w);
+
+  const history = sessionHistory(w);
+  assert.deepEqual([...new Set(history.map(({ tags }) => tags.repo))], repos);
+  assert.ok(history.every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+  const { estimates, tasks } = await dataOf(w, "status");
+  assert.ok((tasks as StatusData["tasks"]).every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+  assert.deepEqual((await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates, estimates);
+  const perPct = await perPctOf(w);
+  const ranges: StatusData["estimates"] = estimates;
+  for (const [i, range] of ranges.entries()) {
+    const min = i === 0 ? 1_000 : 100_000;
+    assert.ok(range.basis === "wide" && range.high_pct !== null);
+    assert.equal(range.basis_project, repos[i]);
+    near(range.low_pct, min / perPct, "project low");
+    near(range.high_pct, min * 1.08 / perPct, "project high");
+    assert.deepEqual(range.guide_pct, [min, min * 1.01, min * 1.02].map((cost) => cost / perPct));
+  }
+  assert.equal(ranges.length, repos.length);
+});
+
+test("Codex logs alone give a finished session task", async (t) => {
+  const w = makeWorld(t);
+  put(codexFile(w, "parent"), fixtureText("codex-basic.jsonl"));
+  await collectOk(w);
+  const entry = at(sessionHistory(w), 0);
+  assert.ok(entry.label.startsWith("made:"));
+  assert.equal(entry.totals.codex.input, 1300);
+  assert.equal(entry.totals.claude.weighted, 0);
+});
+
+test("a two-hour gap in one session gives two tasks with separate bucket totals", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 4 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("early", start) + sessionLine("late", start + 2 * HOUR_MS));
+
+  await collectOk(w);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.start, entry.totals.claude.weighted, entry.shared]),
+    [[start, 200, false], [start + 2 * HOUR_MS, 200, false]]);
+});
+
+test("an earlier frozen span still splits its slot with the span that closes later", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  put(claudeFile(w, "session-a"), sessionLine("split-a", start));
+  put(claudeFile(w, "session-b"), sessionLine("split-b", start + 5 * MINUTE_MS));
+
+  await collectOk(w);
+  assert.equal((await collectAt(w, start + HOUR_MS + 2)).data.counters.tasks_frozen, 1);
+  assert.equal((await collectAt(w, start + HOUR_MS + 6 * MINUTE_MS)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.totals.claude.weighted, entry.shared]), [[200, true], [200, true]]);
+});
+
+test("each synced task input on its own prevents session tasks", async (t) => {
+  for (const source of ["window", "open item", "history"] as const) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("blocked", start));
+    if (source === "window") await syncSessionFixture(w, [syncedSessionWindow(start)]);
+    if (source === "open item") await syncSessionFixture(w, [], [{ key: "queued", tags: {} }]);
+    if (source === "history") seedMadeHistory(w, [savedMadeTask("made:old", start, 200, {})]);
+
+    assert.equal((await collectOk(w)).data.counters.made_new, 0, source);
+    assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]),
+      source === "window" ? [["synced", 200]] : source === "history" ? [["made:old", 200]] : [], source);
+    assert.equal(existsSync(join(dataDir(w), MADE_TASKS_FILE)), false, source);
+  }
+});
+
+test("the first sync clears pending spans, keeps history, and can count a past made window again", async (t) => {
+  const w = makeWorld(t);
+  const done = NOW - 2 * HOUR_MS;
+  put(claudeFile(w, "session-done"), sessionLine("done", done));
+  put(claudeFile(w, "session-pending"), sessionLine("pending", NOW - 30 * MINUTE_MS));
+  await collectOk(w);
+  await syncSessionFixture(w, [syncedSessionWindow(done)]);
+
+  await collectAt(w, NOW + HOUR_MS);
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), MADE_TASKS_FILE), "utf8")).records, []);
+  assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]),
+    [[`made:${done.toString(36)}`, 200], ["synced", 200]]);
+});
+
+test("an incomplete Claude replay postpones session freezes until its backlog is empty", async (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const early = sessionLine("replay-a", NOW - 4 * HOUR_MS);
+  put(path, early + sessionLine("replay-b", NOW - 2 * HOUR_MS));
+  await syncSessionFixture(w, [], [{ key: "queued", tags: {} }]);
+  await collectOk(w);
+  await syncSessionFixture(w, []);
+  const ledger = join(dataDir(w), LEDGER_FILE);
+  const saved = JSON.parse(readFileSync(ledger, "utf8"));
+  saved.files[fileKeyOf(path)].rev = 2;
+  writeFileSync(ledger, JSON.stringify(saved));
+
+  const partial = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(early) } } });
+  assert.partialDeepStrictEqual(partial.data, { state: "counting", counters: { made_new: 1, tasks_frozen: 0 } });
+  assert.equal(sessionHistory(w).length, 0);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 2);
+});
+
+test("unsafe discovery blocks made freezes but leaves the synced freeze rule intact", async (t) => {
+  for (const synced of [false, true]) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("unsafe", start));
+    rmdirSync(w.codex);
+    writeFileSync(w.codex, "not a folder");
+    if (synced) await syncSessionFixture(w, [syncedSessionWindow(start)]);
+
+    const pass = await collectOk(w);
+    assert.partialDeepStrictEqual(pass.data.counters, { roots: { codex: "unsafe" }, backlog_bytes: 0,
+      made_new: synced ? 0 : 1, tasks_frozen: synced ? 1 : 0 });
+  }
+});
+
+test("a refused session store does not stop token collection or a synced freeze", async (t) => {
+  for (const synced of [false, true]) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("refused", start));
+    await syncSessionFixture(w, synced ? [syncedSessionWindow(start)] : []);
+    const path = join(dataDir(w), MADE_TASKS_FILE);
+    writeFileSync(path, "{bad", { mode: 0o600 });
+
+    const pass = await collectOk(w);
+    assert.partialDeepStrictEqual(pass.data.counters, { made_store_refused: 1, counted: 1, tasks_frozen: synced ? 1 : 0 });
+    assert.equal(readFileSync(path, "utf8"), "{bad");
+  }
+});
+
+test("session labels that exhaust the retry bound count as skipped", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  const names = Array.from({ length: 10 }, (_, i) => `session${i}`);
+  for (const name of names) put(claudeFile(w, name), sessionLine(name, start));
+
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { made_new: 10, made_skipped: 1 });
+});
+
+test("a saved frozen span out of history only splits the new span's cost", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const savedPath = claudeFile(w, "session-saved");
+  put(savedPath, sessionLine("saved", start));
+  put(claudeFile(w, "session-new"), sessionLine("new", start + MINUTE_MS));
+  await syncSessionFixture(w, []);
+  writeFileSync(join(dataDir(w), MADE_TASKS_FILE), madeTasksText([{
+    key: fileKeyOf(savedPath), folder: fileKeyOf(folderKey(SESSION_CWD)), start, last: start, repo: null, frozen: true,
+  }]), { mode: 0o600 });
+
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.start, entry.totals.claude.weighted, entry.shared]), [[start + MINUTE_MS, 200, true]]);
+});
+
+test("a span too old for a full history does not count as frozen", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 3 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("too-old", start));
+  seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
+    savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
+  const path = join(dataDir(w), TASK_HISTORY_FILE);
+  const before = statSync(path).ino;
+
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 0);
+  assert.equal(statSync(path).ino, before);
+});
+
+test("a damaged task history stops collect before it writes counts", async (t) => {
+  const w = makeWorld(t);
+  await syncSessionFixture(w, []);
+  writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "{bad\n", { mode: 0o600 });
+  put(claudeFile(w, "session"), sessionLine("not-counted", NOW - 2 * HOUR_MS));
+  const before = folderState(dataDir(w));
+
+  assert.equal(failureOf(await cli(w, collectArgs(w))), "store_corrupt");
+  sameExcept(before, folderState(dataDir(w)), "status.json");
+});
+
+test("a lock takeover before publication prevents a session history write", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("takeover", start));
+  await collectAt(w, start + 30 * MINUTE_MS);
+  const path = join(dataDir(w), "collect.lock");
+  const rival = { ...DEPS, nowMs: () => NOW + LOCK_STALE_MS + 1 };
+  const original = fs.openSync;
+  let replacement: ReturnType<typeof acquireLock> | undefined;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (String(args[0]) === join(dataDir(w), "buckets-2026-11.json") && replacement === undefined) {
+      replacement = acquireLock(path, rival);
+      assert.ok(replacement.ok);
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(failureOf(await cli(w, collectArgs(w))), "lock_held");
+    assert.equal(existsSync(join(dataDir(w), TASK_HISTORY_FILE)), false);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+    if (replacement?.ok) releaseLock(replacement.value, rival);
+  }
 });
 
 // ---------------------------------------------------------------------------

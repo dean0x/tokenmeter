@@ -1096,7 +1096,6 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     [STORE_FILE]: '{"version":2}',
     [LEDGER_FILE]: '{"version":2,"files":{}}',
     [MADE_TASKS_FILE]: '{"version":2,"records":[]}',
-    "tasks-archive.jsonl": "",
     "days.json": '{"version":2,"marks":{},"days":{}}',
     "account-usage.json": "{}",
     "config.json": "{}",
@@ -1123,7 +1122,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 254);
+  assert.equal(readdirSync(w.data).length, 253);
   assert.ok(openTestStore(w).needsBackfill);
 });
 

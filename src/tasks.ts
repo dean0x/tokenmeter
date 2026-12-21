@@ -218,6 +218,7 @@ export interface FreezeInput {
   readonly history: readonly TaskEntry[];
   readonly rows: readonly BucketRow[];
   readonly nowMs: number;
+  readonly attributionOnly?: ReadonlySet<TaskWindow>;
 }
 
 export interface FreezeReport {
@@ -229,6 +230,8 @@ export interface FreezeReport {
 export interface FreezeOptions {
   readonly lock?: Lock;
   readonly extraWindows?: readonly TaskWindow[];
+  // These windows still split rows but cannot freeze again.
+  readonly attributionOnly?: ReadonlySet<TaskWindow>;
   // Use the inputs from the same collect pass under its lock.
   readonly preloaded?: {
     readonly windows: StoredTasks;
@@ -850,11 +853,10 @@ export function attribute(
 
 // Ended more than the freeze delay ago, and not in the history yet. A reopened
 // item has a new start, so it is a new window.
-function dueWindows(input: Pick<FreezeInput, "windows" | "history" | "nowMs">): readonly TaskWindow[] {
+function dueWindows(input: Omit<FreezeInput, "rows">): readonly TaskWindow[] {
   const frozen = new Set(input.history.map((entry) => windowId(entry.label, entry.start)));
-  return input.windows.filter(
-    (w) => w.end !== null && input.nowMs - w.end > TASK_FREEZE_DELAY_MS && !frozen.has(windowId(w.label, w.start)),
-  );
+  return input.windows.filter((w) => w.end !== null && input.nowMs - w.end > TASK_FREEZE_DELAY_MS &&
+    !input.attributionOnly?.has(w) && !frozen.has(windowId(w.label, w.start)));
 }
 
 function entryOf(usage: WindowUsage): TaskEntry | null {
@@ -894,7 +896,7 @@ export function freezeTasks(
   deps: FsDeps = defaultDeps(),
   options: FreezeOptions = {},
 ): Result<FreezeResult, CollectError> {
-  const { lock, extraWindows, preloaded } = options;
+  const { lock, extraWindows, attributionOnly, preloaded } = options;
   const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
@@ -902,7 +904,7 @@ export function freezeTasks(
   const entries = history.value.entries;
   const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
-  const input = { windows, history: entries, nowMs };
+  const input = { windows, history: entries, nowMs, ...(attributionOnly === undefined ? {} : { attributionOnly }) };
   if (!scanComplete || dueWindows(input).length === 0) {
     return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
   }
@@ -911,6 +913,13 @@ export function freezeTasks(
   if (!rows.ok) return rows;
   const fresh = freezeDue({ ...input, rows: rows.value });
   const all = [...entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
+  let frozen = fresh.length;
+  // In made mode, a span that does not enter history has not frozen.
+  if (stored.value.windows.length === 0 && entries.length + fresh.length > TASK_HISTORY_MAX) {
+    const retained = new Set(all);
+    frozen = fresh.filter((entry) => retained.has(entry)).length;
+    if (frozen === 0) return ok({ frozen, total: entries.length, history: entries, featuresRefused });
+  }
   const text = `${all.map(entryLine).join("\n")}\n`;
   if (Buffer.byteLength(text, "utf8") > FILE_CAPS.tasks) return failure("internal_error", TASK_HISTORY_FILE);
   if (lock !== undefined) {
@@ -919,7 +928,7 @@ export function freezeTasks(
   }
   const wrote = writeAtomic(join(dataDir, TASK_HISTORY_FILE), text, deps);
   if (!wrote.ok) return failure("internal_error", TASK_HISTORY_FILE);
-  return ok({ frozen: fresh.length, total: all.length, history: all, featuresRefused });
+  return ok({ frozen, total: all.length, history: all, featuresRefused });
 }
 
 // ---------------------------------------------------------------------------
