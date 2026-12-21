@@ -2,8 +2,8 @@
 //
 //   status.json   { version, stopped, data, report }, written by collect only
 //
-// `data` is the status JSON as collect saw it, with every model. `report` holds
-// the counters of the last pass, for the doctor. `stopped` is null, or the code
+// `data` is the status JSON as collect saw it, with the model rows that fit.
+// `report` holds the last pass counters for the doctor. `stopped` is null, or the code
 // of the store error that ended the last collect: then `data` and `report` are
 // null and every read of the snapshot answers with that code.
 //
@@ -1305,6 +1305,19 @@ export function withTopModels(data: StatusData): StatusData {
   return { ...data, models: data.models.slice(0, STATUS_TOP_MODELS) };
 }
 
+// Keep the longest ranked prefix that fits. The frame already has the brackets.
+export function fitModelRows(models: readonly ModelJson[], room: number): { models: readonly ModelJson[]; bytes: number } {
+  let bytes = 0;
+  let count = 0;
+  for (const model of models) {
+    const next = bytes + Buffer.byteLength(JSON.stringify(model)) + (count === 0 ? 0 : 1);
+    if (next > room) break;
+    bytes = next;
+    count += 1;
+  }
+  return { models: count === models.length ? models : models.slice(0, count), bytes };
+}
+
 // The calibrations of the snapshot, for the estimate command.
 export function calibrationsOf(data: StatusData): Readonly<Record<Provider, Calibration>> {
   const find = (provider: Provider): Calibration => {
@@ -1568,7 +1581,7 @@ function isStatusData(value: unknown): value is SavedStatusData {
     Array.isArray(models) && models.length <= SNAPSHOT_MAX_MODELS && models.every(isModel) &&
     Array.isArray(tasks) &&
     tasks.every(isTask) &&
-    Array.isArray(estimates) &&
+    Array.isArray(estimates) && estimates.length <= SYNC_MAX_OPEN_ITEMS &&
     estimates.every((item) => asRow(item) !== null)
   );
 }
@@ -1648,8 +1661,12 @@ export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps 
     routes: data.routes.filter(({ id }) => snapshotRoute[id] === "legacy"),
     routes_extra: data.routes.filter(({ id }) => snapshotRoute[id] === "extra"),
   };
-  const text = JSON.stringify({ version: STORE_VERSION, ...snapshot, data: saved });
-  if (Buffer.byteLength(text, "utf8") > FILE_CAPS.status) return failure("internal_error", STATUS_FILE);
+  const body = { version: STORE_VERSION, ...snapshot, data: saved };
+  const frame = JSON.stringify({ ...body, data: saved === null ? null : { ...saved, models: [] } });
+  const room = FILE_CAPS.status - Buffer.byteLength(frame);
+  if (room < 0) return failure("internal_error", STATUS_FILE);
+  const models = saved === null ? [] : fitModelRows(saved.models, room).models;
+  const text = models.length === 0 ? frame : JSON.stringify({ ...body, data: { ...saved, models } });
   const wrote = writeAtomic(join(dataDir, STATUS_FILE), text, deps);
   return wrote.ok ? ok(null) : failure("internal_error", STATUS_FILE);
 }

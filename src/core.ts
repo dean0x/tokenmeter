@@ -143,7 +143,7 @@ export const STATUS_TOP_MODELS = 8;
 export const STATUS_FINISHED_TASKS = 8;
 // Open tasks in the status: one for each parallel session, and a few more.
 export const STATUS_OPEN_TASKS = 20;
-// The snapshot keeps every model up to this many; `usage` shows them all.
+// The snapshot and `usage` keep up to this many models, within their byte caps.
 export const SNAPSHOT_MAX_MODELS = 200;
 // The snapshot keeps the Codex raw sums of at most this many UTC dates, and its
 // reader refuses more. The writer keeps the dates from the store horizon through

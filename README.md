@@ -93,7 +93,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
 | `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
-| `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows the top 8. |
+| `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
@@ -1031,8 +1031,10 @@ Without the flag it is the first weekday of the locale of the process (`Intl.Loc
 Any other value of the flag gives `usage_error`.
 
 The lists have caps: 410 days, 60 weeks and 15 months, the newest rows.
-The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays under 950 KiB.
-The other fields of the output take their bytes first. The periods get the bytes that are left.
+The reader of the status caps its input at 1 MiB. So the whole output of `status` and `usage` stays within 950 KiB.
+The snapshot and the reply can omit the least active families from `models` to fit their byte limits.
+This cut does not change totals, estimates or guides. `periods.cut` does not count these families.
+The reply reserves space for the period lists and their cut counts first. Period rows get the bytes that are left.
 If the newest day row fits, the reply keeps it first.
 If space is short, the reply omits older day rows first, then week rows, then month rows.
 Each list loses its oldest rows first.

@@ -1720,6 +1720,30 @@ test("the snapshot reader accepts exactly the model limit and refuses one more v
   assert.equal(refused.ok ? null : refused.error.code, "store_corrupt");
 });
 
+test("the snapshot reader accepts 500 estimates and refuses 501", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const data = legacyStatusFixture();
+  const estimates = Array.from({ length: SYNC_MAX_OPEN_ITEMS + 1 }, (_, i) => ({
+    key: `estimate-${i}`, subscription: "claude", basis: "wide", basis_name: "all",
+    low_pct: 1, high_pct: 4, raw_low: 10, raw_high: 40, count: 18,
+    typical_pct: 2, budget_pct: 3, guide_pct: [-1], basis_project: null,
+  }));
+  const read = (rows: typeof estimates) => {
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, stopped: null, report,
+      data: { ...data, estimates: rows } }), { mode: 0o600 });
+    return readSnapshot(dataDir);
+  };
+
+  const allowed = read(estimates.slice(0, SYNC_MAX_OPEN_ITEMS));
+  assert.ok(allowed.ok && allowed.value?.data);
+  const normalized = refreshShares(allowed.value.data, SEPARATE, NOW);
+  assert.deepEqual(normalized.estimates, estimates.slice(0, SYNC_MAX_OPEN_ITEMS).map((row) => ({ ...row, guide_pct: null })));
+
+  const excess = read(estimates);
+  assert.equal(excess.ok ? null : excess.error.code, "store_corrupt");
+});
+
 const SAVED_PROVIDER_FIELDS = {
   provider_estimates: [{ key: "next", subscription: "kimi", main: true, reason: null, basis: "tokens",
     unit: "weighted_tokens", low: 100, typical: 200, high: 300, spent: null, n: 5 }],
