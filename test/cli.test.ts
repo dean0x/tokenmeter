@@ -35,6 +35,7 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
+import { loadBucketRows } from "../src/analysis.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -50,9 +51,9 @@ import {
   type StatuslineQuota,
   recordStatuslineQuota,
 } from "../src/quota.ts";
-import { madeTasksText } from "../src/made-tasks.ts";
+import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
 import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
-import { TASK_HISTORY_FILE, loadTaskHistory } from "../src/tasks.ts";
+import { TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import type { PeriodsJson } from "../src/rollup.ts";
@@ -3808,15 +3809,103 @@ test("a span too old for a full history does not count as frozen", async (t) => 
   assert.equal(statSync(path).ino, before);
 });
 
-test("a damaged task history stops collect before it writes counts", async (t) => {
-  const w = makeWorld(t);
-  await syncSessionFixture(w, []);
-  writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "{bad\n", { mode: 0o600 });
-  put(claudeFile(w, "session"), sessionLine("not-counted", NOW - 2 * HOUR_MS));
-  const before = folderState(dataDir(w));
+const TASK_FILES = [TASK_HISTORY_FILE, TASK_WINDOWS_FILE] as const;
 
-  assert.equal(failureOf(await cli(w, collectArgs(w))), "store_corrupt");
-  sameExcept(before, folderState(dataDir(w)), "status.json");
+function savedTokens(w: World): number {
+  const rows = loadBucketRows(dataDir(w), NOW, DEPS);
+  assert.ok(rows.ok);
+  return rows.value.reduce((sum, { tokens }) => sum + tokens.input, 0);
+}
+
+function tasksByStart(w: World) {
+  return [...sessionHistory(w)].sort((a, b) => a.start - b.start);
+}
+
+async function collectDamaged(w: World, nowMs: number): Promise<void> {
+  const taskFiles = () => TASK_FILES.map((name) => readFileSync(join(dataDir(w), name), "utf8"));
+  const before = taskFiles();
+  const run = await cli(w, collectArgs(w), { io: { deps: { ...DEPS, nowMs: () => nowMs } } });
+  assert.equal(run.code, 1);
+  assert.equal(failureOf(run), "store_corrupt");
+  assert.deepEqual(taskFiles(), before);
+  assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
+}
+
+for (const file of TASK_FILES) {
+  for (const runs of [1, 2]) {
+    test(`a damaged ${file} saves the tokens in ${runs} run(s), and the repaired run makes each task once`, async (t) => {
+      const done = NOW - 2 * HOUR_MS;
+      const live = NOW - 30 * MINUTE_MS;
+      const steps = [
+        { at: NOW + 2 * HOUR_MS, lines: { done: sessionLine("late", done + MINUTE_MS),
+          live: sessionLine("live-2", live + 50 * MINUTE_MS), fresh: sessionLine("fresh-1", NOW + 90 * MINUTE_MS) } },
+        { at: NOW + 4 * HOUR_MS, lines: { live: sessionLine("live-3", live + 100 * MINUTE_MS),
+          fresh: sessionLine("fresh-2", NOW + 3 * HOUR_MS) } },
+      ].slice(0, runs);
+      const start = async () => {
+        const w = makeWorld(t);
+        await syncSessionFixture(w, []);
+        put(claudeFile(w, "done"), sessionLine("done-1", done));
+        put(claudeFile(w, "live"), sessionLine("live-1", live));
+        assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+        return w;
+      };
+      const addLines = (w: World, lines: Readonly<Record<string, string>>) => {
+        for (const [name, text] of Object.entries(lines)) {
+          const path = claudeFile(w, name);
+          put(path, (existsSync(path) ? readFileSync(path, "utf8") : "") + text);
+        }
+      };
+
+      const w = await start();
+      const path = join(dataDir(w), file);
+      const good = readFileSync(path, "utf8");
+      writeFileSync(path, "{bad\n", { mode: 0o600 });
+      let tokens = savedTokens(w);
+      for (const { at: nowMs, lines } of steps) {
+        addLines(w, lines);
+        await collectDamaged(w, nowMs);
+        tokens += 195 * Object.keys(lines).length;
+        assert.equal(savedTokens(w), tokens);
+      }
+
+      // The logs can be gone at the repair: the spans are saved with the tokens.
+      for (const name of ["done", "live", "fresh"]) fs.unlinkSync(claudeFile(w, name));
+      writeFileSync(path, good, { mode: 0o600 });
+      const repaired = NOW + 6 * HOUR_MS;
+      await collectAt(w, repaired);
+      assert.equal(savedTokens(w), tokens);
+
+      // The same logs with no pass between the good runs.
+      const control = await start();
+      for (const { lines } of steps) addLines(control, lines);
+      await collectAt(control, repaired);
+      assert.deepEqual(tasksByStart(w), tasksByStart(control));
+      assert.equal(tasksByStart(w).length, 3 + runs);
+      assert.equal((await collectAt(w, repaired + HOUR_MS)).data.counters.tasks_frozen, 0);
+    });
+  }
+}
+
+test("a damaged task file gives a synced user no session task and loses no synced cost", async (t) => {
+  for (const file of TASK_FILES) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    await syncSessionFixture(w, [syncedSessionWindow(start)]);
+    const path = join(dataDir(w), file);
+    const good = existsSync(path) ? readFileSync(path, "utf8") : "";
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "", { mode: 0o600 });
+    writeFileSync(path, "{bad\n", { mode: 0o600 });
+    put(claudeFile(w, "session"), sessionLine("synced-row", start));
+    await collectDamaged(w, NOW);
+    assert.equal(savedTokens(w), 195, file);
+
+    writeFileSync(path, good, { mode: 0o600 });
+    await collectOk(w);
+    assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]), [["synced", 200]], file);
+    const made = loadMadeRecords(dataDir(w), DEPS);
+    assert.deepEqual(made, { state: "ready", records: [] }, file);
+  }
 });
 
 test("a lock takeover before publication prevents a session history write", async (t) => {

@@ -101,6 +101,11 @@ export interface CollectBudget {
   readonly ms: number;
 }
 
+// A null frozen set: the task history could not be read.
+export type MadeMode =
+  | { readonly mode: "make"; readonly frozen: ReadonlySet<string> | null }
+  | { readonly mode: "clear" };
+
 export interface CollectInput {
   // A data folder that prepareDataDir has accepted.
   readonly dataDir: string;
@@ -118,7 +123,7 @@ export interface CollectInput {
   readonly maxBackfillBytes?: number;
   readonly maxBackfillMs?: number;
   readonly maxBackfillKeys?: number;
-  readonly made?: { readonly mode: "make" | "clear"; readonly frozen: ReadonlySet<string>; readonly repo: RepoLookup | null };
+  readonly made?: MadeMode & { readonly repo: RepoLookup | null };
 }
 
 export interface CollectError {
@@ -1274,7 +1279,7 @@ function runPass(
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs: scanStartMs + input.budget.ms }, deps.uid, null);
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
   const capture = input.made?.mode === "make" && made?.state === "ready"
-    ? captureMadeTasks(made.records, startMs, input.made.repo, input.made.frozen) : undefined;
+    ? captureMadeTasks(made.records, startMs, input.made.repo, input.made.frozen, made.heldFrom) : undefined;
   const pass: Pass = {
     store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
@@ -1362,8 +1367,10 @@ function runPass(
 
   const result = capture?.finish();
   const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
-  const madeText = nextRecords === undefined ? undefined : madeTasksText(nextRecords);
-  const changedText = made?.state === "ready" && madeText !== madeTasksText(made.records) ? madeText : undefined;
+  const savedHeld = made?.state === "ready" ? made.heldFrom : undefined;
+  const nextHeld = input.made?.mode === "make" && input.made.frozen === null ? savedHeld ?? startMs : undefined;
+  const madeText = nextRecords === undefined ? undefined : madeTasksText(nextRecords, nextHeld);
+  const changedText = made?.state === "ready" && madeText !== madeTasksText(made.records, savedHeld) ? madeText : undefined;
 
   // Right before the write: the pass must still hold the lock, or it writes nothing.
   const held = holdLock(hold, deps, deps.nowMs(), true);

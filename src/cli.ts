@@ -51,6 +51,7 @@ import {
   type CollectError,
   type CollectReport,
   type CollectRoots,
+  type MadeMode,
   DEFAULT_BUDGET,
   collectLocked,
   localRootStateOf,
@@ -82,7 +83,7 @@ import { loadMadeRecords, madeWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
-import { type LatestQuotas, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
+import { type LatestQuotas, type QuotaWriteReport, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
 import { type LimitJson, type RollingJson, limitsOf, rollingOf } from "./rolling.ts";
 import { PERIODS_FRAME_BYTES, type PeriodsJson, type Weekday, firstWeekdayOf, isWeekday, periodsOf, systemLocale } from "./rollup.ts";
@@ -396,28 +397,37 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 }
 
 // A stored window or item is synced. In history, both marks identify a made task.
-function madeIdsOf(tasks: StoredTasks, history: TaskHistory): ReadonlySet<string> | null {
-  if (tasks.windows.length > 0 || tasks.open.length > 0) return null;
+// Null stands for a file that could not be read.
+function madeModeOf(tasks: StoredTasks | null, history: TaskHistory | null): MadeMode {
+  if (tasks !== null && (tasks.windows.length > 0 || tasks.open.length > 0)) return { mode: "clear" };
+  if (history === null) return { mode: "make", frozen: null };
   const ids = new Set<string>();
   for (const { label, start, tags } of history.entries) {
-    if (!isMadeLabel(label) || !Object.hasOwn(tags, "made") || tags.made !== "1") return null;
+    if (!isMadeLabel(label) || !Object.hasOwn(tags, "made") || tags.made !== "1") return { mode: "clear" };
     ids.add(windowId(label, start));
   }
-  return ids;
+  return { mode: "make", frozen: ids };
 }
 
 function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
   const { deps, zone, budget } = ctx.io;
   const tasks = loadTaskWindows(dataDir, deps);
-  if (!tasks.ok) return err(stopOn(dataDir, tasks.error, deps));
   const history = loadTaskHistory(dataDir, deps);
-  if (!history.ok) return err(stopOn(dataDir, history.error, deps));
-  const madeIds = madeIdsOf(tasks.value, history.value);
-  const made = { mode: madeIds === null ? "clear" : "make", frozen: madeIds ?? new Set<string>(), repo: null } as const;
-  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, made }, deps, lock, startMs);
+  const mode = madeModeOf(tasks.ok ? tasks.value : null, history.ok ? history.value : null);
+  // With an unreadable task file, only the capture of new spans may touch the session store.
+  const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo: null } } : {};
+  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made }, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();
-  const update = buildPublication(ctx, dataDir, scanned.value, { tasks: tasks.value, history: history.value, madeIds, lock, nowMs });
+  const quota = storeCodexQuota(dataDir, scanned.value.codexQuota, deps);
+  if (!quota.ok) return fail("internal_error");
+  // The tokens are saved. A task file that could not be read stops the pass here.
+  if (!tasks.ok) return err(stopOn(dataDir, tasks.error, deps));
+  if (!history.ok) return err(stopOn(dataDir, history.error, deps));
+  const madeIds = mode.mode === "make" ? mode.frozen : null;
+  const update = buildPublication(ctx, dataDir, scanned.value, {
+    tasks: tasks.value, history: history.value, quota: quota.value, madeIds, lock, nowMs,
+  });
   if (!update.ok) return update;
   // A long estimate pass can outlast the lock. Do not overwrite a later snapshot.
   const held = refreshCollectLock(lock, deps);
@@ -435,6 +445,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
 interface PublicationInput {
   readonly tasks: StoredTasks;
   readonly history: TaskHistory;
+  readonly quota: QuotaWriteReport;
   readonly madeIds: ReadonlySet<string> | null;
   readonly lock: Lock;
   readonly nowMs: number;
@@ -447,12 +458,9 @@ function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> 
 }
 
 function buildPublication(
-  ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, madeIds, lock, nowMs }: PublicationInput,
+  ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, nowMs }: PublicationInput,
 ): Result<Publication, ErrorRecord> {
   const { deps, zone } = ctx.io;
-  const quota = storeCodexQuota(dataDir, report.codexQuota, deps);
-  if (!quota.ok) return fail("internal_error");
-
   // Read the bucket rows once for the freeze, analysis and period shares.
   const rows = loadBucketRows(dataDir, nowMs, deps);
   if (!rows.ok) return err(stopOn(dataDir, rows.error, deps));
@@ -497,7 +505,7 @@ function buildPublication(
   });
   // A history write leaves no bad features in the saved entries.
   const featuresRefused = tasks.featuresRefused + (frozen.value.frozen === 0 ? history.featuresRefused : 0);
-  const counters = countersOf({ report, quota: quota.value, freeze: frozen.value, featuresRefused, estimateLog: log,
+  const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
     madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused" });
   return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
 }

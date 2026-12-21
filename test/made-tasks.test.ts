@@ -117,10 +117,10 @@ test("a file at the record cap fits the byte cap and reads back whole", (t) => {
   const records = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => record({
     key: fileKeyOf(`fixture-session-${i}`), repo: "a".repeat(64), start: at, last: at,
   }));
-  const text = madeTasksText(records);
+  const text = madeTasksText(records, at);
   assert.ok(Buffer.byteLength(text, "utf8") <= MADE_TASKS_MAX_BYTES);
   writeFileSync(path, text, { mode: 0o600 });
-  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records });
+  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records, heldFrom: at });
 });
 
 test("normal horizon expiry does not count as a loss", () => {
@@ -188,6 +188,34 @@ test("a late row opens a new span without a change to the frozen span", () => {
   assert.deepEqual(captureMadeTasks(records, NOW + 40 * 24 * G).finish().records, []);
 });
 
+test("with an unreadable history a closed span takes no row, and a readable history joins it unless it froze", () => {
+  const closed = record({ last: START + 10 });
+  const later = record({ start: START + 3 * G, last: START + 3 * G });
+  const late = START + 20;
+  const add = (records: readonly MadeRecord[], at: number, nowMs: number, heldFrom?: number) => {
+    const cap = captureMadeTasks(records, nowMs, null, null, heldFrom);
+    cap.capture({ key: KEY, folderKey: FOLDER_KEY, at });
+    return cap.finish().records;
+  };
+  const held = add([closed, later], late, NOW);
+  assert.deepEqual(held, [closed, record({ start: late, last: late }), later]);
+
+  const joined = captureMadeTasks(held, NOW, null, new Set(), NOW).finish().records;
+  assert.deepEqual(joined, [record({ last: late }), later]);
+  const history = new Set([windowId(`made:${START.toString(36)}`, START)]);
+  const split = captureMadeTasks(held, NOW, null, history, NOW).finish().records;
+  assert.deepEqual(split, [{ ...closed, frozen: true }, record({ start: late, last: late }), later]);
+  // Without a held pass before it, a good pass joins no saved spans.
+  assert.deepEqual(captureMadeTasks(held, NOW).finish().records, held);
+});
+
+test("a span that was open at the first held pass still takes rows in later held passes", () => {
+  const open = record({ start: NOW - G, last: NOW - G });
+  const cap = captureMadeTasks([open], NOW + 5 * G, null, null, NOW);
+  cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: NOW });
+  assert.deepEqual(cap.finish().records, [{ ...open, last: NOW }]);
+});
+
 test("the file holds only digests, times, the repo value and the frozen flag", () => {
   const cap = captureMadeTasks([], NOW, () => "fixture-repo");
   cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START, cwd: "/fixture/projects/demo" });
@@ -215,6 +243,7 @@ test("a reader refuses the whole file on a bad shape, newer version or cap breac
     text([record(), record({ last: START - 1 })]),
     text([record(), record({ repo: "/fixture/path" })]),
     text([record(), { ...record(), frozen: 0 }]),
+    ...[-1, "1", null].map((heldFrom) => JSON.stringify({ version: STORE_VERSION, heldFrom, records: [] })),
   ];
   for (const [i, body] of cases.entries()) {
     writeFileSync(path, body, { mode: 0o600 });

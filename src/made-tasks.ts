@@ -49,7 +49,8 @@ export interface MadeCapture {
 }
 
 export type MadeRead =
-  | { readonly state: "ready"; readonly records: readonly MadeRecord[] }
+  // heldFrom: the start of the first pass since the task history could not be read.
+  | { readonly state: "ready"; readonly records: readonly MadeRecord[]; readonly heldFrom?: number }
   | { readonly state: "refused"; readonly error: StoreError };
 
 export interface MadeWindow {
@@ -105,15 +106,17 @@ export function loadMadeRecords(dataDir: string, deps: FsDeps = defaultDeps()): 
   if (read.value === undefined) return { state: "ready", records: [] };
   const body = openVersioned(MADE_TASKS_FILE, read.value);
   if (!body.ok) return { state: "refused", error: body.error };
-  const records = parseRecords(body.value["records"]);
-  return records === null
-    ? { state: "refused", error: { code: "store_corrupt", file: MADE_TASKS_FILE } }
-    : { state: "ready", records };
+  const { records: saved, heldFrom } = body.value;
+  const records = parseRecords(saved);
+  if (records === null || (heldFrom !== undefined && (!isCount(heldFrom) || heldFrom < EARLIEST_TIME_MS))) {
+    return { state: "refused", error: { code: "store_corrupt", file: MADE_TASKS_FILE } };
+  }
+  return { state: "ready", records, ...(heldFrom === undefined ? {} : { heldFrom }) };
 }
 
 // Project only the fields of the disk record. The store owns the write.
-export function madeTasksText(records: readonly MadeRecord[]): string {
-  return JSON.stringify({ version: STORE_VERSION, records: records.map(({ key, folder, start, last, repo, frozen }) => (
+export function madeTasksText(records: readonly MadeRecord[], heldFrom?: number): string {
+  return JSON.stringify({ version: STORE_VERSION, heldFrom, records: records.map(({ key, folder, start, last, repo, frozen }) => (
     { key, folder, start, last, repo, frozen }
   )) });
 }
@@ -133,11 +136,12 @@ interface Session {
   readonly folder: string;
   repo: string | null;
   readonly active: Span[];
-  readonly frozen: MadeRecord[];
+  // Spans that take no row: the frozen ones, and those that an unreadable history may hold.
+  readonly settled: MadeRecord[];
 }
 
 function sessionOf(folder: string, repo: string | null): Session {
-  return { folder, repo, active: [], frozen: [] };
+  return { folder, repo, active: [], settled: [] };
 }
 
 // Join only drafts on the right. Never move or merge a saved start.
@@ -151,6 +155,11 @@ function extend(active: Span[], index: number, span: Span): void {
     count += 1;
   }
   active.splice(index, count, { ...span, record: { ...span.record, last } });
+}
+
+// The same limit as the freeze: a span past it can be in the history.
+function isClosed(record: MadeRecord, nowMs: number): boolean {
+  return nowMs - (record.last + 1) > GAP;
 }
 
 function isOpen(record: MadeRecord, nowMs: number): boolean {
@@ -180,19 +189,30 @@ function trimSpans(spans: readonly Span[], nowMs: number, skipped: number): Made
   };
 }
 
+// A null history could not be read. Then a span that closed before heldFrom may
+// be frozen already, so a row near it opens a new span. The first pass that
+// reads the history again joins the spans that did not freeze.
 export function captureMadeTasks(
   records: readonly MadeRecord[], nowMs: number, repoLookup: RepoLookup | null = null,
-  history: ReadonlySet<string> = new Set(),
+  history: ReadonlySet<string> | null = new Set(), heldFrom?: number,
 ): MadeCapture {
   const horizon = horizonStartMs(nowMs);
   const sessions = new Map<string, Session>();
   let opened = 0;
   let skipped = 0;
-  for (const record of reconcileFrozen(records, nowMs, history).sort(byStart)) {
+  const held = history === null ? heldFrom ?? nowMs : null;
+  const rejoin = history !== null && heldFrom !== undefined;
+  for (const record of reconcileFrozen(records, nowMs, history ?? new Set()).sort(byStart)) {
     if (record.last < horizon) continue;
     const session = sessions.get(record.key) ?? sessionOf(record.folder, record.repo);
-    if (record.frozen) session.frozen.push(record);
-    else session.active.push({ record, saved: true });
+    const prev = rejoin ? session.active.at(-1)?.record : undefined;
+    if (record.frozen || (held !== null && isClosed(record, held))) {
+      session.settled.push(record);
+    } else if (prev !== undefined && record.start - prev.last <= GAP) {
+      session.active.splice(-1, 1, { record: { ...prev, last: Math.max(prev.last, record.last) }, saved: true });
+    } else {
+      session.active.push({ record, saved: true });
+    }
     session.repo ??= record.repo;
     sessions.set(record.key, session);
   }
@@ -203,7 +223,7 @@ export function captureMadeTasks(
       const folder = fileKeyOf(folderKey);
       const session = sessions.get(key) ?? sessionOf(folder, null);
       if (session.folder !== folder) return;
-      const { active, frozen } = session;
+      const { active, settled } = session;
       const prevIndex = active.findLastIndex(({ record }) => record.start <= at);
       const prev = active[prevIndex];
       if (prev !== undefined && at - prev.record.last <= GAP) {
@@ -212,13 +232,14 @@ export function captureMadeTasks(
       }
       const index = prevIndex + 1;
       const next = active[index];
-      if (next?.saved) return;
-      if (frozen.some(({ start }) => start === at)) return;
-      if (next !== undefined && next.record.start - at <= GAP) {
+      const nearHeld = settled.some((span) => !span.frozen && span.start <= at && at - span.last <= GAP);
+      if (next?.saved && !nearHeld) return;
+      if (settled.some(({ start }) => start === at)) return;
+      if (next !== undefined && !next.saved && next.record.start - at <= GAP) {
         active[index] = { ...next, record: { ...next.record, start: at } };
         return;
       }
-      if (opened >= MADE_NEW_PER_PASS || active.length + frozen.length >= RECORDS_PER_KEY) {
+      if (opened >= MADE_NEW_PER_PASS || active.length + settled.length >= RECORDS_PER_KEY) {
         skipped += 1;
         return;
       }
@@ -232,7 +253,7 @@ export function captureMadeTasks(
     finish() {
       const spans: Span[] = [];
       for (const session of sessions.values()) {
-        spans.push(...session.active, ...session.frozen.map((record) => ({ record, saved: true })));
+        spans.push(...session.active, ...session.settled.map((record) => ({ record, saved: true })));
       }
       return trimSpans(spans, nowMs, skipped);
     },
@@ -254,7 +275,7 @@ function reconcileFrozen(records: readonly MadeRecord[], nowMs: number, history:
     if (label === null) return record;
     const id = windowId(label, record.start);
     used.add(id);
-    if (record.frozen || nowMs - (record.last + 1) <= GAP || !history.has(id)) return record;
+    if (record.frozen || !isClosed(record, nowMs) || !history.has(id)) return record;
     return { ...record, frozen: true };
   });
 }
