@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export const REAL_HOME = realpathSync(userInfo().homedir);
+const REAL_HOME = resolve(userInfo().homedir);
 export const REPO_ROOT = realpathSync(join(import.meta.dirname, ".."));
 export const SANDBOX_BASE = join(REPO_ROOT, "state-test");
 const MAX_ANCESTOR_STEPS = 256;
@@ -17,7 +17,7 @@ function isWithin(base: string, candidate: string): boolean {
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
 }
 
-export function isMissing(error: unknown): boolean {
+function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
@@ -50,11 +50,14 @@ export type GuardOptions = { readonly home?: string; readonly allowedBase?: stri
 export function guardPath(path: string, options: GuardOptions = {}) {
   const home = options.home ?? REAL_HOME;
   const base = options.allowedBase ?? SANDBOX_BASE;
-  const target = canonical(path);
-  if (target === null) return { ok: false, error: "unresolved_path" } as const;
   // The repo can be under the account home. Allow only its own sandbox there.
-  const allowed = home !== base && isWithin(home, base) && isWithin(base, target);
-  if (isWithin(home, target) && !allowed) return { ok: false, error: "under_real_home" } as const;
+  const allowSandbox = home !== base && isWithin(home, base);
+  const underRealHome = (target: string) => isWithin(home, target) && !(allowSandbox && isWithin(base, target));
+  const absolute = resolve(path);
+  if (underRealHome(absolute)) return { ok: false, error: "under_real_home" } as const;
+  const target = canonical(absolute);
+  if (target === null) return { ok: false, error: "unresolved_path" } as const;
+  if (underRealHome(target)) return { ok: false, error: "under_real_home" } as const;
   return { ok: true, value: target } as const;
 }
 

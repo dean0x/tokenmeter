@@ -12,7 +12,6 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -78,7 +77,6 @@ import {
 } from "../src/fsafe.ts";
 import * as core from "../src/core.ts";
 import { type LineOptions, parseRow, readLines, readRows } from "../src/lines.ts";
-import { compareDataDirs, realDataDirs, snapshotRealDataDirs } from "./data-dir-guard.ts";
 import { SANDBOX_BASE, guardPath, installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -370,9 +368,10 @@ test("the guard fails on a path under the fake real home and passes its sandbox"
   const { home, root } = makeSandbox(t);
   const options = { home, allowedBase: join(home, "repo", "state-test") };
   assert.deepEqual(guardPath(home, options), { ok: false, error: "under_real_home" });
-  for (const dir of realDataDirs(home)) {
-    assert.deepEqual(guardPath(dir, options), { ok: false, error: "under_real_home" });
-  }
+  assert.deepEqual(guardPath(join(home, "data", "status.json"), options), { ok: false, error: "under_real_home" });
+  const link = join(home, "link");
+  symlinkSync(root, link);
+  assert.deepEqual(guardPath(link, options), { ok: false, error: "under_real_home" });
   assert.equal(guardPath(join(options.allowedBase, "a", "b"), options).ok, true);
   assert.equal(guardPath(root, options).ok, true);
 });
@@ -398,46 +397,6 @@ test("the guard allows a path outside the given home", (t) => {
   const options = { home: fakeHome, allowedBase: sb.path("other") };
   assert.equal(guardPath(join(fakeHome, "x"), options).ok, false);
   assert.equal(guardPath(sb.root, options).ok, true);
-});
-
-test("the data folder check sees a folder that appears in the home", (t) => {
-  const sb = makeSandbox(t);
-  const fakeHome = sb.path("fake-home");
-  mkdirSync(fakeHome);
-  const before = snapshotRealDataDirs(fakeHome);
-  assert.deepEqual(compareDataDirs(before, fakeHome).changed, []);
-  const support = join(fakeHome, "Library", "Application Support", "tokenmeter");
-  mkdirSync(support, { recursive: true });
-  assert.deepEqual(compareDataDirs(before, fakeHome).changed, [support]);
-  const xdg = join(fakeHome, ".local", "state", "tokenmeter");
-  mkdirSync(xdg, { recursive: true });
-  assert.deepEqual(compareDataDirs(before, fakeHome).changed, [support, xdg]);
-});
-
-test("the data folder check reports a new mtime without a failure", (t) => {
-  const sb = makeSandbox(t);
-  const fakeHome = sb.path("fake-home");
-  const [support] = realDataDirs(fakeHome);
-  assert.ok(support);
-  mkdirSync(support, { recursive: true });
-  utimesSync(support, 1, 1);
-  const before = snapshotRealDataDirs(fakeHome);
-  assert.deepEqual(compareDataDirs(before, fakeHome), { changed: [], diagnostics: [] });
-  utimesSync(support, 2, 2);
-  assert.deepEqual(compareDataDirs(before, fakeHome), { changed: [], diagnostics: [`${support} has a new mtime`] });
-});
-
-test("the data folder check sees a folder that was there at the start and is removed or replaced", (t) => {
-  const sb = makeSandbox(t);
-  const fakeHome = sb.path("fake-home");
-  const support = join(fakeHome, "Library", "Application Support", "tokenmeter");
-  mkdirSync(support, { recursive: true });
-  const before = snapshotRealDataDirs(fakeHome);
-  // The old folder stays under another name, so the new folder cannot take its inode.
-  renameSync(support, `${support}-old`);
-  assert.deepEqual(compareDataDirs(before, fakeHome), { changed: [support], diagnostics: [] });
-  mkdirSync(support);
-  assert.deepEqual(compareDataDirs(before, fakeHome), { changed: [support], diagnostics: [] });
 });
 
 test("default resolution with the sandbox env stays inside the sandbox", (t) => {

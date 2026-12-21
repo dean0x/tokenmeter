@@ -2,11 +2,10 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { compareDataDirs, snapshotRealDataDirs } from "./data-dir-guard.ts";
 import { installSuiteGuard, makeSandbox, runGuardedBin, SANDBOX_BASE } from "./helpers.ts";
 import { assertChildEnv, assertTestEnv } from "./sandbox.ts";
 
@@ -63,16 +62,4 @@ test("the guarded bin refuses path flags outside the sandbox", (t) => {
 
 test("the Node launcher refuses to use its ambient env", () => {
   assert.throws(() => spawnSync(process.execPath, ["--version"]), /explicit env/);
-});
-
-test("the data folder diagnostic detects an entry change without an mtime change", (t) => {
-  const box = makeSandbox(t);
-  const home = box.path("fake-home");
-  const data = join(home, ".local", "state", "tokenmeter");
-  mkdirSync(data, { recursive: true });
-  utimesSync(data, 1, 1);
-  const before = snapshotRealDataDirs(home);
-  writeFileSync(join(data, "status.json"), "");
-  utimesSync(data, 1, 1);
-  assert.deepEqual(compareDataDirs(before, home), { changed: [], diagnostics: [`${data} has different entries`] });
 });
