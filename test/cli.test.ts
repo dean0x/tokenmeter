@@ -4048,20 +4048,63 @@ test("rows read after the wait limit do not count any tokens twice", async (t) =
   assert.equal(restored.data.counters.made_incomplete, 0);
 });
 
-test("a refused session store does not stop token collection or a synced freeze", async (t) => {
-  for (const synced of [false, true]) {
-    const w = makeWorld(t);
-    const start = NOW - 2 * HOUR_MS;
-    put(claudeFile(w, "session"), sessionLine("refused", start));
-    await syncSessionFixture(w, synced ? [syncedSessionWindow(start)] : []);
-    const path = join(dataDir(w), MADE_TASKS_FILE);
-    writeFileSync(path, "{bad", { mode: 0o600 });
-
-    const pass = await collectOk(w);
-    assert.partialDeepStrictEqual(pass.data.counters, { made_store_refused: 1, counted: 1, tasks_frozen: synced ? 1 : 0 });
-    assert.equal(readFileSync(path, "utf8"), "{bad");
+test("a failed session store write leaves the store unchanged and the next pass saves the rows once", async (t) => {
+  const w = makeWorld(t);
+  const dir = dataDir(w);
+  const start = NOW - 2 * HOUR_MS;
+  const last = start + MINUTE_MS;
+  const path = claudeFile(w, "session");
+  put(path, sessionLine("first", start), start);
+  await collectAt(w, start + 2 * MINUTE_MS);
+  appendFileSync(path, sessionLine("second", last));
+  const savedFiles = () => readdirSync(dir).sort().map((name) => [name, readFileSync(join(dir, name))] as const);
+  const before = savedFiles();
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    const name = String(args[0]);
+    if (dirname(name) === dir && basename(name).startsWith(`.${MADE_TASKS_FILE}.`)) {
+      throw Object.assign(new Error("stage refused"), { code: "EACCES" });
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const failed = await cli(w, collectArgs(w));
+    assert.equal(failed.code, 1);
+    assert.equal(failed.text, '{"schema":"tokenmeter.v1","ok":false,"error":{"code":"internal_error","hint":"Could not save made-tasks.json."}}\n');
+    assert.equal(failed.stderr, "");
+    assert.deepEqual(savedFiles(), before);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
   }
+
+  const retry = await collectOk(w);
+  assert.partialDeepStrictEqual(retry.data.counters, { counted: 1, tasks_frozen: 1 });
+  assert.equal(savedTokens(w), 390);
+  const made = loadMadeRecords(dir, DEPS);
+  assert.equal(made.state, "ready");
+  assert.deepEqual(made.records.map((record) => [record.start, record.last]), [[start, last]]);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [400]);
 });
+
+for (const [kind, text] of Object.entries({ damaged: "{bad", newer: '{"version":100}', "over cap": " ".repeat(FILE_CAPS.made + 1) })) {
+  test(`a ${kind} session store does not stop token collection or a synced freeze`, async (t) => {
+    for (const synced of [false, true]) {
+      const w = makeWorld(t);
+      const start = NOW - 2 * HOUR_MS;
+      put(claudeFile(w, "session"), sessionLine("refused", start));
+      await syncSessionFixture(w, synced ? [syncedSessionWindow(start)] : []);
+      const path = join(dataDir(w), MADE_TASKS_FILE);
+      writeFileSync(path, text, { mode: 0o600 });
+
+      const pass = await collectOk(w);
+      assert.partialDeepStrictEqual(pass.data.counters, { made_store_refused: 1, counted: 1, tasks_frozen: synced ? 1 : 0 });
+      assert.equal(savedTokens(w), 195);
+      assert.ok(readFileSync(path, "utf8") === text, "the file changed");
+    }
+  });
+}
 
 test("session labels that exhaust the retry bound count as skipped", async (t) => {
   const w = makeWorld(t);

@@ -1371,14 +1371,8 @@ export class Store {
 
     madeRefused ||= madeText !== undefined &&
       (pending.length >= MAX_COMMIT_FILES || Buffer.byteLength(madeText, "utf8") > FILE_CAPS.made);
-    const canAdd = madeText !== undefined && !madeRefused;
-    if (canAdd) pending.push({ name: MADE_TASKS_FILE, text: madeText });
-    let committed = commitFiles(this.#dataDir, pending, this.#deps);
-    if (!committed.ok && canAdd && committed.error.stage === true && committed.error.file === MADE_TASKS_FILE) {
-      pending.pop();
-      madeRefused = true;
-      committed = commitFiles(this.#dataDir, pending, this.#deps);
-    }
+    if (madeText !== undefined && !madeRefused) pending.push({ name: MADE_TASKS_FILE, text: madeText });
+    const committed = commitFiles(this.#dataDir, pending, this.#deps);
     if (!committed.ok) return fromCommit(committed.error);
     for (const name of this.#expired) {
       if (!removeFile(join(this.#dataDir, name)).ok) return failure("internal_error", name);

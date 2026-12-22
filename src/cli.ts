@@ -26,6 +26,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   BACKFILL_BUDGET_MS,
   EARLIEST_TIME_MS,
+  MADE_TASKS_FILE,
   type ErrorCode,
   type ErrorRecord,
   type Result,
@@ -354,6 +355,9 @@ function markStopped(dataDir: string, deps: FsDeps): void {
 
 function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps): ErrorRecord {
   if (error.code === "store_corrupt") markStopped(dataDir, deps);
+  if (error.code === "internal_error" && error.file === MADE_TASKS_FILE) {
+    return { code: error.code, hint: `Could not save ${MADE_TASKS_FILE}.` };
+  }
   return errorRecord(error.code);
 }
 
@@ -394,7 +398,8 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     }
     return collectAndPublish(ctx, dataDir, lock, maxBackfillMs, startMs ?? deps.nowMs());
   });
-  return result.ok ? result : fail(result.error.code);
+  if (result.ok) return result;
+  return "hint" in result.error ? err(result.error) : fail(result.error.code);
 }
 
 // A stored window or item is synced. In history, both marks identify a made task.

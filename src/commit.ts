@@ -54,7 +54,6 @@ export type CommitCode = "corrupt" | "newer" | "io";
 export interface CommitError {
   readonly code: CommitCode;
   readonly file: string;
-  readonly stage?: true;
 }
 
 function failure(code: CommitCode, file: string): Result<never, CommitError> {
@@ -149,7 +148,7 @@ export function commitFiles(
     const temp = stageAtomic(join(dataDir, file.name), file.text, deps);
     if (!temp.ok) {
       discard();
-      return err({ code: "io", file: file.name, stage: true });
+      return failure("io", file.name);
     }
     staged.push({ temp: basename(temp.value), target: file.name });
   }

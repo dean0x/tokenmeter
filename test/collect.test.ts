@@ -2496,7 +2496,7 @@ for (const mode of ["make", "clear"] as const) {
   });
 }
 
-test("an optional stage failure drops only the made file and counts the lost span", (t) => {
+test("a failed session store write leaves new rows for the next pass", (t) => {
   const w = makeWorld(t);
   put(claudeFile(w, "new"), claudeLines({ at: "2026-11-03T08:00:00Z", id: "new" }));
   const open = fs.openSync;
@@ -2506,16 +2506,17 @@ test("an optional stage failure drops only the made file and counts the lost spa
   });
   syncBuiltinESMExports();
   try {
-    const report = passOk(w, { made: MADE });
-    assert.equal(report.rows.counted, 1);
-    assert.deepEqual(report.made, { added: 0, skipped: 1, folderSkipped: 0, refused: 1, complete: false,
-      backlogBytes: 0, logsUnavailable: false, repo: NO_REPO_RESULTS });
-    assert.equal(existsSync(join(w.data, MADE_TASKS_FILE)), false);
+    const failed = pass(w, { made: MADE });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failed.error, { code: "internal_error", file: MADE_TASKS_FILE });
+    assert.deepEqual(readdirSync(w.data), []);
   } finally {
     mock.mock.restore();
     syncBuiltinESMExports();
   }
-  assert.equal(passOk(w, { made: MADE }).rows.counted, 0);
+  assert.equal(passOk(w, { made: MADE }).rows.counted, 1);
+  assert.deepEqual(totals(w), { [SONNET_ALPHA]: [1, 0, 0, 0, 1] });
+  assert.equal(madeRecords(w).length, 1);
 });
 
 test("made records and the ledger publish at the same journal commit point", (t) => {
