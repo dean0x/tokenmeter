@@ -485,7 +485,7 @@ function runBin(args: readonly string[], env: Readonly<Record<string, string>>, 
     const start = performance.now();
     const out: Buffer[] = [];
     const errs: Buffer[] = [];
-    const child = spawn(bin, [...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, [...args], { env, stdio: ["pipe", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
     child.on("error", reject);
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => errs.push(chunk));
@@ -4291,7 +4291,7 @@ test("a damaged task file gives a synced user no session task and loses no synce
   }
 });
 
-const ARCHIVE_NOTE = "tokenmeter could not read tasks-archive.jsonl. Move this file out of the data folder or repair it. If a newer tokenmeter wrote it, update tokenmeter. Until then, only the tasks in tasks.jsonl count. That file keeps up to 5,000 tasks, and a task that falls out of it is not kept.";
+const ARCHIVE_NOTE = "tokenmeter could not read tasks-archive.jsonl. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only tasks.jsonl counts. It keeps at most 5,000 tasks.";
 
 const ARCHIVE_LIMITS = { lines: TASK_HISTORY_TOTAL_MAX, bytes: FILE_CAPS.tasksArchive };
 
@@ -4465,6 +4465,47 @@ test("a session task freezes while the archive cannot be read, and each task cou
   assert.partialDeepStrictEqual((await collectAt(w, NOW + HOUR_MS)).data.counters, { tasks_frozen: 0, tasks_total: 2 });
   assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]),
     [["made:older", 100], [JSON.parse(again).label, 200]]);
+});
+
+test("the archive repair steps keep uniquely saved tasks and use the copy from the new archive", async (t) => {
+  const w = makeWorld(t);
+  const data = dataDir(w);
+  const work = w.sb.path("repair");
+  mkdirSync(work);
+  const path = join(data, TASK_ARCHIVE_FILE);
+  const start = NOW - 2 * HOUR_MS;
+  const window = syncedSessionWindow(start);
+  const old = [savedMadeTask("older", NOW - DAY_MS, 100, {}), savedMadeTask("synced", Date.parse(window.start), 150, {})];
+  seedMadeHistory(w, ["{bad", ...old], TASK_ARCHIVE_FILE);
+  fs.renameSync(path, join(work, "original.jsonl"));
+  const repaired = readFileSync(join(work, "original.jsonl"), "utf8").split("\n").slice(1).join("\n");
+  writeFileSync(join(work, "repaired.jsonl"), repaired);
+
+  // A pass took place before the user stopped the schedule for repair.
+  await syncSessionFixture(w, [window]);
+  put(claudeFile(w, "session"), sessionLine("repair", start));
+  seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
+    savedMadeTask(`recent${i}`, NOW - HOUR_MS + i, 200, {})));
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 1, tasks_total: TASK_HISTORY_MAX + 1 });
+  const before = sessionHistory(w).map(({ label }) => label);
+  assert.ok(readFileSync(path, "utf8").includes('"label":"synced"'));
+
+  const section = readFileSync(join(import.meta.dirname, "..", "README.md"), "utf8").split("### Repair the archive\n")[1];
+  const merge = section?.split("<<'NODE'\n")[1]?.split("\n   NODE\n")[0];
+  assert.ok(merge, "the repair steps must show how to merge both archives");
+  const run = await runBin(["--input-type=module", "-", data, work], w.sb.env, merge, process.execPath);
+  assert.equal(run.code, 0, run.stderr);
+  copyFileSync(join(work, "merged.jsonl"), path);
+
+  const pass = await collectOk(w);
+  assert.equal(Object.hasOwn(pass.data, "note"), false);
+  assert.equal((await dataOf(w, "doctor")).tasks.archive.error, null);
+  const entries = sessionHistory(w);
+  const labels = new Set(entries.map(({ label }) => label));
+  assert.equal(entries.length, TASK_HISTORY_MAX + 2);
+  assert.equal(labels.size, entries.length);
+  assert.ok(before.every((label) => labels.has(label)) && labels.has("older"));
+  assert.equal(entries.find(({ label }) => label === "synced")?.totals.claude.weighted, 200);
 });
 
 test("a rotated task that freezes again counts once after repair and the next rewrite removes its copy", async (t) => {

@@ -264,7 +264,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 17 o
 | Refused `made-tasks.json` | ok, `made_store_refused` above 0 | `collect` still saves tokens but does not make or freeze session tasks. Move this file out of the data folder to clear the refusal. You lose the saved spans that have not frozen. Finished task history stays. |
 | `made-tasks.json` cannot be saved | `internal_error` | The hint is `Could not save made-tasks.json.` `collect` saves nothing from this pass and exits with code 1. The next `collect` reads the same rows again. |
 | A Claude or Codex log cannot be read | ok, with a `note` in the `collect` output | This applies only while `collect` makes tasks from sessions. A session task waits up to 24 hours after it closes. Then it finishes with the tokens that tokenmeter could read, and `made_incomplete` counts it. The note names no path. |
-| `tasks-archive.jsonl` cannot be read | ok, with a `note` in `collect` and `estimate` | Move the archive out of the data folder or repair it. If a newer tokenmeter wrote it, update tokenmeter. Until then, only `tasks.jsonl` counts. It keeps up to 5,000 tasks. A task that falls out of that file is lost. `collect` makes session tasks only if `tasks.jsonl` and `windows.json` have no synced data. See [Task history limits](#task-history-limits). |
+| `tasks-archive.jsonl` cannot be read | ok, with a `note` in `collect` and `estimate` | If a newer tokenmeter wrote it, update tokenmeter. For a repair, stop scheduled `collect` runs first. Follow [Repair the archive](#repair-the-archive). Until repair, only `tasks.jsonl` counts. It keeps up to 5,000 tasks. A task that falls out of that file is lost. `collect` makes session tasks only if `tasks.jsonl` and `windows.json` have no synced data. |
 | Other damaged store file | `store_corrupt` | `collect` stops. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program, except the archive | `store_newer` | A newer tokenmeter wrote the data. Update tokenmeter. If `windows.json` or `tasks.jsonl` is newer, `collect` can save tokens and session spans first. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
@@ -806,7 +806,7 @@ Between archive writes, the files can hold about 21,000 tasks. Only the newest 2
 A missing archive looks like an empty one. tokenmeter has no record that a missing archive existed.
 A restored file can keep a mode other than 0600 until tokenmeter writes that file again.
 
-- **If the archive cannot be read:** tokenmeter leaves it unchanged and adds no tasks to it. After a repair, both files count again. If either file then has a synced task, no new session tasks can start. Session tasks that already froze stay.
+- **If the archive cannot be read:** tokenmeter leaves it unchanged and adds no tasks to it. Stop scheduled `collect` runs before a repair. Follow [Repair the archive](#repair-the-archive). After a repair, both files count again. If either file then has a synced task, no new session tasks can start. Session tasks that already froze stay.
 - **If an unseen synced task and a session task cover the same work:** both can count the same tokens after a repair. This can occur if about 4,000 newer tasks fit in the store horizon. It can also occur if two synced tasks with the same label and start moved together and sync then stopped.
 - **If a session gets its first repo name during an archive outage:** a late log line can change the task label. If the task freezes again, it can count twice after a repair.
 - **If just one of two tasks freezes again during an archive outage:** it can hide the other task after a repair. This can occur if the two tasks have the same label and start and only the other task remains in the archive.
@@ -816,6 +816,68 @@ A restored file can keep a mode other than 0600 until tokenmeter writes that fil
 - **If a pass pauses for at least 120 seconds after its last checks and before the archive write:** another pass can write a newer archive. When the older pass resumes, it can replace that archive and lose moved tasks. This is very improbable, but can occur if the Mac sleeps at that moment.
 - **If you change a history file after the last check and before the write:** the same small gap applies. Stop scheduled `collect` runs before you repair the archive.
 - **If two tasks with the same label and start end at the same time:** a move to the archive can change their order. A tie can then give a different example task.
+
+### Repair the archive
+
+If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not repair the archive.
+
+1. Stop scheduled `collect` runs. For cron, comment out the `collect` line with `crontab -e`. Let any current pass finish. Do not start another pass. Status line commands do not run `collect`.
+2. Move the archive out. If you use `--data-dir`, set `data` to that path instead.
+
+   ```sh
+   data=${TOKENMETER_DATA_DIR:-"$HOME/Library/Application Support/tokenmeter"}
+   work=$(mktemp -d "${TMPDIR:-/tmp}/tokenmeter-repair.XXXXXX") &&
+     mv "$data/tasks-archive.jsonl" "$work/original.jsonl"
+   ```
+
+3. Edit a copy. Each line must contain one JSON object. Restore each damaged line from a backup or remove it.
+
+   ```sh
+   cp "$work/original.jsonl" "$work/repaired.jsonl"
+   vi "$work/repaired.jsonl"
+   ```
+
+4. If the data folder has a new archive, do not put the old file over it. Join the two archives. Keep the new line for a task with the same `label` and `start` in both files. This command backs up the new archive and removes the oldest tasks first if the result exceeds 20,000 lines or 48 MiB.
+
+   ```sh
+   node --input-type=module - "$data" "$work" <<'NODE'
+   import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+   const [, , data, work] = process.argv;
+   const read = path => readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => {
+     const { label, start, end } = JSON.parse(line);
+     if (typeof label !== 'string' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+       throw new Error('Expected one task object per line');
+     }
+     return { line, id: JSON.stringify([label, start]), end };
+   });
+   const current = `${data}/tasks-archive.jsonl`;
+   const backup = `${work}/new.jsonl`;
+   let fresh = [];
+   if (existsSync(current)) {
+     copyFileSync(current, backup);
+     fresh = read(backup);
+   }
+   const ids = new Set(fresh.map(task => task.id));
+   const tasks = [...read(`${work}/repaired.jsonl`).filter(task => !ids.has(task.id)), ...fresh]
+     .sort((a, b) => a.end - b.end).slice(-20_000);
+   let size = 0;
+   let first = tasks.length;
+   for (; first > 0; first--) {
+     size += Buffer.byteLength(tasks[first - 1].line) + 1;
+     if (size > 48 * 1024 * 1024) break;
+   }
+   writeFileSync(`${work}/merged.jsonl`, tasks.slice(first).map(task => `${task.line}\n`).join(''));
+   NODE
+   ```
+
+5. If the command succeeds, put the joined archive back. Keep the backups until you check the result.
+
+   ```sh
+   install -m 600 "$work/merged.jsonl" "$data/tasks-archive.jsonl" &&
+     tokenmeter collect --data-dir "$data"
+   ```
+
+6. Check that `collect` succeeds and has no `note`. If it has an unrelated note, use `tokenmeter doctor --data-dir "$data"` to check that `tasks.archive.error` is `null`. Restart the schedule only after the check passes.
 
 ### The estimate log and the self-check
 
@@ -979,7 +1041,7 @@ When `n` is `null`, `projects` reads as `null` without a change to the other fie
 Version 0.13.0 can read `tasks.jsonl` after a move to the archive. It and earlier versions never read `tasks-archive.jsonl`.
 If an older version can read your data folder, these history limits apply:
 
-- It keeps at most 5,000 tasks in `tasks.jsonl`. After a move to the archive, at least 1,000 new tasks fit before it removes any. Tasks that it removes are lost.
+- It keeps at most 5,000 tasks in `tasks.jsonl`. After a move to the archive, there is room for about 1,000 tasks. Version 0.13.0 can save archived tasks again, and those copies use the same room. Thus it can remove a task sooner. If it removes a task that is only in `tasks.jsonl`, that task is lost.
 - It can freeze a task again if only the archive holds it. When you switch back, the copy in `tasks.jsonl` counts. The next archive write removes the archive copy.
 - Version 0.13.0 drops provider estimate rows based on more than 5,000 tasks. Its next `collect` calculates new rows from the history it can read.
 - Version 0.13.0 can make session tasks when only the archive has synced tasks. Updates keep those session tasks. The two types of task can count the same tokens.
