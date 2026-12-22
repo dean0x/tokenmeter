@@ -192,6 +192,9 @@ These files supply the saved quota data:
 - `config.json` holds the refresh switches and the `repo_tags` switch.
 
 `windows.json` holds synced task windows and open items. `made-tasks.json` holds session spans.
+Each span has only a SHA-256 digest of the log file path, a digest of the folder key, a start time and a last time,
+the repo folder name or `null`, and a `frozen` mark that is `true` after the task is in the history.
+The file can also hold one time, `heldFrom`, from the first `collect` that could not read the history.
 `tasks.jsonl` holds the newest 5,000 finished tasks, whether synced or made.
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
