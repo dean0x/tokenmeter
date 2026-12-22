@@ -1384,6 +1384,7 @@ const COUNTER_FIELDS = [
   "repo_none",
   "repo_refused",
   "repo_skipped",
+  "tasks_archive_refused",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1408,10 +1409,12 @@ export interface CounterInput {
   readonly madeWindowsSkipped?: number;
   readonly madeIncomplete?: number;
   readonly madeReadRefused?: boolean;
+  // The archive of the task history could not be read.
+  readonly archiveRefused?: boolean;
 }
 
 export function countersOf(input: CounterInput): Counters {
-  const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false } = input;
+  const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false, archiveRefused = false } = input;
   const repo = report.made?.repo;
   const skipped = Object.entries(report.rows.skipped)
     .filter(([code]) => SKIP_CODE.test(code))
@@ -1463,6 +1466,7 @@ export function countersOf(input: CounterInput): Counters {
     repo_none: repo?.none ?? 0,
     repo_refused: repo?.refused ?? 0,
     repo_skipped: repo?.skipped ?? 0,
+    tasks_archive_refused: archiveRefused ? 1 : 0,
   };
 }
 
@@ -1653,6 +1657,7 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "repo_none",
   "repo_refused",
   "repo_skipped",
+  "tasks_archive_refused",
 ];
 
 function readCounters(value: unknown): Counters | null {
