@@ -1175,6 +1175,14 @@ test("two made windows share the exact tokens of a subfolder slot", () => {
   assert.equal(entries.reduce((sum, entry) => sum + entry.totals.claude.input, 0), 101);
 });
 
+test("made windows count a shared odd token total once before a freeze", () => {
+  const folderKeys = ["-a-b"];
+  const folderTimes = new Map([["-a-b", { start: T8, end: T8 + 1 }]]);
+  const windows = ["made:first", "made:second"].map((label) => window({ label, folderKeys, folderTimes }));
+  const totals = attribute(windows, [row(T8, "-a-b", { input: 101 })]).map(({ totals }) => totals.claude.input);
+  assert.deepEqual(totals, [51, 50]);
+});
+
 test("two made windows that share two folders reserve the frozen cost once", () => {
   const folderKeys = ["-a-b", "-a-b-sub"];
   const first = window({ label: "made:first", folderKeys });
@@ -1193,6 +1201,19 @@ test("a new subfolder window reserves the cost that a frozen parent window holds
   const history = freezeDue({ windows: [parent], history: [], nowMs: NOW, rows });
   const next = freezeDue({ windows: [child, parent], history, nowMs: NOW, attributionOnly: new Set([parent]),
     rows: [...rows, row(T8, "-a-b-sub", { input: 20 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
+});
+
+test("a frozen prefix reserves no cost outside its own folder time", () => {
+  const folderTimes = new Map([["-a-b", { start: T8, end: T8 + 1 }],
+    ["-other", { start: T8 + 2 * SLOT_MS, end: T8 + 2 * SLOT_MS + 1 }]]);
+  const parent = window({ label: "made:parent", folderKeys: [...folderTimes.keys()], folderTimes });
+  const child = window({ label: "made:child", start: T8 + SLOT_MS, folderKeys: ["-a-b-sub"] });
+  const early = row(T8, "-a-b-sub", { input: 70 });
+  const later = row(T8 + SLOT_MS, "-a-b-sub", { input: 20 });
+  const history = freezeDue({ windows: [parent], history: [], rows: [early], nowMs: NOW });
+  const next = freezeDue({ windows: [child, parent], history, nowMs: NOW, attributionOnly: new Set([parent]),
+    rows: [early, later] });
   assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
 });
 
@@ -1685,7 +1706,8 @@ test("attribution at the made-window cap keeps each covered row on one window", 
       folderKeys.flatMap((key) => [row(at, key, { input: 1 }), row(at, key, { input: 2 }, "codex")]));
     const windows = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => {
       const at = start + Math.floor(i * slots / MADE_RECORDS_MAX) * SLOT_MS;
-      return window({ label: `made:${at.toString(36)}`, start: at, end: at + SLOT_MS, folderKeys, tags: { made: "1" } });
+      const folderTimes = new Map(folderKeys.map((key) => [key, { start: at, end: at + SLOT_MS }]));
+      return window({ label: `made:${at.toString(36)}`, start: at, end: at + SLOT_MS, folderKeys, folderTimes, tags: { made: "1" } });
     });
     const measureStart = performance.now();
     const usage = attribute(windows, rows, undefined, new Map());

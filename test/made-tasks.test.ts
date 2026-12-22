@@ -26,8 +26,14 @@ const FOLDER_KEY = "-fixture-home-project";
 const FOLDER = fileKeyOf(FOLDER_KEY);
 const FOLDERS = new Map([[FOLDER, FOLDER_KEY]]);
 
+function folderOf(key: string, first = START, last = first) {
+  return { key: fileKeyOf(key), first, last };
+}
+
 function record(over: Partial<MadeRecord> = {}): MadeRecord {
-  return { key: KEY, folders: [FOLDER], start: START, last: START, repo: null, frozen: false, ...over };
+  const start = over.start ?? START;
+  const last = over.last ?? start;
+  return { key: KEY, folders: [{ key: FOLDER, first: start, last }], start, last, repo: null, frozen: false, ...over };
 }
 
 function feed(times: readonly number[], records: readonly MadeRecord[] = []) {
@@ -35,6 +41,101 @@ function feed(times: readonly number[], records: readonly MadeRecord[] = []) {
   for (const at of times) cap.capture({ key: KEY, folderKey: FOLDER_KEY, at });
   return cap.finish();
 }
+
+const MINUTE = 60_000;
+const BRANCH = `${FOLDER_KEY}-sub`;
+const OTHER = "-fixture-other-worktree";
+
+function captureRows(input: readonly (readonly [string, string, number])[], nowMs = NOW) {
+  const cap = captureMadeTasks([], nowMs);
+  for (const [key, folderKey, minute] of input) cap.capture({ key, folderKey, at: START + minute * MINUTE });
+  return cap.finish().records;
+}
+
+function tokenRow(folderKey: string, minute: number, input = 20) {
+  return { folderKey, slot: slotOf(START + minute * MINUTE), provider: "claude" as const, model: "fixture",
+    tokens: { input, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 } };
+}
+
+function taskInput({ totals }: { readonly totals: { readonly claude: { readonly input: number } } }): number {
+  return totals.claude.input;
+}
+
+const visitorRows = [
+  ...[0, 45, 120, 150].map((minute) => [KEY, FOLDER_KEY, minute] as const),
+  ...[75, 76].map((minute) => [KEY, OTHER, minute] as const),
+  ...[1, 40, 75, 100, 145, 185, 210].map((minute) => [fileKeyOf("second-session"), OTHER, minute] as const),
+];
+const visitFolders = new Map([...FOLDERS, [fileKeyOf(OTHER), OTHER]]);
+
+for (const phase of ["before a freeze", "in one freeze", "in separate freezes"] as const) {
+  test(`a one-minute visit splits only its slot ${phase}`, () => {
+    const firstAt = START + 211 * MINUTE;
+    const lastAt = START + 271 * MINUTE;
+    const rows = visitorRows.map(([, folder, minute]) => tokenRow(folder, minute, minute === 76 ? 21 : 20));
+    const records = captureRows(visitorRows);
+    const windows = madeWindows(records, visitFolders, lastAt).entries.map(({ window }) => window);
+    const found = (() => {
+      if (phase === "before a freeze") return attribute(windows, rows);
+      if (phase === "in one freeze") return freezeDue({ windows, rows, history: [], nowMs: lastAt, attributionOnly: new Set() });
+      const first = madeWindows(records, visitFolders, firstAt).entries.map(({ window }) => window);
+      const history = freezeDue({ windows: first, rows, history: [], nowMs: firstAt, attributionOnly: new Set() });
+      assert.equal(history.length, 1);
+      assert.equal(history[0]?.start, START);
+      const ids = new Set(history.map(({ label, start }) => windowId(label, start)));
+      const afterFirst = captureMadeTasks(records, lastAt, null, ids).finish().records;
+      assert.deepEqual(afterFirst.map(({ frozen }) => frozen), [true, false]);
+      const { entries } = madeWindows(afterFirst, visitFolders, lastAt, ids);
+      const next = freezeDue({ windows: entries.map(({ window }) => window), rows, history, nowMs: lastAt,
+        attributionOnly: new Set(entries.filter(({ record }) => record.frozen).map(({ window }) => window)) });
+      return [...history, ...next];
+    })();
+    assert.deepEqual(found.map(taskInput), [111, 150]);
+    assert.equal(found.reduce((sum, task) => sum + taskInput(task), 0), rows.reduce((sum, row) => sum + row.tokens.input, 0));
+  });
+}
+
+test("a visit to a subfolder and a return count the session rows once", () => {
+  const records = captureRows([[KEY, FOLDER_KEY, 0], [KEY, BRANCH, 30], [KEY, FOLDER_KEY, 60]]);
+  const { entries } = madeWindows(records, new Map([...FOLDERS, [fileKeyOf(BRANCH), BRANCH]]), NOW);
+  const windows = entries.map(({ window }) => window);
+  const own = [tokenRow(FOLDER_KEY, 0), tokenRow(BRANCH, 30), tokenRow(FOLDER_KEY, 60)];
+  // The longest key does not cover the extra row. Its parent cannot take it.
+  const rows = [...own, tokenRow(BRANCH, 45)];
+  assert.deepEqual(attribute(windows, rows).map(taskInput), [own.length * 20]);
+  assert.deepEqual(freezeDue({ windows, rows, history: [], nowMs: NOW, attributionOnly: new Set() }).map(taskInput),
+    [own.length * 20]);
+});
+
+test("a span join keeps the earliest and latest rows of a shared folder", () => {
+  const records = captureRows([[KEY, FOLDER_KEY, 120], [KEY, FOLDER_KEY, 0], [KEY, FOLDER_KEY, 125], [KEY, OTHER, 60]]);
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0]?.folders, [
+    { key: FOLDER, first: START, last: START + 125 * MINUTE },
+    { key: fileKeyOf(OTHER), first: START + G, last: START + G },
+  ]);
+});
+
+test("an out-of-order row moves a draft start and its folder start back", (t) => {
+  const [dataDir, path] = dataPath(t);
+  const records = captureRows([[KEY, FOLDER_KEY, 50], [KEY, FOLDER_KEY, 15], [KEY, OTHER, 30], [KEY, OTHER, 25]]);
+  assert.equal(records[0]?.start, START + 15 * MINUTE);
+  assert.deepEqual(records[0]?.folders, [
+    { key: FOLDER, first: START + 15 * MINUTE, last: START + 50 * MINUTE },
+    { key: fileKeyOf(OTHER), first: START + 25 * MINUTE, last: START + 30 * MINUTE },
+  ]);
+  writeFileSync(path, madeTasksText(records), { mode: 0o600 });
+  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records });
+});
+
+test("only the folder of the last row stays open", () => {
+  const nowMs = START + G;
+  const records = captureRows([[KEY, FOLDER_KEY, 0], [KEY, OTHER, 30]], nowMs);
+  const windows = madeWindows(records, visitFolders, nowMs).entries.map(({ window }) => window);
+  assert.equal(windows[0]?.end, null);
+  assert.deepEqual(attribute(windows, [tokenRow(FOLDER_KEY, 0), tokenRow(OTHER, 15), tokenRow(OTHER, 45),
+    tokenRow(FOLDER_KEY, 45)]).map(taskInput), [40]);
+});
 
 test("a gap of two hours gives two spans with no shared token slot", () => {
   const second = START + 2 * G + 1;
@@ -82,19 +183,23 @@ test("a span adds folders inside and after its time range and keeps the first re
     [START, START + G, "repo"], [START + 3 * G, START + 3 * G, "repo"],
   ]);
   assert.deepEqual(records.map(({ folders }) => folders), [
-    [FOLDER, fileKeyOf("-second"), fileKeyOf("-third")], [fileKeyOf("-fourth")],
+    [folderOf(FOLDER_KEY, START, START + 10), folderOf("-second", START + 2), folderOf("-third", START + G)],
+    [folderOf("-fourth", START + 3 * G)],
   ]);
   assert.deepEqual(calls, ["/first", "/second", "/fourth"]);
 });
 
-test("a row over the folder cap adds time and counts one skipped folder row", () => {
+test("a row over the folder cap adds time and counts one skipped folder row", (t) => {
+  const [dataDir, path] = dataPath(t);
   const cap = captureMadeTasks([], NOW);
   for (let i = 0; i <= 16; i += 1) cap.capture({ key: KEY, folderKey: `-folder-${i}`, at: START + i });
   const result = cap.finish();
   assert.equal(result.records[0]?.last, START + 16);
   assert.equal(result.folderSkipped, 1);
   assert.deepEqual(result.records[0]?.folders,
-    Array.from({ length: 16 }, (_, i) => fileKeyOf(`-folder-${i}`)));
+    Array.from({ length: 16 }, (_, i) => folderOf(`-folder-${i}`, START + i)));
+  writeFileSync(path, madeTasksText(result.records), { mode: 0o600 });
+  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records: result.records });
 });
 
 test("a draft join keeps the order in which the folders gave a repo name", () => {
@@ -103,7 +208,7 @@ test("a draft join keeps the order in which the folders gave a repo name", () =>
   cap.capture({ key: KEY, folderKey: "-left", at: START, cwd: "/left" });
   cap.capture({ key: KEY, folderKey: "-bridge", at: START + G, cwd: "/bridge" });
   assert.deepEqual(cap.finish().records, [record({ repo: "right", last: START + 2 * G,
-    folders: ["-right", "-left", "-bridge"].map(fileKeyOf) })]);
+    folders: [folderOf("-right", START + 2 * G), folderOf("-left"), folderOf("-bridge", START + G)] })]);
 });
 
 function extraFolders(count: number): readonly MadeRecord[] {
@@ -112,7 +217,7 @@ function extraFolders(count: number): readonly MadeRecord[] {
   for (let i = 0; i < Math.ceil(count / extraPerRecord); i += 1) {
     const length = 1 + Math.min(count - i * extraPerRecord, extraPerRecord);
     records.push(record({ key: fileKeyOf(`seed-${i}`),
-      folders: Array.from({ length }, (_, j) => fileKeyOf(`seed-${i}-${j}`)) }));
+      folders: Array.from({ length }, (_, j) => folderOf(`seed-${i}-${j}`)) }));
   }
   return records;
 }
@@ -127,7 +232,8 @@ test("a draft join can free room for a new folder at the file folder cap", () =>
   cap.capture({ key: KEY, folderKey: "-over-cap", at: START + 2 * G + 1 });
   const { records, folderSkipped } = cap.finish();
   assert.deepEqual(records.filter(({ key }) => key === KEY), [record({ last: START + 2 * G + 1,
-    folders: [FOLDER, fileKeyOf("-shared"), fileKeyOf("-bridge")] })]);
+    folders: [folderOf(FOLDER_KEY, START, START + 2 * G), folderOf("-shared", START, START + 2 * G),
+      folderOf("-bridge", START + G)] })]);
   assert.equal(folderSkipped, 1);
 });
 
@@ -146,13 +252,13 @@ test("a draft join counts each row whose folder leaves the capped union", () => 
 });
 
 test("a saved join keeps the folder union and first repo within both folder caps", () => {
-  const first = record({ repo: "first", folders: [FOLDER, fileKeyOf("-first")] });
+  const first = record({ repo: "first", folders: [folderOf(FOLDER_KEY), folderOf("-first")] });
   const second = record({ repo: "second", start: START + G, last: START + G,
-    folders: [fileKeyOf("-second"), FOLDER] });
+    folders: [folderOf("-second", START + G), folderOf(FOLDER_KEY, START + G)] });
   const kept = captureMadeTasks([...extraFolders(MADE_EXTRA_FOLDERS_MAX - 2), first, second], NOW, null, new Set(), NOW);
   const { records } = kept.finish();
   assert.deepEqual(records.filter(({ key }) => key === KEY), [record({ repo: "first", last: second.last,
-    folders: [FOLDER, fileKeyOf("-first"), fileKeyOf("-second")] })]);
+    folders: [folderOf(FOLDER_KEY, START, START + G), folderOf("-first"), folderOf("-second", START + G)] })]);
 });
 
 test("same-repo spans at the same slot edge keep distinct labels and their real start", () => {
@@ -201,19 +307,44 @@ function dataPath(t: Parameters<typeof makeSandbox>[0]): readonly [string, strin
 
 test("the reader accepts distinct folder lists for spans of one session", (t) => {
   const [dataDir, path] = dataPath(t);
-  const disk = [{ key: KEY, folders: [FOLDER], start: START, last: START, repo: null, frozen: false },
-    { key: KEY, folders: [fileKeyOf("other")], start: START + G, last: START + G, repo: null, frozen: false }];
-  writeFileSync(path, JSON.stringify({ version: STORE_VERSION, records: disk }), { mode: 0o600 });
-  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records: disk });
+  const records = [record(), record({ start: START + G, last: START + G, folders: [folderOf("other", START + G)] })];
+  writeFileSync(path, madeTasksText(records), { mode: 0o600 });
+  assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records });
 });
 
-test("a file at the record cap fits the byte cap and reads back whole", (t) => {
+for (const [fault, folders] of [
+  ["a first time before the span", [[FOLDER, START - 1, START]]],
+  ["a last time after the span", [[FOLDER, START, START + 2]]],
+  ["a reversed range", [[FOLDER, START + 1, START]]],
+  ["a short tuple", [[FOLDER, START]]],
+  ["a long tuple", [[FOLDER, START, START, START]]],
+  ["a fractional time", [[FOLDER, START + 0.5, START + 1]]],
+  ["a repeated digest", [[FOLDER, START, START], [FOLDER, START + 1, START + 1]]],
+  ["a bare digest", [FOLDER]],
+] as const) {
+  test(`the folder reader refuses the whole file for ${fault}`, (t) => {
+    const [dataDir, path] = dataPath(t);
+    const valid = { ...record({ last: START + 1 }), folders: [[FOLDER, START, START + 1]] };
+    const write = (...records: readonly unknown[]) => writeFileSync(path,
+      JSON.stringify({ version: STORE_VERSION, records }), { mode: 0o600 });
+    write(valid);
+    assert.equal(loadMadeRecords(dataDir).state, "ready");
+    write(valid, { ...valid, key: fileKeyOf("bad-folder-record"), folders });
+    assert.deepEqual(loadMadeRecords(dataDir), { state: "refused", error: { code: "store_corrupt", file: MADE_TASKS_FILE } });
+  });
+}
+
+test("a file at both record and folder caps fits the byte cap and reads back whole", (t) => {
   const [dataDir, path] = dataPath(t);
   const at = Number.MAX_SAFE_INTEGER - 1;
+  const perRecord = Math.floor(MADE_EXTRA_FOLDERS_MAX / MADE_RECORDS_MAX);
+  const remainder = MADE_EXTRA_FOLDERS_MAX % MADE_RECORDS_MAX;
   const records = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => record({
     key: fileKeyOf(`fixture-session-${i}`), repo: "a".repeat(64), start: at, last: at,
-    folders: Array.from({ length: 1 + MADE_EXTRA_FOLDERS_MAX / MADE_RECORDS_MAX }, (_, j) => fileKeyOf(`folder-${i}-${j}`)),
+    folders: Array.from({ length: 1 + perRecord + Number(i < remainder) }, (_, j) =>
+      ({ key: fileKeyOf(`folder-${i}-${j}`), first: at, last: at })),
   }));
+  assert.equal(records.reduce((sum, { folders }) => sum + folders.length - 1, 0), MADE_EXTRA_FOLDERS_MAX);
   const text = madeTasksText(records, at);
   const bytes = Buffer.byteLength(text, "utf8");
   t.diagnostic(`${records.length} longest records and ${MADE_EXTRA_FOLDERS_MAX} extra folders: ${bytes} bytes`);
@@ -233,7 +364,7 @@ test("expiry counts an unfrozen span before the oldest bucket month but not a fr
 test("a frozen span before the horizon stays while another span covers its slot", () => {
   const last = horizonStartMs(NOW) - 1;
   const frozen = record({ frozen: true, start: last, last });
-  const pending = record({ key: fileKeyOf("pending"), start: last - 1, last, folders: [fileKeyOf("other")] });
+  const pending = record({ key: fileKeyOf("pending"), start: last - 1, last, folders: [folderOf("other", last - 1, last)] });
   assert.deepEqual(captureMadeTasks([frozen, pending], NOW).finish().records, [pending, frozen]);
   assert.deepEqual(captureMadeTasks([frozen], NOW).finish().records, []);
 });
@@ -354,7 +485,7 @@ test("a span that was open at the first held pass still takes rows in later held
   const open = record({ start: NOW - G, last: NOW - G });
   const cap = captureMadeTasks([open], NOW + 5 * G, null, null, NOW);
   cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: NOW });
-  assert.deepEqual(cap.finish().records, [{ ...open, last: NOW }]);
+  assert.deepEqual(cap.finish().records, [record({ start: open.start, last: NOW })]);
 });
 
 test("the captured file holds only digests, times, the repo value and the frozen flag", (t) => {
@@ -390,7 +521,8 @@ test("the captured file holds only digests, times, the repo value and the frozen
     for (const digest of [key, folder]) assert.match(digest, /^[0-9a-f]{64}$/);
     assert.deepEqual(JSON.parse(text), {
       version: STORE_VERSION, ...(historyReadable ? {} : { heldFrom: NOW }),
-      records: [{ key, folders: [folder], start: START, last: START, repo: historyReadable ? "fixture-repo" : null, frozen: false }],
+      records: [{ key, folders: [[folder, START, START]], start: START, last: START,
+        repo: historyReadable ? "fixture-repo" : null, frozen: false }],
     });
     for (const [field, value] of Object.entries({ sessionId, path, cwd, gitBranch })) {
       assert.ok(!text.includes(value), `${field} must not appear in the file`);
@@ -401,28 +533,27 @@ test("the captured file holds only digests, times, the repo value and the frozen
 test("a reader refuses the whole file on a bad shape, newer version or cap breach", (t) => {
   const [dataDir, path] = dataPath(t);
   assert.deepEqual(loadMadeRecords(dataDir), { state: "ready", records: [] });
-  const text = (records: readonly unknown[]) => JSON.stringify({ version: STORE_VERSION, records });
+  const disk = { ...record(), folders: [[FOLDER, START, START]] };
+  const bad = (row: object) => JSON.stringify({ version: STORE_VERSION, records: [disk, { ...disk, key: fileKeyOf("other"), ...row }] });
   const cases = [
     "{bad",
     JSON.stringify({ version: STORE_VERSION + 1, records: [] }),
     " ".repeat(MADE_TASKS_MAX_BYTES + 1),
-    text(Array.from({ length: MADE_RECORDS_MAX + 1 }, (_, i) => record({ key: fileKeyOf(String(i)) }))),
-    text(Array.from({ length: 65 }, (_, i) => record({ start: START + i, last: START + i }))),
-    text([record(), record({ frozen: true })]),
-    text([{ key: KEY, folder: FOLDER, start: START, last: START, repo: null, frozen: false }]),
-    text([record({ folders: [] })]),
-    text([record({ folders: [FOLDER, FOLDER] })]),
-    text([record({ folders: Array.from({ length: MADE_FOLDERS_PER_RECORD + 1 }, (_, i) => fileKeyOf(String(i))) })]),
-    text(Array.from({ length: MADE_RECORDS_MAX }, (_, i) => record({ key: fileKeyOf(String(i)),
-      folders: Array.from({ length: i === 0 ? 5 : 4 }, (_, j) => fileKeyOf(String(j))),
-    }))),
-    text([record(), { ...record({ key: fileKeyOf("other") }), cwd: "/fixture/path" }]),
-    text([record(), record({ key: "/fixture/session" })]),
-    text([record(), record({ folders: [FOLDER_KEY] })]),
-    text([record(), record({ last: START - 1 })]),
-    ...["/fixture/path", "bad:repo", "--", ".", ".."].map((repo) => text([record({ repo })])),
+    madeTasksText(Array.from({ length: MADE_RECORDS_MAX + 1 }, (_, i) => record({ key: fileKeyOf(String(i)) }))),
+    madeTasksText(Array.from({ length: 65 }, (_, i) => record({ start: START + i, last: START + i }))),
+    madeTasksText([record(), record({ frozen: true })]),
+    bad({ folder: FOLDER, folders: undefined }),
+    madeTasksText([record({ folders: [] })]),
+    madeTasksText([record({ folders: [folderOf(FOLDER_KEY), folderOf(FOLDER_KEY)] })]),
+    madeTasksText([record({ folders: Array.from({ length: MADE_FOLDERS_PER_RECORD + 1 }, (_, i) => folderOf(String(i))) })]),
+    madeTasksText(extraFolders(MADE_EXTRA_FOLDERS_MAX + 1)),
+    bad({ cwd: "/fixture/path" }),
+    bad({ key: "/fixture/session" }),
+    bad({ folders: [[FOLDER_KEY, START, START]] }),
+    bad({ last: START - 1 }),
+    ...["/fixture/path", "bad:repo", "--", ".", ".."].map((repo) => bad({ repo })),
     JSON.stringify({ version: STORE_VERSION, records: [], cwd: "/fixture/path" }),
-    text([record(), { ...record(), frozen: 0 }]),
+    bad({ frozen: 0 }),
     ...[-1, "1", null].map((heldFrom) => JSON.stringify({ version: STORE_VERSION, heldFrom, records: [] })),
   ];
   for (const [i, body] of cases.entries()) {

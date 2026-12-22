@@ -2198,7 +2198,8 @@ test("Claude parent and subagent use one fixed start and repeat copies do not ex
   put(child, first, NOW - 10 * MINUTE_MS);
   assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 1, repo: { ...NO_REPO_RESULTS, found: 1 } });
   assert.deepEqual(madeRecords(w), [{
-    key: fileKeyOf(parent), folders: [fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-"))],
+    key: fileKeyOf(parent), folders: [{ key: fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-")),
+      first: Date.parse(at), last: Date.parse(minuteIso(at, 10)) }],
     start: Date.parse(at), last: Date.parse(minuteIso(at, 10)), repo: "repo", frozen: false,
   }]);
   assert.deepEqual(probes, [git]);
@@ -2253,7 +2254,8 @@ test("a quiet gap between a Claude parent and subagent splits one session withou
   const key = fileKeyOf(parent);
   const folder = fileKeyOf(PROJECT);
   assert.deepEqual(records.map((r) => [r.key, r.folders, r.start, r.last]), [
-    [key, [folder], Date.parse(at), Date.parse(at)], [key, [folder], Date.parse(next), Date.parse(next)],
+    [key, [{ key: folder, first: Date.parse(at), last: Date.parse(at) }], Date.parse(at), Date.parse(at)],
+    [key, [{ key: folder, first: Date.parse(next), last: Date.parse(next) }], Date.parse(next), Date.parse(next)],
   ]);
   const { entries } = madeWindows(records, new Map([[folder, PROJECT]]), NOW);
   const rows = must(loadBucketRows(w.data, NOW, DEPS));
@@ -2313,7 +2315,7 @@ test("Claude replay assigns old copies to one effective location across budget c
     passOk(w, { made: MADE, budget: { ...BIG_BUDGET, bytes: Buffer.byteLength(original) } });
     passOk(w, { made: MADE });
     assert.deepEqual(madeRecords(w).map(({ key, folders }) => [key, ...folders]), [
-      [fileKeyOf(reverse ? b : a), fileKeyOf(PROJECT)],
+      [fileKeyOf(reverse ? b : a), { key: fileKeyOf(PROJECT), first: Date.parse(at), last: Date.parse(at) }],
     ]);
     assert.deepEqual(madeUsage(w).map(({ totals: { claude } }) => [claude.input, claude.output]), [[1, 20]]);
   }

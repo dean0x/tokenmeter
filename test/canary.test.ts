@@ -36,7 +36,7 @@ import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
-import { LEDGER_FILE } from "../src/store.ts";
+import { LEDGER_FILE, fileKeyOf } from "../src/store.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 import { observeStarts, probeStarts } from "./spawn-probe.ts";
@@ -449,7 +449,11 @@ test("made tasks keep only the sanitized repo name from session folders in task 
   const made = jsonObject(read("made-tasks.json")).records;
   assert.ok(Array.isArray(made));
   assert.deepEqual(made.map((record: unknown) => asRow(record)?.repo), [repo, repo]);
-  assert.equal(asRow(made[0])?.last, Date.parse(`${FIXTURE_DATE}T07:51:00Z`), "the subagent row reached the parent span");
+  const firstAt = Date.parse(`${FIXTURE_DATE}T07:50:00Z`);
+  const lastAt = Date.parse(`${FIXTURE_DATE}T07:51:00Z`);
+  assert.equal(asRow(made[0])?.last, lastAt, "the subagent row reached the parent span");
+  assert.deepEqual(asRow(made[0])?.folders, [[fileKeyOf(folderKey(cwd)), firstAt, lastAt]]);
+  for (const name of ["tasks.jsonl", "status.json"]) assert.doesNotMatch(read(name), /"folderTimes"/);
   for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
 
   // Buckets and the Codex ledger keep folder keys by design. These files are not task records.
@@ -473,6 +477,7 @@ test("made tasks keep only the sanitized repo name from session folders in task 
     clean(text, name);
   }
   for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
+  assert.doesNotMatch(read("windows.json"), /"folderTimes"/);
 
   for (const name of ["record", "statusline"]) {
     const out = runChild([name], sb.env, statuslineJson(false), [clockAt(NOW)]);

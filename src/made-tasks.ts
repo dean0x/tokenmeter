@@ -22,9 +22,15 @@ import type { Tags, TaskWindow } from "./tasks.ts";
 
 export { MADE_TASKS_FILE } from "./core.ts";
 
+interface MadeFolder {
+  readonly key: string;
+  readonly first: number;
+  readonly last: number;
+}
+
 export interface MadeRecord {
   readonly key: string;
-  readonly folders: readonly string[];
+  readonly folders: readonly MadeFolder[];
   readonly start: number;
   readonly last: number;
   readonly repo: string | null;
@@ -74,25 +80,30 @@ const REPO_LABEL_CHARS = 40;
 const LABEL_RETRIES = 8;
 const GAP = TASK_FREEZE_DELAY_MS;
 
-function parseFolders(value: unknown): readonly string[] | null {
+function parseFolders(value: unknown, start: number, end: number): readonly MadeFolder[] | null {
   if (!Array.isArray(value) || value.length === 0 || value.length > MADE_FOLDERS_PER_RECORD) return null;
-  const folders = new Set<string>();
-  for (const folder of value as readonly unknown[]) {
-    if (typeof folder !== "string" || !DIGEST.test(folder) || folders.has(folder)) return null;
-    folders.add(folder);
+  const seen = new Set<string>();
+  const folders: MadeFolder[] = [];
+  for (const tuple of value as readonly unknown[]) {
+    if (!Array.isArray(tuple) || tuple.length !== 3) return null;
+    const [key, first, last]: readonly unknown[] = tuple;
+    if (typeof key !== "string" || !DIGEST.test(key) || seen.has(key)) return null;
+    if (!isCount(first) || !isCount(last) || first < start || last < first || last > end) return null;
+    seen.add(key);
+    folders.push({ key, first, last });
   }
-  return [...folders];
+  return folders;
 }
 
 function parseRecord(value: unknown): MadeRecord | null {
   const row = asRow(value);
   if (row === null || Object.keys(row).length !== 6) return null;
   const { key, start, last, repo, frozen } = row;
-  const folders = parseFolders(row.folders);
-  if (typeof key !== "string" || !DIGEST.test(key) || folders === null) return null;
+  if (typeof key !== "string" || !DIGEST.test(key)) return null;
   if (!isCount(start) || start < EARLIEST_TIME_MS || !isCount(last) || last < start || last >= Number.MAX_SAFE_INTEGER) return null;
   if ((repo !== null && !isRepoName(repo)) || typeof frozen !== "boolean") return null;
-  return { key, folders, start, last, repo, frozen };
+  const folders = parseFolders(row.folders, start, last);
+  return folders === null ? null : { key, folders, start, last, repo, frozen };
 }
 
 function parseRecords(value: unknown): readonly MadeRecord[] | null {
@@ -134,7 +145,7 @@ export function loadMadeRecords(dataDir: string, deps: FsDeps = defaultDeps()): 
 // Project only the fields of the disk record. The store owns the write.
 export function madeTasksText(records: readonly MadeRecord[], heldFrom?: number): string {
   return JSON.stringify({ version: STORE_VERSION, heldFrom, records: records.map(({ key, folders, start, last, repo, frozen }) => (
-    { key, folders, start, last, repo, frozen }
+    { key, folders: folders.map((folder) => [folder.key, folder.first, folder.last]), start, last, repo, frozen }
   )) });
 }
 
@@ -153,7 +164,11 @@ interface Span {
 
 interface FolderSeen {
   readonly order: number;
-  rows: number;
+  readonly rows: number;
+}
+
+function widen(folder: MadeFolder, first: number, last: number): MadeFolder {
+  return { key: folder.key, first: Math.min(folder.first, first), last: Math.max(folder.last, last) };
 }
 
 interface Session {
@@ -180,12 +195,13 @@ class FolderBudget {
     this.#extra += record.folders.length - 1;
   }
 
-  add(span: Span, folder: string, repo: () => string | null): Span {
+  add(span: Span, key: string, at: number, repo: () => string | null): Span {
     const { record } = span;
-    const seen = span.folderOrder[record.folders.indexOf(folder)];
-    if (seen !== undefined) {
-      seen.rows += 1;
-      return span;
+    const index = record.folders.findIndex((folder) => folder.key === key);
+    if (index !== -1) {
+      const folders = record.folders.map((folder, i) => i === index ? widen(folder, at, at) : folder);
+      const folderOrder = span.folderOrder.map((seen, i) => i === index ? { ...seen, rows: seen.rows + 1 } : seen);
+      return { ...span, record: { ...record, folders }, folderOrder };
     }
     if (record.folders.length >= MADE_FOLDERS_PER_RECORD || this.#extra >= MADE_EXTRA_FOLDERS_MAX) {
       this.skipped += 1;
@@ -194,7 +210,7 @@ class FolderBudget {
     this.#extra += 1;
     const order = this.order();
     const found = record.repo ?? repo();
-    return { ...span, record: { ...record, folders: [...record.folders, folder], repo: found },
+    return { ...span, record: { ...record, folders: [...record.folders, { key, first: at, last: at }], repo: found },
       folderOrder: [...span.folderOrder, { order, rows: 1 }], repoOrder: record.repo === null && found !== null ? order : span.repoOrder };
   }
 
@@ -205,12 +221,15 @@ class FolderBudget {
       record.folders.map((folder, index) => ({ folder, ...folderOrder[index]! }))).sort((x, y) => x.order - y.order);
     this.#extra -= a.folders.length + b.folders.length - 2;
     const limit = Math.min(MADE_FOLDERS_PER_RECORD, 1 + MADE_EXTRA_FOLDERS_MAX - this.#extra);
-    const folders: string[] = [];
+    const folders: MadeFolder[] = [];
     const folderOrder: FolderSeen[] = [];
     for (const { folder, order, rows } of ordered) {
-      const seen = folderOrder[folders.indexOf(folder)];
-      if (seen !== undefined) seen.rows += rows;
-      else if (folders.length === limit) this.skipped += rows;
+      const index = folders.findIndex(({ key }) => key === folder.key);
+      const seen = folderOrder[index];
+      if (seen !== undefined) {
+        folders[index] = widen(folders[index]!, folder.first, folder.last);
+        folderOrder[index] = { ...seen, rows: seen.rows + rows };
+      } else if (folders.length === limit) this.skipped += rows;
       else {
         folders.push(folder);
         folderOrder.push({ order, rows });
@@ -224,7 +243,9 @@ class FolderBudget {
 }
 
 // Join only drafts on the right. Never move or merge a saved start.
-function extend(active: Span[], index: number, span: Span, budget: FolderBudget, folder: string, repo: () => string | null): void {
+function extend(
+  active: Span[], index: number, span: Span, budget: FolderBudget, folder: string, at: number, repo: () => string | null,
+): void {
   let merged = span;
   let count = 1;
   for (let i = index + 1; i < active.length; i += 1) {
@@ -233,7 +254,7 @@ function extend(active: Span[], index: number, span: Span, budget: FolderBudget,
     merged = budget.join(merged, next);
     count += 1;
   }
-  active.splice(index, count, budget.add(merged, folder, repo));
+  active.splice(index, count, budget.add(merged, folder, at, repo));
 }
 
 // The same limit as the freeze: a span past it can be in the history.
@@ -310,7 +331,7 @@ function savedSessions(
   for (const record of live) {
     const session = sessions.get(record.key) ?? sessionOf();
     const prev = rejoin ? session.active.at(-1) : undefined;
-    if (record.folders.length === 1 && record.repo !== null) session.knownRepos.set(record.folders[0]!, record.repo);
+    if (record.folders.length === 1 && record.repo !== null) session.knownRepos.set(record.folders[0]!.key, record.repo);
     if (record.frozen || (held !== null && isClosed(record, held))) {
       session.settled.push(record);
     } else {
@@ -350,7 +371,8 @@ export function captureMadeTasks(
   let skipped = expired;
   return {
     capture({ key, folderKey, at, cwd }, readCwd) {
-      if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok || at < horizon) return;
+      if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok ||
+          at < horizon || at >= Number.MAX_SAFE_INTEGER) return;
       const folder = fileKeyOf(folderKey);
       const session = sessions.get(key) ?? sessionOf();
       const { active, settled } = session;
@@ -359,9 +381,9 @@ export function captureMadeTasks(
       const prev = active[prevIndex];
       if (prev !== undefined && at - prev.record.last <= GAP) {
         if (at > prev.record.last) {
-          extend(active, prevIndex, { ...prev, record: { ...prev.record, last: at } }, budget, folder, findRepo);
+          extend(active, prevIndex, { ...prev, record: { ...prev.record, last: at } }, budget, folder, at, findRepo);
         } else {
-          active[prevIndex] = budget.add(prev, folder, findRepo);
+          active[prevIndex] = budget.add(prev, folder, at, findRepo);
         }
         return;
       }
@@ -371,7 +393,7 @@ export function captureMadeTasks(
       if (next?.saved && !nearHeld) return;
       if (settled.some(({ start }) => start === at)) return;
       if (next !== undefined && !next.saved && next.record.start - at <= GAP) {
-        active[index] = budget.add({ ...next, record: { ...next.record, start: at } }, folder, findRepo);
+        active[index] = budget.add({ ...next, record: { ...next.record, start: at } }, folder, at, findRepo);
         return;
       }
       if (opened >= MADE_RECORDS_MAX || active.length + settled.length >= RECORDS_PER_KEY) {
@@ -380,7 +402,7 @@ export function captureMadeTasks(
       }
       const repo = findRepo();
       const order = budget.order();
-      const record: MadeRecord = { key, folders: [folder], start: at, last: at, repo, frozen: false };
+      const record: MadeRecord = { key, folders: [{ key: folder, first: at, last: at }], start: at, last: at, repo, frozen: false };
       active.splice(index, 0, { record, saved: false, folderOrder: [{ order, rows: 1 }], repoOrder: repo === null ? Infinity : order });
       sessions.set(key, session);
       opened += 1;
@@ -438,21 +460,24 @@ export function madeWindows(
   const used = new Set<string>();
   let skipped = 0;
   for (const record of [...records].sort(byLabelPriority)) {
-    const keys = record.folders.flatMap((folder) => {
-      const key = folders.get(folder);
-      return key === undefined ? [] : [key];
-    });
+    const end = isOpen(record, nowMs) ? null : record.last + 1;
+    const folderTimes = new Map<string, { start: number; end: number | null }>();
+    for (const folder of record.folders) {
+      const key = folders.get(folder.key);
+      if (key !== undefined) folderTimes.set(key, {
+        start: folder.first, end: end === null && folder.last === record.last ? null : folder.last + 1,
+      });
+    }
     const label = labelOf(record, used, history);
     if (label === null) {
-      if (keys.length > 0) skipped += 1;
+      if (folderTimes.size > 0) skipped += 1;
       continue;
     }
     used.add(windowId(label, record.start));
-    if (keys.length === 0) continue;
+    if (folderTimes.size === 0) continue;
     const tags: Tags = record.repo === null ? { made: "1" } : { made: "1", repo: record.repo };
     entries.push({ record, window: {
-      label, start: record.start, end: isOpen(record, nowMs) ? null : record.last + 1,
-      folderKeys: keys, tags, features: {},
+      label, start: record.start, end, folderKeys: [...folderTimes.keys()], folderTimes, tags, features: {},
     } });
   }
   return { entries, skipped };

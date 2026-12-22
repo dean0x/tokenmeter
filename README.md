@@ -192,8 +192,9 @@ These files supply the saved quota data:
 - `config.json` holds the refresh switches and the `repo_tags` switch.
 
 `windows.json` holds synced task windows and open items. `made-tasks.json` holds session spans.
-Each span has only a SHA-256 digest of the log file path, a list of 1 to 16 folder key digests, a start time and a last time,
-the repo folder name or `null`, and a `frozen` mark that is `true` after the task is in the history.
+Each span has a SHA-256 digest of the log file path, a start time and a last time.
+It also has the repo folder name or `null`, and a `frozen` mark that is `true` after the task is in the history.
+Each span has 1 to 16 folder entries. Each entry has a folder key digest and the first and last row times for that folder.
 The file can also hold one time, `heldFrom`, from the first `collect` that could not read the history.
 `tasks.jsonl` holds the newest 5,000 finished tasks, whether synced or made.
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
@@ -215,7 +216,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](#tasks-fr
 | `buckets-YYYY-MM.json` | 40 MiB per month | JSON wrapper plus up to 2,976 slots (31 × 96) and the rows in each slot. |
 | Dedupe files | 64 MiB per file | JSON wrapper plus the reply or event entries. At 625 bytes per entry, 107,374 entries fit. |
 | `windows.json` | 4 MiB | JSON wrapper plus up to 500 windows and 500 open items. |
-| `made-tasks.json` | 2 MiB | JSON wrapper plus up to 4,096 session spans, and up to 12,288 folder digests beyond the first of each span. |
+| `made-tasks.json` | 2 MiB | JSON wrapper plus up to 4,096 session spans, and up to 7,168 folder entries beyond the first of each span. |
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
@@ -436,7 +437,10 @@ This field has up to 3 past costs of the same project, without task labels.
 A Claude session and its subagents share one task. Each Codex session file is separate.
 A task needs a row with a folder. A quiet hour ends the task. Later rows start a new task.
 A session that changes its folder stays one task. The task keeps each folder that the session used, up to 16.
-If two sessions use the same folder at the same time, they split the rows of that folder evenly. For a session with more than one folder, this applies to each folder for the full time of the task.
+If two sessions use the same folder in the same 15-minute slot, they split the rows of that folder evenly.
+A task shares a folder only from its first row to its last row in that folder.
+If the session returns to a folder, the task also shares the time between visits.
+While a task is open, the folder of the last row stays open.
 A Codex file that `collect` had already read past its first row before the update does not make a task.
 
 Each made task has a label that starts with `made:` and a `made` tag with value `1`.

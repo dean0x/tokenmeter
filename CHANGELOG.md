@@ -9,6 +9,7 @@
 - Read Claude logs in the store horizon once more after the update to make tasks from past sessions.
 - Save tokens and available session spans before a damaged `tasks.jsonl` or `windows.json` stops `collect`. No task freezes.
 - Keep a session that changes its folder as one task with all its folders, up to 16.
+  Share each folder only from the first row to the last row in that folder.
 - If a Claude or Codex log cannot be read, a session task waits up to 24 hours and then finishes. `collect` shows a note and `made_incomplete` counts the task.
 - If `made-tasks.json` cannot be saved, `collect` saves nothing from that pass and names the file. The next pass reads the same rows again.
 

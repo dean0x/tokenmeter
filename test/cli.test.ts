@@ -4124,7 +4124,8 @@ test("a saved frozen span out of history only splits the new span's cost", async
   put(claudeFile(w, "session-new"), sessionLine("new", start + MINUTE_MS));
   await syncSessionFixture(w, []);
   writeFileSync(join(dataDir(w), MADE_TASKS_FILE), madeTasksText([{
-    key: fileKeyOf(savedPath), folders: [fileKeyOf(folderKey(SESSION_CWD))], start, last: start, repo: null, frozen: true,
+    key: fileKeyOf(savedPath), folders: [{ key: fileKeyOf(folderKey(SESSION_CWD)), first: start, last: start }],
+    start, last: start, repo: null, frozen: true,
   }]), { mode: 0o600 });
 
   assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);

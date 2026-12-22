@@ -1294,7 +1294,7 @@ function repoLookupOf(
   if (options === null) return null;
   const knownByFolder = new Map<string, string>();
   for (const { folders, repo } of records) {
-    if (folders.length === 1 && repo !== null) knownByFolder.set(folders[0]!, repo);
+    if (folders.length === 1 && repo !== null) knownByFolder.set(folders[0]!.key, repo);
   }
   const lookup = createRepoLookup({ ...options, knownByFolder, deadlineMs, deps });
   return (cwd, folder) => {

@@ -123,6 +123,8 @@ export interface TaskWindow {
   // Epoch milliseconds, or null while the task is open.
   readonly end: number | null;
   readonly folderKeys: readonly string[];
+  // Only made windows have a separate time range per folder.
+  readonly folderTimes?: ReadonlyMap<string, { readonly start: number; readonly end: number | null }>;
   readonly tags: Tags;
   readonly features: Features;
 }
@@ -749,11 +751,15 @@ function periodWeighted(columns: Readonly<Record<PeriodName, readonly number[]>>
   };
 }
 
-// The slot [slot start, slot end) overlaps the window. A slot that only touches
-// the start or the end of the window does not count.
-function covers(window: TaskWindow, slot: number): boolean {
-  const slotStart = slot * SLOT_MS;
-  return slotStart < (window.end ?? Number.POSITIVE_INFINITY) && slotStart + SLOT_MS > window.start;
+interface FolderMatch {
+  readonly acc: Acc;
+  readonly start: number;
+  readonly end: number;
+}
+
+// A slot that only touches the start or the end of the range does not count.
+function covers(match: FolderMatch, slotStart: number): boolean {
+  return slotStart < match.end && slotStart + SLOT_MS > match.start;
 }
 
 function scaled(tokens: TokenRecord, factor: number): TokenRecord {
@@ -769,7 +775,7 @@ function scaled(tokens: TokenRecord, factor: number): TokenRecord {
 // The longest folder key that a window holds and that the row's folder key
 // equals or starts with, followed by "-". The folder key has at most 200
 // characters.
-function longestKnownKey(byFolder: ReadonlyMap<string, readonly Acc[]>, folder: string): string | null {
+function longestKnownKey(byFolder: ReadonlyMap<string, readonly FolderMatch[]>, folder: string): string | null {
   if (byFolder.has(folder)) return folder;
   for (let index = folder.length - 1; index >= 1; index -= 1) {
     if (folder[index] === "-" && byFolder.has(folder.slice(0, index))) return folder.slice(0, index);
@@ -853,13 +859,13 @@ class CostGroups {
 
 // A frozen task on a shorter prefix can already hold this row's cost.
 function joinFrozenPrefixes(
-  groups: CostGroups, longest: string, slot: number, first: Acc, frozenByFolder: ReadonlyMap<string, readonly Acc[]>,
+  groups: CostGroups, longest: string, slotStart: number, first: Acc, frozenByFolder: ReadonlyMap<string, readonly FolderMatch[]>,
 ): void {
   if (frozenByFolder.size === 0) return;
   for (let index = longest.length - 1; index >= 1; index -= 1) {
     if (longest[index] !== "-") continue;
     for (const frozen of frozenByFolder.get(longest.slice(0, index)) ?? []) {
-      if (covers(frozen.window, slot)) groups.join(first, frozen);
+      if (covers(frozen, slotStart)) groups.join(first, frozen.acc);
     }
   }
 }
@@ -883,18 +889,22 @@ export function attribute(
       shared: false,
     }),
   );
-  const byFolder = new Map<string, Acc[]>();
-  const groups = madeHistory === undefined ? null : new CostGroups();
-  const frozenByFolder = new Map<string, Acc[]>();
+  const byFolder = new Map<string, FolderMatch[]>();
+  // Round made shares once per group, also when there is no history.
+  const groups = madeHistory !== undefined || windows.some((w) => w.folderTimes !== undefined) ? new CostGroups() : null;
+  const frozenByFolder = new Map<string, FolderMatch[]>();
   for (const acc of accs) {
-    const frozen = madeHistory?.has(windowId(acc.window.label, acc.window.start)) === true;
-    for (const key of new Set(acc.window.folderKeys)) {
+    const { window } = acc;
+    const frozen = madeHistory?.has(windowId(window.label, window.start)) === true;
+    for (const key of new Set(window.folderKeys)) {
+      const { start, end } = window.folderTimes?.get(key) ?? window;
+      const match = { acc, start, end: end ?? Number.POSITIVE_INFINITY };
       const list = byFolder.get(key) ?? [];
-      list.push(acc);
+      list.push(match);
       byFolder.set(key, list);
       if (frozen) {
         const saved = frozenByFolder.get(key) ?? [];
-        saved.push(acc);
+        saved.push(match);
         frozenByFolder.set(key, saved);
       }
     }
@@ -906,17 +916,18 @@ export function attribute(
     // A shorter key is not a fallback when no window on the longest key covers the slot.
     const key = longestKnownKey(byFolder, row.folderKey);
     if (key === null) continue;
-    const matched = byFolder.get(key)?.filter((acc) => covers(acc.window, row.slot)) ?? [];
-    const first = matched[0];
+    const slotStart = row.slot * SLOT_MS;
+    const matched = byFolder.get(key)?.filter((match) => covers(match, slotStart)) ?? [];
+    const first = matched[0]?.acc;
     if (first === undefined) continue;
     if (groups !== null) {
-      for (let i = 1; i < matched.length; i += 1) groups.join(first, matched[i]!);
-      joinFrozenPrefixes(groups, key, row.slot, first, frozenByFolder);
+      for (let i = 1; i < matched.length; i += 1) groups.join(first, matched[i]!.acc);
+      joinFrozenPrefixes(groups, key, slotStart, first, frozenByFolder);
     }
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
     const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
-    for (const acc of matched) {
+    for (const { acc } of matched) {
       let columns = acc.routes.get(provider);
       if (columns === undefined) {
         columns = { total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() } };
@@ -928,7 +939,7 @@ export function attribute(
       if (matched.length > 1) acc.shared = true;
     }
   }
-  if (madeHistory !== undefined) groups?.reserve(accs, madeHistory);
+  groups?.reserve(accs, madeHistory ?? new Map());
   return accs.map((acc) => {
     const claude = routeUsage(acc.routes.get("claude"));
     const codex = routeUsage(acc.routes.get("codex"));

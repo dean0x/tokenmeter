@@ -200,7 +200,7 @@ export const MADE_INCOMPLETE_WAIT_MS = 24 * HOUR_MS;
 export const MADE_RECORDS_MAX = 4096;
 export const MADE_FOLDERS_PER_RECORD = 16;
 // Beyond the first folder of each record.
-export const MADE_EXTRA_FOLDERS_MAX = 12_288;
+export const MADE_EXTRA_FOLDERS_MAX = 7_168;
 export const MADE_TASKS_FILE = "made-tasks.json";
 export const MADE_TASKS_MAX_BYTES = 2 * MIB;
 export const REPO_LOOKUPS_PER_PASS = 256;
