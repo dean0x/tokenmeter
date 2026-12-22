@@ -3637,6 +3637,39 @@ test("a Claude session shows week shares, freezes once, and never enters the syn
   assert.equal(sessionHistory(w).length, 1);
 });
 
+test("collect and doctor show the number of rows beyond the span folder limit", async (t) => {
+  const w = makeWorld(t);
+  const rows = Array.from({ length: 17 }, (_, i) => sessionLine(`folder-${i}`, NOW - 20 * MINUTE_MS + i, `/work/folder${i}`));
+  put(claudeFile(w, "many-folders"), rows.join(""));
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { made_new: 1, made_folder_skipped: 1 });
+  assert.equal((await dataOf(w, "doctor")).counters.made_folder_skipped, 1);
+});
+
+test("an older session can add a folder without taking cost from its frozen task", async (t) => {
+  const w = makeWorld(t);
+  const at = NOW - 2 * HOUR_MS;
+  const older = claudeFile(w, "older");
+  const shared = "/work/shared";
+  put(older, [-1, 50, 90].map((minutes) => sessionLine(`older-${minutes}`, at + minutes * MINUTE_MS, "/work/other")).join(""));
+  put(claudeFile(w, "shared"), sessionLine("shared", at, shared));
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+  appendFileSync(older, claudeLine({ id: "new-folder", at: new Date(at + 1).toISOString(), cwd: shared,
+    model: "claude-sonnet-5-5", input: 100, output: 0 }));
+  assert.equal((await collectAt(w, at + 3 * HOUR_MS)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map(({ start, totals }) => [start, totals.claude.weighted]),
+    [[at, 200], [at - MINUTE_MS, 700]]);
+});
+
+test("a November session keeps its full task cost after the month changes", async (t) => {
+  const w = makeWorld(t);
+  const last = Date.parse("2026-11-20T17:50:00Z");
+  const december = Date.parse("2026-12-02T12:00:00Z");
+  put(claudeFile(w, "session"), sessionLine("november", last), last);
+  assert.equal((await collectAt(w, last + 10 * MINUTE_MS)).data.counters.tasks_frozen, 0);
+  assert.equal((await collectAt(w, december)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+});
+
 test("status and estimate use the same ranges after made history and the first open item sync", async (t) => {
   const w = makeWorld(t);
   const root = sessionRepo(w, "alpha");
@@ -3930,7 +3963,7 @@ test("a saved frozen span out of history only splits the new span's cost", async
   put(claudeFile(w, "session-new"), sessionLine("new", start + MINUTE_MS));
   await syncSessionFixture(w, []);
   writeFileSync(join(dataDir(w), MADE_TASKS_FILE), madeTasksText([{
-    key: fileKeyOf(savedPath), folder: fileKeyOf(folderKey(SESSION_CWD)), start, last: start, repo: null, frozen: true,
+    key: fileKeyOf(savedPath), folders: [fileKeyOf(folderKey(SESSION_CWD))], start, last: start, repo: null, frozen: true,
   }]), { mode: 0o600 });
 
   assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);

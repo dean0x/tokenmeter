@@ -197,7 +197,9 @@ export const TASK_HISTORY_MAX = 5000;
 
 export const MADE_LABEL_PREFIX = "made:";
 export const MADE_RECORDS_MAX = 4096;
-export const MADE_NEW_PER_PASS = 1024;
+export const MADE_FOLDERS_PER_RECORD = 16;
+// Beyond the first folder of each record.
+export const MADE_EXTRA_FOLDERS_MAX = 12_288;
 export const MADE_TASKS_FILE = "made-tasks.json";
 export const MADE_TASKS_MAX_BYTES = 2 * MIB;
 export const REPO_LOOKUPS_PER_PASS = 256;

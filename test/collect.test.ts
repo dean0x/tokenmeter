@@ -2191,7 +2191,7 @@ test("Claude parent and subagent use one fixed start and repeat copies do not ex
   put(child, first, NOW - 10 * MINUTE_MS);
   assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 1, repo: { ...NO_REPO_RESULTS, found: 1 } });
   assert.deepEqual(madeRecords(w), [{
-    key: fileKeyOf(parent), folder: fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-")),
+    key: fileKeyOf(parent), folders: [fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-"))],
     start: Date.parse(at), last: Date.parse(minuteIso(at, 10)), repo: "repo", frozen: false,
   }]);
   assert.deepEqual(probes, [git]);
@@ -2207,6 +2207,31 @@ test("Claude parent and subagent use one fixed start and repeat copies do not ex
     [[Date.parse(at), Date.parse(minuteIso(at, 10))]]);
 });
 
+test("one Claude session takes all tokens when it enters a subfolder and returns", (t) => {
+  const w = makeWorld(t);
+  const parent = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  put(parent, ["/work/parent", "/work/parent/sub", "/work/parent"].map((cwd, i) =>
+    claudeLines({ id: `row-${i}`, at: minuteIso(at, i * 40), cwd, input: 10, output: 1 })).join(""));
+  passOk(w, { made: MADE });
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const folders = new Map(rows.map(({ folderKey }) => [fileKeyOf(folderKey), folderKey]));
+  const { entries } = madeWindows(madeRecords(w), folders, NOW);
+  assert.deepEqual(attribute(entries.map(({ window }) => window), rows).map(({ totals: { claude } }) =>
+    [claude.input, claude.output]), [[30, 3]]);
+});
+
+test("collect counts each row that exceeds the span folder cap", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:01:00Z";
+  put(claudeFile(w, "session"), Array.from({ length: 18 }, (_, i) =>
+    claudeLines({ id: `row-${i}`, at: minuteIso(at, i), cwd: `/work/folder${Math.min(i, 16)}` })).join(""));
+  const report = passOk(w, { made: MADE });
+  assert.partialDeepStrictEqual(report.made, { added: 1, skipped: 0, folderSkipped: 2 });
+  assert.equal(report.rows.counted, 18);
+  assert.equal(madeRecords(w)[0]?.last, Date.parse(minuteIso(at, 17)));
+});
+
 test("a quiet gap between a Claude parent and subagent splits one session without shared tokens", (t) => {
   const w = makeWorld(t);
   const parent = claudeFile(w, "parent");
@@ -2220,8 +2245,8 @@ test("a quiet gap between a Claude parent and subagent splits one session withou
   const records = madeRecords(w);
   const key = fileKeyOf(parent);
   const folder = fileKeyOf(PROJECT);
-  assert.deepEqual(records.map((r) => [r.key, r.folder, r.start, r.last]), [
-    [key, folder, Date.parse(at), Date.parse(at)], [key, folder, Date.parse(next), Date.parse(next)],
+  assert.deepEqual(records.map((r) => [r.key, r.folders, r.start, r.last]), [
+    [key, [folder], Date.parse(at), Date.parse(at)], [key, [folder], Date.parse(next), Date.parse(next)],
   ]);
   const { entries } = madeWindows(records, new Map([[folder, PROJECT]]), NOW);
   const rows = must(loadBucketRows(w.data, NOW, DEPS));
@@ -2251,7 +2276,7 @@ test("Claude replay keeps its old extent across passes and excludes appended rep
   assert.equal(openTestStore(w).ledgerGet(fileKeyOf(path))?.replayEnd, Buffer.byteLength(a + b));
 
   const next = passOk(w, { made: MADE });
-  assert.deepEqual(next.made, { added: 1, skipped: 0, refused: 0, complete: true, repo: NO_REPO_RESULTS });
+  assert.deepEqual(next.made, { added: 1, skipped: 0, folderSkipped: 0, refused: 0, complete: true, repo: NO_REPO_RESULTS });
   assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]), [
     [Date.parse("2026-11-03T07:00:00Z"), Date.parse("2026-11-03T07:00:00Z")],
     [Date.parse("2026-11-03T09:00:00Z"), Date.parse("2026-11-03T09:00:00Z")],
@@ -2279,7 +2304,7 @@ test("Claude replay assigns old copies to one effective location across budget c
     }
     passOk(w, { made: MADE, budget: { ...BIG_BUDGET, bytes: Buffer.byteLength(original) } });
     passOk(w, { made: MADE });
-    assert.deepEqual(madeRecords(w).map(({ key, folder }) => [key, folder]), [
+    assert.deepEqual(madeRecords(w).map(({ key, folders }) => [key, ...folders]), [
       [fileKeyOf(reverse ? b : a), fileKeyOf(PROJECT)],
     ]);
   }
@@ -2468,7 +2493,7 @@ test("an optional stage failure drops only the made file and counts the lost spa
   try {
     const report = passOk(w, { made: MADE });
     assert.equal(report.rows.counted, 1);
-    assert.deepEqual(report.made, { added: 0, skipped: 1, refused: 1, complete: false, repo: NO_REPO_RESULTS });
+    assert.deepEqual(report.made, { added: 0, skipped: 1, folderSkipped: 0, refused: 1, complete: false, repo: NO_REPO_RESULTS });
     assert.equal(existsSync(join(w.data, MADE_TASKS_FILE)), false);
   } finally {
     mock.mock.restore();

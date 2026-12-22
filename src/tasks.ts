@@ -774,15 +774,6 @@ function longestKnownKey(byFolder: ReadonlyMap<string, readonly Acc[]>, folder: 
   return null;
 }
 
-// The windows of a row: those on its longest known folder key that cover its
-// slot. When none covers it, nobody gets it. A shorter key is never a fallback:
-// the key of a sibling folder (p1-x) is the key of a sub folder of p1 as well,
-// and the sibling's own windows are the better owner of its rows.
-function matchingWindows(byFolder: ReadonlyMap<string, readonly Acc[]>, row: BucketRow): Acc[] {
-  const key = longestKnownKey(byFolder, row.folderKey);
-  return key === null ? [] : (byFolder.get(key) ?? []).filter((acc) => covers(acc.window, row.slot));
-}
-
 function roundedTotals(columns: readonly number[]): TokenTotals {
   return totalsOf(columns.map((value) => Math.round(value)));
 }
@@ -791,7 +782,6 @@ function roundedTotals(columns: readonly number[]): TokenTotals {
 // cost cannot change. Limit the new shares to what the group still has.
 function reserveFrozen(group: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
   const saved = group.map(({ window }) => history.get(windowId(window.label, window.start)));
-  if (!saved.some((entry) => entry !== undefined)) return;
   for (const route of ["claude", "codex", "proxy", "kimi"] as const) {
     const shares = group.map((acc) => route === "kimi" ? acc.kimi : acc.routes.get(route)?.total);
     const costs = saved.map((entry) => isSubscriptionRoute(route) ? entry?.totals[route] : entry?.routes[route]);
@@ -803,8 +793,8 @@ function reserveFrozen(group: readonly Acc[], history: ReadonlyMap<string, TaskE
         if (saved[i] === undefined) available += amount;
         else reserved += (costs[i]?.[bucket] ?? 0) - amount;
       }
-      if (reserved <= 0 || available === 0) return;
-      const factor = Math.max(0, 1 - reserved / available);
+      if (available === 0) return;
+      const factor = Math.max(0, 1 - Math.max(0, reserved) / available);
       let sum = 0;
       for (const [i, share] of shares.entries()) {
         if (!share || saved[i] !== undefined) continue;
@@ -816,22 +806,59 @@ function reserveFrozen(group: readonly Acc[], history: ReadonlyMap<string, TaskE
   }
 }
 
-// Made windows have one folder key. Only windows connected by a common
-// 15-minute slot can affect each other's cost.
-function limitSharedCosts(windows: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
-  const ordered = windows.filter((acc) => acc.shared).sort((a, b) => a.window.start - b.window.start);
-  let group: Acc[] = [];
-  let through = -1;
-  for (const acc of ordered) {
-    const { start, end } = acc.window;
-    if (Math.floor(start / SLOT_MS) > through) {
-      if (group.length > 1) reserveFrozen(group, history);
-      group = [];
+// Windows that can claim the same rows belong to one cost group.
+class CostGroups {
+  readonly #parents = new Map<Acc, Acc>();
+  readonly #sizes = new Map<Acc, number>();
+
+  #root(acc: Acc): Acc {
+    for (let i = 0; i < this.#parents.size; i += 1) {
+      const parent = this.#parents.get(acc);
+      if (parent === undefined) break;
+      const grandparent = this.#parents.get(parent);
+      if (grandparent === undefined) return parent;
+      this.#parents.set(acc, grandparent);
+      acc = grandparent;
     }
-    group.push(acc);
-    through = Math.max(through, end === null ? Infinity : Math.floor((end - 1) / SLOT_MS));
+    return acc;
   }
-  if (group.length > 1) reserveFrozen(group, history);
+
+  join(a: Acc, b: Acc): void {
+    const left = this.#root(a);
+    const right = this.#root(b);
+    if (left === right) return;
+    const lSize = this.#sizes.get(left) ?? 1;
+    const rSize = this.#sizes.get(right) ?? 1;
+    const [root, child] = lSize >= rSize ? [left, right] : [right, left];
+    this.#parents.set(child, root);
+    this.#sizes.delete(child);
+    this.#sizes.set(root, lSize + rSize);
+  }
+
+  reserve(accs: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
+    const groups = new Map<Acc, Acc[]>();
+    for (const acc of accs) {
+      if (!this.#parents.has(acc) && !this.#sizes.has(acc)) continue;
+      const root = this.#root(acc);
+      const group = groups.get(root) ?? [];
+      group.push(acc);
+      groups.set(root, group);
+    }
+    for (const group of groups.values()) reserveFrozen(group, history);
+  }
+}
+
+// A frozen task on a shorter prefix can already hold this row's cost.
+function joinFrozenPrefixes(
+  groups: CostGroups, longest: string, slot: number, first: Acc, frozenByFolder: ReadonlyMap<string, readonly Acc[]>,
+): void {
+  if (frozenByFolder.size === 0) return;
+  for (let index = longest.length - 1; index >= 1; index -= 1) {
+    if (longest[index] !== "-") continue;
+    for (const frozen of frozenByFolder.get(longest.slice(0, index)) ?? []) {
+      if (covers(frozen.window, slot)) groups.join(first, frozen);
+    }
+  }
 }
 
 // The tokens of each window, in the order of `windows`. A row that several
@@ -854,19 +881,35 @@ export function attribute(
     }),
   );
   const byFolder = new Map<string, Acc[]>();
+  const groups = madeHistory === undefined ? null : new CostGroups();
+  const frozenByFolder = new Map<string, Acc[]>();
   for (const acc of accs) {
+    const frozen = madeHistory?.has(windowId(acc.window.label, acc.window.start)) === true;
     for (const key of new Set(acc.window.folderKeys)) {
       const list = byFolder.get(key) ?? [];
       list.push(acc);
       byFolder.set(key, list);
+      if (frozen) {
+        const saved = frozenByFolder.get(key) ?? [];
+        saved.push(acc);
+        frozenByFolder.set(key, saved);
+      }
     }
   }
   for (const row of rows) {
     const { provider } = row;
     if (provider !== "proxy" && !isSubscriptionRoute(provider)) continue;
     if (row.folderKey === UNKNOWN_FOLDER) continue;
-    const matched = matchingWindows(byFolder, row);
-    if (matched.length === 0) continue;
+    // A shorter key is not a fallback when no window on the longest key covers the slot.
+    const key = longestKnownKey(byFolder, row.folderKey);
+    if (key === null) continue;
+    const matched = byFolder.get(key)?.filter((acc) => covers(acc.window, row.slot)) ?? [];
+    const first = matched[0];
+    if (first === undefined) continue;
+    if (groups !== null) {
+      for (let i = 1; i < matched.length; i += 1) groups.join(first, matched[i]!);
+      joinFrozenPrefixes(groups, key, row.slot, first, frozenByFolder);
+    }
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
     const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
@@ -882,9 +925,7 @@ export function attribute(
       if (matched.length > 1) acc.shared = true;
     }
   }
-  if (madeHistory !== undefined) {
-    for (const list of byFolder.values()) limitSharedCosts(list, madeHistory);
-  }
+  if (madeHistory !== undefined) groups?.reserve(accs, madeHistory);
   return accs.map((acc) => {
     const claude = routeUsage(acc.routes.get("claude"));
     const codex = routeUsage(acc.routes.get("codex"));
@@ -931,8 +972,8 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   const due = new Set(dueWindows(input));
   if (due.size === 0) return [];
   const entries: TaskEntry[] = [];
-  const madeHistory = input.attributionOnly?.size
-    ? new Map(input.history.map((entry) => [windowId(entry.label, entry.start), entry])) : undefined;
+  const madeHistory = input.attributionOnly === undefined ? undefined
+    : new Map(input.history.map((entry) => [windowId(entry.label, entry.start), entry]));
   for (const usage of attribute(input.windows, input.rows, NO_PERIOD_SLOTS, madeHistory)) {
     const entry = due.has(usage.window) ? entryOf(usage) : null;
     if (entry !== null) entries.push(entry);
@@ -957,7 +998,8 @@ export function freezeTasks(
   const entries = history.value.entries;
   const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
-  const input = { windows, history: entries, nowMs, ...(attributionOnly === undefined ? {} : { attributionOnly }) };
+  const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
+  const input = { windows, history: entries, nowMs, ...(made ? { attributionOnly } : {}) };
   if (!scanComplete || dueWindows(input).length === 0) {
     return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
   }

@@ -172,6 +172,7 @@ type RepoCounts = Record<RepoResult["reason"], number>;
 export interface MadeCollectReport {
   readonly added: number;
   readonly skipped: number;
+  readonly folderSkipped: number;
   readonly refused: number;
   readonly complete: boolean;
   readonly repo: Readonly<RepoCounts>;
@@ -1279,8 +1280,8 @@ function repoLookupOf(
 ): RepoLookup | null {
   if (options === null) return null;
   const knownByFolder = new Map<string, string>();
-  for (const { folder, repo } of records) {
-    if (repo !== null) knownByFolder.set(folder, repo);
+  for (const { folders, repo } of records) {
+    if (folders.length === 1 && repo !== null) knownByFolder.set(folders[0]!, repo);
   }
   const lookup = createRepoLookup({ ...options, knownByFolder, deadlineMs, deps });
   return (cwd, folder) => {
@@ -1424,6 +1425,7 @@ function runPass(
   const madeReport: MadeCollectReport | undefined = made === undefined ? undefined : {
     added: flushed.value.madeRefused ? 0 : result?.added ?? 0,
     skipped: (result?.skipped ?? 0) + (flushed.value.madeRefused ? result?.added ?? 0 : 0),
+    folderSkipped: result?.folderSkipped ?? 0,
     refused: Number(refused),
     complete: discoveryComplete && backlogBytes === 0 && !refused,
     repo: repoCounts,

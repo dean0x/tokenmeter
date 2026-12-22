@@ -1165,6 +1165,37 @@ test("a late session in the same slot cannot reuse the cost of a frozen task", (
     [[100, 60], [10, 0], [20, 0]]);
 });
 
+test("two made windows share the exact tokens of a subfolder slot", () => {
+  const parent = window({ label: "made:parent", folderKeys: ["-a-b", "-a-b-sub"] });
+  const child = window({ label: "made:child", folderKeys: ["-a-b-sub"] });
+  const entries = freezeDue({ windows: [parent, child], history: [], nowMs: NOW, attributionOnly: new Set(),
+    rows: [row(T8, "-a-b-sub", { input: 101 })] });
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every(({ shared }) => shared));
+  assert.equal(entries.reduce((sum, entry) => sum + entry.totals.claude.input, 0), 101);
+});
+
+test("two made windows that share two folders reserve the frozen cost once", () => {
+  const folderKeys = ["-a-b", "-a-b-sub"];
+  const first = window({ label: "made:first", folderKeys });
+  const late = window({ label: "made:late", start: T8 + 1, folderKeys });
+  const rows = folderKeys.map((key) => row(T8, key, { input: 50 }));
+  const history = freezeDue({ windows: [first], history: [], nowMs: NOW, rows });
+  const next = freezeDue({ windows: [late, first], history, nowMs: NOW, attributionOnly: new Set([first]),
+    rows: [...rows, row(T8, folderKeys[0]!, { input: 40 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [100, 40]);
+});
+
+test("a new subfolder window reserves the cost that a frozen parent window holds", () => {
+  const parent = window({ label: "made:parent" });
+  const child = window({ label: "made:child", start: T8 + 1, folderKeys: ["-a-b-sub"] });
+  const rows = [row(T8, "-a-b-sub", { input: 70 })];
+  const history = freezeDue({ windows: [parent], history: [], nowMs: NOW, rows });
+  const next = freezeDue({ windows: [child, parent], history, nowMs: NOW, attributionOnly: new Set([parent]),
+    rows: [...rows, row(T8, "-a-b-sub", { input: 20 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
+});
+
 test("the history write refreshes the collect lock before it starts", (t) => {
   const dataDir = seeded(t);
   const deps = { ...defaultDeps(), nowMs: () => NOW };
@@ -1648,21 +1679,22 @@ test("a worst-case history at 5000 lines stays under the byte cap and reads back
 test("attribution at the made-window cap keeps each covered row on one window", (t) => {
   const start = Date.UTC(2026, 9, 1);
   const slots = (Date.UTC(2026, 11, 1) - start) / SLOT_MS;
-  const folderKey = "-work-proj";
-  const rows = Array.from({ length: slots }, (_, i) => start + i * SLOT_MS).flatMap((at) => [
-    row(at, folderKey, { input: 1 }), row(at, folderKey, { input: 2 }, "codex"),
-  ]);
-  const windows = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => {
-    const at = start + Math.floor(i * slots / MADE_RECORDS_MAX) * SLOT_MS;
-    return window({ label: `made:${at.toString(36)}`, start: at, end: at + SLOT_MS, folderKeys: [folderKey], tags: { made: "1" } });
-  });
-  const measureStart = performance.now();
-  const usage = attribute(windows, rows);
-  const elapsed = performance.now() - measureStart;
-  t.diagnostic(`Attribute ${windows.length} made windows and ${rows.length} rows on one folder: ${elapsed.toFixed(3)} ms`);
-  assert.ok(elapsed < IO_SANITY_MS);
-  assert.equal(usage.length, MADE_RECORDS_MAX);
-  assert.ok(usage.every(({ totals, shared }) => totals.claude.input === 1 && totals.codex.input === 2 && !shared));
+  for (const count of [1, 4]) {
+    const folderKeys = Array.from({ length: count }, (_, i) => `-work-proj-${i}`);
+    const rows = Array.from({ length: slots }, (_, i) => start + i * SLOT_MS).flatMap((at) =>
+      folderKeys.flatMap((key) => [row(at, key, { input: 1 }), row(at, key, { input: 2 }, "codex")]));
+    const windows = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => {
+      const at = start + Math.floor(i * slots / MADE_RECORDS_MAX) * SLOT_MS;
+      return window({ label: `made:${at.toString(36)}`, start: at, end: at + SLOT_MS, folderKeys, tags: { made: "1" } });
+    });
+    const measureStart = performance.now();
+    const usage = attribute(windows, rows, undefined, new Map());
+    const elapsed = performance.now() - measureStart;
+    t.diagnostic(`Attribute ${windows.length} made windows and ${rows.length} rows on ${count} folders: ${elapsed.toFixed(3)} ms`);
+    assert.ok(elapsed < IO_SANITY_MS);
+    assert.equal(usage.length, MADE_RECORDS_MAX);
+    assert.ok(usage.every(({ totals, shared }) => totals.claude.input === count && totals.codex.input === 2 * count && !shared));
+  }
 });
 
 // The body holds windows only. Open items add to a real sync, and the room that
