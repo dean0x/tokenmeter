@@ -281,7 +281,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 17 o
 | Estimate log damaged | ok, `estimate_log_damaged` above 0 | `collect` did not read a month file of the estimate log, or did not list the data folder in full. See the section about the estimate log for the steps that clear it. |
 | Estimate log at the cap | ok, `estimate_log_at_cap` above 0 | A month file of the estimate log holds 1 MiB and takes no new line. See the section about the estimate log. |
 | Another tokenmeter process holds the lock | `lock_held` | No data changed. Try again later. |
-| A task history file changed during `collect` | `history_changed` | `collect` saves tokens but does not replace the changed file. The last snapshot stays. Run `collect` again. |
+| A task history file changed during `collect` | `history_changed` | `collect` saves tokens but does not replace the changed file. No task is lost. The last snapshot stays. The next `collect` reads the new file. |
 | Bad command, flag or input | `usage_error` | The exit code is 2. |
 | Node older than 22.0 | `node_too_old` | Install a newer Node. |
 | Unexpected failure | `internal_error` | No text of the failure is printed. |
@@ -821,34 +821,38 @@ A restored file can keep a mode other than 0600 until tokenmeter writes that fil
 
 If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not repair the archive.
 
-1. Stop scheduled `collect` runs. For cron, comment out the `collect` line with `crontab -e`. Let any current pass finish. Do not start another pass. Status line commands do not run `collect`.
-2. Move the archive out. If you use `--data-dir`, set `data` to that path instead.
+1. Stop scheduled `collect` runs. For cron, comment out the `collect` line with `crontab -e`. For a launchd job, run `launchctl unload` with the path of its file. Wait until the data folder has no `collect.lock`, or until that file is more than 2 minutes old. Do not start another pass. Status line commands do not run `collect`.
+2. Move the archive out. If you use `--data-dir`, set `data` to that path instead. On Linux, use the path from [The data folder](#the-data-folder). Use the same terminal for all steps. The last line shows the folder with the backups.
 
    ```sh
    data=${TOKENMETER_DATA_DIR:-"$HOME/Library/Application Support/tokenmeter"}
-   work=$(mktemp -d "${TMPDIR:-/tmp}/tokenmeter-repair.XXXXXX") &&
+   work=$(mktemp -d "$HOME/tokenmeter-repair.XXXXXX") &&
      mv "$data/tasks-archive.jsonl" "$work/original.jsonl"
+   echo "$work"
    ```
 
-3. Edit a copy. Each line must contain one JSON object. Restore each damaged line from a backup or remove it.
+3. Edit a copy. Each line must contain one JSON object. Restore each damaged line from a backup or remove it. If you do not know which line is damaged, save the copy unchanged. Step 4 shows its number.
 
    ```sh
    cp "$work/original.jsonl" "$work/repaired.jsonl"
    vi "$work/repaired.jsonl"
    ```
 
-4. If the data folder has a new archive, do not put the old file over it. Join the two archives. Keep the new line for a task with the same `label` and `start` in both files. This command backs up the new archive and removes the oldest tasks first if the result exceeds 20,000 lines or 48 MiB.
+4. Always run this command. A `collect` can make a new archive while the old one is out of the folder. Do not put the old file over it. The command makes a backup of a new archive and joins both files. If both hold a task with the same `label` and `start`, it keeps the new line. If the result exceeds 20,000 lines or 48 MiB, it removes the oldest tasks first. If it shows the number of a damaged line, do step 3 again for that line. Then run the command again.
 
    ```sh
    node --input-type=module - "$data" "$work" <<'NODE'
    import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
    const [, , data, work] = process.argv;
-   const read = path => readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => {
-     const { label, start, end } = JSON.parse(line);
+   const parse = line => { try { return JSON.parse(line) ?? {}; } catch { return {}; } };
+   const read = path => readFileSync(path, 'utf8').split('\n').flatMap((line, i) => {
+     if (line === '') return [];
+     const { label, start, end } = parse(line);
      if (typeof label !== 'string' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
-       throw new Error('Expected one task object per line');
+       console.error(`Damaged line ${i + 1} in ${path}`);
+       process.exit(1);
      }
-     return { line, id: JSON.stringify([label, start]), end };
+     return [{ line, id: JSON.stringify([label, start]), end }];
    });
    const current = `${data}/tasks-archive.jsonl`;
    const backup = `${work}/new.jsonl`;

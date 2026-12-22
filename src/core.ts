@@ -56,7 +56,7 @@ const ERROR_HINTS: Readonly<Record<ErrorCode, string>> = {
   data_dir_unsafe: "The data folder is not safe to use. It was refused.",
   root_missing: "The source folder does not exist yet.",
   lock_held: "Another tokenmeter process holds the lock. Nothing was changed.",
-  history_changed: "A task history file changed during this collect. tokenmeter did not replace that file. Run collect again to read the new history.",
+  history_changed: "A task history file changed during this collect. tokenmeter did not replace that file, and no task is lost. The next collect reads the new file.",
 };
 
 export function errorRecord(code: ErrorCode): ErrorRecord {
