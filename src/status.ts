@@ -79,7 +79,8 @@ import {
   fitFloorOf,
   hitRateBand,
   newLogLines,
-  queueSum,
+  queueCosts,
+  queueSummer,
   selfCheck,
 } from "./estimator.ts";
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
@@ -915,9 +916,7 @@ function readSourceQueues(value: unknown): readonly SourceQueueJson[] {
   return [...queues].flatMap(([source, queue]) => queue === null ? [] : [{ source, ...queue }]);
 }
 
-function sourceQueues(
-  items: readonly CostedItem[], history: BuildInput["history"], calibrations: Readonly<Record<Provider, Calibration>>,
-): readonly SourceQueueJson[] {
+function sourceQueues(items: readonly CostedItem[], sumQueue: ReturnType<typeof queueSummer>): readonly SourceQueueJson[] {
   const groups = new Map<string, CostedItem[]>();
   for (const item of items) {
     const { source } = item;
@@ -926,8 +925,13 @@ function sourceQueues(
     if (group === undefined) groups.set(source, [item]);
     else group.push(item);
   }
+  // Queues without a cost so far use the same draws for the same item count.
+  const fresh = new Map<number, QueueJson | null>();
   return [...groups].sort(([a], [b]) => compareText(a, b)).flatMap(([source, group]) => {
-    const queue = queueJson(queueSum(group, history, calibrations, ESTIMATE_SUBSCRIPTION));
+    const canShare = group.every(({ spent }) => spent === undefined);
+    const known = canShare ? fresh.get(group.length) : undefined;
+    const queue = known === undefined ? queueJson(sumQueue(group)) : known;
+    if (canShare && known === undefined) fresh.set(group.length, queue);
     return queue === null ? [] : [{ source, ...queue }];
   });
 }
@@ -1087,7 +1091,11 @@ export function buildStatus(input: BuildInput): BuiltStatus {
   const included = buildProviderEstimates(input, context, input.openItems, calibrations, estimates);
   const providerLog = input.providerLog ?? { lines: [], damaged: false };
   const checks = providerChecks(providerLog, context, input.history, calibrations);
-  const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
+  const calibration = calibrations[ESTIMATE_SUBSCRIPTION];
+  const floor = fitFloorOf(calibration);
+  // All queues draw from one list of costs. With no open item, no queue reads it.
+  const costs = items.length === 0 ? [] : queueCosts(input.history, ESTIMATE_SUBSCRIPTION);
+  const sumQueue = queueSummer(costs, calibration);
   const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
   const subscriptions = transcriptIds.map((provider) => {
     const usage = analysis.subscriptions.find((s) => s.provider === provider);
@@ -1123,8 +1131,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       ...(checks.codex === null ? UNREADABLE_SELF_CHECK : selfCheckJson(checks.codex)) }, ...checks.rows],
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
-    queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
-    queue_by_source: sourceQueues(items, input.history, calibrations),
+    queue: queueJson(sumQueue(items)),
+    queue_by_source: sourceQueues(items, sumQueue),
     codex_raw: {
       today: codex === undefined ? 0 : rawTokens(codex.today),
       week: codex === undefined ? 0 : rawTokens(codex.week),
@@ -1382,6 +1390,7 @@ const COUNTER_FIELDS = [
   "repo_none",
   "repo_refused",
   "repo_skipped",
+  "tasks_archive_refused",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1406,10 +1415,12 @@ export interface CounterInput {
   readonly madeWindowsSkipped?: number;
   readonly madeIncomplete?: number;
   readonly madeReadRefused?: boolean;
+  // The archive of the task history could not be read.
+  readonly archiveRefused?: boolean;
 }
 
 export function countersOf(input: CounterInput): Counters {
-  const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false } = input;
+  const { report, quota, freeze, featuresRefused, estimateLog, madeWindowsSkipped = 0, madeReadRefused = false, archiveRefused = false } = input;
   const repo = report.made?.repo;
   const skipped = Object.entries(report.rows.skipped)
     .filter(([code]) => SKIP_CODE.test(code))
@@ -1461,6 +1472,7 @@ export function countersOf(input: CounterInput): Counters {
     repo_none: repo?.none ?? 0,
     repo_refused: repo?.refused ?? 0,
     repo_skipped: repo?.skipped ?? 0,
+    tasks_archive_refused: archiveRefused ? 1 : 0,
   };
 }
 
@@ -1651,6 +1663,7 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "repo_none",
   "repo_refused",
   "repo_skipped",
+  "tasks_archive_refused",
 ];
 
 function readCounters(value: unknown): Counters | null {

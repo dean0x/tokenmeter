@@ -24,12 +24,20 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 The data folder also supplies these tokenmeter files:
 
 - Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `cursor-` and `kimi-` dedupe files.
-- Reports and tasks: `status.json`, `windows.json`, `tasks.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
+- Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
 - Codex account requests: `refresh-state.json`, `codex-version.json` and `account-usage.json`.
 - Cursor, Gemini and Kimi: `limits-state.json`, `provider-limits.json`, `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl`.
 - Gemini executable check: `agy-version.json`.
 - Switches: `config.json`.
+
+`tasks.jsonl` and `tasks-archive.jsonl` store finished task labels, tags, times, token counts and features.
+They can store repo names, but they do not store log paths or session IDs from session tasks.
+The archive has limits of 20,000 lines and 48 MiB. tokenmeter writes both files with mode 0600.
+Only the newest 20,000 tasks count across both files. The newest 5,000 stay at any age.
+For the rest, `collect` removes tasks that ended more than 400 whole UTC days ago when it can freeze tasks.
+Version 0.13.0 reads `tasks.jsonl` but ignores the archive.
+To remove saved repo names from both files, follow [the README steps](README.md#the-saved-repo-folder-name).
 
 ### Recent session reads
 

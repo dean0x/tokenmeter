@@ -21,6 +21,7 @@ import {
   type SignalEstimate,
   estimateFromSignals,
   hitRateBand,
+  queueSum,
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
 import { runCli } from "../src/cli.ts";
@@ -1663,7 +1664,7 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const report = emptyReport(dataDir);
   const data = legacyStatusFixture();
   const expected = { made_new: 3, made_skipped: 2, made_folder_skipped: 8, made_store_refused: 1, made_incomplete: 9,
-    repo_found: 4, repo_none: 5, repo_refused: 6, repo_skipped: 7 };
+    tasks_archive_refused: 1, repo_found: 4, repo_none: 5, repo_refused: 6, repo_skipped: 7 };
   const save = (saved: Record<string, unknown>) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1677,10 +1678,10 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const legacy = save(old);
   assert.ok(legacy.ok);
   assert.partialDeepStrictEqual(legacy.value?.report, { made_new: 0, made_skipped: 0, made_folder_skipped: 0, made_store_refused: 0,
-    made_incomplete: 0, repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 });
+    made_incomplete: 0, tasks_archive_refused: 0, repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 });
 
   for (const [key, value] of [["made_new", -1], ["made_skipped", "1"], ["made_folder_skipped", -1], ["made_store_refused", 0.5],
-    ["made_incomplete", -1],
+    ["made_incomplete", -1], ["tasks_archive_refused", -1],
     ["repo_found", -1], ["repo_none", "1"], ["repo_refused", 0.5], ["repo_skipped", null]] as const) {
     const bad = save({ ...report, [key]: value });
     assert.equal(bad.ok ? null : bad.error.code, "store_corrupt", key);
@@ -2206,6 +2207,36 @@ test("TP-43: a built status with no open item has a queue of count 0 and sums of
 test("TP-39, TP-43: a built status with 500 open items has a queue, and with 501 the queue is null", () => {
   assert.equal(buildStatus({ ...buildInput([], []), openItems: openItems(500) }).data.queue?.count, 500);
   assert.equal(buildStatus({ ...buildInput([], []), openItems: openItems(501) }).data.queue, null);
+});
+
+test("each source queue equals the queue sum over the items of that source, in text order of the sources", () => {
+  const calibration = { ready: true, perPctWeighted: 100, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
+  const entries = history(Array.from({ length: 30 }, (_, i) => 100 + ((i * 37) % 30) * 50));
+  const sources = ["beta", "alpha", undefined, "gamma"];
+  const openItems = [
+    ...Array.from({ length: 13 }, (_, i) => sources[i % sources.length]),
+    "delta", "delta", "eta", "eta", "zeta",
+  ].map((source, i) => ({ key: `K${i}`, tags: {}, features: {}, ...(source === undefined ? {} : { source }) }));
+  // K0 to K5 are open windows with a cost so far. K5 has used more than any finished task.
+  const spent = new Map(openItems.slice(0, 6).map(({ key }, i) => [key, 300 * (i + 1)]));
+  const windows = openItems.slice(0, 6).map(({ key, ...item }) => ({ ...item, label: key, start: START, end: null, folderKeys: [key] }));
+  const rows = [...spent].map(([key, cost]) => ({ provider: "claude", model: "m", folderKey: key, slot: slotOf(START), tokens: totalsOf([cost]) }));
+  const input = buildInput([], entries);
+  const analysis = { ...input.analysis, subscriptions: input.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
+  const { queue, queue_by_source } = buildStatus({ ...input, analysis, openItems, usage: attribute(windows, rows, periodSlots(analysis)) }).data;
+
+  const expected = (items: BuildInput["openItems"]): QueueJson => {
+    const costed = items.map((item) => ({ ...item, ...(spent.has(item.key) ? { spent: spent.get(item.key) ?? 0 } : {}) }));
+    const sum = queueSum(costed, entries, { claude: calibration, codex: calibration });
+    assert.ok(sum?.sums);
+    const { expectedPct, lowPct, highPct, likelyLowPct, likelyHighPct, spentPct } = sum.sums;
+    return { count: sum.count, expected_pct: expectedPct, low_pct: lowPct, high_pct: highPct, likely_low_pct: likelyLowPct,
+      likely_high_pct: likelyHighPct, spent_pct: spentPct };
+  };
+  assert.deepEqual(queue, expected(openItems));
+  assert.deepEqual(queue_by_source, ["alpha", "beta", "delta", "eta", "gamma", "zeta"].map((source) =>
+    ({ source, ...expected(openItems.filter((item) => item.source === source)) })));
+  assert.deepEqual(queue_by_source.map(({ spent_pct }) => (spent_pct ?? 0) > 0), [true, true, false, false, true, false]);
 });
 
 test("TP-63: a snapshot from before the change keeps its old fields through refreshShares and reads every new field as null", () => {

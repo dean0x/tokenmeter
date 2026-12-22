@@ -1104,6 +1104,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     "refresh-state.json": "{}",
     "status.json": "{}",
     "tasks.jsonl": "",
+    "tasks-archive.jsonl": "",
     "windows.json": "{}",
     "collect.lock": "",
     "quota-latest.lock": "",
@@ -1123,7 +1124,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 253);
+  assert.equal(readdirSync(w.data).length, 254);
   assert.ok(openTestStore(w).needsBackfill);
 });
 
@@ -2102,6 +2103,7 @@ test("a pass removes the temp files of killed writes that are older than the sta
     ".buckets-2026-11.json.111-aaaa.tmp",
     ".quota-latest.json.222-bbbb.tmp",
     ".tasks.jsonl.333-cccc.tmp",
+    ".tasks-archive.jsonl.334-cccc.tmp",
     ".collect.lock.777-gggg.tmp",
   ];
   const fresh = [".ledger.json.444-dddd.tmp"];

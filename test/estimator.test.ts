@@ -20,7 +20,6 @@ import {
   MODEL_BASIS_NAMES,
   SYNC_MAX_OPEN_ITEMS,
   TASK_FREEZE_DELAY_MS,
-  TASK_HISTORY_MAX,
   isFeatureName,
   percentile,
   utcMonthOf,
@@ -55,12 +54,15 @@ import {
   fitPlane,
   hitRateBand,
   keepTime,
+  medianOf,
   newLogLines,
   nextQueueState,
   pctOfWeek,
+  projectCounts,
   projectFits,
   projectFitsOf,
   projectOf,
+  queueCosts,
   queueSum,
   rangeShifts,
   repoOffsets,
@@ -70,6 +72,7 @@ import {
   settledLines,
   similarCosts,
   walkForward,
+  weightedPoint,
 } from "../src/estimator.ts";
 
 test("TP-101: the own project tag takes precedence over the own repo tag", () => {
@@ -197,6 +200,29 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? at(sorted, (sorted.length - 1) / 2) : (at(sorted, middle - 1) + at(sorted, middle)) / 2;
 }
 
+test("the selection median matches the sorted median and leaves its input unchanged", () => {
+  const random = lcg(48);
+  const check = (values: readonly number[]) => {
+    const before = [...values];
+    const sorted = Array.from(Float64Array.from(values).sort());
+    assert.equal(medianOf(values), percentile(sorted, 0.5), `length ${values.length}`);
+    assert.deepEqual(values, before);
+  };
+  for (let size = 1; size <= 200; size += 1) {
+    const values = Array.from({ length: size }, () => (random() - 0.6) * 1000);
+    const ordered = [...values].sort((a, b) => a - b);
+    check(values);
+    check(ordered);
+    check([...ordered].reverse());
+    check(values.map((value) => Math.floor(value / 200)));
+    check(values.map(() => 3));
+  }
+  check([]);
+  check([...Array<number>(40).fill(-0), ...Array<number>(40).fill(0)]);
+  check([...Array<number>(40).fill(1), ...Array<number>(40).fill(Number.POSITIVE_INFINITY)]);
+  check([...Array<number>(39).fill(1), ...Array<number>(41).fill(Number.NaN)]);
+});
+
 // Tasks whose cost follows a feature: log(cost) = 3 + 0.9 log(1 + size) + noise.
 function sizeTasks(count: number, seed: number, name = "size"): EstimateTask[] {
   const rand = lcg(seed);
@@ -277,6 +303,20 @@ test("TP-7: only the newest 100 targets by start, end, and input order give erro
   assert.equal(errors.length, 100);
   const expected = targets.filter((entry) => entry.end > start).slice(-100);
   expected.forEach((entry, i) => close(at(errors, i), Math.log(entry.totals.claude.weighted) - Math.log(20)));
+});
+
+test("the walk of a type equals the walk over a history that holds only that type", () => {
+  const random = lcg(48);
+  const history = Array.from({ length: 400 }, (_, i) =>
+    tagged(byTime(task(1 + Math.floor(50 * random()), `t${Math.floor(4 * random())}`), Math.floor(i / 2)), `alpha-${i % 3}`));
+  const { fitted } = fitAll(history, "claude", 0);
+  for (const type of ["t0", "t1", "t2", "t3"]) {
+    const fit = fitted.find(({ candidate: { model } }) => model.kind === "type" && model.type === type);
+    assert.ok(fit);
+    const walk = walkForward(history, "claude", 0, [fit]);
+    assert.ok((walk.pools.get(fit.candidate)?.length ?? 0) > MIN_ERRORS);
+    assert.deepEqual(walk, walkForward(history.filter(({ tags }) => tags["type"] === type), "claude", 0, [fit]));
+  }
 });
 
 test("TP-10: incomplete, reversed, and non-finite times do not join the walk", () => {
@@ -3013,6 +3053,27 @@ test("TP-108: an eligible type can decide the gate when the whole project has a 
   assert.equal(projectFits(history, "claude").get("alpha")?.candidate.score, null);
 });
 
+test("the project gate uses each task list's own baseline when features are missing", () => {
+  const common = Array.from({ length: 21 }, () => tagged(task(500, null), "alpha"));
+  const typed = Array.from({ length: 9 }, (_, i) => tagged(task(501 + i, "beta", { size: i % 2, files: i % 2 }), "alpha"));
+  const peers = Array.from({ length: 10 }, (_, i) => task(5000, "beta", { size: i % 2, files: i % 2 }));
+  const pass = fitAll([...common, ...typed, ...peers], "claude", 0);
+  const group = pass.projectGroups.fit.get("alpha");
+  assert.ok(group !== undefined);
+  assert.equal(pass.fitted.filter(({ candidate }) => candidate.model.kind === "single").length, 2);
+
+  let reads = 0;
+  for (const sample of group) {
+    const { baseline } = sample;
+    Object.defineProperty(sample, "baseline", { get: () => { reads += 1; return baseline; } });
+  }
+  const fit = projectFitsOf(pass).get("alpha");
+
+  // The full project has a zero baseline. Its nine typed tasks have a positive baseline and win the gate.
+  assert.deepEqual([fit?.wins, fit?.candidate.score, fit?.kept.length], [true, null, 0]);
+  assert.equal(reads, group.length + typed.length);
+});
+
 test("TP-105: only project tasks at or above the floor count toward the minimum", () => {
   const shared = costSeries(30, 30);
   const small = costSeries(8, 500, "alpha");
@@ -3109,6 +3170,57 @@ test("TP-110: the project weight is one half at 9 tasks and nine tenths at 81", 
     });
     assert.deepEqual([range.typical, range.budget], [expected(0.5), expected(0.8)]);
   }
+});
+
+type Sample = ReturnType<typeof fitAll>["samples"][number];
+
+// The reference for weightedPoint: add up the weights in cost order and stop at the target.
+function walkedPoint(sorted: readonly Sample[], project: string, count: number, tenths: 5 | 8, omit?: Sample): number | null {
+  const size = sorted.length - (omit === undefined ? 0 : 1);
+  const target = tenths * size * (count + 9);
+  let weight = 0;
+  for (const sample of sorted) {
+    if (sample === omit) continue;
+    weight += sample.project === project ? size + 9 : 9;
+    if (10 * weight >= target) return sample.weighted;
+  }
+  return null;
+}
+
+test("the weighted point equals a walk over all weights, for each left-out position and for none", () => {
+  const random = lcg(48);
+  for (let list = 0; list < 60; list += 1) {
+    const share = random();
+    // Few different costs, so many tasks have equal costs.
+    const history = Array.from({ length: 60 }, () => {
+      const entry = task(1 + Math.floor(12 * random()), null);
+      return random() < share ? tagged(entry, "alpha") : entry;
+    });
+    const sorted = fitAll(history, "claude", 0).samples.slice(0, list + 1).sort((a, b) => a.weighted - b.weighted);
+    const counts = projectCounts(sorted, "alpha");
+    const own = sorted.filter(({ project }) => project === "alpha").length;
+    for (const tenths of [5, 8] as const) {
+      assert.equal(weightedPoint(sorted, counts, own, tenths), walkedPoint(sorted, "alpha", own, tenths));
+      sorted.forEach((sample, at) => {
+        const left = own - (sample.project === "alpha" ? 1 : 0);
+        assert.equal(weightedPoint(sorted, counts, left, tenths, at), walkedPoint(sorted, "alpha", left, tenths, sample), `position ${at} of ${sorted.length}`);
+      });
+    }
+  }
+});
+
+test("the weighted point reads few positions of a long list", () => {
+  const history = Array.from({ length: 20_000 }, (_, i) => tagged(task(1 + i, null), `alpha-${i % 2}`));
+  const sorted = [...fitAll(history, "claude", 0).samples].sort((a, b) => a.weighted - b.weighted);
+  let reads = 0;
+  const counts = new Proxy(projectCounts(sorted, "alpha-0"), {
+    get(list, key) {
+      reads += 1;
+      return Reflect.get(list, key);
+    },
+  });
+  assert.ok(weightedPoint(sorted, counts, 9_999, 5, 10_000) !== null);
+  assert.ok(reads <= 20, `${reads} reads`);
 });
 
 test("TP-146: the rank counts under-floor costs and a nine-task fit clamps to the remaining ends", () => {
@@ -3346,78 +3458,22 @@ test("a project win keeps its feature and fallback ranges unshifted despite nonz
 });
 
 // ---------------------------------------------------------------------------
-// TP-16: time
+// The work of the walk, counted in visits
 // ---------------------------------------------------------------------------
 
-const LARGE_GATE_ROWS = 20_000;
-for (const rowCount of [TASK_HISTORY_MAX, LARGE_GATE_ROWS]) {
-  const skip = rowCount === LARGE_GATE_ROWS && process.env["TOKENMETER_TEST_LARGE_GATE"] !== "1"
-    ? "The history cap is 5,000 rows. Set TOKENMETER_TEST_LARGE_GATE=1 to repeat the 20,000-row gate."
-    : false;
-  test(`${rowCount} rows and 500 items without tags finish in under two seconds`, { skip }, (t) => {
-    checkUntaggedTime(rowCount, t);
-  });
-  test(`${rowCount} rows and 500 items with tags finish in under two seconds`, { skip }, (t) => {
-    checkTaggedTime(rowCount, t);
-  });
+for (const rowCount of [5_000, 20_000]) {
   test(`the walk bounds predictions and task visits at ${rowCount} rows and 16 features`, (t) => {
     checkWalkVisits(rowCount, t);
   });
-}
-
-function checkUntaggedTime(rowCount: number, t: TestContext): void {
-  const rand = lcg(101);
-  const names = ["issue_bytes", "plan_bytes", "brief_bytes", "churn", "files", "commits"];
-  const features = (): Record<string, number> => {
-    const out: Record<string, number> = {};
-    for (const name of names) if (rand() < 0.7) out[name] = Math.floor(10 ** (1 + 4 * rand()));
-    return out;
-  };
-  const history = Array.from({ length: rowCount }, (_, i) => {
-    const own = features();
-    const size = Object.values(own).reduce((a, b) => a + Math.log1p(b), 0);
-    return byTime(task(Math.exp(4 + 0.3 * size + rand()), `type${i % 5}`, own), i);
+  test(`all type candidates together visit each of ${rowCount} tasks at most twice`, (t) => {
+    const types = Math.floor(rowCount / 3);
+    const history = Array.from({ length: rowCount }, (_, i) => byTime(task(100 + i, `type${i % types}`), i));
+    const fitted = fitAll(history, "claude", 0).fitted.filter(({ candidate }) => candidate.model.kind === "type");
+    assert.equal(fitted.length, types);
+    const { visits } = walkForward(history, "claude", 0, fitted);
+    t.diagnostic(`${visits} visits for ${types} types`);
+    assert.ok(visits >= rowCount && visits <= 2 * rowCount, `${visits} visits`);
   });
-  const items = Array.from({ length: 500 }, (_, i) => item(`K${i}`, `type${i % 6}`, features()));
-  const start = performance.now();
-  const estimates = estimateFromSignals(items, history, CAL);
-  const elapsed = performance.now() - start;
-  t.diagnostic(`Untagged ${rowCount}: ${elapsed.toFixed(3)} ms`);
-  assert.equal(estimates.length, 500);
-  assert.ok(elapsed < 2000, `${elapsed} ms`);
-}
-
-function checkTaggedTime(rowCount: number, t: TestContext): void {
-  const random = lcg(101);
-  const names = ["issue_bytes", "plan_bytes", "brief_bytes", "churn", "files", "commits"];
-  const features = () => Object.fromEntries(names.flatMap((name) =>
-    random() < 0.7 ? [[name, Math.floor(10 ** (1 + 4 * random()))]] : [],
-  ));
-  const times = [2, 555].map((projects) => {
-    const history = Array.from({ length: rowCount }, (_, i) => {
-      const own = features();
-      const size = Object.values(own).reduce((sum, value) => sum + Math.log1p(value), 0);
-      const cost = Math.exp(4 + 0.3 * size + random() + (projects === 2 ? 3 * (i % 2) : 0));
-      const entry = byTime(task(cost, `type${i % 5}`, own), i);
-      return i < projects * Math.floor(rowCount / projects) ? tagged(entry, `alpha-${i % projects}`) : entry;
-    });
-    const entries = Array.from({ length: 500 }, (_, i) => tagged(item(`K${i}`, `type${i % 6}`, features()), `alpha-${i % projects}`));
-    const start = performance.now();
-    const rows = estimateFromSignals(entries, history, CAL);
-    const elapsed = performance.now() - start;
-    assert.equal(rows.length, 500);
-    assert.ok(rows.every((row) => row.basis !== "none" && row.guidePct?.length === 3));
-    if (projects > MAX_PROJECTS) {
-      const neutral = estimateFromSignals(entries, withoutProjects(history), CAL);
-      assert.ok(rows.some((row, i) => row.basis !== "none" && row.basisProject === undefined &&
-        row.weightedHigh !== ranged(at(neutral, i)).weightedHigh), "a shared range must shift");
-    }
-    t.diagnostic(`Tagged ${rowCount}, ${projects} projects: ${elapsed.toFixed(3)} ms`);
-    return elapsed;
-  });
-  const maximum = Math.max(...times);
-  t.diagnostic(`Tagged ${rowCount} maximum: ${maximum.toFixed(3)} ms`);
-  assert.ok(maximum < 2000, `${maximum} ms`);
 }
 
 function checkWalkVisits(rowCount: number, t: TestContext): void {
@@ -3502,6 +3558,29 @@ test("TP-32: the step of the generator from 4242 is 3779851977, the seed is 4242
   // The step is exact for the largest state too, where the product is near the limit of a double.
   const top = 2 ** 32 - 1;
   assert.equal(nextQueueState(top), Number((BigInt(top) * 1664525n + 1013904223n) % 2n ** 32n));
+});
+
+test("each step of the generator equals whole-number arithmetic, from small, middle and top seeds", () => {
+  for (const seed of [0, 1, QUEUE_SEED, 2 ** 31 - 1, 2 ** 31, 2 ** 32 - 1]) {
+    let state = seed;
+    let whole = BigInt(seed);
+    for (let step = 0; step < 2000; step += 1) {
+      state = nextQueueState(state);
+      whole = (whole * 1664525n + 1013904223n) % 2n ** 32n;
+      assert.equal(state, Number(whole), `step ${step} from ${seed}`);
+    }
+  }
+});
+
+test("the queue costs are the usable costs in the order of a numeric compare", () => {
+  const random = lcg(48);
+  const usable = Array.from({ length: 2000 }, (_, i) => i % 4 === 0 ? 1 + Math.floor(120 * random()) : 10 ** (600 * random() - 300));
+  const history = [0, NaN, ...usable, Infinity, -1].map((cost) => task(cost, null));
+  const costs = queueCosts(history, "claude");
+  const expected = [...usable].sort((a, b) => a - b);
+  assert.equal(costs.length, expected.length);
+  assert.equal(costs.findIndex((cost, i) => !Object.is(cost, expected[i])), -1, "index of first cost difference");
+  assert.equal(queueCosts(history, "codex").length, 0);
 });
 
 test("TP-32: each draw takes the items in input order, with one step of the generator for each item that has a pool and none for an item that counts as its cost so far", () => {

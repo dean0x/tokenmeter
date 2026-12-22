@@ -1,7 +1,8 @@
 import { after } from "node:test";
 import assert from "node:assert/strict";
 import childProcess, { spawnSync, type SpawnOptions } from "node:child_process";
-import { isAbsolute, join } from "node:path";
+import { symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { assertChildEnv, assertTestEnv, REPO_ROOT } from "./sandbox.ts";
 import { installChildGuard } from "./fixtures/child-guard.mjs";
 import { installNetworkGuard } from "./fixtures/net-guard.mjs";
@@ -67,4 +68,29 @@ export function runGuardedBin(
     env: { ...env, NODE_OPTIONS: "", TOKENMETER_TEST_NET_GUARD: "1" },
     input, encoding: "utf8", timeout: 8_000, maxBuffer: 4 * 1024 * 1024,
   });
+}
+
+type RefusedHistory = readonly [kind: string, code: "store_corrupt" | "store_newer", write: (path: string) => void];
+
+// Each kind of task history file that tokenmeter cannot read, from one good line and the caps of the file.
+export function refusedHistories(
+  line: string, { lines, bytes }: { readonly lines: number; readonly bytes: number },
+): readonly RefusedHistory[] {
+  const save = (path: string, text: string) => { writeFileSync(path, text, { mode: 0o600 }); };
+  return [
+    ["damaged", "store_corrupt", (path) => { save(path, "{bad\n"); }],
+    ["one bad line after a good one", "store_corrupt", (path) => { save(path, `${line}\n{bad\n`); }],
+    ["newer", "store_newer", (path) => { save(path, `${JSON.stringify({ ...JSON.parse(line), version: 100 })}\n`); }],
+    ["linked", "store_corrupt", (path) => {
+      const target = join(dirname(path), "..", "linked-history.jsonl");
+      save(target, `${line}\n`);
+      symlinkSync(target, path);
+    }],
+    ["over the byte cap", "store_corrupt", (path) => {
+      save(path, `${line}\n`);
+      truncateSync(path, bytes + 1);
+    }],
+    ["over the line cap", "store_corrupt", (path) => { save(path, `${line}\n`.repeat(lines + 1)); }],
+    ["too many blank lines", "store_corrupt", (path) => { save(path, `${line}\n${"\n".repeat(lines)}`); }],
+  ];
 }

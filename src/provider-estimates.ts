@@ -1,6 +1,6 @@
 import type { Calibration } from "./analysis.ts";
 import {
-  PROVIDERS_REGISTRY, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, isLabel, isRegistryId,
+  PROVIDERS_REGISTRY, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_TOTAL_MAX, asRow, isLabel, isRegistryId,
   isTranscriptId, percentile, refreshableIds, utcMonthOf, viewIds,
   type RefreshableId, type RegistryId, type TranscriptId,
 } from "./core.ts";
@@ -363,7 +363,7 @@ export function readProviderEstimates(value: unknown): readonly ProviderEstimate
     const prediction = predictionOf(row, true);
     const reason = reasonOf(row["reason"]);
     if (prediction === null || !isLabel(key) || typeof main !== "boolean" || (spent !== null && !amount(spent)) ||
-      !count(n, TASK_HISTORY_MAX) || reason === undefined) return null;
+      !count(n, TASK_HISTORY_TOTAL_MAX) || reason === undefined) return null;
     return { key, ...prediction, main, reason, spent, n };
   });
 }

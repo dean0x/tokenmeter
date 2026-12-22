@@ -33,6 +33,7 @@ export const ERROR_CODES = [
   "data_dir_unsafe",
   "root_missing",
   "lock_held",
+  "history_changed",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -55,6 +56,7 @@ const ERROR_HINTS: Readonly<Record<ErrorCode, string>> = {
   data_dir_unsafe: "The data folder is not safe to use. It was refused.",
   root_missing: "The source folder does not exist yet.",
   lock_held: "Another tokenmeter process holds the lock. Nothing was changed.",
+  history_changed: "A task history file changed during this collect. tokenmeter did not replace that file, and no task is lost. The next collect reads the new file.",
 };
 
 export function errorRecord(code: ErrorCode): ErrorRecord {
@@ -192,8 +194,16 @@ const FEATURE_DECIMALS = 6;
 export const SYNC_MAX_FOLDERS = 16;
 export const SYNC_PATH_MAX_CHARS = 4096;
 export const TASK_FREEZE_DELAY_MS = HOUR_MS;
-// Line cap of tasks.jsonl.
+// Line cap of tasks.jsonl. The newest tasks up to this number stay at any age.
+// Do not raise it: a released version refuses a file with more lines.
 export const TASK_HISTORY_MAX = 5000;
+// When tasks.jsonl is full, this many of its newest tasks stay in it. The older
+// ones move to the archive file.
+export const TASK_HISTORY_KEEP = 4000;
+// The newest tasks of both files that count. Also the line cap of the archive.
+export const TASK_HISTORY_TOTAL_MAX = 20_000;
+// Beyond the newest TASK_HISTORY_MAX tasks, a task stays at most this many UTC days.
+export const TASK_HISTORY_MAX_AGE_DAYS = 400;
 
 export const MADE_LABEL_PREFIX = "made:";
 export const MADE_INCOMPLETE_WAIT_MS = 24 * HOUR_MS;

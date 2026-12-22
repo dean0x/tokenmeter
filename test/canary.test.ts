@@ -19,7 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
+import { ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { createCursorAdapter } from "../src/cursor-limits.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
@@ -37,6 +37,7 @@ import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
 import { LEDGER_FILE, fileKeyOf } from "../src/store.ts";
+import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE } from "../src/tasks.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 import { observeStarts, probeStarts } from "./spawn-probe.ts";
@@ -486,6 +487,86 @@ test("made tasks keep only the sanitized repo name from session folders in task 
     clean(out.stderr, `${name}: stderr`);
   }
   clean(JSON.stringify(readHud(BIN, () => ok(null), { env: sb.env, deps: DEPS })), "hud");
+});
+
+function seedFullHistory(w: World, tags: Readonly<Record<string, string>>, firstExtra: Record<string, unknown> = {}): void {
+  const lines = Array.from({ length: TASK_HISTORY_MAX }, (_, i) => {
+    const start = NOW - DAY_MS + i;
+    return JSON.stringify({ version: 2, label: `history-${i}`, tags, start, end: start + 1000, shared: false,
+      claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], ...(i === 0 ? firstExtra : {}) });
+  });
+  plant(w.sb.path("data", TASK_HISTORY_FILE), `${lines.join("\n")}\n`, NOW);
+}
+
+async function collectHistory(w: World): Promise<Output> {
+  const out = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
+  assert.equal(out.code, 0, "collect succeeds");
+  return out;
+}
+
+async function collectAfterSync(w: World): Promise<Output> {
+  const sync = await runHere(w, { name: "tasks sync", args: ["tasks", "sync"], stdin: syncBody(FIXTURE_DATE) });
+  assert.equal(sync.code, 0, "sync provides a task to freeze");
+  return collectHistory(w);
+}
+
+function assertTextAbsent(text: string, marker: string, where: string): void {
+  assert.ok(!text.includes(marker), `${where}: unexpected text`);
+}
+
+function assertTextAbsentFromFiles(dataDir: string, marker: string): void {
+  for (const file of filesUnder(dataDir)) {
+    const name = relative(dataDir, file);
+    assertTextAbsent(name, marker, "file name");
+    assertTextAbsent(readFileSync(file, "utf8"), marker, name);
+  }
+}
+
+test("archive rotation does not copy an unknown field or its path", async (t) => {
+  const w = makeWorld(t);
+  const path = `/work/${CANARY}/old-task`;
+  seedFullHistory(w, {}, { oldPath: path });
+  assert.ok(readFileSync(w.sb.path("data", TASK_HISTORY_FILE), "utf8").includes(path), "the old line holds the path");
+
+  const out = await collectAfterSync(w);
+  const archive = readFileSync(w.sb.path("data", TASK_ARCHIVE_FILE), "utf8");
+  assert.equal(jsonObject(archive.split("\n", 1)[0] ?? "").label, "history-0", "the old task moved to the archive");
+  for (const marker of ["oldPath", CANARY]) {
+    assertTextAbsent(out.stdout, marker, "collect stdout");
+    assertTextAbsent(out.stderr, marker, "collect stderr");
+    assertTextAbsentFromFiles(w.sb.dataDir, marker);
+  }
+});
+
+test("the README steps remove an old repo name from both task files after rotation", async (t) => {
+  const w = makeWorld(t);
+  const repo = "old.repo";
+  seedFullHistory(w, { repo });
+  const before = await collectAfterSync(w);
+  assert.equal(countersOf(before.stdout).tasks_total, TASK_HISTORY_MAX + 1);
+  for (const name of [TASK_HISTORY_FILE, TASK_ARCHIVE_FILE]) {
+    assert.ok(readFileSync(w.sb.path("data", name), "utf8").includes(repo), `${name}: fixture has the old name`);
+  }
+
+  const off = await runHere(w, { name: "repo tags off", args: ["config", "repo_tags", "off"], stdin: "" });
+  assert.equal(off.code, 0);
+  const readme = readFileSync(join(REPO, "README.md"), "utf8");
+  const step = readme.match(/^Move .+ out of the data folder\.$/m)?.[0];
+  assert.ok(step !== undefined, "README has a file removal step");
+  const names = new Set(Array.from(step.matchAll(/`([^`]+)`/g), ([, name]) => name));
+  const backup = w.sb.path("backup");
+  mkdirSync(backup);
+  for (const name of readdirSync(w.sb.dataDir)) {
+    const pattern = name.replace(/\d{4}-\d{2}(?=\.jsonl$)/, "YYYY-MM");
+    if (names.has(name) || names.has(pattern)) renameSync(w.sb.path("data", name), join(backup, name));
+  }
+  assertTextAbsentFromFiles(w.sb.dataDir, repo);
+
+  const out = await collectHistory(w);
+  assert.equal(countersOf(out.stdout).tasks_total, 1, "collect rebuilds a history without the old tasks");
+  assertTextAbsent(out.stdout, repo, "collect stdout");
+  assertTextAbsent(out.stderr, repo, "collect stderr");
+  assertTextAbsentFromFiles(w.sb.dataDir, repo);
 });
 
 test("proxy collection and parser re-read keep reply text out of output and the store", async (t) => {

@@ -33,6 +33,7 @@ import {
   SCHEMA_ID,
   STATUS_OUTPUT_MAX_BYTES,
   SYNC_MAX_BYTES,
+  TASK_HISTORY_MAX,
   err,
   errorRecord,
   ok,
@@ -119,6 +120,8 @@ import {
   readJson,
 } from "./store.ts";
 import {
+  TASK_ARCHIVE_FILE,
+  TASK_HISTORY_FILE,
   type StoredTasks,
   type TaskEntry,
   type TaskHistory,
@@ -367,6 +370,18 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 
 const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
 
+const ARCHIVE_NOTE = `tokenmeter could not read ${TASK_ARCHIVE_FILE}. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only ${TASK_HISTORY_FILE} counts. It keeps at most ${TASK_HISTORY_MAX.toLocaleString("en-US")} tasks, and a task that falls out of it is lost.`;
+
+function archiveNote({ archiveError }: TaskHistory): string | null {
+  return archiveError === null ? null : ARCHIVE_NOTE;
+}
+
+// One text for all the notes that apply. If none applies, there is no key.
+function noteField(...notes: ReadonlyArray<string | null>): { readonly note?: string } {
+  const shown = notes.filter((note) => note !== null);
+  return shown.length === 0 ? {} : { note: shown.join(" ") };
+}
+
 function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps } = ctx.io;
   const flag = ctx.flags.get("--backfill-ms");
@@ -403,12 +418,13 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 }
 
 // A stored window or item is synced. In history, both marks identify a made task.
-// Null stands for a file that could not be read.
+// Null stands for a file that could not be read. An archive that could not be read
+// has no entry, so then only the files that tokenmeter can read decide.
 function madeModeOf(tasks: StoredTasks | null, history: TaskHistory | null): MadeMode {
   if (tasks !== null && (tasks.windows.length > 0 || tasks.open.length > 0)) return { mode: "clear" };
   if (history === null) return { mode: "make", frozen: null };
   const ids = new Set<string>();
-  for (const { label, start, tags } of history.entries) {
+  for (const { label, start, tags } of [...history.archive.entries, ...history.recent.entries]) {
     if (!isMadeLabel(label) || !Object.hasOwn(tags, "made") || tags.made !== "1") return { mode: "clear" };
     ids.add(windowId(label, start));
   }
@@ -443,7 +459,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   if (!published.ok) return published;
   return ok({
     ...update.value.built.data.collect,
-    ...(madeIds !== null && scanned.value.made?.logsUnavailable ? { note: SESSION_LOG_NOTE } : {}),
+    ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null, archiveNote(history.value)),
     counters: update.value.counters,
     ...published.value,
     days_backfill: scanned.value.backfill,
@@ -512,11 +528,10 @@ function buildPublication(
     providerLog: { lines: providerLog.lines, damaged: providerLog.damaged > 0 },
     estimateLog: { lines: log.lines, damaged: log.damaged > 0 },
   });
-  // A history write leaves no bad features in the saved entries.
-  const featuresRefused = tasks.featuresRefused + (frozen.value.frozen === 0 ? history.featuresRefused : 0);
+  const featuresRefused = frozen.value.featuresRefused.windows + frozen.value.featuresRefused.history;
   const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
     madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused",
-    madeIncomplete: madeIncomplete ? frozen.value.frozen : 0 });
+    madeIncomplete: madeIncomplete ? frozen.value.frozen : 0, archiveRefused: history.archiveError !== null });
   return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
 }
 
@@ -738,7 +753,7 @@ async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> 
   const history = loadTaskHistory(loaded.value.dataDir, ctx.io.deps);
   if (!history.ok) return err(stopOn(loaded.value.dataDir, history.error, ctx.io.deps));
   const { items, subscription, refused, featuresRefused } = input.value;
-  const head = { refused, refused_features: featuresRefused };
+  const head = { refused, refused_features: featuresRefused, ...noteField(archiveNote(history.value)) };
   if (isTranscriptId(subscription)) {
     const estimates = estimateFromSignals(items, history.value.entries, calibrationsOf(loaded.value.data), subscription);
     return ok({ ...head, estimates: estimates.map(estimateJson) });
@@ -816,7 +831,12 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
     },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
-    tasks: { windows: tasks.value.windows.length, open: tasks.value.open.length, finished: history.value.entries.length },
+    tasks: {
+      windows: tasks.value.windows.length,
+      open: tasks.value.open.length,
+      finished: history.value.entries.length,
+      archive: { finished: history.value.archive.entries.length, error: history.value.archiveError },
+    },
     cross_day_claude_keys: crossDay.value,
     pool: { mode: pool.mode, reason: pool.mode === "separate" ? pool.reason : null },
     limits: doctorLimits(dataDir, nowMs, deps),

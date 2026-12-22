@@ -305,12 +305,54 @@ function sum(values: readonly number[]): number {
   return total;
 }
 
+// A typed array sorts by value with no compare function, which is much faster.
 function sortedAscending(values: readonly number[]): number[] {
-  return [...values].sort((a, b) => a - b);
+  return Array.from(Float64Array.from(values).sort());
 }
 
-function medianOf(values: readonly number[]): number {
-  return percentile(sortedAscending(values), MEDIAN);
+// Partition until the requested rank is in place. Each partition leaves the
+// values on each side of that rank in their respective halves, not in order.
+function selectAt(work: Float64Array, rank: number): number {
+  let left = 0;
+  let right = work.length - 1;
+  for (let pass = 0; pass < 16; pass += 1) {
+    if (left === right) return work[rank] ?? 0;
+    const pivot = work[Math.floor((left + right) / 2)] ?? 0;
+    let i = left;
+    let j = right;
+    for (; i <= j; i += 1, j -= 1) {
+      for (; i <= right && (work[i] ?? pivot) < pivot; i += 1) { /* scan */ }
+      for (; j >= left && (work[j] ?? pivot) > pivot; j -= 1) { /* scan */ }
+      if (i > j) break;
+      const value = work[i] ?? pivot;
+      work[i] = work[j] ?? pivot;
+      work[j] = value;
+    }
+    if (rank <= j) right = j;
+    else if (rank >= i) left = i;
+    else return work[rank] ?? 0;
+  }
+  // Bound the work when the pivot repeatedly leaves an unbalanced partition.
+  return work.sort()[rank] ?? 0;
+}
+
+export function medianOf(values: readonly number[]): number {
+  const size = values.length;
+  if (size < 64) return percentile(sortedAscending(values), MEDIAN);
+  const work = Float64Array.from(values);
+  // Use the typed sort's order for NaN and signed zeros.
+  for (const value of work) {
+    if (Number.isNaN(value) || (value === 0 && Object.is(value, -0))) return percentile(Array.from(work.sort()), MEDIAN);
+  }
+  const position = MEDIAN * (size - 1);
+  const rank = Math.floor(position);
+  const low = selectAt(work, rank);
+  let high = low;
+  if (rank !== position) {
+    high = Number.POSITIVE_INFINITY;
+    for (let i = rank + 1; i < size; i += 1) high = Math.min(high, work[i] ?? high);
+  }
+  return low + (high - low) * (position - rank);
 }
 
 export interface LineFit {
@@ -463,14 +505,13 @@ function isFeatureValue(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-// The finished tasks that a fit can learn from: a finite cost above 0 and, with a
-// floor, at least the floor. A NaN floor leaves every task out.
-function observedOf(history: readonly EstimateTask[], subscription: Subscription, floor = 0): Observed[] {
+// The finished tasks with a finite cost above 0.
+function observedOf(history: readonly EstimateTask[], subscription: Subscription): Observed[] {
   const observed: Observed[] = [];
   for (const [index, entry] of history.entries()) {
     const totals = entry.totals[subscription];
     const weightedTokens = totals.weighted;
-    if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens) || !(weightedTokens >= floor)) continue;
+    if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens)) continue;
     const z = new Map<string, number>();
     for (const [name, value] of Object.entries(entry.features)) {
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
@@ -529,25 +570,51 @@ function baselineOf(group: readonly Sample[]): number {
   return medianOf(group.map((sample) => sample.baseline));
 }
 
-// The score of the errors on the tasks of a group, or null when the divisor is
-// zero or not finite.
-function scoreOf(group: readonly Sample[], errors: readonly number[]): number | null {
-  return scoreRatio(medianOf(errors.map(Math.abs)), baselineOf(group));
+// The score of the errors on a group's tasks, or null for an unusable baseline.
+function scoreOf(errors: readonly number[], baseline: number): number | null {
+  return scoreRatio(medianOf(errors.map(Math.abs)), baseline);
+}
+
+type ValuesForGroup<T> = (group: readonly Sample[]) => T;
+
+// Reuse a value only for the same samples in the same order. The first sample
+// narrows the search without a scan of other groups, such as disjoint types.
+function groupValues<T>(compute: ValuesForGroup<T>): ValuesForGroup<T> {
+  const byFirst = new Map<Sample | undefined, { group: readonly Sample[]; value: T }[]>();
+  return (group) => {
+    const first = group[0];
+    const entries = byFirst.get(first);
+    if (entries !== undefined) {
+      for (const entry of entries) {
+        const known = entry.group;
+        if (known === group || (known.length === group.length && group.every((sample, i) => sample === known[i]))) {
+          return entry.value;
+        }
+      }
+    }
+    const value = compute(group);
+    const entry = { group, value };
+    if (entries === undefined) byFirst.set(first, [entry]);
+    else entries.push(entry);
+    return value;
+  };
+}
+
+interface GroupStanding {
+  readonly baseline: number;
+  readonly rawRatio: number;
 }
 
 // What every candidate reports about its own tasks.
 type Standing = Pick<Candidate, "score" | "count" | "rawRatio">;
 
-// The score, the task count and the middle raw tokens for each weighted token of
-// a group, or null when the score is null.
-function standingOf(group: readonly Sample[], errors: readonly number[]): Standing | null {
-  const score = scoreOf(group, errors);
-  if (score === null) return null;
-  return { score, count: group.length, rawRatio: medianOf(group.map((sample) => sample.ratio)) };
+function standingOf(count: number, errors: readonly number[], { baseline, rawRatio }: GroupStanding): Standing | null {
+  const score = scoreOf(errors, baseline);
+  return score === null ? null : { score, count, rawRatio };
 }
 
 // The tasks that carry the feature, and its value on each.
-function carrying(samples: readonly Sample[], feature: string): { group: Sample[]; zs: number[] } {
+function carrying(samples: readonly Sample[], feature: string): { group: readonly Sample[]; zs: number[] } {
   const group: Sample[] = [];
   const zs: number[] = [];
   for (const sample of samples) {
@@ -556,11 +623,11 @@ function carrying(samples: readonly Sample[], feature: string): { group: Sample[
     group.push(sample);
     zs.push(z);
   }
-  return { group, zs };
+  return { group: group.length === samples.length ? samples : group, zs };
 }
 
 // The tasks that carry both features, and the values on each.
-function carryingBoth(samples: readonly Sample[], first: string, second: string): { group: Sample[]; z1s: number[]; z2s: number[] } {
+function carryingBoth(samples: readonly Sample[], first: string, second: string): { group: readonly Sample[]; z1s: number[]; z2s: number[] } {
   const group: Sample[] = [];
   const z1s: number[] = [];
   const z2s: number[] = [];
@@ -572,7 +639,7 @@ function carryingBoth(samples: readonly Sample[], first: string, second: string)
     z1s.push(z1);
     z2s.push(z2);
   }
-  return { group, z1s, z2s };
+  return { group: group.length === samples.length ? samples : group, z1s, z2s };
 }
 
 // The values that are not null, in order.
@@ -623,10 +690,12 @@ function rangeAt(prediction: number, shifts: Shifts, clamped: boolean): ItemRang
 }
 
 // Type and all: the 10th, 50th, 80th and 90th percentile of the weighted tokens of the group.
-function groupCandidate(model: RankedModel, group: readonly Sample[]): Fitted | null {
+function groupCandidate(
+  model: RankedModel, group: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>,
+): Fitted | null {
   if (group.length < MIN_GROUP_TASKS) return null;
   const errors = leaveOneOut(group).map(({ error }) => error);
-  const standing = standingOf(group, errors);
+  const standing = standingOf(group.length, errors, standingFor(group));
   if (standing === null) return null;
   const costs = sortedAscending(group.map((sample) => sample.weighted));
   const range: ItemRange = {
@@ -649,11 +718,13 @@ function groupCandidate(model: RankedModel, group: readonly Sample[]): Fitted | 
   return { candidate, group, errors };
 }
 
-function singleCandidate(feature: string, samples: readonly Sample[]): Fitted | null {
+function singleCandidate(
+  feature: string, samples: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>,
+): Fitted | null {
   const { group, zs } = carrying(samples, feature);
   const fit = fitLine(zs, ysOf(group));
   if (fit === null) return null;
-  const standing = standingOf(group, fit.errors);
+  const standing = standingOf(group.length, fit.errors, standingFor(group));
   if (standing === null) return null;
   const shifts = shiftsOf(fit.errors);
   const bounds = boundsOf(zs);
@@ -677,21 +748,27 @@ function singleCandidate(feature: string, samples: readonly Sample[]): Fitted | 
 }
 
 // The score of one line fitted to a group, or null.
-function lineScore(group: readonly Sample[], zs: readonly number[]): number | null {
+function lineScore(group: readonly Sample[], zs: readonly number[], baseline: number): number | null {
   const fit = fitLine(zs, ysOf(group));
-  return fit === null ? null : scoreOf(group, fit.errors);
+  return fit === null ? null : scoreOf(fit.errors, baseline);
 }
 
-function pairCandidate(names: readonly [string, string], samples: readonly Sample[]): Fitted | null {
+function pairCandidate(
+  names: readonly [string, string], samples: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>,
+): Fitted | null {
   const [first, second] = names;
   const { group, z1s, z2s } = carryingBoth(samples, first, second);
   if (group.length < MIN_PAIR_TASKS) return null;
   const fit = fitPlane(z1s, z2s, ysOf(group));
   if (fit === null) return null;
-  const standing = standingOf(group, fit.errors);
+  const stats = standingFor(group);
+  const standing = standingOf(group.length, fit.errors, stats);
   if (standing === null) return null;
   // A single fit that cannot be scored on these tasks does not stand in the way.
-  const better = Math.min(lineScore(group, z1s) ?? Number.POSITIVE_INFINITY, lineScore(group, z2s) ?? Number.POSITIVE_INFINITY);
+  const better = Math.min(
+    lineScore(group, z1s, stats.baseline) ?? Number.POSITIVE_INFINITY,
+    lineScore(group, z2s, stats.baseline) ?? Number.POSITIVE_INFINITY,
+  );
   if (standing.score > PAIR_GAIN * better) return null;
   const shifts = shiftsOf(fit.errors);
   const bounds1 = boundsOf(z1s);
@@ -734,46 +811,46 @@ function scoredFeatureNames(samples: readonly Sample[]): string[] {
 }
 
 // The candidate on the whole history.
-function allCandidates(samples: readonly Sample[]): Fitted[] {
-  return kept([groupCandidate({ kind: "all" }, samples)]);
+function allCandidates(samples: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>): Fitted[] {
+  return kept([groupCandidate({ kind: "all" }, samples, standingFor)]);
 }
 
 // One candidate for each type with enough tasks, by type name.
-function typeCandidates(samples: readonly Sample[]): Fitted[] {
-  const byType = new Map<string, Sample[]>();
-  for (const sample of samples) {
-    if (sample.type === null) continue;
-    const group = byType.get(sample.type);
-    if (group === undefined) byType.set(sample.type, [sample]);
-    else group.push(sample);
-  }
-  const types = [...byType].sort(([a], [b]) => compareText(a, b));
-  return kept(types.map(([type, group]) => groupCandidate({ kind: "type", type }, group)));
+function typeCandidates(samples: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>): Fitted[] {
+  const types = [...groupBy(samples, typeKey)].sort(([a], [b]) => compareText(a, b));
+  return kept(types.map(([type, group]) => groupCandidate({ kind: "type", type }, group, standingFor)));
 }
 
 // One candidate for each scored feature name, by name.
-function singleCandidates(samples: readonly Sample[]): Fitted[] {
-  return kept(scoredFeatureNames(samples).sort(compareText).map((name) => singleCandidate(name, samples)));
+function singleCandidates(samples: readonly Sample[], standingFor: ValuesForGroup<GroupStanding>): Fitted[] {
+  return kept(scoredFeatureNames(samples).sort(compareText).map((name) => singleCandidate(name, samples, standingFor)));
 }
 
 // One candidate for each pair of the MAX_PAIR_NAMES features with the best single
 // scores, by name.
-function pairCandidates(samples: readonly Sample[], singles: readonly Fitted[]): Fitted[] {
+function pairCandidates(
+  samples: readonly Sample[], singles: readonly Fitted[], standingFor: ValuesForGroup<GroupStanding>,
+): Fitted[] {
   const best = singles.map(({ candidate }) => candidate).sort(compareScored).slice(0, MAX_PAIR_NAMES);
   const names = best.flatMap((candidate) => (candidate.model.kind === "single" ? [candidate.model.feature] : [])).sort(compareText);
-  return kept(names.flatMap((first, at) => names.slice(at + 1).map((second) => pairCandidate([first, second], samples))));
+  return kept(names.flatMap((first, at) => names.slice(at + 1).map((second) => pairCandidate([first, second], samples, standingFor))));
 }
 
-function groupByProject<T extends Observed>(tasks: readonly T[]): ReadonlyMap<string, readonly T[]> {
+// The tasks of each key, in the order given. A task with a null key is in no group.
+function groupBy<T extends Observed>(tasks: readonly T[], keyOf: (task: Observed) => string | null): ReadonlyMap<string, readonly T[]> {
   const groups = new Map<string, T[]>();
   for (const task of tasks) {
-    if (task.project === null) continue;
-    const group = groups.get(task.project);
-    if (group === undefined) groups.set(task.project, [task]);
+    const key = keyOf(task);
+    if (key === null) continue;
+    const group = groups.get(key);
+    if (group === undefined) groups.set(key, [task]);
     else group.push(task);
   }
   return groups;
 }
+
+const typeKey = (task: Observed): string | null => task.type;
+const projectKey = (task: Observed): string | null => task.project;
 
 interface FitPass {
   readonly samples: readonly Sample[];
@@ -787,11 +864,18 @@ interface FitPass {
 
 export function fitAll(history: readonly EstimateTask[], subscription: Subscription, floor: number): FitPass {
   const observed = observedOf(history, subscription);
-  const forFit = floor === 0 ? observed : observedOf(history, subscription, floor);
+  // A NaN floor leaves every task out of the fit.
+  const forFit = observed.filter(({ weighted }) => weighted >= floor);
   const samples = forFit.length < MIN_GROUP_TASKS ? [] : withBaseline(forFit);
-  const singles = singleCandidates(samples);
-  const fitted = [...allCandidates(samples), ...typeCandidates(samples), ...singles, ...pairCandidates(samples, singles)];
-  return { samples, fitted, observed, projectGroups: { fit: groupByProject(samples), rank: groupByProject(observed) } };
+  const standingFor = groupValues((group) => ({
+    baseline: baselineOf(group), rawRatio: medianOf(group.map((sample) => sample.ratio)),
+  }));
+  const singles = singleCandidates(samples, standingFor);
+  const fitted = [
+    ...allCandidates(samples, standingFor), ...typeCandidates(samples, standingFor),
+    ...singles, ...pairCandidates(samples, singles, standingFor),
+  ];
+  return { samples, fitted, observed, projectGroups: { fit: groupBy(samples, projectKey), rank: groupBy(observed, projectKey) } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,8 +1168,14 @@ function walkForwardOf(observed: readonly Observed[], floor: number, fitted: rea
   );
   const members = [...timed].sort((a, b) => a.end - b.end);
   const newest = timed.sort((a, b) => b.start - a.start || b.end - a.end || b.index - a.index);
+  // A type candidate walks only the tasks of its type, in the same order.
+  const membersOf = groupBy(members, typeKey);
+  const newestOf = groupBy(newest, typeKey);
   for (const { candidate } of fitted) {
-    const walk = walkCandidate(candidate.model, newest, members);
+    const { model } = candidate;
+    const walk = model.kind === "type"
+      ? walkCandidate(model, newestOf.get(model.type) ?? [], membersOf.get(model.type) ?? [])
+      : walkCandidate(model, newest, members);
     pools.set(candidate, walk.errors);
     projects.set(candidate, walk.projects);
     predictions += walk.predictions;
@@ -1153,18 +1243,37 @@ function honestCandidate(candidate: FitCandidate, own: PoolShifts | undefined, a
   };
 }
 
+type CandidatesFor = (item: EstimateItem) => readonly Candidate[];
+
+// The candidates that can apply to an item, in the order given: each one that is
+// not for a type, and the one for the type of the item.
+function candidatesByType(candidates: readonly Candidate[]): CandidatesFor {
+  const untyped = candidates.filter(({ model }) => model.kind !== "type");
+  const byType = new Map<string, readonly Candidate[]>();
+  let before = 0;
+  for (const candidate of candidates) {
+    const { model } = candidate;
+    if (model.kind === "type") byType.set(model.type, [...untyped.slice(0, before), candidate, ...untyped.slice(before)]);
+    else before += 1;
+  }
+  return (item) => {
+    const type = typeOf(item.tags);
+    return (type === null ? undefined : byType.get(type)) ?? untyped;
+  };
+}
+
 // A feature fit gives a range only from its own walk errors, and only when that
 // range is narrower than the range that the item gets from its type or from all.
 // An item that gets no range from type or all has nothing to fall back on: the
 // fit then keeps its range, from its own walk errors or from the cold rule.
-function honestFeature(candidate: FitCandidate, own: PoolShifts | undefined, groups: readonly Candidate[]): FitCandidate {
+function honestFeature(candidate: FitCandidate, own: PoolShifts | undefined, groupsFor: CandidatesFor): FitCandidate {
   return {
     ...candidate,
     rangeFor: (item) => {
       const point = candidate.pointFor(item);
       if (point === null) return null;
       const range = honestRange(point, own, false);
-      const group = bestApplied(item, groups);
+      const group = bestApplied(item, groupsFor(item));
       if (group === null) return range ?? candidate.rangeFor(item);
       return range !== null && range.high / range.low < group.range.high / group.range.low ? range : null;
     },
@@ -1192,28 +1301,47 @@ function honestPass(pass: FitPass, floor: number): FitPass {
     const own = shifts.get(candidate);
     groups.set(candidate, honestCandidate(candidate, own, own === all ? undefined : all));
   }
-  const others = [...groups.values()];
+  const groupsFor = candidatesByType([...groups.values()]);
   const fitted = pass.fitted.map((fit) => ({
     ...fit,
-    candidate: groups.get(fit.candidate) ?? honestFeature(fit.candidate, shifts.get(fit.candidate), others),
+    candidate: groups.get(fit.candidate) ?? honestFeature(fit.candidate, shifts.get(fit.candidate), groupsFor),
   }));
   return { ...pass, fitted };
 }
 
-// A project task gets the shared weight k plus the project weight N. When one
-// task is left out, both N and the project count exclude it.
-function weightedPoint(
-  sorted: readonly Sample[], project: string, count: number, tenths: 5 | 8, omit?: Sample,
-): number | null {
-  const size = sorted.length - (omit === undefined ? 0 : 1);
-  const target = tenths * size * (count + PROJECT_BLEND_TASKS);
-  let weight = 0;
-  for (const sample of sorted) {
-    if (sample === omit) continue;
-    weight += sample.project === project ? size + PROJECT_BLEND_TASKS : PROJECT_BLEND_TASKS;
-    if (10 * weight >= target) return sample.weighted;
+// Entry i is the number of tasks of the project from the start of the list to position i.
+export function projectCounts(sorted: readonly Sample[], project: string): Int32Array {
+  const counts = new Int32Array(sorted.length);
+  let count = 0;
+  for (const [i, sample] of sorted.entries()) {
+    if (sample.project === project) count += 1;
+    counts[i] = count;
   }
-  return null;
+  return counts;
+}
+
+// The cost where the summed weight first gets to `tenths` of the total. A project
+// task gets the shared weight k plus the project weight N. When the task at position
+// `omit` is left out, both N and the project count exclude it. The weight up to a
+// position follows from `counts` and never falls, so a binary search finds the cost.
+export function weightedPoint(
+  sorted: readonly Sample[], counts: Int32Array, count: number, tenths: 5 | 8, omit = sorted.length,
+): number | null {
+  const size = sorted.length - (omit < sorted.length ? 1 : 0);
+  if (size === 0) return null;
+  const target = tenths * size * (count + PROJECT_BLEND_TASKS);
+  const omittedOwn = (counts[omit] ?? 0) - (counts[omit - 1] ?? 0);
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    const past = middle >= omit;
+    const tasks = middle + 1 - (past ? 1 : 0);
+    const own = (counts[middle] ?? 0) - (past ? omittedOwn : 0);
+    if (10 * (PROJECT_BLEND_TASKS * tasks + size * own) >= target) high = middle;
+    else low = middle + 1;
+  }
+  return sorted[low]?.weighted ?? null;
 }
 
 // Exact order statistics in weighted tokens. With a task left out, an index
@@ -1240,14 +1368,18 @@ function projectGroupMatches(sorted: readonly Sample[], project: string, group: 
 }
 
 function projectErrors(
-  sorted: readonly Sample[], costs: readonly number[], project: string, group: readonly Sample[],
+  sorted: readonly Sample[], counts: Int32Array, costs: readonly number[], project: string, group: readonly Sample[],
 ): ReadonlyMap<Sample, number> | null {
   if (!projectGroupMatches(sorted, project, group)) return null;
+  const positions = new Map(sorted.map((sample, i) => [sample, i]));
   const errors = new Map<Sample, number>();
   for (const sample of group) {
+    const position = positions.get(sample);
+    // Without a position, the task would stay in its own prediction.
+    if (position === undefined) return null;
     // Equal costs are interchangeable for the rank ends, not for the fit sample.
     const span = rankRange(costs, firstAtOrAbove(costs, sample.weighted));
-    const center = weightedPoint(sorted, project, group.length - 1, 5, sample);
+    const center = weightedPoint(sorted, counts, group.length - 1, 5, position);
     if (span === null || center === null) return null;
     errors.set(sample, Math.abs(sample.y - Math.log(clampTo(center, span))));
   }
@@ -1260,30 +1392,34 @@ interface ProjectFit {
   readonly kept: readonly Candidate[];
 }
 
+interface ProjectScores {
+  readonly baseline: number;
+  readonly blendScore: number | null;
+}
+
 // A malformed shared fit prevents a project win. Do not skip that competitor.
-function projectGate(fitted: readonly Fitted[], errors: ReadonlyMap<Sample, number>): Omit<ProjectFit, "candidate"> | null {
+function projectGate(
+  fitted: readonly Fitted[], errors: ReadonlyMap<Sample, number>, scoresFor: ValuesForGroup<ProjectScores>,
+): Omit<ProjectFit, "candidate"> | null {
   let eligible = false;
   const kept: Candidate[] = [];
   for (const fit of fitted) {
     if (fit.group.length !== fit.errors.length) return null;
     const group: Sample[] = [];
-    const blendErrors: number[] = [];
     const sharedErrors: number[] = [];
     for (let i = 0; i < fit.group.length; i += 1) {
       const sample = fit.group[i];
       const sharedError = fit.errors[i];
       if (sample === undefined || sharedError === undefined || !Number.isFinite(sharedError)) return null;
-      const error = errors.get(sample);
-      if (error === undefined) continue;
+      if (!errors.has(sample)) continue;
       group.push(sample);
-      blendErrors.push(error);
       sharedErrors.push(sharedError);
     }
     const { candidate } = fit;
     const feature = isFeatureFit(candidate.model);
     if (group.length === 0 || (!feature && group.length < MIN_PROJECT_TASKS)) continue;
-    const blendScore = scoreOf(group, blendErrors);
-    const sharedScore = scoreOf(group, sharedErrors);
+    const { baseline, blendScore } = scoresFor(group);
+    const sharedScore = scoreOf(sharedErrors, baseline);
     if (blendScore === null || sharedScore === null) continue;
     if (group.length >= MIN_PROJECT_TASKS) {
       eligible = true;
@@ -1300,15 +1436,21 @@ function blendFit(
   const costs = sortedCostsOf(observed);
   const span = rankRange(costs);
   if (span === null) return null;
-  const errors = projectErrors(sorted, costs, project, group);
+  const counts = projectCounts(sorted, project);
+  const errors = projectErrors(sorted, counts, costs, project, group);
   if (errors === null) return null;
-  const gate = projectGate(fitted, errors);
+  const scoresFor = groupValues((own) => {
+    const baseline = baselineOf(own);
+    const blendScore = scoreOf(own.map((sample) => errors.get(sample) ?? Number.NaN), baseline);
+    return { baseline, blendScore };
+  });
+  const gate = projectGate(fitted, errors, scoresFor);
   if (gate === null) return null;
-  const score = scoreOf(group, [...errors.values()]);
+  const score = scoresFor(group).blendScore;
   // An eligible subset can decide the gate even when the whole project has a zero baseline.
   if (score === null && !gate.wins) return null;
-  const middle = weightedPoint(sorted, project, group.length, 5);
-  const upper = weightedPoint(sorted, project, group.length, 8);
+  const middle = weightedPoint(sorted, counts, group.length, 5);
+  const upper = weightedPoint(sorted, counts, group.length, 8);
   if (middle === null || upper === null) return null;
   const typical = clampTo(middle, span);
   const budget = Math.max(typical, clampTo(upper, span));
@@ -1483,7 +1625,7 @@ function estimateOne(
   item: EstimateItem,
   subscription: Subscription,
   perPct: number,
-  candidates: readonly Candidate[],
+  candidatesFor: CandidatesFor,
   projects: ReadonlyMap<string, ProjectFit>,
   spentBase: SpentBase,
   guideFor: ReturnType<typeof guideSearch>["costsFor"],
@@ -1504,7 +1646,7 @@ function estimateOne(
       }
     }
   } else {
-    const shared = bestApplied(item, candidates);
+    const shared = bestApplied(item, candidatesFor(item));
     best = shared === null ? null : { ...shared, range: shiftedRange(shared, project, perPct) };
   }
   if (best === null) return noBasis(item.key, subscription);
@@ -1632,11 +1774,11 @@ export function estimateFromSignals(
   if (perPct === null || items.length === 0) return items.map((item) => noBasis(item.key, subscription));
   const floor = fitFloorOf(calibrations[subscription]);
   const pass = honestPass(fitAll(history, subscription, floor), floor);
-  const candidates = pass.fitted.map(({ candidate }) => candidate);
+  const candidatesFor = candidatesByType(pass.fitted.map(({ candidate }) => candidate));
   const projects = projectFitsOf(pass);
   const spentBase = spentBaseOf(pass.observed);
   const { costsFor } = guideSearch(pass.projectGroups.rank, items, perPct);
-  return items.map((item) => estimateOne(item, subscription, perPct, candidates, projects, spentBase, costsFor));
+  return items.map((item) => estimateOne(item, subscription, perPct, candidatesFor, projects, spentBase, costsFor));
 }
 
 
@@ -1650,8 +1792,8 @@ export function estimateFromSignals(
 export const QUEUE_DRAWS = 4000;
 export const QUEUE_SEED = 4242;
 // The generator is a linear congruential one: state' = (state * MULTIPLIER +
-// INCREMENT) mod MODULUS. A state under the modulus times the multiplier is under
-// 2 ** 53, so every step is exact in a double.
+// INCREMENT) mod MODULUS. The modulus is 2 ** 32, so whole-number arithmetic on 32
+// bits gives every step exactly.
 const LCG_MULTIPLIER = 1664525;
 const LCG_INCREMENT = 1013904223;
 const LCG_MODULUS = 2 ** 32;
@@ -1661,7 +1803,7 @@ const QUEUE_LIKELY_LOW = 0.25;
 const QUEUE_LIKELY_HIGH = 0.75;
 
 export function nextQueueState(state: number): number {
-  return (state * LCG_MULTIPLIER + LCG_INCREMENT) % LCG_MODULUS;
+  return (Math.imul(state, LCG_MULTIPLIER) + LCG_INCREMENT) >>> 0;
 }
 
 // The sums of the queue in percent of the week. `expectedPct` is the sum of the
@@ -1710,8 +1852,9 @@ function suffixSums(costs: readonly number[]): number[] {
 // tasks (at least one). An item with no cost so far takes any cost. An item with a
 // cost so far takes the costs at or over it, and counts as its cost so far when
 // fewer than SPENT_MIN_TASKS tasks cost as much.
-function queuePoolsOf(items: readonly EstimateItem[], costs: readonly number[]): QueuePool[] {
-  const suffix = suffixSums(costs);
+function queuePoolsOf(
+  items: readonly EstimateItem[], costs: readonly number[], suffix: readonly number[],
+): QueuePool[] {
   return items.map((item): QueuePool => {
     const spent = costSoFarOf(item);
     const start = spent === null ? 0 : firstAtOrAbove(costs, spent);
@@ -1761,25 +1904,43 @@ function queueSummary(draws: readonly number[], pools: readonly QueuePool[], spe
   return allFinite(Object.values(sums)) ? sums : null;
 }
 
+// The costs that a queue draws from, smallest first. No floor applies: every
+// finished task with a cost counts.
+export function queueCosts(history: readonly EstimateTask[], subscription: Subscription): readonly number[] {
+  return sortedAscending(history.map((entry) => entry.totals[subscription].weighted).filter((cost) => cost > 0 && Number.isFinite(cost)));
+}
+
 // The sum of the costs of the open items, as draws from the finished tasks. Each
 // item takes a cost of a finished task at random: any cost, or, for a running item,
-// one of the costs at or over its cost so far (see queuePoolsOf). No floor applies:
-// every finished task with a cost counts. Null for more than SYNC_MAX_OPEN_ITEMS
-// items. No items give zero sums, whatever the calibration. The sums depend on the
-// items that the caller sends.
+// one of the costs at or over its cost so far (see queuePoolsOf). Null for more than
+// SYNC_MAX_OPEN_ITEMS items. No items give zero sums, whatever the calibration. The
+// sums depend on the items that the caller sends.
 export function queueSum(
   items: readonly EstimateItem[],
   history: readonly EstimateTask[],
   calibrations: Readonly<Record<Subscription, Calibration>>,
   subscription: Subscription = "claude",
 ): QueueSum | null {
+  return queueSummer(queueCosts(history, subscription), calibrations[subscription])(items);
+}
+
+type QueueSummer = (items: readonly EstimateItem[]) => QueueSum | null;
+
+// All queues over these costs use the same suffix sums.
+export function queueSummer(costs: readonly number[], calibration: Calibration): QueueSummer {
+  const suffix = suffixSums(costs);
+  return (items) => queueSumOver(items, costs, suffix, calibration);
+}
+
+function queueSumOver(
+  items: readonly EstimateItem[], costs: readonly number[], suffix: readonly number[], calibration: Calibration,
+): QueueSum | null {
   const count = items.length;
   if (count > SYNC_MAX_OPEN_ITEMS) return null;
   if (count === 0) return { count, sums: EMPTY_QUEUE_SUMS };
-  const perPct = perPctOf(calibrations[subscription]);
-  const costs = sortedCostsOf(observedOf(history, subscription));
+  const perPct = perPctOf(calibration);
   if (perPct === null || costs.length < MIN_GROUP_TASKS) return { count, sums: null };
-  const pools = queuePoolsOf(items, costs);
+  const pools = queuePoolsOf(items, costs, suffix);
   let spent = 0;
   for (const item of items) spent += costSoFarOf(item) ?? 0;
   return { count, sums: queueSummary(queueDraws(pools, costs), pools, spent, perPct) };
