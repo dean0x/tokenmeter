@@ -61,19 +61,27 @@ function kimiInput(history: readonly TaskEntry[]): BuildInput {
   };
 }
 
-function kimiRelayHistory(): readonly TaskEntry[] {
-  return Array.from({ length: 5 }, (_, i) => {
-    const entry = task(i);
+// One task each hour. The last one ends before NOW.
+function kimiRelayHistory(count = 5): readonly TaskEntry[] {
+  return Array.from({ length: count }, (_, i) => {
+    const entry = task(i, NOW - (count - i) * 60 * MIN);
     return { ...entry, routes: { ...entry.routes, kimi: totalsOf([(i + 1) * 100]) } };
   });
 }
 
-test("the provider reader accepts the task history cap and refuses one more", () => {
+test("the provider reader accepts a count of 20,000 tasks and refuses one more", () => {
   const atCap: ProviderEstimate = {
     key: item.key, subscription: "kimi", main: true, basis: "tokens", unit: "weighted_tokens",
-    reason: null, low: 100, typical: 200, high: 300, spent: null, n: TASK_HISTORY_MAX,
+    reason: null, low: 100, typical: 200, high: 300, spent: null, n: 20_000,
   };
-  assert.deepEqual(readProviderEstimates([atCap, { ...atCap, n: TASK_HISTORY_MAX + 1 }]), [atCap]);
+  assert.deepEqual(readProviderEstimates([atCap, { ...atCap, n: 20_001 }]), [atCap]);
+});
+
+test("a status from more tasks than tasks.jsonl holds keeps every provider estimate", () => {
+  const rowsOf = (count: number) => buildStatus(input(kimiRelayHistory(count), [])).data.provider_estimates;
+  const rows = rowsOf(TASK_HISTORY_MAX + 1);
+  assert.deepEqual(rows?.map(({ subscription }) => subscription), rowsOf(5)?.map(({ subscription }) => subscription));
+  assert.equal(rows?.find(({ subscription }) => subscription === "kimi")?.n, TASK_HISTORY_MAX + 1);
 });
 
 test("TP-47/49/50/93: five isolated tasks give quartiles, no open spent, and a sum of medians", () => {

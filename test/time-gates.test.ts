@@ -1,22 +1,22 @@
 import "./isolate.ts";
 
-// Time gates for the estimates and for the built status, at 5,000 and 20,000
-// finished tasks. They run in each test run: there is no skip and no variable.
-// They catch work that grows with the square of the history. The limits leave
-// room for a runner that is several times slower than a developer machine.
-// This file imports only names that version 0.13.0 exports, so the same file
-// also measures that version.
+// Time gates for the estimates and for the built status, with a full tasks.jsonl
+// and with the largest history. They run in each test run: there is no skip and
+// no variable. They catch work that grows with the square of the history. The
+// limits leave room for a runner that is several times slower than a developer
+// machine.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
+import { TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX } from "../src/core.ts";
 import { type EstimateItem, MAX_PROJECTS, estimateFromSignals } from "../src/estimator.ts";
 import { localZone } from "../src/periods.ts";
 import { type BuildInput, buildStatus } from "../src/status.ts";
 import { slotOf } from "../src/store.ts";
 import { type TaskEntry, attribute } from "../src/tasks.ts";
 
-const TASK_COUNTS = [5_000, 20_000];
+const TASK_COUNTS = [TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX];
 const ITEM_COUNT = 500;
 const ESTIMATE_LIMIT_MS = 2_000;
 const STATUS_LIMIT_MS = 5_000;
