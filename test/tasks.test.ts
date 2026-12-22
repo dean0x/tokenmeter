@@ -9,7 +9,8 @@ import "./isolate.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import {
   FEATURE_NAME_MAX,
@@ -22,6 +23,7 @@ import {
   SYNC_MAX_OPEN_ITEMS,
   SYNC_MAX_WINDOWS,
   TASK_HISTORY_MAX,
+  TASK_HISTORY_TOTAL_MAX,
   type Result,
   type TokenRecord,
   errorRecord,
@@ -46,6 +48,7 @@ import {
   type Features,
   type OpenItem,
   SHARE_NOT_READY_LABEL,
+  TASK_ARCHIVE_FILE,
   TASK_HISTORY_FILE,
   TASK_WINDOWS_FILE,
   type Tags,
@@ -62,7 +65,7 @@ import {
   sync,
   taskShares,
 } from "../src/tasks.ts";
-import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+import { installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -592,7 +595,7 @@ test("collision: the warning line counts the keys, names the windows, and holds 
 test("a window file that is absent reads as empty", (t) => {
   const dataDir = prepare(t);
   assert.deepEqual(must(loadTaskWindows(dataDir)), { windows: [], open: [], featuresRefused: 0 });
-  assert.deepEqual(must(loadTaskHistory(dataDir)), { entries: [], featuresRefused: 0 });
+  assert.deepEqual(must(loadTaskHistory(dataDir)), { ...EMPTY_FILE, recent: EMPTY_FILE, archive: EMPTY_FILE, archiveError: null });
 });
 
 test("plain sync counts reserved labels and tags and stores the other entries", (t) => {
@@ -1080,9 +1083,10 @@ test("freeze uses the preloaded rows and returns the final history and both refu
   const saved = window({ label: "saved", start: T8 - HOUR, end: T8 });
   const fresh = window({ label: "fresh", end: T8 + HOUR });
   const rows = [row(T8, "-a-b", { input: 80 })];
+  const held = { entries: freezeDue({ windows: [saved], history: [], rows: [], nowMs: NOW }), featuresRefused: 3 };
   const preloaded = {
     windows: { windows: [saved, fresh], open: [], featuresRefused: 2 },
-    history: { entries: freezeDue({ windows: [saved], history: [], rows: [], nowMs: NOW }), featuresRefused: 3 },
+    history: { ...held, recent: held, archive: EMPTY_FILE, archiveError: null },
     rows,
   };
   const result = must(freezeTasks(dataDir, NOW, true, defaultDeps(), { preloaded }));
@@ -1390,6 +1394,226 @@ test("a damaged window file stops the freeze with no write", (t) => {
   writeFileSync(join(dataDir, TASK_WINDOWS_FILE), "{nope", { mode: 0o600 });
   assert.equal(code(freezeTasks(dataDir, NOW, true)), "store_corrupt");
   assert.equal(readdirSync(dataDir).includes(TASK_HISTORY_FILE), false);
+});
+
+// ---------------------------------------------------------------------------
+// The history in two files
+// ---------------------------------------------------------------------------
+
+const EMPTY_FILE = { entries: [], featuresRefused: 0 };
+
+function savedLine(label: string, start: number, over: Record<string, unknown> = {}): string {
+  return JSON.stringify({ version: 2, label, tags: {}, start, end: start + 1000, shared: false,
+    claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], features: {}, ...over });
+}
+
+function saveLines(dataDir: string, name: string, lines: readonly string[]): string {
+  const path = join(dataDir, name);
+  writeFileSync(path, `${lines.join("\n")}\n`, { mode: 0o600 });
+  return path;
+}
+
+function costsOf(entries: readonly TaskEntry[]): ReadonlyArray<readonly [string, number]> {
+  return entries.map(({ label, totals }) => [label, totals.claude.input]);
+}
+
+const HISTORY_FILES = [
+  { name: TASK_HISTORY_FILE, lines: TASK_HISTORY_MAX, bytes: FILE_CAPS.tasks },
+  { name: TASK_ARCHIVE_FILE, lines: TASK_HISTORY_TOTAL_MAX, bytes: FILE_CAPS.tasksArchive },
+] as const;
+
+test("the archive and tasks.jsonl load as one list sorted by end, with the archive first at an equal end", (t) => {
+  const dataDir = prepare(t);
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("A-late", T8 + 2000), savedLine("A-tie", T8 + 1000, { features: { Bad: 1 } })]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("R-late", T8 + 3000), savedLine("R-tie", T8 + 1000, { features: { Bad: 1, files: -1 } })]);
+
+  const history = must(loadTaskHistory(dataDir));
+  assert.deepEqual(history.entries.map(({ label }) => label), ["A-tie", "R-tie", "A-late", "R-late"]);
+  assert.deepEqual(history.recent.entries.map(({ label }) => label), ["R-late", "R-tie"]);
+  assert.deepEqual(history.archive.entries.map(({ label }) => label), ["A-late", "A-tie"]);
+  assert.deepEqual([history.recent.featuresRefused, history.archive.featuresRefused, history.featuresRefused], [2, 1, 3]);
+  assert.equal(history.archiveError, null);
+  assert.deepEqual(must(loadTaskHistory(dataDir)), history);
+});
+
+test("with no archive, the history keeps the order of tasks.jsonl", (t) => {
+  const dataDir = prepare(t);
+  saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("late", T8 + 1000), savedLine("early", T8)]);
+  const history = must(loadTaskHistory(dataDir));
+  assert.deepEqual(history.entries.map(({ label }) => label), ["late", "early"]);
+  assert.deepEqual([history.archive, history.archiveError], [EMPTY_FILE, null]);
+});
+
+test("of 21,000 saved tasks the newest 20,000 count, also with equal ends on both sides of the cut", (t) => {
+  const dataDir = prepare(t);
+  const extra = 1000;
+  const archived = TASK_HISTORY_TOTAL_MAX + extra - TASK_HISTORY_MAX;
+  // Four tasks share each end, so the cut falls between two tasks with the same end.
+  const start = (i: number) => T8 - HOUR + Math.floor((i + 2) / 4) * 1000;
+  const labels = Array.from({ length: archived + TASK_HISTORY_MAX }, (_, i) => `T-${i}`);
+  assert.equal(start(extra - 1), start(extra));
+  const lines = labels.map((label, i) => savedLine(label, start(i)));
+  saveLines(dataDir, TASK_ARCHIVE_FILE, lines.slice(0, archived));
+  saveLines(dataDir, TASK_HISTORY_FILE, lines.slice(archived));
+
+  const history = must(loadTaskHistory(dataDir));
+  assert.equal(history.entries.length, TASK_HISTORY_TOTAL_MAX);
+  // The first task in the wrong place. A diff of the two long lists is too slow.
+  assert.equal(history.entries.findIndex(({ label }, i) => label !== labels[extra + i]), -1);
+  assert.deepEqual([history.archive.entries.length, history.recent.entries.length], [archived, TASK_HISTORY_MAX]);
+});
+
+test("a task in both files counts once, with the content of tasks.jsonl", (t) => {
+  const dataDir = prepare(t);
+  const old = { claude: [5, 0, 0, 0, 0] };
+  const archive = [
+    savedLine("same", T8), savedLine("cost", T8, old), savedLine("only-old", T8, old),
+    // Two real tasks with one label and start. The copy leaves, the other task stays.
+    savedLine("content", T8, { claude: [7, 0, 0, 0, 0] }), savedLine("content", T8),
+    savedLine("end", T8, { ...old, end: T8 + 3000 }), savedLine("end", T8, { claude: [6, 0, 0, 0, 0], end: T8 + 2000 }),
+    savedLine("any", T8, { ...old, end: T8 + 3000 }), savedLine("any", T8, { claude: [6, 0, 0, 0, 0], end: T8 + 3000 }),
+  ];
+  const recent = [
+    savedLine("same", T8), savedLine("cost", T8), savedLine("content", T8),
+    savedLine("end", T8, { end: T8 + 2000 }), savedLine("any", T8, { end: T8 + 2000 }),
+    savedLine("pair", T8), savedLine("pair", T8),
+  ];
+  saveLines(dataDir, TASK_ARCHIVE_FILE, archive);
+  saveLines(dataDir, TASK_HISTORY_FILE, recent);
+
+  const { entries } = must(loadTaskHistory(dataDir));
+  assert.deepEqual([...costsOf(entries)].sort(), [
+    ["any", 1], ["any", 6], ["content", 1], ["content", 7], ["cost", 1], ["end", 1], ["end", 5],
+    ["only-old", 5], ["pair", 1], ["pair", 1], ["same", 1],
+  ]);
+});
+
+test("an exact copy matches before a changed copy, in any order of the file", (t) => {
+  const dataDir = prepare(t);
+  const exact = savedLine("B-1", T8);
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [
+    exact,
+    savedLine("B-1", T8, { claude: [2, 0, 0, 0, 0], end: T8 + 2000 }),
+    savedLine("B-1", T8, { claude: [3, 0, 0, 0, 0] }),
+  ]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("B-1", T8, { claude: [9, 0, 0, 0, 0], end: T8 + 5000 }), exact]);
+  assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["B-1", 3], ["B-1", 1], ["B-1", 9]]);
+});
+
+test("an archive that cannot be read gives its error and no entry, and the tasks of tasks.jsonl count", (t) => {
+  for (const [kind, expected, write] of refusedHistories(savedLine("A-1", T8), HISTORY_FILES[1])) {
+    const dataDir = prepare(t);
+    saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("R-1", T8, { features: { Bad: 1 } })]);
+    write(join(dataDir, TASK_ARCHIVE_FILE));
+
+    const history = must(loadTaskHistory(dataDir));
+    assert.deepEqual(costsOf(history.entries), [["R-1", 1]], kind);
+    assert.deepEqual([history.archiveError, history.archive, history.featuresRefused], [expected, EMPTY_FILE, 1], kind);
+  }
+});
+
+test("a tasks.jsonl that cannot be read fails the load, also with a good archive", (t) => {
+  for (const [kind, expected, write] of refusedHistories(savedLine("R-1", T8), HISTORY_FILES[0])) {
+    const dataDir = prepare(t);
+    saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("A-1", T8)]);
+    write(join(dataDir, TASK_HISTORY_FILE));
+    assert.deepEqual(loadTaskHistory(dataDir), { ok: false, error: { code: expected, file: TASK_HISTORY_FILE } }, kind);
+  }
+});
+
+for (const { name, lines } of HISTORY_FILES) {
+  test(`${name} loads at its line cap and is refused, never cut, with one part more`, (t) => {
+    const dataDir = prepare(t);
+    const full = Array.from({ length: lines }, (_, i) => savedLine(`T-${i}`, T8));
+    const last = savedLine("last", T8);
+    const load = () => {
+      const history = loadTaskHistory(dataDir);
+      if (!history.ok) return history.error.code;
+      return history.value.archiveError ?? history.value.entries.length;
+    };
+    saveLines(dataDir, name, full);
+    assert.equal(load(), lines);
+    writeFileSync(join(dataDir, name), full.join("\n"));
+    assert.equal(load(), lines, "with no newline at the end");
+    for (const [kind, body] of [
+      ["one line over the cap", [...full, last]],
+      ["blank lines before the last task", [...full.slice(0, 2), ...Array.from({ length: lines }, () => ""), last]],
+      ["blank lines before a damaged line", [last, ...Array.from({ length: lines + 1 }, () => ""), "{bad"]],
+    ] as const) {
+      saveLines(dataDir, name, body);
+      assert.equal(load(), "store_corrupt", kind);
+    }
+  });
+}
+
+test("a read with no lock misses no task that moves to the archive between the two file reads", (t) => {
+  const dataDir = prepare(t);
+  const [oldest, moved, newest] = [0, 1, 2].map((i) => savedLine(`T-${i}`, T8 + i * 1000));
+  assert.ok(oldest !== undefined && moved !== undefined && newest !== undefined);
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [oldest]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [moved, newest]);
+  const open = fs.openSync;
+  let opened = 0;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (HISTORY_FILES.some(({ name }) => String(args[0]) === join(dataDir, name))) {
+      opened += 1;
+      if (opened === 2) {
+        saveLines(dataDir, TASK_ARCHIVE_FILE, [oldest, moved]);
+        saveLines(dataDir, TASK_HISTORY_FILE, [newest]);
+      }
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(must(loadTaskHistory(dataDir)).entries.map(({ label }) => label), ["T-0", "T-1", "T-2"]);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a freeze with an archive writes only tasks.jsonl, keeps each task and does not freeze an archived task again", (t) => {
+  const dataDir = prepare(t);
+  const done = win({ label: "archived" });
+  seed(dataDir, input([done, win({ label: "fresh", start: iso(T8 + HOUR), end: iso(T8 + 2 * HOUR) })]), [
+    [T8, "claude", "-work-proj", [10, 0, 0, 0, 0]],
+    [T8 + HOUR, "claude", "-work-proj", [20, 0, 0, 0, 0]],
+  ]);
+  const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("old", T8 - HOUR), savedLine("archived", T8, { end: T8 + HOUR })]);
+  const recent = saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("kept", T8 - 2000)]);
+  const before = readFileSync(archive, "utf8");
+
+  const result = must(freezeTasks(dataDir, NOW, true));
+  assert.partialDeepStrictEqual(result, { frozen: 1, total: 4 });
+  assert.deepEqual(costsOf(result.history), [["old", 1], ["kept", 1], ["archived", 1], ["fresh", 20]]);
+  assert.deepEqual(must(loadTaskHistory(dataDir)).entries, result.history);
+  assert.equal(readFileSync(archive, "utf8"), before);
+  assert.deepEqual(readFileSync(recent, "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { label: string }).label), ["kept", "fresh"]);
+
+  const second = must(freezeTasks(dataDir, NOW, true));
+  assert.partialDeepStrictEqual(second, { frozen: 0, total: 4 });
+  assert.deepEqual(second.history, result.history);
+});
+
+test("a window whose archived task is too old to count does not freeze again", (t) => {
+  const dataDir = seeded(t);
+  const newer = Array.from({ length: TASK_HISTORY_TOTAL_MAX - 1 }, (_, i) => savedLine(`T-${i}`, T8 + HOUR));
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("B-1", T8, { end: T8 + HOUR }), ...newer]);
+  const recent = saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("last", T8 + HOUR)]);
+  const before = readFileSync(recent, "utf8");
+  const result = must(freezeTasks(dataDir, FREEZE_NOW, true));
+  assert.deepEqual([result.frozen, result.total], [0, TASK_HISTORY_TOTAL_MAX]);
+  assert.equal(result.history.some(({ label }) => label === "B-1"), false);
+  assert.ok(readFileSync(recent, "utf8") === before, "the file changed");
+});
+
+test("a freeze with an archive that cannot be read writes tasks.jsonl and leaves the archive as it is", (t) => {
+  const dataDir = seeded(t);
+  const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, ["{bad"]);
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, FREEZE_NOW, true)), { frozen: 1, total: 1 });
+  assert.equal(readFileSync(archive, "utf8"), "{bad\n");
+  assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).recent.entries), [["B-1", 100]]);
 });
 
 // ---------------------------------------------------------------------------
