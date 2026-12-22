@@ -4486,7 +4486,9 @@ test("session tasks still freeze while a rotated archive cannot be read and stay
   assert.partialDeepStrictEqual((await collectOk(w)).data.counters,
     { tasks_frozen: 0, tasks_total: TASK_HISTORY_MAX + 2, tasks_archive_refused: 0 });
   const second = `made:${later.toString(36)}`;
-  assert.deepEqual(sessionHistory(w).filter(({ label }) => label === first || label === second).map(({ label }) => label), [first, second]);
+  const labels = sessionHistory(w).filter(({ label }) => label === first || label === second).map(({ label }) => label);
+  assert.equal(labels.length, 2, "the two tasks each count once");
+  assert.deepEqual(labels, [first, second]);
 });
 
 test("after the repair, a synced task in the archive prevents new session tasks and keeps the saved ones", async (t) => {

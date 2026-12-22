@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import fs, { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   FEATURE_NAME_MAX,
   LOCK_STALE_MS,
@@ -1387,7 +1388,7 @@ test("a damaged, newer or over-cap history gives a store error and no write", (t
     const file = join(dataDir, TASK_HISTORY_FILE);
     writeFileSync(file, body, { mode: 0o600 });
     assert.equal(code(freezeTasks(dataDir, NOW, true)), expected, name);
-    assert.equal(readFileSync(file, "utf8"), body, `${name}: the file changed`);
+    assert.ok(readFileSync(file, "utf8") === body, `${name}: the file changed`);
     assert.equal(code(loadTaskHistory(dataDir)), expected, name);
   }
 });
@@ -1514,8 +1515,11 @@ test("an archive that cannot be read gives its error and no entry, and the tasks
     write(join(dataDir, TASK_ARCHIVE_FILE));
 
     const history = must(loadTaskHistory(dataDir));
+    assert.equal(history.archiveError, expected, kind);
+    assert.ok(isDeepStrictEqual(history.archive, EMPTY_FILE), `${kind}: archive must be empty`);
+    assert.equal(history.featuresRefused, 1, kind);
+    assert.equal(history.entries.length, 1, kind);
     assert.deepEqual(costsOf(history.entries), [["R-1", 1]], kind);
-    assert.deepEqual([history.archiveError, history.archive, history.featuresRefused], [expected, EMPTY_FILE, 1], kind);
   }
 });
 
@@ -1524,7 +1528,9 @@ test("a tasks.jsonl that cannot be read fails the load, also with a good archive
     const dataDir = prepare(t);
     saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("A-1", T8)]);
     write(join(dataDir, TASK_HISTORY_FILE));
-    assert.deepEqual(loadTaskHistory(dataDir), { ok: false, error: { code: expected, file: TASK_HISTORY_FILE } }, kind);
+    const result = loadTaskHistory(dataDir);
+    assert.ok(isDeepStrictEqual(result, { ok: false, error: { code: expected, file: TASK_HISTORY_FILE } }),
+      `${kind}: expected ${expected} for ${TASK_HISTORY_FILE}`);
   }
 });
 
@@ -1649,14 +1655,14 @@ test("with an unreadable archive only the newest 5,000 tasks stay and an old due
   const path = saveLines(dataDir, TASK_HISTORY_FILE, historyLines("older", TASK_HISTORY_MAX));
   const { frozen, total } = must(freezeTasks(dataDir, FREEZE_NOW, true));
   assert.deepEqual([frozen, total], [1, TASK_HISTORY_MAX]);
-  assert.equal(readFileSync(archive, "utf8"), "{bad\n");
+  assert.ok(readFileSync(archive, "utf8") === "{bad\n", "the unreadable archive changed");
   const { recent } = must(loadTaskHistory(dataDir));
   assert.deepEqual([recent.entries[0]?.label, recent.entries.at(-1)?.label], ["older-1", "B-1"]);
   must(sync(dataDir, input([win({ label: "due", start: iso(T8 - 2 * HOUR), end: iso(T8 - HOUR) })]), NOW));
   const inode = statSync(path).ino;
   assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
   assert.equal(statSync(path).ino, inode);
-  assert.equal(readFileSync(archive, "utf8"), "{bad\n");
+  assert.ok(readFileSync(archive, "utf8") === "{bad\n", "the unreadable archive changed");
 });
 
 function rotationFixture(t: Parameters<typeof makeSandbox>[0]): string {
@@ -2207,7 +2213,8 @@ test("a worst-case history at 5000 lines stays under the byte cap and reads back
   const freezeStart = performance.now();
   const result = must(freezeTasks(dataDir, NOW, true));
   const freezeMs = performance.now() - freezeStart;
-  assert.partialDeepStrictEqual(result, { frozen: SYNC_MAX_WINDOWS, total: TASK_HISTORY_MAX });
+  assert.equal(result.frozen, SYNC_MAX_WINDOWS);
+  assert.equal(result.total, TASK_HISTORY_MAX);
 
   const size = statSync(path).size;
   assert.ok(size <= FILE_CAPS.tasks, `the file has ${size} bytes`);
@@ -2215,7 +2222,8 @@ test("a worst-case history at 5000 lines stays under the byte cap and reads back
   const text = readFileSync(path, "utf8");
   assert.equal(assertHistoryFormat012(text).length, 5_000);
   const written = text.split("\n").filter((line) => line !== "");
-  assert.deepEqual([...new Set(written.map((line) => Buffer.byteLength(line, "utf8") + 1))], [WORST_LINE_BYTES]);
+  assert.equal(written.findIndex((line) => Buffer.byteLength(line, "utf8") + 1 !== WORST_LINE_BYTES), -1,
+    "index of the first line with a different byte count");
 
   const loadStart = performance.now();
   const history = must(loadTaskHistory(dataDir));

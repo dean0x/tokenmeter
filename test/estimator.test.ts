@@ -3517,8 +3517,11 @@ test("the queue costs are the usable costs in the order of a numeric compare", (
   const random = lcg(48);
   const usable = Array.from({ length: 2000 }, (_, i) => i % 4 === 0 ? 1 + Math.floor(120 * random()) : 10 ** (600 * random() - 300));
   const history = [0, NaN, ...usable, Infinity, -1].map((cost) => task(cost, null));
-  assert.deepEqual(queueCosts(history, "claude"), [...usable].sort((a, b) => a - b));
-  assert.deepEqual(queueCosts(history, "codex"), []);
+  const costs = queueCosts(history, "claude");
+  const expected = [...usable].sort((a, b) => a - b);
+  assert.equal(costs.length, expected.length);
+  assert.equal(costs.findIndex((cost, i) => !Object.is(cost, expected[i])), -1, "index of first cost difference");
+  assert.equal(queueCosts(history, "codex").length, 0);
 });
 
 test("TP-32: each draw takes the items in input order, with one step of the generator for each item that has a pool and none for an item that counts as its cost so far", () => {
