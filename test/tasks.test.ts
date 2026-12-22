@@ -22,6 +22,7 @@ import {
   SYNC_MAX_BYTES,
   SYNC_MAX_OPEN_ITEMS,
   SYNC_MAX_WINDOWS,
+  TASK_HISTORY_KEEP,
   TASK_HISTORY_MAX,
   TASK_HISTORY_TOTAL_MAX,
   type Result,
@@ -62,6 +63,7 @@ import {
   loadTaskWindows,
   parseEstimateInput,
   parseSyncInput,
+  planHistory,
   sync,
   taskShares,
 } from "../src/tasks.ts";
@@ -1620,16 +1622,15 @@ test("an idle freeze rewrites both files only after an unprotected task is more 
     const rest = historyLines("kept", TASK_HISTORY_MAX, cutoff - 999);
     saveLines(dataDir, TASK_ARCHIVE_FILE, name === TASK_ARCHIVE_FILE ? [savedLine("old", cutoff - 1000), rest[0]!, rest[1]!] : rest.slice(0, 3));
     saveLines(dataDir, TASK_HISTORY_FILE, name === TASK_ARCHIVE_FILE ? rest.slice(2) : [savedLine("old", cutoff - 1000), ...rest.slice(3)]);
-    const bytes = () => HISTORY_FILES.map(({ name: file }) => readFileSync(join(dataDir, file), "utf8").length);
-    const before = bytes();
+    const before = taskInodes(dataDir);
     assert.equal(must(freezeTasks(dataDir, NOW, true)).total, TASK_HISTORY_MAX + 1);
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, false)).total, TASK_HISTORY_MAX + 1);
-    assert.deepEqual(bytes(), before);
+    assert.deepEqual(taskInodes(dataDir), before);
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
-    const after = bytes();
-    assert.notDeepEqual(after, before);
+    const after = taskInodes(dataDir);
+    assert.ok(after.every((inode, i) => inode !== before[i]), "both files must be rewritten");
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
-    assert.deepEqual(bytes(), after);
+    assert.deepEqual(taskInodes(dataDir), after);
   }
 });
 
@@ -1642,12 +1643,267 @@ test("a known limit after archive repair is that one equal-end task can hide the
   assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["pair", 20], ["pair", 21]]);
 });
 
-test("a freeze with an archive that cannot be read writes tasks.jsonl and leaves the archive as it is", (t) => {
+test("with an unreadable archive only the newest 5,000 tasks stay and an old due task causes no write", (t) => {
   const dataDir = seeded(t);
   const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, ["{bad"]);
-  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, FREEZE_NOW, true)), { frozen: 1, total: 1 });
+  const path = saveLines(dataDir, TASK_HISTORY_FILE, historyLines("older", TASK_HISTORY_MAX));
+  const { frozen, total } = must(freezeTasks(dataDir, FREEZE_NOW, true));
+  assert.deepEqual([frozen, total], [1, TASK_HISTORY_MAX]);
   assert.equal(readFileSync(archive, "utf8"), "{bad\n");
-  assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).recent.entries), [["B-1", 100]]);
+  const { recent } = must(loadTaskHistory(dataDir));
+  assert.deepEqual([recent.entries[0]?.label, recent.entries.at(-1)?.label], ["older-1", "B-1"]);
+  must(sync(dataDir, input([win({ label: "due", start: iso(T8 - 2 * HOUR), end: iso(T8 - HOUR) })]), NOW));
+  const inode = statSync(path).ino;
+  assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
+  assert.equal(statSync(path).ino, inode);
+  assert.equal(readFileSync(archive, "utf8"), "{bad\n");
+});
+
+function rotationFixture(t: Parameters<typeof makeSandbox>[0]): string {
+  const dataDir = seeded(t);
+  saveLines(dataDir, TASK_HISTORY_FILE, historyLines("recent", TASK_HISTORY_MAX));
+  const moved = win({ label: "moved", start: iso(T8 - 2 * HOUR), end: iso(T8 - 75 * 60_000) });
+  must(sync(dataDir, input([win(), moved]), NOW));
+  return dataDir;
+}
+
+test("two ended windows at either retention limit cannot trigger repeated writes", (t) => {
+  for (const readable of [true, false]) {
+    const dataDir = prepare(t);
+    const end = T8 + HOUR;
+    const offset = end - 1000;
+    const archiveCount = readable ? TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_MAX : 0;
+    saveLines(dataDir, TASK_ARCHIVE_FILE, readable ? historyLines("archive", archiveCount, offset) : ["{bad"]);
+    saveLines(dataDir, TASK_HISTORY_FILE, historyLines("recent", TASK_HISTORY_MAX, offset + archiveCount));
+    seed(dataDir, input([win({ label: "first" }), win({ label: "second" })]), []);
+    const inodes = taskInodes(dataDir);
+    for (const nowMs of [NOW, NOW + HOUR]) {
+      const { frozen, total } = must(freezeTasks(dataDir, nowMs, true));
+      assert.deepEqual([frozen, total], [0, archiveCount + TASK_HISTORY_MAX]);
+      assert.deepEqual(taskInodes(dataDir), inodes);
+    }
+  }
+});
+
+test("a full history drops only its oldest task when one new task enters a rotation", (t) => {
+  const dataDir = seeded(t);
+  const count = TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_MAX;
+  const lines = historyLines("archive", count, T8 - 2 * HOUR);
+  saveLines(dataDir, TASK_ARCHIVE_FILE, lines);
+  saveLines(dataDir, TASK_HISTORY_FILE, historyLines("recent", TASK_HISTORY_MAX));
+  const { frozen, total, history } = must(freezeTasks(dataDir, NOW, true));
+  assert.deepEqual([frozen, total, history[0]?.label, history.at(-1)?.label], [1, TASK_HISTORY_TOTAL_MAX, "archive-1", "B-1"]);
+  const loaded = must(loadTaskHistory(dataDir));
+  assert.equal(loaded.entries.length, history.length);
+  assert.ok(loaded.entries.every((entry, i) => entry.label === history[i]?.label), "reloaded history differs");
+});
+
+function taggedLine(entry: TaskEntry): string {
+  return savedLine(entry.label, entry.start, { end: entry.end, tags: entry.tags, claude: [entry.totals.claude.input, 0, 0, 0, 0] });
+}
+
+function taggedEntry(id: string, label: string, start: number, end: number, cost = 1): TaskEntry {
+  return entry(label, null, cost, 0, { start, end, tags: { sample: id } });
+}
+
+function assertSamples(actual: readonly TaskEntry[], expected: readonly TaskEntry[], detail: string): void {
+  const ids = (list: readonly TaskEntry[]): string => list.map((e) => e.tags["sample"]).sort().join(",");
+  assert.equal(actual.length, expected.length, detail);
+  assert.ok(ids(actual) === ids(expected), detail);
+}
+
+function seededInt(seed: number): (limit: number) => number {
+  let state = seed;
+  return (limit) => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 2 ** 32) * limit);
+  };
+}
+
+test("seeded freeze passes keep pairs and retained tasks through stops, outage and repair", (t) => {
+  let hidden = 0;
+  for (const seed of [7, 31, 157, 617]) {
+    const dataDir = prepare(t);
+    const draw = seededInt(seed);
+    const base = T8 - (2 + draw(96)) * HOUR;
+    const at = (id: string, start: number, end: number, label = id): TaskEntry => taggedEntry(id, label, start, end);
+    const put = (name: string, list: readonly TaskEntry[]): string => saveLines(dataDir, name, list.map(taggedLine));
+    const cutoff = Math.floor(NOW / 86_400_000) * 86_400_000 - 400 * 86_400_000;
+    const old = at("old", cutoff - HOUR, cutoff - 1);
+    const pairA = at("a1", base - 10, base - 1, "a");
+    const pairB = at("a2", pairA.start, base + TASK_HISTORY_MAX, "a");
+    const equalA = at("e1", base - 10, base - 1, "equal");
+    const equalB = at("e2", equalA.start, equalA.end, equalA.label);
+    const splitA = at("b1", base, base + 1 + draw(50), "b");
+    const splitB = at("b2", base, base + TASK_HISTORY_MAX - 2, "b");
+    const saved = Array.from({ length: TASK_HISTORY_MAX - 3 }, (_, i) => at(`t${i}`, base, base + i + 1));
+    const recent = [splitA, ...saved, splitB, pairB].sort((a, b) => a.end - b.end);
+    const archive = [old, pairA, pairB, equalA, equalB];
+    const keptArchive = [pairA, equalA, equalB];
+    const boundary = recent[0]!;
+    const tied = at("tied", boundary.start, boundary.end);
+    const atLimit = planHistory({ recent, archive: [], fresh: [tied], nowMs: NOW, archiveReadable: false });
+    assert.equal(atLimit.writeRecent, false, `seed ${seed}: a saved task wins at an equal end`);
+    const moved = at("moved", base - 10, base - 2);
+    const newest = at("newest", base, base + TASK_HISTORY_MAX + 1);
+    const fresh = [moved, newest];
+    const resume = (read: ReturnType<typeof readHistory>, available: readonly TaskEntry[]) => {
+      const used = new Set(read.entries);
+      return planHistory({ recent: read.recent.entries, archive: read.archive.entries.filter((e) => used.has(e)),
+        fresh: available, nowMs: NOW, archiveReadable: read.archiveError === null });
+    };
+    const readHistory = () => must(loadTaskHistory(dataDir));
+    put(TASK_HISTORY_FILE, recent);
+    put(TASK_ARCHIVE_FILE, archive);
+    const plan = resume(readHistory(), fresh);
+    assert.deepEqual([plan.frozen, plan.writeRecent, plan.writeArchive], [2, true, true], `seed ${seed}: first write`);
+    assert.equal(plan.recent.some(({ label }) => label === "a" || label === "b"), false, `seed ${seed}: pair split`);
+    assert.equal(plan.archive.some(({ label }) => label === "old"), false, `seed ${seed}: expired task`);
+
+    // Archive-first stop. An archived fresh task is not due again; the other window can leave.
+    put(TASK_ARCHIVE_FILE, plan.archive);
+    const stopped = readHistory();
+    assertSamples(stopped.entries, [...recent, ...keptArchive, moved], `seed ${seed}: archive-first stop`);
+    const stoppedIds = new Set(stopped.entries.map(({ label }) => label));
+    const withdrawn = draw(2) === 0;
+    const retry = resume(stopped, fresh.filter(({ label }) => !stoppedIds.has(label) && !withdrawn));
+    if (retry.writeArchive) put(TASK_ARCHIVE_FILE, retry.archive);
+    if (retry.writeRecent) put(TASK_HISTORY_FILE, retry.recent);
+    const complete = must(loadTaskHistory(dataDir));
+    assertSamples(complete.entries, [...stopped.entries, ...(withdrawn ? [] : [newest])], `seed ${seed}: retry`);
+    const second = resume(complete, []);
+    assert.deepEqual([second.writeRecent, second.writeArchive], [false, false], `seed ${seed}: second pass`);
+
+    // A complete rewrite does not split pairs. Start the outage from that state.
+    put(TASK_HISTORY_FILE, plan.recent);
+    const archivePath = put(TASK_ARCHIVE_FILE, plan.archive);
+    const text = readFileSync(archivePath, "utf8");
+    writeFileSync(archivePath, "{bad\n");
+    const outage = must(loadTaskHistory(dataDir));
+    const outagePass = resume(outage, [pairB]);
+    assert.deepEqual([outagePass.frozen, outagePass.writeRecent, outagePass.writeArchive], [1, true, false]);
+    put(TASK_HISTORY_FILE, outagePass.recent);
+    writeFileSync(archivePath, text);
+    const expected = [...recent, ...keptArchive, ...fresh];
+    assertSamples(readHistory().entries, expected, `seed ${seed}: exact copy at repair`);
+
+    if (seed === 617) {
+      // Only this same-end pair has a copy with a changed cost after an outage.
+      const changed = taggedEntry("changed", equalB.label, equalB.start, equalB.end, 2);
+      writeFileSync(archivePath, "{bad\n");
+      const outageRetry = resume(readHistory(), [changed]);
+      assert.equal(outageRetry.frozen, 1);
+      put(TASK_HISTORY_FILE, outageRetry.recent);
+      writeFileSync(archivePath, text);
+      const repaired = readHistory().entries;
+      assertSamples(repaired.filter(({ label }) => label !== "equal"),
+        expected.filter(({ label }) => label !== "equal"), `seed ${seed}: unrelated repair tasks`);
+      const group = repaired.filter(({ label }) => label === "equal");
+      assert.equal(group.length, 2);
+      assert.equal(group.filter((e) => e.tags["sample"] === "changed").length, 1);
+      const other = group.find((e) => e.tags["sample"] !== "changed")?.tags["sample"];
+      assert.ok(other === "e1" || other === "e2", "repair lost an unrelated task");
+      if (other === "e2") hidden += 1;
+    }
+  }
+  t.diagnostic(`Tasks hidden by an ambiguous changed copy after repair: ${hidden}`);
+});
+
+function taskInodes(dataDir: string): number[] {
+  return HISTORY_FILES.map(({ name }) => fs.existsSync(join(dataDir, name)) ? statSync(join(dataDir, name)).ino : 0);
+}
+
+function failIo(): never {
+  throw Object.assign(new Error("simulated I/O failure"), { code: "EIO" });
+}
+
+for (const point of ["archive rename", "folder sync", "recent rename", "first stage lock", "second rename lock"] as const) {
+  test(`a stop at ${point} leaves recent bytes intact before a retry`, (t) => {
+    const dataDir = rotationFixture(t);
+    const path = join(dataDir, TASK_HISTORY_FILE);
+    const lockDeps = { ...defaultDeps(), nowMs: () => NOW };
+    const lock = must(acquireLock(join(dataDir, "collect.lock"), lockDeps));
+    const rival = { ...lockDeps, nowMs: () => NOW + LOCK_STALE_MS + 1 };
+    let replacement: typeof lock | undefined;
+    const takeOver = (): void => { replacement = must(acquireLock(lock.path, rival)); };
+    const deps = point === "first stage lock" ? { ...lockDeps, suffix: () => {
+      if (replacement === undefined) takeOver();
+      return lockDeps.suffix();
+    } } : lockDeps;
+    const rename = fs.renameSync;
+    const fsync = fs.fsyncSync;
+    const renames = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (args[1] === join(dataDir, TASK_ARCHIVE_FILE) && point === "archive rename") failIo();
+      if (args[1] === path && point === "recent rename") failIo();
+      return rename(...args);
+    });
+    const syncs = t.mock.method(fs, "fsyncSync", (fd: number) => {
+      if (fs.fstatSync(fd).isDirectory()) {
+        if (point === "folder sync") failIo();
+        if (point === "second rename lock") takeOver();
+      }
+      return fsync(fd);
+    });
+    const before = readFileSync(path, "utf8");
+    const beforeArchive = point === "archive rename" || point === "first stage lock";
+    syncBuiltinESMExports();
+    try {
+      const result = freezeTasks(dataDir, NOW, true, deps, { lock });
+      assert.equal(code(result), replacement === undefined ? "internal_error" : "lock_held");
+    } finally {
+      renames.mock.restore();
+      syncs.mock.restore();
+      syncBuiltinESMExports();
+      if (replacement !== undefined) must(releaseLock(replacement, rival));
+      else must(releaseLock(lock, lockDeps));
+    }
+    assert.ok(readFileSync(path, "utf8") === before, "recent bytes changed");
+    assert.equal(readdirSync(dataDir).some((name) => name.startsWith(".tasks")), false);
+    const stopped = must(loadTaskHistory(dataDir));
+    assert.equal(stopped.entries.length, TASK_HISTORY_MAX + (beforeArchive ? 0 : 1));
+    assert.equal(stopped.entries.some(({ label }) => label === "moved"), !beforeArchive);
+    const retry = must(freezeTasks(dataDir, NOW, true));
+    assert.deepEqual([retry.frozen, retry.total], [beforeArchive ? 2 : 1, TASK_HISTORY_MAX + 2]);
+    const finished = must(loadTaskHistory(dataDir));
+    assert.equal(finished.entries.length, TASK_HISTORY_MAX + 2);
+    assert.equal(finished.archive.entries.length + finished.recent.entries.length, finished.entries.length);
+    const inodes = taskInodes(dataDir);
+    assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
+    assert.deepEqual(taskInodes(dataDir), inodes);
+  });
+}
+
+test("a second rotation can stop after its archive rename without losing tasks from either pass", (t) => {
+  const dataDir = rotationFixture(t);
+  const first = must(freezeTasks(dataDir, NOW, true));
+  const path = join(dataDir, TASK_HISTORY_FILE);
+  const text = readFileSync(path, "utf8").trimEnd().split("\n");
+  saveLines(dataDir, TASK_HISTORY_FILE, [...text, ...historyLines("more", TASK_HISTORY_MAX - text.length)]);
+  must(sync(dataDir, input([win({ label: "last" })]), NOW));
+
+  const rename = fs.renameSync;
+  const recentRename = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+    if (args[1] === path) failIo();
+    return rename(...args);
+  });
+  const before = readFileSync(path, "utf8");
+  syncBuiltinESMExports();
+  try {
+    const result = freezeTasks(dataDir, NOW, true);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.deepEqual(result.error, { code: "internal_error", file: TASK_HISTORY_FILE });
+  } finally {
+    recentRename.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(readFileSync(path, "utf8") === before, "recent bytes changed");
+  const retry = must(freezeTasks(dataDir, NOW, true));
+  assert.deepEqual([retry.frozen, retry.total], [1, first.total + TASK_HISTORY_MAX - text.length + 1]);
+  const labels = new Set(retry.history.map(({ label }) => label));
+  assert.equal(labels.size, retry.total);
+  assert.ok(first.history.every(({ label }) => labels.has(label)), "the second rotation lost a task from the first");
 });
 
 // ---------------------------------------------------------------------------
@@ -1917,6 +2173,24 @@ test("the worst-case constants are the largest values that the readers accept", 
 // The 500 windows that freeze now arrive in a sync. The body test below checks
 // that sync against its limit.
 const IO_SANITY_MS = 10_000;
+
+test("rotation keeps both files private and within their caps with maximal saved lines", (t) => {
+  const dataDir = seeded(t);
+  const lines = Array.from({ length: TASK_HISTORY_TOTAL_MAX }, (_, i) => worstLine(worstLabel(i), OLD_START + i));
+  const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, lines.slice(0, -TASK_HISTORY_MAX));
+  const recent = saveLines(dataDir, TASK_HISTORY_FILE, lines.slice(-TASK_HISTORY_MAX));
+  assert.equal(must(freezeTasks(dataDir, NOW, true)).total, TASK_HISTORY_TOTAL_MAX);
+  const loaded = must(loadTaskHistory(dataDir));
+  assert.equal(loaded.archiveError, null);
+  assert.equal(loaded.archive.entries.length, TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_KEEP);
+  assert.equal(loaded.recent.entries.length, TASK_HISTORY_KEEP);
+  assert.ok(WORST_LINE_BYTES * TASK_HISTORY_TOTAL_MAX <= FILE_CAPS.tasksArchive);
+  const recentStat = statSync(recent);
+  const archiveStat = statSync(archive);
+  assert.equal(archiveStat.size, (TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_KEEP) * WORST_LINE_BYTES);
+  assert.ok(recentStat.size <= FILE_CAPS.tasks);
+  assert.deepEqual([archiveStat.mode & 0o777, recentStat.mode & 0o777], [0o600, 0o600]);
+});
 
 test("a worst-case history at 5000 lines stays under the byte cap and reads back", (t) => {
   const dataDir = prepare(t);
