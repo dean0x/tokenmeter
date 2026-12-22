@@ -4291,7 +4291,7 @@ test("a damaged task file gives a synced user no session task and loses no synce
   }
 });
 
-const ARCHIVE_NOTE = "tokenmeter could not read tasks-archive.jsonl. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only tasks.jsonl counts. It keeps at most 5,000 tasks.";
+const ARCHIVE_NOTE = "tokenmeter could not read tasks-archive.jsonl. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only tasks.jsonl counts. It keeps at most 5,000 tasks, and a task that falls out of it is lost.";
 
 const ARCHIVE_LIMITS = { lines: TASK_HISTORY_TOTAL_MAX, bytes: FILE_CAPS.tasksArchive };
 

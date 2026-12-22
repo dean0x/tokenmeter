@@ -370,7 +370,7 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 
 const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
 
-const ARCHIVE_NOTE = `tokenmeter could not read ${TASK_ARCHIVE_FILE}. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only ${TASK_HISTORY_FILE} counts. It keeps at most ${TASK_HISTORY_MAX.toLocaleString("en-US")} tasks.`;
+const ARCHIVE_NOTE = `tokenmeter could not read ${TASK_ARCHIVE_FILE}. If a newer tokenmeter wrote it, update tokenmeter. To repair it, stop scheduled collect runs first. Let the current pass finish. Move the archive out and repair it. Do not replace a new archive with the old one. Merge them first. Put the repaired archive back. Run collect to check it. If the archive passes the check, restart the schedule. Until repair, only ${TASK_HISTORY_FILE} counts. It keeps at most ${TASK_HISTORY_MAX.toLocaleString("en-US")} tasks, and a task that falls out of it is lost.`;
 
 function archiveNote({ archiveError }: TaskHistory): string | null {
   return archiveError === null ? null : ARCHIVE_NOTE;
