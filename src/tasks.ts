@@ -29,6 +29,7 @@ import { isAbsolute, join, normalize } from "node:path";
 import {
   EARLIEST_TIME_MS,
   type ErrorRecord,
+  MADE_INCOMPLETE_WAIT_MS,
   MAX_FEATURES,
   MAX_TAGS,
   providerOf,
@@ -50,6 +51,7 @@ import {
   folderKey,
   isFeatureName,
   isLabel,
+  isMadeLabel,
   isRegistryId,
   type RegistryId,
   ok,
@@ -58,6 +60,7 @@ import {
   sanitizeFeature,
   sanitizeTime,
   transcriptIds,
+  windowId,
 } from "./core.ts";
 import {
   type BucketRow,
@@ -74,7 +77,7 @@ import {
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
-import { refreshCollectLock, withCollectLock } from "./collect.ts";
+import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
 import { type FsDeps, type Lock, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
@@ -120,6 +123,8 @@ export interface TaskWindow {
   // Epoch milliseconds, or null while the task is open.
   readonly end: number | null;
   readonly folderKeys: readonly string[];
+  // Only made windows have a separate time range per folder.
+  readonly folderTimes?: ReadonlyMap<string, { readonly start: number; readonly end: number | null }>;
   readonly tags: Tags;
   readonly features: Features;
 }
@@ -216,12 +221,34 @@ export interface FreezeInput {
   readonly history: readonly TaskEntry[];
   readonly rows: readonly BucketRow[];
   readonly nowMs: number;
+  readonly attributionOnly?: ReadonlySet<TaskWindow>;
+  readonly madeIncomplete?: boolean;
 }
 
 export interface FreezeReport {
   readonly frozen: number;
   // Entries in the history after the call.
   readonly total: number;
+}
+
+export interface FreezeOptions {
+  readonly lock?: Lock;
+  readonly extraWindows?: readonly TaskWindow[];
+  // These windows still split rows but cannot freeze again.
+  readonly attributionOnly?: ReadonlySet<TaskWindow>;
+  readonly madeIncomplete?: boolean;
+  // Use the inputs from the same collect pass under its lock.
+  readonly preloaded?: {
+    readonly windows: StoredTasks;
+    readonly history: TaskHistory;
+    readonly rows: readonly BucketRow[];
+  };
+}
+
+export interface FreezeResult extends FreezeReport {
+  readonly history: readonly TaskEntry[];
+  // Refusals in the inputs, even if a write removes the bad features.
+  readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
 
 export type ShareValue =
@@ -321,6 +348,7 @@ function parseOpenItem(value: unknown, stored = false): Parsed<OpenItem> | null 
   const tags = parseTags(row["tags"]);
   const features = parseFeatures(row["features"]);
   if (!isLabel(key) || tags === null || (source !== undefined && !isLabel(source))) return null;
+  if (!stored && (isMadeLabel(key) || Object.hasOwn(tags, "made"))) return null;
   return {
     item: { key, tags, features: features.item, ...(source === undefined ? {} : { source }) },
     featuresRefused: features.featuresRefused,
@@ -371,6 +399,7 @@ function parseWindow(value: unknown, nowMs: number): Parsed<WindowDraft> | null 
   const features = parseFeatures(row["features"]);
   const folders = foldersOf(asRow(row["match"])?.["folders"]);
   if (!isLabel(label) || !start.ok || !end.ok || tags === null || folders === null) return null;
+  if (isMadeLabel(label) || Object.hasOwn(tags, "made")) return null;
   if (end.value !== null && end.value <= start.value) return null;
   const folderKeys = [...new Set(folders.map((folder) => folder.key))];
   return {
@@ -419,9 +448,7 @@ export function collisionWarning(collisions: Collisions): string | null {
   );
 }
 
-export function windowId(label: string, start: number): string {
-  return `${label}|${start}`;
-}
+export { windowId } from "./core.ts";
 
 interface Kept<T> {
   readonly kept: readonly T[];
@@ -634,12 +661,6 @@ export function loadTaskHistory(dataDir: string, deps: FsDeps = defaultDeps()): 
   return ok({ entries, featuresRefused });
 }
 
-function putFile(dataDir: string, name: string, text: string, cap: number, deps: FsDeps): Result<null, StoreError> {
-  if (Buffer.byteLength(text, "utf8") > cap) return failure("internal_error", name);
-  const wrote = writeAtomic(join(dataDir, name), text, deps);
-  return wrote.ok ? ok(null) : failure("internal_error", name);
-}
-
 // ---------------------------------------------------------------------------
 // Sync
 // ---------------------------------------------------------------------------
@@ -730,11 +751,15 @@ function periodWeighted(columns: Readonly<Record<PeriodName, readonly number[]>>
   };
 }
 
-// The slot [slot start, slot end) overlaps the window. A slot that only touches
-// the start or the end of the window does not count.
-function covers(window: TaskWindow, slot: number): boolean {
-  const slotStart = slot * SLOT_MS;
-  return slotStart < (window.end ?? Number.POSITIVE_INFINITY) && slotStart + SLOT_MS > window.start;
+interface FolderMatch {
+  readonly acc: Acc;
+  readonly start: number;
+  readonly end: number;
+}
+
+// A slot that only touches the start or the end of the range does not count.
+function covers(match: FolderMatch, slotStart: number): boolean {
+  return slotStart < match.end && slotStart + SLOT_MS > match.start;
 }
 
 function scaled(tokens: TokenRecord, factor: number): TokenRecord {
@@ -750,7 +775,7 @@ function scaled(tokens: TokenRecord, factor: number): TokenRecord {
 // The longest folder key that a window holds and that the row's folder key
 // equals or starts with, followed by "-". The folder key has at most 200
 // characters.
-function longestKnownKey(byFolder: ReadonlyMap<string, readonly Acc[]>, folder: string): string | null {
+function longestKnownKey(byFolder: ReadonlyMap<string, readonly FolderMatch[]>, folder: string): string | null {
   if (byFolder.has(folder)) return folder;
   for (let index = folder.length - 1; index >= 1; index -= 1) {
     if (folder[index] === "-" && byFolder.has(folder.slice(0, index))) return folder.slice(0, index);
@@ -758,17 +783,91 @@ function longestKnownKey(byFolder: ReadonlyMap<string, readonly Acc[]>, folder: 
   return null;
 }
 
-// The windows of a row: those on its longest known folder key that cover its
-// slot. When none covers it, nobody gets it. A shorter key is never a fallback:
-// the key of a sibling folder (p1-x) is the key of a sub folder of p1 as well,
-// and the sibling's own windows are the better owner of its rows.
-function matchingWindows(byFolder: ReadonlyMap<string, readonly Acc[]>, row: BucketRow): Acc[] {
-  const key = longestKnownKey(byFolder, row.folderKey);
-  return key === null ? [] : (byFolder.get(key) ?? []).filter((acc) => covers(acc.window, row.slot));
-}
-
 function roundedTotals(columns: readonly number[]): TokenTotals {
   return totalsOf(columns.map((value) => Math.round(value)));
+}
+
+// A late session can reduce a frozen window's share of a slot. Its saved
+// cost cannot change. Limit the new shares to what the group still has.
+function reserveFrozen(group: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
+  const saved = group.map(({ window }) => history.get(windowId(window.label, window.start)));
+  for (const route of ["claude", "codex", "proxy", "kimi"] as const) {
+    const shares = group.map((acc) => route === "kimi" ? acc.kimi : acc.routes.get(route)?.total);
+    const costs = saved.map((entry) => isSubscriptionRoute(route) ? entry?.totals[route] : entry?.routes[route]);
+    TOKEN_BUCKETS.forEach((bucket, column) => {
+      let reserved = 0;
+      let available = 0;
+      for (const [i, share] of shares.entries()) {
+        const amount = share?.[column] ?? 0;
+        if (saved[i] === undefined) available += amount;
+        else reserved += (costs[i]?.[bucket] ?? 0) - amount;
+      }
+      if (available === 0) return;
+      const factor = Math.max(0, 1 - Math.max(0, reserved) / available);
+      let sum = 0;
+      for (const [i, share] of shares.entries()) {
+        if (!share || saved[i] !== undefined) continue;
+        const next = sum + (share[column] ?? 0) * factor;
+        share[column] = Math.round(next) - Math.round(sum);
+        sum = next;
+      }
+    });
+  }
+}
+
+// Windows that can claim the same rows belong to one cost group.
+class CostGroups {
+  readonly #parents = new Map<Acc, Acc>();
+  readonly #sizes = new Map<Acc, number>();
+
+  #root(acc: Acc): Acc {
+    for (let i = 0; i < this.#parents.size; i += 1) {
+      const parent = this.#parents.get(acc);
+      if (parent === undefined) break;
+      const grandparent = this.#parents.get(parent);
+      if (grandparent === undefined) return parent;
+      this.#parents.set(acc, grandparent);
+      acc = grandparent;
+    }
+    return acc;
+  }
+
+  join(a: Acc, b: Acc): void {
+    const left = this.#root(a);
+    const right = this.#root(b);
+    if (left === right) return;
+    const lSize = this.#sizes.get(left) ?? 1;
+    const rSize = this.#sizes.get(right) ?? 1;
+    const [root, child] = lSize >= rSize ? [left, right] : [right, left];
+    this.#parents.set(child, root);
+    this.#sizes.delete(child);
+    this.#sizes.set(root, lSize + rSize);
+  }
+
+  reserve(accs: readonly Acc[], history: ReadonlyMap<string, TaskEntry>): void {
+    const groups = new Map<Acc, Acc[]>();
+    for (const acc of accs) {
+      if (!this.#parents.has(acc) && !this.#sizes.has(acc)) continue;
+      const root = this.#root(acc);
+      const group = groups.get(root) ?? [];
+      group.push(acc);
+      groups.set(root, group);
+    }
+    for (const group of groups.values()) reserveFrozen(group, history);
+  }
+}
+
+// A frozen task on a shorter prefix can already hold this row's cost.
+function joinFrozenPrefixes(
+  groups: CostGroups, longest: string, slotStart: number, first: Acc, frozenByFolder: ReadonlyMap<string, readonly FolderMatch[]>,
+): void {
+  if (frozenByFolder.size === 0) return;
+  for (let index = longest.length - 1; index >= 1; index -= 1) {
+    if (longest[index] !== "-") continue;
+    for (const frozen of frozenByFolder.get(longest.slice(0, index)) ?? []) {
+      if (covers(frozen, slotStart)) groups.join(first, frozen.acc);
+    }
+  }
 }
 
 // The tokens of each window, in the order of `windows`. A row that several
@@ -780,6 +879,7 @@ export function attribute(
   windows: readonly TaskWindow[],
   rows: readonly BucketRow[],
   slots: PeriodSlots = NO_PERIOD_SLOTS,
+  madeHistory?: ReadonlyMap<string, TaskEntry>,
 ): readonly WindowUsage[] {
   const accs = windows.map(
     (window): Acc => ({
@@ -789,24 +889,45 @@ export function attribute(
       shared: false,
     }),
   );
-  const byFolder = new Map<string, Acc[]>();
+  const byFolder = new Map<string, FolderMatch[]>();
+  // Round made shares once per group, also when there is no history.
+  const groups = madeHistory !== undefined || windows.some((w) => w.folderTimes !== undefined) ? new CostGroups() : null;
+  const frozenByFolder = new Map<string, FolderMatch[]>();
   for (const acc of accs) {
-    for (const key of new Set(acc.window.folderKeys)) {
+    const { window } = acc;
+    const frozen = madeHistory?.has(windowId(window.label, window.start)) === true;
+    for (const key of new Set(window.folderKeys)) {
+      const { start, end } = window.folderTimes?.get(key) ?? window;
+      const match = { acc, start, end: end ?? Number.POSITIVE_INFINITY };
       const list = byFolder.get(key) ?? [];
-      list.push(acc);
+      list.push(match);
       byFolder.set(key, list);
+      if (frozen) {
+        const saved = frozenByFolder.get(key) ?? [];
+        saved.push(match);
+        frozenByFolder.set(key, saved);
+      }
     }
   }
   for (const row of rows) {
     const { provider } = row;
     if (provider !== "proxy" && !isSubscriptionRoute(provider)) continue;
     if (row.folderKey === UNKNOWN_FOLDER) continue;
-    const matched = matchingWindows(byFolder, row);
-    if (matched.length === 0) continue;
+    // A shorter key is not a fallback when no window on the longest key covers the slot.
+    const key = longestKnownKey(byFolder, row.folderKey);
+    if (key === null) continue;
+    const slotStart = row.slot * SLOT_MS;
+    const matched = byFolder.get(key)?.filter((match) => covers(match, slotStart)) ?? [];
+    const first = matched[0]?.acc;
+    if (first === undefined) continue;
+    if (groups !== null) {
+      for (let i = 1; i < matched.length; i += 1) groups.join(first, matched[i]!.acc);
+      joinFrozenPrefixes(groups, key, slotStart, first, frozenByFolder);
+    }
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
     const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
-    for (const acc of matched) {
+    for (const { acc } of matched) {
       let columns = acc.routes.get(provider);
       if (columns === undefined) {
         columns = { total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() } };
@@ -818,6 +939,7 @@ export function attribute(
       if (matched.length > 1) acc.shared = true;
     }
   }
+  groups?.reserve(accs, madeHistory ?? new Map());
   return accs.map((acc) => {
     const claude = routeUsage(acc.routes.get("claude"));
     const codex = routeUsage(acc.routes.get("codex"));
@@ -837,11 +959,12 @@ export function attribute(
 
 // Ended more than the freeze delay ago, and not in the history yet. A reopened
 // item has a new start, so it is a new window.
-function dueWindows(input: Pick<FreezeInput, "windows" | "history" | "nowMs">): readonly TaskWindow[] {
+function dueWindows(input: Omit<FreezeInput, "rows">): readonly TaskWindow[] {
   const frozen = new Set(input.history.map((entry) => windowId(entry.label, entry.start)));
-  return input.windows.filter(
-    (w) => w.end !== null && input.nowMs - w.end > TASK_FREEZE_DELAY_MS && !frozen.has(windowId(w.label, w.start)),
-  );
+  // A made window ends one millisecond after its last row. Start the extra wait at the close.
+  const delay = input.madeIncomplete ? TASK_FREEZE_DELAY_MS + MADE_INCOMPLETE_WAIT_MS - 1 : TASK_FREEZE_DELAY_MS;
+  return input.windows.filter((w) => w.end !== null && input.nowMs - w.end > delay &&
+    !input.attributionOnly?.has(w) && !frozen.has(windowId(w.label, w.start)));
 }
 
 function entryOf(usage: WindowUsage): TaskEntry | null {
@@ -865,36 +988,58 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   const due = new Set(dueWindows(input));
   if (due.size === 0) return [];
   const entries: TaskEntry[] = [];
-  for (const usage of attribute(input.windows, input.rows)) {
+  const madeHistory = input.attributionOnly === undefined ? undefined
+    : new Map(input.history.map((entry) => [windowId(entry.label, entry.start), entry]));
+  for (const usage of attribute(input.windows, input.rows, NO_PERIOD_SLOTS, madeHistory)) {
     const entry = due.has(usage.window) ? entryOf(usage) : null;
     if (entry !== null) entries.push(entry);
   }
   return entries.sort((a, b) => a.end - b.end);
 }
 
-// Freezes the due windows into tasks.jsonl. It does nothing while the scan has
-// a backlog. The history keeps the newest TASK_HISTORY_MAX entries.
+// Write due windows to tasks.jsonl when the scan permits a freeze.
+// Keep the newest TASK_HISTORY_MAX entries.
 export function freezeTasks(
   dataDir: string,
   nowMs: number,
-  scanComplete: boolean,
+  canFreeze: boolean,
   deps: FsDeps = defaultDeps(),
-): Result<FreezeReport, StoreError> {
-  const stored = loadTaskWindows(dataDir, deps);
+  options: FreezeOptions = {},
+): Result<FreezeResult, CollectError> {
+  const { lock, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
+  const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
-  const history = loadTaskHistory(dataDir, deps);
+  const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
-  const input = { windows: stored.value.windows, history: history.value.entries, nowMs };
-  if (!scanComplete || dueWindows(input).length === 0) return ok({ frozen: 0, total: history.value.entries.length });
+  const entries = history.value.entries;
+  const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
+  const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
+  const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
+  const input = { windows, history: entries, nowMs, ...(made ? { attributionOnly, madeIncomplete: madeIncomplete === true } : {}) };
+  if (!canFreeze || dueWindows(input).length === 0) {
+    return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
+  }
 
-  const rows = loadBucketRows(dataDir, nowMs, deps);
+  const rows = preloaded === undefined ? loadBucketRows(dataDir, nowMs, deps) : ok(preloaded.rows);
   if (!rows.ok) return rows;
   const fresh = freezeDue({ ...input, rows: rows.value });
-  const all = [...history.value.entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
+  const all = [...entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
+  let frozen = fresh.length;
+  // In made mode, a span that does not enter history has not frozen.
+  if (stored.value.windows.length === 0 && entries.length + fresh.length > TASK_HISTORY_MAX) {
+    const retained = new Set(all);
+    frozen = fresh.filter((entry) => retained.has(entry)).length;
+    if (frozen === 0) return ok({ frozen, total: entries.length, history: entries, featuresRefused });
+  }
   const text = `${all.map(entryLine).join("\n")}\n`;
-  const wrote = putFile(dataDir, TASK_HISTORY_FILE, text, FILE_CAPS.tasks, deps);
-  if (!wrote.ok) return wrote;
-  return ok({ frozen: fresh.length, total: all.length });
+  if (Buffer.byteLength(text, "utf8") > FILE_CAPS.tasks) return failure("internal_error", TASK_HISTORY_FILE);
+  if (lock !== undefined) {
+    const held = refreshCollectLock(lock, deps);
+    if (!held.ok) return held;
+  }
+  const wrote = writeAtomic(join(dataDir, TASK_HISTORY_FILE), text, deps);
+  if (!wrote.ok) return failure("internal_error", TASK_HISTORY_FILE);
+  return ok({ frozen, total: all.length, history: all, featuresRefused });
 }
 
 // ---------------------------------------------------------------------------

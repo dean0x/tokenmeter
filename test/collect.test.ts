@@ -42,6 +42,7 @@ import {
   SLOT_MS,
   STATUS_OUTPUT_MAX_BYTES,
   weighted,
+  windowId,
 } from "../src/core.ts";
 import { loadBucketRows, readAnalysis } from "../src/analysis.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
@@ -81,6 +82,8 @@ import { quotaMonthFile, storeCodexQuota } from "../src/quota.ts";
 import { periodsOf } from "../src/rollup.ts";
 import { CLAUDE_PARSER_REV, CODEX_INITIAL_STATE, type CodexQuotaSample, stepCodexRow } from "../src/sources.ts";
 import { buildStatus } from "../src/status.ts";
+import { MADE_TASKS_FILE, loadMadeRecords, madeWindows } from "../src/made-tasks.ts";
+import { attribute } from "../src/tasks.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -1093,6 +1096,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
   const fixed = {
     [STORE_FILE]: '{"version":2}',
     [LEDGER_FILE]: '{"version":2,"files":{}}',
+    [MADE_TASKS_FILE]: '{"version":2,"records":[]}',
     "days.json": '{"version":2,"marks":{},"days":{}}',
     "account-usage.json": "{}",
     "config.json": "{}",
@@ -1119,7 +1123,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 252);
+  assert.equal(readdirSync(w.data).length, 253);
   assert.ok(openTestStore(w).needsBackfill);
 });
 
@@ -2151,6 +2155,497 @@ function rewriteLedgerEntry(
   writeFileSync(ledgerPath, JSON.stringify(ledger), { mode: 0o600 });
 }
 
+const MADE = { mode: "make", frozen: new Set<string>(), repo: null } as const;
+const NO_REPO_RESULTS = { found: 0, none: 0, refused: 0, skipped: 0 };
+
+function madeRepo(w: World) {
+  const cwd = w.sb.path("home", "repo");
+  const git = join(cwd, ".git");
+  mkdirSync(git, { recursive: true });
+  const probes: string[] = [];
+  const repo = { home: w.sb.home, fs: {
+    lstat(path: string) {
+      assert.ok(path === w.sb.home || path.startsWith(`${w.sb.home}/`), "repo probe left the sandbox home");
+      if (path === git) probes.push(path);
+      return lstatEntry(path);
+    },
+    openSmall() { return assert.fail("unexpected repo file read"); },
+  } };
+  return { cwd, git, made: { ...MADE, repo }, probes };
+}
+
+function madeRecords(w: World) {
+  const made = loadMadeRecords(w.data, DEPS);
+  assert.equal(made.state, "ready");
+  return made.records;
+}
+
+function madeUsage(w: World) {
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const folders = new Map(rows.map(({ folderKey }) => [fileKeyOf(folderKey), folderKey]));
+  const { entries } = madeWindows(madeRecords(w), folders, NOW);
+  return attribute(entries.map(({ window }) => window), rows);
+}
+
+test("Claude parent and subagent use one fixed start and repeat copies do not extend it", (t) => {
+  const w = makeWorld(t);
+  const parent = claudeFile(w, "parent");
+  const child = join(w.claude, PROJECT, "parent", "subagents", "agent.jsonl");
+  const at = "2026-11-03T08:01:00Z";
+  const { cwd, git, made, probes } = madeRepo(w);
+  const first = claudeLines({ id: "first", at, cwd });
+  put(parent, claudeLines({ id: "later", at: minuteIso(at, 10), cwd }));
+  put(child, first, NOW - 10 * MINUTE_MS);
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 1, repo: { ...NO_REPO_RESULTS, found: 1 } });
+  assert.deepEqual(madeRecords(w), [{
+    key: fileKeyOf(parent), folders: [{ key: fileKeyOf(cwd.replaceAll(/[^A-Za-z0-9-]/g, "-")),
+      first: Date.parse(at), last: Date.parse(minuteIso(at, 10)) }],
+    start: Date.parse(at), last: Date.parse(minuteIso(at, 10)), repo: "repo", frozen: false,
+  }]);
+  assert.deepEqual(probes, [git]);
+  put(claudeFile(w, "copy"), first);
+  put(join(w.claude, PROJECT, "parent", "subagents", "copy.jsonl"),
+    claudeLines({ id: "later", at: minuteIso(at, 20), cwd }));
+  append(parent, claudeLines({ id: "before", at: minuteIso(at, -1), cwd }));
+  const repeat = passOk(w, { made });
+  assert.equal(repeat.rows.repeats, 2);
+  assert.partialDeepStrictEqual(repeat.made, { added: 0, repo: NO_REPO_RESULTS });
+  assert.deepEqual(probes, [git]);
+  assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]),
+    [[Date.parse(at), Date.parse(minuteIso(at, 10))]]);
+});
+
+test("one Claude session takes all tokens when it enters a subfolder and returns", (t) => {
+  const w = makeWorld(t);
+  const parent = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  put(parent, ["/work/parent", "/work/parent/sub", "/work/parent"].map((cwd, i) =>
+    claudeLines({ id: `row-${i}`, at: minuteIso(at, i * 40), cwd, input: 10, output: 1 })).join(""));
+  passOk(w, { made: MADE });
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const folders = new Map(rows.map(({ folderKey }) => [fileKeyOf(folderKey), folderKey]));
+  const { entries } = madeWindows(madeRecords(w), folders, NOW);
+  assert.deepEqual(attribute(entries.map(({ window }) => window), rows).map(({ totals: { claude } }) =>
+    [claude.input, claude.output]), [[30, 3]]);
+});
+
+test("collect counts each row that exceeds the span folder cap", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:01:00Z";
+  put(claudeFile(w, "session"), Array.from({ length: 18 }, (_, i) =>
+    claudeLines({ id: `row-${i}`, at: minuteIso(at, i), cwd: `/work/folder${Math.min(i, 16)}` })).join(""));
+  const report = passOk(w, { made: MADE });
+  assert.partialDeepStrictEqual(report.made, { added: 1, skipped: 0, folderSkipped: 2 });
+  assert.equal(report.rows.counted, 18);
+  assert.equal(madeRecords(w)[0]?.last, Date.parse(minuteIso(at, 17)));
+});
+
+test("a quiet gap between a Claude parent and subagent splits one session without shared tokens", (t) => {
+  const w = makeWorld(t);
+  const parent = claudeFile(w, "parent");
+  const child = join(w.claude, PROJECT, "parent", "subagents", "agent.jsonl");
+  const at = "2026-11-03T08:01:00Z";
+  const next = minuteIso(at, 120);
+  put(parent, claudeLines({ id: "early", at, input: 11, output: 3 }));
+  put(child, claudeLines({ id: "late", at: next, input: 23, output: 5 }));
+  assert.partialDeepStrictEqual(passOk(w, { made: MADE }).made, { added: 2, complete: true });
+
+  const records = madeRecords(w);
+  const key = fileKeyOf(parent);
+  const folder = fileKeyOf(PROJECT);
+  assert.deepEqual(records.map((r) => [r.key, r.folders, r.start, r.last]), [
+    [key, [{ key: folder, first: Date.parse(at), last: Date.parse(at) }], Date.parse(at), Date.parse(at)],
+    [key, [{ key: folder, first: Date.parse(next), last: Date.parse(next) }], Date.parse(next), Date.parse(next)],
+  ]);
+  const { entries } = madeWindows(records, new Map([[folder, PROJECT]]), NOW);
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const usage = attribute(entries.map(({ window }) => window), rows);
+  assert.deepEqual(usage.map(({ window, totals: { claude }, shared }) => [window.start, claude.input, claude.output, shared]), [
+    [Date.parse(at), 11, 3, false], [Date.parse(next), 23, 5, false],
+  ]);
+  assert.equal(usage.reduce((sum, { totals: { claude } }) => sum + claude.input + claude.output, 0),
+    rows.reduce((sum, { tokens }) => sum + tokens.input + tokens.output, 0));
+});
+
+test("Claude replay keeps its old extent across passes and excludes appended repeats", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "old");
+  const a = claudeLines({ id: "a", at: "2026-11-03T07:00:00Z" });
+  const b = claudeLines({ id: "b", at: "2026-11-03T09:00:00Z" });
+  put(path, a + b);
+  passOk(w);
+  assert.equal(existsSync(join(w.data, MADE_TASKS_FILE)), false);
+  rewriteLedgerEntry(w, path, (entry) => ({ ...entry, rev: 2 }));
+  append(path, claudeLines({ id: "b", at: "2026-11-03T09:10:00Z" }));
+
+  const first = passOk(w, { made: MADE, budget: { ...BIG_BUDGET, bytes: Buffer.byteLength(a) } });
+  assert.ok(first.backlogBytes > 0);
+  assert.equal(first.made?.complete, false);
+  assert.equal(first.made?.added, 1);
+  assert.equal(openTestStore(w).ledgerGet(fileKeyOf(path))?.replayEnd, Buffer.byteLength(a + b));
+
+  const next = passOk(w, { made: MADE });
+  assert.deepEqual(next.made, { added: 1, skipped: 0, folderSkipped: 0, refused: 0, complete: true,
+    backlogBytes: 0, logsUnavailable: false, repo: NO_REPO_RESULTS });
+  assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]), [
+    [Date.parse("2026-11-03T07:00:00Z"), Date.parse("2026-11-03T07:00:00Z")],
+    [Date.parse("2026-11-03T09:00:00Z"), Date.parse("2026-11-03T09:00:00Z")],
+  ]);
+  assert.equal(openTestStore(w).ledgerGet(fileKeyOf(path))?.replayEnd, undefined);
+});
+
+test("Claude replay assigns old copies to one effective location across budget cuts", (t) => {
+  const at = "2026-11-03T08:01:00Z";
+  const original = claudeLines({ id: "original", at, output: 10 });
+  const other = claudeLines({ id: "original", at, cwd: "/work/beta", output: 20 });
+  for (const reverse of [false, true]) {
+    const w = makeWorld(t);
+    const a = claudeFile(w, "parent");
+    const b = claudeFile(w, "copy");
+    const c = claudeFile(w, "other", "-work-beta");
+    put(a, original, NOW - 1);
+    put(b, original, NOW - 2);
+    put(c, other, NOW - 3);
+    passOk(w);
+    for (const path of [a, b, c]) rewriteLedgerEntry(w, path, (entry) => ({ ...entry, rev: 2 }));
+    if (reverse) {
+      touch(c, NOW - 1);
+      touch(a, NOW - 4);
+    }
+    passOk(w, { made: MADE, budget: { ...BIG_BUDGET, bytes: Buffer.byteLength(original) } });
+    passOk(w, { made: MADE });
+    assert.deepEqual(madeRecords(w).map(({ key, folders }) => [key, ...folders]), [
+      [fileKeyOf(reverse ? b : a), { key: fileKeyOf(PROJECT), first: Date.parse(at), last: Date.parse(at) }],
+    ]);
+    assert.deepEqual(madeUsage(w).map(({ totals: { claude } }) => [claude.input, claude.output]), [[1, 20]]);
+  }
+});
+
+test("a Claude replacement in an earlier slot adds its folder to the same span", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  const last = minuteIso(at, 40);
+  put(path, claudeLines({ id: "anchor", at, input: 11, output: 3 },
+    { id: "edit", at: last, input: 13, output: 5 }));
+  passOk(w, { made: MADE });
+  append(path, claudeLines({ id: "edit", at: minuteIso(at, 20), cwd: "/work/beta", input: 23, output: 7 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeUsage(w).map(({ window, totals: { claude } }) =>
+    [window.start, window.end, window.folderKeys, claude.input, claude.output]), [
+    [Date.parse(at), Date.parse(last) + 1, [PROJECT, "-work-beta"], 34, 10],
+  ]);
+});
+
+test("a Claude copy with more output in a later slot adds no span", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  put(path, claudeLines({ id: "edit", at, input: 11, output: 3 }));
+  passOk(w, { made: MADE });
+  append(path, claudeLines({ id: "edit", at: minuteIso(at, 120), input: 23, output: 7 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeUsage(w).map(({ window, totals: { claude } }) =>
+    [window.start, window.end, claude.input, claude.output]), [[Date.parse(at), Date.parse(at) + 1, 23, 7]]);
+});
+
+test("Claude replay gives the earlier session its span even when it reads the later copy first", (t) => {
+  const w = makeWorld(t);
+  const original = claudeFile(w, "original");
+  const copy = claudeFile(w, "copy");
+  const at = "2026-11-03T08:01:00Z";
+  put(original, claudeLines({ id: "edit", at, input: 11, output: 3 }), NOW - 2 * MINUTE_MS);
+  put(copy, claudeLines({ id: "edit", at: minuteIso(at, 120), input: 11, output: 3 }), NOW - MINUTE_MS);
+  passOk(w);
+  for (const path of [original, copy]) rewriteLedgerEntry(w, path, (entry) => ({ ...entry, rev: 2 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeRecords(w).map(({ key, start }) => [key, start]), [[fileKeyOf(original), Date.parse(at)]]);
+  assert.deepEqual(madeUsage(w).map(({ totals: { claude } }) => [claude.input, claude.output]), [[11, 3]]);
+});
+
+for (const first of ["parent", "child"] as const) {
+  test(`a copied Codex event goes to the parent span when the ${first} file is read first`, (t) => {
+    const w = makeWorld(t);
+    const parent = codexFile(w, "parent");
+    const child = codexFile(w, "child");
+    const at = "2026-11-03T06:01:00Z";
+    const copyAt = minuteIso(at, 120);
+    const ownAt = minuteIso(copyAt, 1);
+    const parentFirst = first === "parent";
+    put(parent, codexMeta(at, "parent", "/work/alpha") + codexEvent({ at, n: 1 }), NOW - (parentFirst ? 1 : 2) * MINUTE_MS);
+    put(child, codexMeta(copyAt, "child", "/work/beta") + codexEvent({ at: copyAt, n: 1 }) + codexEvent({ at: ownAt, n: 2 }),
+      NOW - (parentFirst ? 2 : 1) * MINUTE_MS);
+
+    const report = passOk(w, { made: MADE });
+    assert.equal(report.rows[parentFirst ? "repeats" : "moved"], 1);
+    const childStart = Date.parse(parentFirst ? ownAt : copyAt);
+    assert.deepEqual(madeRecords(w).map(({ key, start }) => [key, start]), [
+      [fileKeyOf(parent), Date.parse(at)], [fileKeyOf(child), childStart],
+    ]);
+    assert.deepEqual(madeUsage(w).map(({ window, totals: { codex } }) =>
+      [window.start, window.folderKeys, codex.input, codex.cacheRead, codex.output]), [
+      [Date.parse(at), [PROJECT], 91, 10, 5], [childStart, ["-work-beta"], 92, 10, 5],
+    ]);
+  });
+}
+
+test("only new Codex files capture and the mark survives a metadata-only pass", (t) => {
+  const w = makeWorld(t);
+  const legacy = codexFile(w, "legacy");
+  const parent = codexFile(w, "parent-new");
+  const child = codexFile(w, "child-new");
+  const at = "2026-11-03T08:00:00Z";
+  const { cwd, git, made, probes } = madeRepo(w);
+  put(legacy, codexMeta(at, "legacy", cwd) + codexEvent({ at, n: 1 }));
+  passOk(w);
+  assert.equal(openTestStore(w).ledgerGet(fileKeyOf(legacy))?.made, undefined);
+  put(parent, codexMeta(at, "parent", cwd));
+  passOk(w, { made: MADE });
+  assert.equal(openTestStore(w).ledgerGet(fileKeyOf(parent))?.made, true);
+  append(legacy, codexEvent({ at, n: 2 }));
+  append(parent, codexEvent({ at, n: 3 }));
+  assert.equal(passOk(w, { made: MADE }).made?.added, 1);
+  append(parent, codexEvent({ at: minuteIso(at, 120), n: 4 }));
+  put(child, codexMeta(at, "child", cwd) + codexEvent({ at, n: 5 }));
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 2, repo: { ...NO_REPO_RESULTS, found: 2 } });
+  const records = madeRecords(w);
+  assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(parent)).map(({ repo }) => repo), [null, "repo"]);
+  assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(child)).map(({ repo }) => repo), ["repo"]);
+  assert.deepEqual(probes, [git]);
+  assert.equal(readFileSync(join(w.data, LEDGER_FILE), "utf8").includes(cwd), false);
+});
+
+function passWithCodexOpens(
+  t: TestContext, w: World, path: string, made: NonNullable<CollectInput["made"]>, refuseMetadata = false,
+) {
+  let opens = 0;
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[0] === path) {
+      opens += 1;
+      if (opens > 1 && refuseMetadata) throw Object.assign(new Error("read refused"), { code: "EACCES" });
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const report = passOk(w, { made });
+    return { report, opens };
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test("a resumed Codex scan recovers the repo and later spans reuse it", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "resume");
+  const at = "2026-11-03T08:00:00Z";
+  const { cwd, git, made, probes } = madeRepo(w);
+  const meta = codexMeta(at, "resume", cwd);
+  put(path, meta);
+  assert.equal(passOk(w, { made }).made?.added, 0);
+  assert.equal(ledgerOffset(w, path), Buffer.byteLength(meta));
+  assert.deepEqual(probes, []);
+
+  const event = codexEvent({ at, n: 1 });
+  append(path, event);
+  const { report, opens } = passWithCodexOpens(t, w, path, made);
+  assert.deepEqual(madeRecords(w).map(({ repo }) => repo), ["repo"]);
+  assert.equal(opens, 2);
+  assert.equal(report.rows.counted, 1);
+  assert.equal(report.bytesRead, Buffer.byteLength(event));
+  assert.equal(ledgerOffset(w, path), Buffer.byteLength(meta + event));
+  assert.equal(readFileSync(join(w.data, LEDGER_FILE), "utf8").includes(cwd), false);
+  assert.equal(readFileSync(join(w.data, MADE_TASKS_FILE), "utf8").includes(cwd), false);
+
+  append(path, codexEvent({ at: minuteIso(at, 120), n: 2 }));
+  assert.equal(passWithCodexOpens(t, w, path, made).opens, 1);
+  assert.deepEqual(madeRecords(w).map(({ repo }) => repo), ["repo", "repo"]);
+  assert.deepEqual(probes, [git]);
+});
+
+for (const mode of ["make", "clear"] as const) {
+  test(`a resumed Codex scan does not reread metadata with no repo lookup in ${mode} mode`, (t) => {
+    const w = makeWorld(t);
+    const path = codexFile(w, "no-lookup");
+    const at = "2026-11-03T08:00:00Z";
+    const { cwd, made, probes } = madeRepo(w);
+    put(path, codexMeta(at, "no-lookup", cwd));
+    passOk(w, { made });
+    append(path, codexEvent({ at, n: 1 }));
+    const { report, opens } = passWithCodexOpens(t, w, path, mode === "make" ? MADE : { mode, repo: null });
+    assert.equal(opens, 1);
+    assert.equal(report.rows.counted, 1);
+    assert.deepEqual(madeRecords(w).map(({ repo }) => repo), mode === "make" ? [null] : []);
+    assert.deepEqual(probes, []);
+  });
+}
+
+for (const kind of ["unreadable", "too long", "not metadata"] as const) {
+  test(`a resumed Codex scan counts tokens but saves no repo if the first line is ${kind}`, (t) => {
+    const w = makeWorld(t);
+    const path = codexFile(w, "no-header");
+    const at = "2026-11-03T08:00:00Z";
+    const { cwd, made, probes } = madeRepo(w);
+    const meta = codexMeta(at, "no-header", cwd);
+    let prefix = meta;
+    if (kind === "too long") prefix = " ".repeat(128 * 1024) + meta;
+    if (kind === "not metadata") prefix = codexTurn(at, "gpt-5.1") + meta;
+    put(path, prefix);
+    passOk(w, { made });
+
+    const events = codexEvent({ at, n: 1 }) + codexEvent({ at: minuteIso(at, 120), n: 2 });
+    append(path, events);
+    const { report, opens } = passWithCodexOpens(t, w, path, made, kind === "unreadable");
+    assert.equal(opens, 2);
+    assert.equal(report.unreadable, 0);
+    assert.partialDeepStrictEqual(report.rows, { counted: 2, skipped: {}, badJson: 0, skippedLong: 0 });
+    assert.equal(report.bytesRead, Buffer.byteLength(events));
+    assert.equal(ledgerOffset(w, path), Buffer.byteLength(prefix + events));
+    assert.deepEqual(Object.values(totals(w)).sort(), [[91, 0, 0, 10, 5], [92, 0, 0, 10, 5]]);
+    assert.deepEqual(madeRecords(w).map(({ repo }) => repo), [null, null]);
+    assert.deepEqual(probes, []);
+  });
+}
+
+test("a row without a folder gives no record and a capped walk is incomplete", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  put(claudeFile(w, "no-folder"), claudeLines({ id: "no-folder", at, cwd: "" }));
+  assert.equal(passOk(w, { made: MADE }).made?.complete, true);
+  assert.deepEqual(madeRecords(w), []);
+  put(claudeFile(w, "second"), claudeLines({ id: "second", at }));
+  assert.equal(passOk(w, { made: MADE, maxFilesPerPass: 1 }).made?.complete, false);
+});
+
+test("an unreadable subagent file makes the session scan incomplete", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  put(claudeFile(w, "parent"), claudeLines({ id: "parent", at }));
+  const child = join(dirname(claudeFile(w, "parent")), "parent", "subagents", "agent-child.jsonl");
+  put(child, claudeLines({ id: "child", at }));
+  chmodSync(child, 0o000);
+
+  const report = passOk(w, { made: MADE });
+  assert.equal(report.unreadable, 1);
+  assert.equal(report.backlogBytes, 0);
+  assert.equal(report.made?.complete, false);
+});
+
+test("capture accepts the same row times as the scan after a backfill", (t) => {
+  const w = makeWorld(t);
+  const at = NOW + 2 * MINUTE_MS;
+  put(claudeFile(w, "recent"), claudeLines({ id: "recent", at: new Date(at).toISOString() }));
+  let calls = 0;
+  const report = passOk(w, { made: MADE }, { ...DEPS, nowMs: () => calls++ === 0 ? NOW : at });
+  assert.equal(report.rows.counted, 1);
+  assert.equal(madeRecords(w)[0]?.start, at);
+});
+
+test("a committed history ID protects a frozen span before late rows apply", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "late");
+  const at = "2026-11-03T08:00:00Z";
+  put(path, claudeLines({ at, id: "first" }));
+  passOk(w, { made: MADE });
+  const start = Date.parse(at);
+  const frozen = new Set([windowId(`made:${start.toString(36)}`, start)]);
+  append(path, claudeLines({ at: minuteIso(at, 1), id: "late" }));
+  passOk(w, { made: { ...MADE, frozen } });
+  assert.deepEqual(madeRecords(w).map((r) => [r.start, r.frozen]), [[start, true], [start + MINUTE_MS, false]]);
+});
+
+for (const mode of ["make", "clear"] as const) {
+  test(`a refused made file leaves the token flush intact in ${mode} mode`, (t) => {
+    const at = "2026-11-03T08:00:00Z";
+    const cases = { damaged: "{", newer: '{"version":100}', "over cap": " ".repeat(2 * MIB + 1) };
+    for (const [kind, text] of Object.entries(cases)) {
+      const w = makeWorld(t);
+      const path = join(w.data, MADE_TASKS_FILE);
+      writeFileSync(path, text, { mode: 0o600 });
+      put(claudeFile(w, "new"), claudeLines({ at, id: "new" }));
+      const report = passOk(w, { made: { ...MADE, mode } });
+      assert.equal(report.rows.counted, 1, kind);
+      assert.deepEqual(totals(w), { [SONNET_ALPHA]: [1, 0, 0, 0, 1] }, kind);
+      assert.equal(report.made?.refused, 1, kind);
+      assert.ok(readFileSync(path, "utf8") === text, `${kind}: the file changed`);
+    }
+  });
+}
+
+test("a failed session store write leaves new rows for the next pass", (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "new"), claudeLines({ at: "2026-11-03T08:00:00Z", id: "new" }));
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (String(args[0]).includes(`.${MADE_TASKS_FILE}.`)) throw Object.assign(new Error("stage refused"), { code: "EACCES" });
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const failed = pass(w, { made: MADE });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failed.error, { code: "internal_error", file: MADE_TASKS_FILE });
+    assert.deepEqual(readdirSync(w.data), []);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(passOk(w, { made: MADE }).rows.counted, 1);
+  assert.deepEqual(totals(w), { [SONNET_ALPHA]: [1, 0, 0, 0, 1] });
+  assert.equal(madeRecords(w).length, 1);
+});
+
+test("made records and the ledger publish at the same journal commit point", (t) => {
+  for (const stopBeforeCommit of [true, false]) {
+    const w = makeWorld(t);
+    const at = "2026-11-03T08:00:00Z";
+    const path = claudeFile(w, "journal");
+    put(path, claudeLines({ at, id: "first" }));
+    passOk(w, { made: MADE });
+    const before = madeRecords(w);
+    const offset = ledgerOffset(w, path);
+    append(path, claudeLines({ at: minuteIso(at, 1), id: "second" }));
+    const fromDisk = fs.renameSync;
+    const target = join(w.data, stopBeforeCommit ? JOURNAL_FILE : MADE_TASKS_FILE);
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === target) throw Object.assign(new Error("commit stopped"), { code: "EACCES" });
+      return fromDisk(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(mustFail(pass(w, { made: MADE })).file, stopBeforeCommit ? JOURNAL_FILE : MADE_TASKS_FILE);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(madeRecords(w), before);
+    assert.equal(existsSync(join(w.data, JOURNAL_FILE)), !stopBeforeCommit);
+    if (stopBeforeCommit) assert.equal(ledgerOffset(w, path), offset);
+    else openTestStore(w);
+    assert.equal(passOk(w, { made: MADE }).rows.counted, stopBeforeCommit ? 1 : 0);
+    assert.equal(madeRecords(w)[0]?.last, Date.parse(at) + MINUTE_MS);
+    assert.ok((ledgerOffset(w, path) ?? 0) > (offset ?? 0));
+  }
+});
+
+test("clear mode empties valid records once without capturing new rows", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  const path = claudeFile(w, "new");
+  put(path, claudeLines({ at, id: "first" }));
+  passOk(w, { made: MADE });
+  const clear = { ...MADE, mode: "clear" } as const;
+  append(path, claudeLines({ at, id: "second" }));
+  assert.equal(passOk(w, { made: clear }).rows.counted, 1);
+  assert.deepEqual(madeRecords(w), []);
+  assert.equal(passOk(w, { made: clear }).filesWritten, 0);
+});
+
 test("TP-46: without a limit override collect cuts backfill at the default budget", (t) => {
   const w = makeWorld(t);
   const at = "2026-09-10T08:01:00Z";
@@ -2444,6 +2939,29 @@ test("a listing that stays incomplete still drops the ledger entries of files ol
   assert.equal(Object.keys((readJson(ledgerPath) as { files: Record<string, unknown> }).files).length, 5);
 });
 
+test("optional capture marks cannot stop a token save at the ledger cap", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "new");
+  put(path, fixtureText("codex-basic.jsonl"));
+  const plain = must(prepareDataDir(w.sb.path("plain"), DEPS));
+  const baseline = passOk(w, { dataDir: plain });
+  const current = readJson(join(plain, LEDGER_FILE)) as LedgerFile;
+  const other = { provider: "other", dev: 1, ino: 1, size: 0, offset: 0, codex: null, padding: "" };
+  const files = { [fileKeyOf("other")]: other };
+  const ledger = (body: object) => JSON.stringify({ version: 2, files: body });
+  other.padding = "x".repeat(FILE_CAPS.ledger - ledger({ ...files, ...current.files }).length);
+  const ledgerPath = join(w.data, LEDGER_FILE);
+  writeFileSync(ledgerPath, ledger(files), { mode: 0o600 });
+
+  const saved = passOk(w, { made: MADE });
+  assert.equal(saved.made?.refused, 1);
+  assert.equal(saved.rows.counted, baseline.rows.counted);
+  assert.ok(saved.rows.counted > 0);
+  assert.equal(statSync(ledgerPath).size, FILE_CAPS.ledger);
+  assert.equal(ledgerOffset(w, path), statSync(path).size);
+  assert.equal(passOk(w, { made: MADE }).rows.counted, 0);
+});
+
 test("a ledger that would pass its read cap stops the flush with store_too_large and writes nothing", (t) => {
   const w = makeWorld(t);
   for (let i = 0; i < 3; i += 1) {
@@ -2488,6 +3006,19 @@ function kimiWorld(t: TestContext) {
   putKimiWire(wire, text);
   return { w, kimi, session, wire, patch, text };
 }
+
+test("Kimi and Cursor rows count tokens but do not make records", (t) => {
+  const { w, patch } = kimiWorld(t);
+  const cursor = join(w.sb.home, ".cursor-test", "usage");
+  const leaf = join(cursor, "1234", "cursor-usage.jsonl");
+  put(leaf, fixtureText("cursor-usage.jsonl"), KIMI_AT);
+  chmodSync(leaf, 0o600);
+  const report = passOk(w, { roots: { ...patch.roots, cursor }, made: MADE }, KIMI_DEPS);
+  assert.ok(report.rows.counted > 2);
+  assert.ok(Object.keys(totals(w)).some((key) => key.includes("|cursor|")));
+  assert.equal(report.made?.added, 0);
+  assert.deepEqual(madeRecords(w), []);
+});
 
 test("TP-4 / TP-40 / TP-91: collect keeps only valid Kimi use with Cursor off", (t) => {
   const { w, patch } = kimiWorld(t);

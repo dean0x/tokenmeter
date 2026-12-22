@@ -34,6 +34,10 @@ import {
   ok,
 } from "./core.ts";
 
+export {
+  REPO_CWD_MAX_BYTES, REPO_GIT_FILE_MAX_BYTES, REPO_LOOKUPS_PER_PASS, REPO_WALK_LEVELS, type Result,
+} from "./core.ts";
+
 export type FsErrorCode =
   | "data_dir_unsafe"
   | "not_found"
@@ -61,6 +65,8 @@ const FILE_MODE = 0o600;
 const GROUP_WORLD_WRITE = 0o022;
 // Group and world bits must be clear on a data file that is read back.
 const GROUP_WORLD_BITS = 0o077;
+// The bits that stay refused when a caller permits shared read.
+const GROUP_WORLD_NON_READ = 0o033;
 const STICKY_BIT = 0o1000;
 const APP_DIR = "tokenmeter";
 const MAX_DATA_DIR_ANCESTORS = 256;
@@ -340,6 +346,7 @@ interface RegularReadOptions {
   readonly privateOnly?: boolean;
   readonly exactMode?: number | undefined;
   readonly strictCapBytes?: number | undefined;
+  readonly sharedRead?: boolean;
 }
 
 // Opens read-only without following a link and without blocking on a pipe,
@@ -352,10 +359,10 @@ export function openRegularRead(
 }
 
 export function openStrictRead(
-  path: string, deps: FsDeps = defaultDeps(), capBytes = STRICT_FILE_CAP_BYTES,
+  path: string, deps: FsDeps = defaultDeps(), capBytes = STRICT_FILE_CAP_BYTES, sharedRead = false,
 ): Result<OpenedFile, FsError> {
   if (!Number.isSafeInteger(capBytes) || capBytes < 1) return err(BAD_INPUT);
-  return openRead(path, deps, { strictCapBytes: capBytes });
+  return openRead(path, deps, { strictCapBytes: capBytes, sharedRead });
 }
 
 function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Result<OpenedFile, FsError> {
@@ -369,9 +376,10 @@ function openRead(path: string, deps: FsDeps, options: RegularReadOptions): Resu
     return stat;
   }
   const info = stat.value;
-  const { privateOnly, exactMode, strictCapBytes } = options;
+  const { privateOnly, exactMode, strictCapBytes, sharedRead } = options;
   const strict = strictCapBytes !== undefined;
-  const safe = privateOnly || strict ? isOwnPrivateFile(info, deps.uid) : info.isFile() && info.uid === deps.uid;
+  const refusedBits = sharedRead ? GROUP_WORLD_NON_READ : GROUP_WORLD_BITS;
+  const safe = isOwnFile(info, deps.uid, privateOnly || strict ? refusedBits : 0);
   if (!safe || (exactMode !== undefined && (info.mode & 0o7777) !== exactMode) || (strict && info.nlink !== 1)) {
     closeFd(fd);
     return err(UNSAFE_FILE);
@@ -398,6 +406,22 @@ function readAll(fd: number, size: number): Result<Buffer, FsError> {
   return ok(filled === size ? buffer : buffer.subarray(0, filled));
 }
 
+// Read a strict file's descriptor within the cap and close it on all paths.
+// `sharedRead` permits group and world read, for a file that another tool writes as 0644.
+export function readStrictText(
+  path: string, capBytes: number, deps: FsDeps = defaultDeps(), sharedRead = false,
+): Result<string, FsError> {
+  const opened = openStrictRead(path, deps, capBytes, sharedRead);
+  if (!opened.ok) return opened;
+  const { fd, size } = opened.value;
+  try {
+    const body = readAll(fd, size);
+    return body.ok ? ok(DECODER.decode(body.value)) : body;
+  } finally {
+    closeFd(fd);
+  }
+}
+
 // Text with invalid UTF-8 replaced. A file over the cap is refused, not cut.
 function readText(path: string, capBytes: number, deps: FsDeps, privateOnly: boolean, exactMode?: number): Result<string, FsError> {
   if (!Number.isInteger(capBytes) || capBytes < 0) return err(BAD_INPUT);
@@ -416,10 +440,16 @@ export function safeRead(path: string, capBytes: number, deps: FsDeps = defaultD
 
 type FileFailure = "missing" | "unsafe" | "too_large";
 
+type OwnerInfo = Pick<Stats, "isFile" | "uid" | "mode">;
+
+function isOwnFile(info: OwnerInfo, uid: number, refusedBits: number): boolean {
+  return info.isFile() && info.uid === uid && (info.mode & refusedBits) === 0;
+}
+
 // A regular file, owned by this user, with no group or world bits.
 // Use lstat or a no-follow descriptor to reject links.
-export function isOwnPrivateFile(info: Pick<Stats, "isFile" | "uid" | "mode">, uid: number): boolean {
-  return info.isFile() && info.uid === uid && (info.mode & GROUP_WORLD_BITS) === 0;
+export function isOwnPrivateFile(info: OwnerInfo, uid: number): boolean {
+  return isOwnFile(info, uid, GROUP_WORLD_BITS);
 }
 
 // A file that passes `isOwnPrivateFile`, the byte cap and any exact mode check.

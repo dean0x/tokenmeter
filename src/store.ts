@@ -32,6 +32,7 @@ import {
   type CommitCode,
   type CommitError,
   type PendingFile,
+  MAX_COMMIT_FILES,
   applyJournal,
   commitFiles,
   readJournal,
@@ -42,6 +43,8 @@ import {
   FOLDER_KEY_MAX,
   HORIZON_DAYS,
   LOCK_STALE_MS,
+  MADE_TASKS_FILE,
+  MADE_TASKS_MAX_BYTES,
   MODEL_TOKEN,
   type Provider,
   type Result,
@@ -92,6 +95,7 @@ export const FILE_CAPS = {
   dedupe: 64 * MIB,
   windows: 4 * MIB,
   tasks: 16 * MIB,
+  made: MADE_TASKS_MAX_BYTES,
   status: MIB,
   // Room for 800 days with 40 models and four routes per day.
   days: 8 * MIB,
@@ -172,7 +176,7 @@ export function bucketsFileName(month: string): string {
 
 // The names that a flush writes. A journal names nothing else.
 export function isStoreFileName(name: string): boolean {
-  if (name === STORE_FILE || name === LEDGER_FILE || name === DAYS_FILE || BUCKETS_NAME.test(name)) return true;
+  if (name === STORE_FILE || name === LEDGER_FILE || name === DAYS_FILE || name === MADE_TASKS_FILE || BUCKETS_NAME.test(name)) return true;
   const match = DEDUPE_NAME.exec(name);
   return match !== null && dayFromName(match[2] ?? "") !== null;
 }
@@ -244,12 +248,14 @@ export type CursorLedgerEntry = LedgerPosition & {
   readonly provider: "cursor";
   readonly codex: null;
   readonly rev?: never;
+  readonly replayEnd?: never;
+  readonly made?: never;
 };
 
 export type LedgerEntry = CursorLedgerEntry | (LedgerPosition & (
-  | { readonly provider: "claude"; readonly rev: number; readonly codex: null }
-  | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot }
-  | { readonly provider: "kimi"; readonly rev?: never; readonly codex: null }
+  | { readonly provider: "claude"; readonly rev: number; readonly codex: null; readonly replayEnd?: number; readonly made?: never }
+  | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot; readonly replayEnd?: never; readonly made?: true }
+  | { readonly provider: "kimi"; readonly rev?: never; readonly codex: null; readonly replayEnd?: never; readonly made?: never }
 ));
 
 export type StoreErrorCode = "store_corrupt" | "store_newer" | "store_too_large" | "internal_error";
@@ -261,6 +267,7 @@ export interface StoreError {
 }
 
 export type Applied = "added" | "repeat" | "replaced" | "moved" | "replaced_moved" | "bad_key";
+type ClaudeCapture = (outcome: Applied, stored: DedupeEntry, claimed: boolean) => boolean;
 
 export interface StoreRowCounters {
   readonly bad_key: number;
@@ -271,6 +278,7 @@ export interface StoreRowCounters {
 export interface FlushStats {
   readonly written: number;
   readonly pruned: number;
+  readonly madeRefused: boolean;
 }
 
 export function failure(code: StoreErrorCode, file: string): Result<never, StoreError> {
@@ -348,6 +356,7 @@ function parseDedupeDay(
   provider: Provider | LocalRoute,
   day: number,
   parsed: unknown,
+  made?: Set<string>,
 ): Result<Map<string, DedupeEntry>, StoreError> {
   const body = openVersioned(name, parsed);
   if (!body.ok) return body;
@@ -356,11 +365,18 @@ function parseDedupeDay(
   const keyPattern = { claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY }[provider];
   const keys = Object.keys(entries);
   if ((provider === "cursor" || provider === "kimi") && keys.length > LOCAL_DAY_MAX_KEYS[provider]) return failure("store_corrupt", name);
+  const marks = provider === "claude" ? body.value["made"] : undefined;
+  const bytes = Math.ceil(keys.length / 8);
+  if (marks !== undefined && (typeof marks !== "string" || marks.length !== bytes * 2 || !/^[0-9a-f]*$/.test(marks))) {
+    return failure("store_corrupt", name);
+  }
+  const bits = marks === undefined || made === undefined ? undefined : Buffer.from(marks, "hex");
   const out = new Map<string, DedupeEntry>();
-  for (const key of keys) {
+  for (const [index, key] of keys.entries()) {
     const entry = keyPattern.test(key) ? parseEntry(entries[key], day) : null;
     if (entry === null) return failure("store_corrupt", name);
     out.set(key, entry);
+    if (((bits?.[index >> 3] ?? 0) & (1 << (index & 7))) !== 0) made?.add(key);
   }
   return ok(out);
 }
@@ -370,11 +386,12 @@ function loadDedupeDay(
   provider: Provider | LocalRoute,
   day: number,
   deps: FsDeps,
+  made?: Set<string>,
 ): Result<Map<string, DedupeEntry>, StoreError> {
   const name = dedupeFileName(provider, day);
   const read = readJson(dataDir, name, FILE_CAPS.dedupe, deps);
   if (!read.ok) return read;
-  return read.value === undefined ? ok(new Map()) : parseDedupeDay(name, provider, day, read.value);
+  return read.value === undefined ? ok(new Map()) : parseDedupeDay(name, provider, day, read.value, made);
 }
 
 function parseBuckets(name: string, parsed: unknown): Result<Map<string, number[]>, StoreError> {
@@ -507,9 +524,16 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
-  if (provider === "claude") return codex === null ? { provider, ...position, rev, codex: null } : null;
+  const { replayEnd, made } = body;
+  if (provider === "claude") {
+    if (codex !== null || made !== undefined) return null;
+    if (replayEnd === undefined) return { provider, ...position, rev, codex: null };
+    if (!isCount(replayEnd) || replayEnd <= offset || replayEnd > size) return null;
+    return { provider, ...position, rev, codex: null, replayEnd };
+  }
   const snapshot = parseSnapshot(codex);
-  return snapshot === null ? null : { provider, ...position, codex: snapshot };
+  if (snapshot === null || replayEnd !== undefined || (made !== undefined && made !== true)) return null;
+  return { provider, ...position, codex: snapshot, ...(made === true ? { made } : {}) };
 }
 
 function parseLedger(parsed: unknown): Result<Map<string, StoredLedgerEntry>, StoreError> {
@@ -648,6 +672,7 @@ function cursorEntry(entry: CursorEntry): DedupeEntry {
 function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
   if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs || a.rev !== b.rev) return false;
+  if (a.replayEnd !== b.replayEnd || a.made !== b.made) return false;
   if (a.codex === null || b.codex === null) return a.codex === b.codex;
   return (
     a.codex.metaSeen === b.codex.metaSeen &&
@@ -699,6 +724,7 @@ export class Store {
   readonly #needsStoreFile: boolean;
   readonly #claude = new Map<number, Map<string, DedupeEntry>>();
   readonly #claudeDirty = new Set<number>();
+  readonly #claudeMade = new Map<number, Set<string>>();
   readonly #codex = new Map<string, DedupeEntry>();
   readonly #codexDirty = new Set<number>();
   readonly #local = { cursor: new Map<number, Map<string, DedupeEntry>>(), kimi: new Map<number, Map<string, DedupeEntry>>() };
@@ -1066,7 +1092,9 @@ export class Store {
   // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
   // proxy key also matches its entry in the UTC day before or after: the reply
   // counts once. An earlier slot on the row's own day takes the entry there.
-  applyClaude(key: string, incoming: DedupeEntry): Result<Applied, StoreError> {
+  applyClaude(
+    key: string, incoming: DedupeEntry, capture?: ClaudeCapture,
+  ): Result<Applied, StoreError> {
     const route = routeOfClaudeKey(key);
     const prepared = this.#prepareEntry(route, incoming);
     if (!prepared.ok) return prepared;
@@ -1080,11 +1108,15 @@ export class Store {
       if (!added.ok) return added;
       own.set(key, prepared.value);
       this.#claudeDirty.add(day);
+      this.#captureClaude(key, day, "added", prepared.value, capture);
       return this.#applied("added", incoming, prepared.value);
     }
     const replace = incoming[OUTPUT_INDEX] > existing[OUTPUT_INDEX];
     const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
-    if (!replace && !move) return this.#applied("repeat", incoming, prepared.value);
+    if (!replace && !move) {
+      this.#captureClaude(key, heldDay, "repeat", existing, capture);
+      return this.#applied("repeat", incoming, prepared.value);
+    }
     const merged = mergeEntries(existing, incoming, replace, move);
     const fitted = this.#foldEntry(route, merged);
     if (!fitted.ok) return fitted;
@@ -1100,8 +1132,22 @@ export class Store {
       this.#claudeDirty.add(heldDay);
     }
     this.#claudeDirty.add(mergedDay);
-    if (replace && move) return this.#applied("replaced_moved", merged, fitted.value);
-    return this.#applied(replace ? "replaced" : "moved", merged, fitted.value);
+    const outcome = move ? (replace ? "replaced_moved" : "moved") : "replaced";
+    if (move) this.#claudeMade.get(heldDay)?.delete(key);
+    this.#captureClaude(key, mergedDay, outcome, fitted.value, capture);
+    return this.#applied(outcome, merged, fitted.value);
+  }
+
+  #captureClaude(
+    key: string, day: number, outcome: Applied, stored: DedupeEntry,
+    capture: ClaudeCapture | undefined,
+  ): void {
+    if (capture === undefined) return;
+    const made = this.#claudeMade.get(day) ?? new Set<string>();
+    if (!capture(outcome, stored, made.has(key))) return;
+    made.add(key);
+    this.#claudeMade.set(day, made);
+    this.#claudeDirty.add(day);
   }
 
   // The entry of a Claude-format key for a row of UTC day `day`. A native key is
@@ -1190,8 +1236,10 @@ export class Store {
     const days = route === "claude" ? this.#claude : this.#local[route];
     const cached = days.get(day);
     if (cached !== undefined) return ok(cached);
-    const loaded = loadDedupeDay(this.#dataDir, route, day, this.#deps);
+    const made = route === "claude" ? new Set<string>() : undefined;
+    const loaded = loadDedupeDay(this.#dataDir, route, day, this.#deps, made);
     if (!loaded.ok) return loaded;
+    if (made !== undefined && made.size > 0) this.#claudeMade.set(day, made);
     days.set(day, loaded.value);
     return loaded;
   }
@@ -1273,7 +1321,7 @@ export class Store {
   // tokens in the buckets. A body over the read cap of its file would make the
   // next read give store_corrupt, so it stops the flush before anything is
   // written. Then removes expired days.
-  flush(): Result<FlushStats, StoreError> {
+  flush(madeText?: string): Result<FlushStats, StoreError> {
     const pending: PendingFile[] = [];
     const add: AddPending = (name, cap, value) => {
       const text = JSON.stringify(value);
@@ -1301,22 +1349,35 @@ export class Store {
       const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(this.#readRoutes));
       if (!added.ok) return added;
     }
+    let madeRefused = false;
     if (this.#ledgerDirty) {
       const files = Object.fromEntries([...this.#ledger].map(([key, entry]) => [key, "unread" in entry ? entry.unread : entry]));
       const added = add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files });
-      if (!added.ok) return added;
+      if (!added.ok) {
+        // Optional capture marks must not displace token offsets at the cap.
+        for (const [key, entry] of this.#ledger) {
+          if ("unread" in entry || (entry.made === undefined && entry.replayEnd === undefined)) continue;
+          const { made, replayEnd, ...position } = entry;
+          files[key] = position;
+          madeRefused = true;
+        }
+        if (!madeRefused || !add(LEDGER_FILE, FILE_CAPS.ledger, { version: STORE_VERSION, files }).ok) return added;
+      }
     }
     if (this.#needsStoreFile) {
       const added = add(STORE_FILE, FILE_CAPS.store, { version: STORE_VERSION });
       if (!added.ok) return added;
     }
 
+    madeRefused ||= madeText !== undefined &&
+      (pending.length >= MAX_COMMIT_FILES || Buffer.byteLength(madeText, "utf8") > FILE_CAPS.made);
+    if (madeText !== undefined && !madeRefused) pending.push({ name: MADE_TASKS_FILE, text: madeText });
     const committed = commitFiles(this.#dataDir, pending, this.#deps);
     if (!committed.ok) return fromCommit(committed.error);
     for (const name of this.#expired) {
       if (!removeFile(join(this.#dataDir, name)).ok) return failure("internal_error", name);
     }
-    return ok({ written: pending.length, pruned: this.#expired.length });
+    return ok({ written: pending.length, pruned: this.#expired.length, madeRefused });
   }
 
   #flushDedupeDays(
@@ -1326,11 +1387,23 @@ export class Store {
     days: ReadonlyMap<number, ReadonlyMap<string, DedupeEntry>>,
   ): Result<null, StoreError> {
     for (const day of [...dirty].sort((a, b) => a - b)) {
-      const entries = days.get(day);
-      const added = add(dedupeFileName(route, day), FILE_CAPS.dedupe, {
-        version: STORE_VERSION,
-        entries: entries === undefined ? {} : Object.fromEntries(entries),
-      });
+      const entries = days.get(day) ?? new Map<string, DedupeEntry>();
+      const name = dedupeFileName(route, day);
+      const body = { version: STORE_VERSION, entries: Object.fromEntries(entries) };
+      const made = route === "claude" ? this.#claudeMade.get(day) : undefined;
+      if (made !== undefined && made.size > 0) {
+        // One bit per key, in the order of the serialized entries.
+        const bits = Buffer.alloc(Math.ceil(entries.size / 8));
+        let index = 0;
+        for (const key of entries.keys()) {
+          if (made.has(key)) bits[index >> 3] = (bits[index >> 3] ?? 0) | (1 << (index & 7));
+          index += 1;
+        }
+        const marked = add(name, FILE_CAPS.dedupe, { ...body, made: bits.toString("hex") });
+        if (marked.ok) continue;
+        // The token body keeps its full read cap.
+      }
+      const added = add(name, FILE_CAPS.dedupe, body);
       if (!added.ok) return added;
     }
     return ok(null);

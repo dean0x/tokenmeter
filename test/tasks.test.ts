@@ -13,6 +13,8 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import { join } from "node:path";
 import {
   FEATURE_NAME_MAX,
+  LOCK_STALE_MS,
+  MADE_RECORDS_MAX,
   MAX_FEATURES,
   MAX_TAGS,
   SLOT_MS,
@@ -38,6 +40,7 @@ import {
   type SlotRange,
 } from "../src/analysis.ts";
 import { type SignalEstimate, estimateFromSignals } from "../src/estimator.ts";
+import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { FILE_CAPS, type Provider, bucketKey, isCount, slotOf } from "../src/store.ts";
 import {
   type Features,
@@ -592,6 +595,58 @@ test("a window file that is absent reads as empty", (t) => {
   assert.deepEqual(must(loadTaskHistory(dataDir)), { entries: [], featuresRefused: 0 });
 });
 
+test("plain sync counts reserved labels and tags and stores the other entries", (t) => {
+  const dataDir = prepare(t);
+  const report = must(sync(dataDir, input(
+    [win(), win({ label: "made:past" }), win({ label: "tagged", tags: { made: "0" } })],
+    [{ key: "keep", tags: {} }, { key: "made:open", tags: {} }, { key: "tagged", tags: { made: "yes" } }],
+  ), NOW));
+  assert.deepEqual(report.refused, { windows: 2, open: 2, features: 0 });
+  const stored = must(loadTaskWindows(dataDir));
+  assert.deepEqual(stored.windows.map(({ label }) => label), ["B-1"]);
+  assert.deepEqual(stored.open.map(({ key }) => key), ["keep"]);
+});
+
+test("named sync refuses the whole input for a reserved label or tag", (t) => {
+  const dataDir = prepare(t);
+  const path = join(dataDir, TASK_WINDOWS_FILE);
+  must(sync(dataDir, input([win()]), NOW, undefined, "feed"));
+  const before = readFileSync(path, "utf8");
+  const replacement = win({ label: "replacement" });
+  const cases = [
+    input([replacement, win({ label: "made:past" })]),
+    input([replacement, win({ tags: { made: "1" } })]),
+    input([replacement], [{ key: "made:open", tags: {} }]),
+    input([replacement], [{ key: "tagged", tags: { made: "1" } }]),
+  ];
+  for (const text of cases) {
+    assert.equal(code(sync(dataDir, text, NOW, undefined, "feed")), "usage_error");
+    assert.equal(readFileSync(path, "utf8"), before);
+  }
+});
+
+test("estimate counts reserved item keys and tags and keeps the other items", () => {
+  const parsed = must(parseEstimateInput(JSON.stringify({ items: [
+    { key: "keep", tags: {} },
+    { key: "made:open", tags: {} },
+    { key: "tagged", tags: { made: "1" } },
+  ] })));
+  assert.equal(parsed.refused, 2);
+  assert.deepEqual(parsed.items.map(({ key }) => key), ["keep"]);
+});
+
+test("stored windows and open items still read reserved labels and tags", (t) => {
+  const dataDir = prepare(t);
+  const window = { label: "made:old", start: T8, end: null, folderKeys: ["folder"], tags: { made: "1" } };
+  const item = { key: "made:open", tags: { made: "1" } };
+  writeFileSync(join(dataDir, TASK_WINDOWS_FILE), JSON.stringify({ version: 1, windows: [window], open: [item] }), {
+    mode: 0o600,
+  });
+  const stored = must(loadTaskWindows(dataDir));
+  assert.deepEqual(stored.windows, [{ ...window, features: {} }]);
+  assert.deepEqual(stored.open, [{ ...item, features: {} }]);
+});
+
 test("sync refuses a bad input and writes nothing", (t) => {
   const dataDir = prepare(t);
   const result = sync(dataDir, "{bad", NOW);
@@ -976,10 +1031,12 @@ test("a frozen entry counts the split with a window that is still open", () => {
   assert.equal(entry.shared, true);
 });
 
-function seed(dataDir: string, windowsText: string, rows: ReadonlyArray<readonly [number, BucketRow["provider"], string, readonly number[]]>, version = 1): void {
+type SeedRow = readonly [number, BucketRow["provider"], string, readonly number[], string?];
+
+function seed(dataDir: string, windowsText: string, rows: readonly SeedRow[], version = 1): void {
   must(sync(dataDir, windowsText, NOW));
   const body: Record<string, readonly number[]> = {};
-  for (const [ms, provider, folder, columns] of rows) body[bucketKey(slotOf(ms), provider, "m", folder)] = columns;
+  for (const [ms, provider, folder, columns, model = "m"] of rows) body[bucketKey(slotOf(ms), provider, model, folder)] = columns;
   writeFileSync(join(dataDir, "buckets-2026-11.json"), JSON.stringify({ version, rows: body }), { mode: 0o600 });
 }
 
@@ -998,15 +1055,16 @@ function seeded(t: Parameters<typeof makeSandbox>[0]): string {
 test("freezeTasks writes one history line per finished task; a second freeze adds nothing", (t) => {
   const dataDir = seeded(t);
   const first = must(freezeTasks(dataDir, FREEZE_NOW, true));
-  assert.deepEqual(first, { frozen: 1, total: 1 });
+  const history = must(loadTaskHistory(dataDir)).entries;
+  const featuresRefused = { windows: 0, history: 0 };
+  assert.deepEqual(first, { frozen: 1, total: 1, history, featuresRefused });
   const file = join(dataDir, TASK_HISTORY_FILE);
   const bytes = readFileSync(file, "utf8");
   const second = must(freezeTasks(dataDir, FREEZE_NOW + HOUR, true));
-  assert.deepEqual(second, { frozen: 0, total: 1 });
+  assert.deepEqual(second, { frozen: 0, total: 1, history, featuresRefused });
   assert.equal(readFileSync(file, "utf8"), bytes);
   assert.equal(statSync(file).mode & 0o777, 0o600);
 
-  const history = must(loadTaskHistory(dataDir)).entries;
   const entry = only(history);
   assert.equal(entry.label, "B-1");
   assert.deepEqual(entry.tags, { type: "feature" });
@@ -1017,12 +1075,188 @@ test("freezeTasks writes one history line per finished task; a second freeze add
   assert.equal(entry.totals.codex.weighted, 20);
 });
 
+test("freeze uses the preloaded rows and returns the final history and both refusal counts", (t) => {
+  const dataDir = prepare(t);
+  const saved = window({ label: "saved", start: T8 - HOUR, end: T8 });
+  const fresh = window({ label: "fresh", end: T8 + HOUR });
+  const rows = [row(T8, "-a-b", { input: 80 })];
+  const preloaded = {
+    windows: { windows: [saved, fresh], open: [], featuresRefused: 2 },
+    history: { entries: freezeDue({ windows: [saved], history: [], rows: [], nowMs: NOW }), featuresRefused: 3 },
+    rows,
+  };
+  const result = must(freezeTasks(dataDir, NOW, true, defaultDeps(), { preloaded }));
+  assert.deepEqual(result, {
+    frozen: 1,
+    total: 2,
+    history: must(loadTaskHistory(dataDir)).entries,
+    featuresRefused: { windows: 2, history: 3 },
+  });
+  assert.deepEqual(result.history.map(({ label, totals }) => [label, totals.claude.input]), [["saved", 0], ["fresh", 80]]);
+});
+
+// Keep this expectation independent of the current task reader and its limits.
+function assertHistoryFormat012(text: string): string[] {
+  assert.ok(Buffer.byteLength(text, "utf8") <= 16 * 1024 * 1024);
+  const lines = text.split("\n").filter((line) => line !== "");
+  assert.ok(lines.length <= 5_000);
+  const label = /^[A-Za-z0-9._:-]{1,64}$/;
+  const feature = /^[a-z][a-z0-9_]{0,15}$/;
+  const reserved = new Set(["elapsed_hours", "constructor", "type", "all", "none", "spent"]);
+  const whole = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const object = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const columns = (value: unknown) => Array.isArray(value) && value.length === 5 && value.every(whole);
+
+  return lines.map((line) => {
+    const entry: unknown = JSON.parse(line);
+    assert.ok(object(entry));
+    const expected = ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"];
+    if (Object.hasOwn(entry, "kimi")) expected.push("kimi");
+    assert.deepEqual(Object.keys(entry).sort(), expected.sort());
+    assert.equal(entry.version, 2);
+    assert.ok(typeof entry.label === "string" && label.test(entry.label));
+    assert.ok(whole(entry.start) && entry.start >= Date.UTC(2020, 0, 1));
+    assert.ok(whole(entry.end) && entry.end > entry.start);
+    assert.equal(typeof entry.shared, "boolean");
+    for (const route of ["claude", "codex", "proxy", "kimi"]) {
+      if (Object.hasOwn(entry, route)) assert.ok(columns(entry[route]), route);
+    }
+    assert.ok(object(entry.tags));
+    const tags = Object.entries(entry.tags);
+    assert.ok(tags.length <= 8 && tags.every(([key, value]) => label.test(key) && typeof value === "string" && label.test(value)));
+    assert.ok(object(entry.features));
+    const features = Object.entries(entry.features);
+    assert.ok(features.length <= 16 && features.every(([key, value]) =>
+      feature.test(key) && !reserved.has(key) && typeof value === "number" && value >= 0 && value <= 1e12));
+    return entry.label;
+  });
+}
+
+test("extra windows split their rows and freeze in the same line format as synced windows", (t) => {
+  const dataDir = prepare(t);
+  const synced = win({ label: "synced" });
+  seed(dataDir, input([synced]), [[T8, "claude", "-a-b", [80, 0, 0, 0, 0]]]);
+  const extraWindows = [
+    window({ label: "made:closed", end: T8 + HOUR, tags: { made: "1" } }),
+    window({ label: "made:open", end: null, tags: { made: "1" } }),
+  ];
+  const result = must(freezeTasks(dataDir, NOW, true, defaultDeps(), { extraWindows }));
+  assert.equal(result.frozen, 2);
+  assert.partialDeepStrictEqual(result.history.find(({ label }) => label === "made:closed"), {
+    label: "made:closed", shared: true, tags: { made: "1" }, totals: { claude: { input: 40 } },
+  });
+  assert.deepEqual(must(loadTaskWindows(dataDir)).windows.map(({ label }) => label), ["synced"]);
+  const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
+  assert.deepEqual(assertHistoryFormat012(text).sort(), ["made:closed", "synced"]);
+});
+
+test("a late session in the same slot cannot reuse the cost of a frozen task", () => {
+  const start = T8;
+  const first = window({ label: "made:first", start, end: start + 1, tags: { made: "1" } });
+  const late = window({ label: "made:late", start: start + 2, end: start + 3, tags: { made: "1" } });
+  const other = window({ label: "made:other", start: start + HOUR, end: start + HOUR + 1, tags: { made: "1" } });
+  const rows = [row(start, "-a-b", { input: 100 }), row(start, "-a-b", { output: 60 }, "codex")];
+  const history = freezeDue({ windows: [first], history: [], rows, nowMs: NOW });
+  const next = freezeDue({ windows: [late, first, other], history, nowMs: NOW, attributionOnly: new Set([first]),
+    rows: [...rows, row(start, "-a-b", { input: 10 }), row(start + HOUR, "-a-b", { input: 20 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => [totals.claude.input, totals.codex.output]),
+    [[100, 60], [10, 0], [20, 0]]);
+});
+
+test("two made windows share the exact tokens of a subfolder slot", () => {
+  const parent = window({ label: "made:parent", folderKeys: ["-a-b", "-a-b-sub"] });
+  const child = window({ label: "made:child", folderKeys: ["-a-b-sub"] });
+  const entries = freezeDue({ windows: [parent, child], history: [], nowMs: NOW, attributionOnly: new Set(),
+    rows: [row(T8, "-a-b-sub", { input: 101 })] });
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every(({ shared }) => shared));
+  assert.equal(entries.reduce((sum, entry) => sum + entry.totals.claude.input, 0), 101);
+});
+
+test("made windows count a shared odd token total once before a freeze", () => {
+  const folderKeys = ["-a-b"];
+  const folderTimes = new Map([["-a-b", { start: T8, end: T8 + 1 }]]);
+  const windows = ["made:first", "made:second"].map((label) => window({ label, folderKeys, folderTimes }));
+  const totals = attribute(windows, [row(T8, "-a-b", { input: 101 })]).map(({ totals }) => totals.claude.input);
+  assert.deepEqual(totals, [51, 50]);
+});
+
+test("two made windows that share two folders reserve the frozen cost once", () => {
+  const folderKeys = ["-a-b", "-a-b-sub"];
+  const first = window({ label: "made:first", folderKeys });
+  const late = window({ label: "made:late", start: T8 + 1, folderKeys });
+  const rows = folderKeys.map((key) => row(T8, key, { input: 50 }));
+  const history = freezeDue({ windows: [first], history: [], nowMs: NOW, rows });
+  const next = freezeDue({ windows: [late, first], history, nowMs: NOW, attributionOnly: new Set([first]),
+    rows: [...rows, row(T8, folderKeys[0]!, { input: 40 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [100, 40]);
+});
+
+test("a new subfolder window reserves the cost that a frozen parent window holds", () => {
+  const parent = window({ label: "made:parent" });
+  const child = window({ label: "made:child", start: T8 + 1, folderKeys: ["-a-b-sub"] });
+  const rows = [row(T8, "-a-b-sub", { input: 70 })];
+  const history = freezeDue({ windows: [parent], history: [], nowMs: NOW, rows });
+  const next = freezeDue({ windows: [child, parent], history, nowMs: NOW, attributionOnly: new Set([parent]),
+    rows: [...rows, row(T8, "-a-b-sub", { input: 20 })] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
+});
+
+test("a frozen prefix reserves no cost outside its own folder time", () => {
+  const folderTimes = new Map([["-a-b", { start: T8, end: T8 + 1 }],
+    ["-other", { start: T8 + 2 * SLOT_MS, end: T8 + 2 * SLOT_MS + 1 }]]);
+  const parent = window({ label: "made:parent", folderKeys: [...folderTimes.keys()], folderTimes });
+  const child = window({ label: "made:child", start: T8 + SLOT_MS, folderKeys: ["-a-b-sub"] });
+  const early = row(T8, "-a-b-sub", { input: 70 });
+  const later = row(T8 + SLOT_MS, "-a-b-sub", { input: 20 });
+  const history = freezeDue({ windows: [parent], history: [], rows: [early], nowMs: NOW });
+  const next = freezeDue({ windows: [child, parent], history, nowMs: NOW, attributionOnly: new Set([parent]),
+    rows: [early, later] });
+  assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
+});
+
+test("the history write refreshes the collect lock before it starts", (t) => {
+  const dataDir = seeded(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const lock = must(acquireLock(join(dataDir, "collect.lock"), { ...deps, nowMs: () => NOW - 1 }));
+  const refreshTimes: number[] = [];
+  const duringWrite = { ...deps, suffix: () => {
+    const { startedAtMs } = JSON.parse(readFileSync(lock.path, "utf8"));
+    refreshTimes.push(startedAtMs);
+    return deps.suffix();
+  } };
+  try {
+    assert.equal(must(freezeTasks(dataDir, NOW, true, duringWrite, { lock })).frozen, 1);
+    assert.equal(refreshTimes.at(-1), NOW);
+  } finally {
+    must(releaseLock(lock, deps));
+  }
+});
+
+test("the freeze does not change the history after a lock takeover", (t) => {
+  const dataDir = seeded(t);
+  const historyPath = join(dataDir, TASK_HISTORY_FILE);
+  writeFileSync(historyPath, "", { mode: 0o600 });
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const lock = must(acquireLock(join(dataDir, "collect.lock"), deps));
+  const rival = { ...deps, nowMs: () => NOW + LOCK_STALE_MS + 1 };
+  const replacement = must(acquireLock(lock.path, rival));
+  try {
+    assert.deepEqual(freezeTasks(dataDir, NOW, true, deps, { lock }), { ok: false, error: { code: "lock_held", file: null } });
+    assert.equal(readFileSync(historyPath, "utf8"), "");
+  } finally {
+    must(releaseLock(replacement, rival));
+  }
+});
+
 test("TP-20: freeze and reload preserve the five proxy columns without a version bump", (t) => {
   const dataDir = prepare(t);
   const proxy = [1, 2, 3, 4, 5];
   seed(dataDir, input([win()]), [[T8, "proxy", "-work-proj", proxy]], 2);
 
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 1 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 1 });
   const saved: unknown = JSON.parse(readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8"));
   assert.partialDeepStrictEqual(saved, { version: 2, proxy, claude: [0, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] });
   assert.partialDeepStrictEqual(only(must(loadTaskHistory(dataDir)).entries), {
@@ -1053,13 +1287,13 @@ test("TP-20: a task history line with malformed proxy columns stops freeze witho
 
 test("a task freezes only when the scan has no backlog", (t) => {
   const dataDir = seeded(t);
-  assert.deepEqual(must(freezeTasks(dataDir, FREEZE_NOW, false)), { frozen: 0, total: 0 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, FREEZE_NOW, false)), { frozen: 0, total: 0 });
   assert.equal(readdirSync(dataDir).includes(TASK_HISTORY_FILE), false);
 });
 
 test("a task that ended less than 1 hour ago is not frozen yet", (t) => {
   const dataDir = seeded(t);
-  assert.deepEqual(must(freezeTasks(dataDir, T8 + 2 * HOUR - 60_000, true)), { frozen: 0, total: 0 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, T8 + 2 * HOUR - 60_000, true)), { frozen: 0, total: 0 });
 });
 
 test("a reopened item gets a new window and a new entry; the old entry stays", (t) => {
@@ -1072,8 +1306,8 @@ test("a reopened item gets a new window and a new entry; the old entry stays", (
   must(freezeTasks(dataDir, T8 + 3 * HOUR, true));
   const reopened = win({ start: iso(T8 + 1.5 * HOUR), end: iso(T8 + 2.5 * HOUR) });
   must(sync(dataDir, input([first, reopened]), NOW));
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 2 });
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 0, total: 2 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 2 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 0, total: 2 });
   const history = must(loadTaskHistory(dataDir)).entries;
   assert.deepEqual(history.map((e) => [e.label, e.totals.claude.input]), [
     ["B-1", 10],
@@ -1107,7 +1341,7 @@ test("the history keeps the newest entries when it passes its limit", (t) => {
   }
   writeFileSync(join(dataDir, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
   seed(dataDir, input([win({ label: "NEW" })]), [[T8, "claude", "-work-proj", [5, 0, 0, 0, 0]]]);
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: TASK_HISTORY_MAX });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: TASK_HISTORY_MAX });
   const history = must(loadTaskHistory(dataDir)).entries;
   assert.equal(history.length, TASK_HISTORY_MAX);
   assert.equal(history[0]?.label, "OLD-1");
@@ -1209,7 +1443,7 @@ test("TP-7: a frozen row keeps its stored value when the folder rule would give 
   });
   writeFileSync(join(dataDir, TASK_HISTORY_FILE), `${frozen}\n`, { mode: 0o600 });
   seed(dataDir, siblingWindows(), SIBLING_ROWS);
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 2 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 2 });
   const lines = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8").trim().split("\n");
   const stored = JSON.parse(lines[0] ?? "{}") as Record<string, unknown>;
   assert.equal(stored["label"], "L-P");
@@ -1236,7 +1470,7 @@ test("TP-1: features survive sync, the window file, the freeze, the history file
   assert.deepEqual(stored.open[0]?.features, STORED_FEATURES);
   assert.equal(stored.featuresRefused, 0);
 
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 1 });
+  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: 1 });
   const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
   assert.ok(text.includes('"churn":0.123457'), "six decimal places are in the file");
   assert.ok(!text.includes("0.1234567"), "a seventh decimal place is in the file");
@@ -1379,6 +1613,7 @@ function worstLine(label: string, start: number): string {
     claude: WORST_COLUMNS,
     codex: WORST_COLUMNS,
     proxy: WORST_COLUMNS,
+    kimi: WORST_COLUMNS,
     features: WORST_FEATURES,
   });
 }
@@ -1423,29 +1658,65 @@ test("the worst-case constants are the largest values that the readers accept", 
 
 // The 500 windows that freeze now arrive in a sync. The body test below checks
 // that sync against its limit.
-test("TP-4: a worst-case history of 5000 lines with sixteen feature names stays under the file cap, equals the computed worst case, and reads back", (t) => {
+const IO_SANITY_MS = 10_000;
+
+test("a worst-case history at 5000 lines stays under the byte cap and reads back", (t) => {
   const dataDir = prepare(t);
   // 4500 old lines, in the shape of the file, and 500 windows that freeze now.
   const lines: string[] = [];
   for (let i = 0; i < TASK_HISTORY_MAX - SYNC_MAX_WINDOWS; i += 1) lines.push(worstLine(worstLabel(i), OLD_START + i * 2000));
-  writeFileSync(join(dataDir, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
-  const rows: Array<readonly [number, string, string, readonly number[]]> = Array.from({ length: SYNC_MAX_WINDOWS }, (_, i) => i).flatMap(
-    (i) => ["claude", "codex", "proxy"].map((route) => [T8 + 15 * 60_000, route, `-work-w${i}`, WORST_COLUMNS] as const),
+  const path = join(dataDir, TASK_HISTORY_FILE);
+  writeFileSync(path, `${lines.join("\n")}\n`, { mode: 0o600 });
+  const rows: SeedRow[] = Array.from({ length: SYNC_MAX_WINDOWS }, (_, i) => i).flatMap(
+    (i) => (["claude", "codex", "proxy"] as const).map((route) => [T8 + SLOT_MS, route, `-work-w${i}`, WORST_COLUMNS, "kimi-k3.1-pro"]),
   );
   seed(dataDir, input(worstWindows()), rows, 2);
 
-  assert.deepEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: SYNC_MAX_WINDOWS, total: TASK_HISTORY_MAX });
-  const size = statSync(join(dataDir, TASK_HISTORY_FILE)).size;
-  assert.ok(size < FILE_CAPS.tasks, `the file has ${size} bytes`);
+  const freezeStart = performance.now();
+  const result = must(freezeTasks(dataDir, NOW, true));
+  const freezeMs = performance.now() - freezeStart;
+  assert.partialDeepStrictEqual(result, { frozen: SYNC_MAX_WINDOWS, total: TASK_HISTORY_MAX });
+
+  const size = statSync(path).size;
+  assert.ok(size <= FILE_CAPS.tasks, `the file has ${size} bytes`);
   assert.equal(size, WORST_FILE_BYTES);
-  const written = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8").split("\n").filter((line) => line !== "");
+  const text = readFileSync(path, "utf8");
+  assert.equal(assertHistoryFormat012(text).length, 5_000);
+  const written = text.split("\n").filter((line) => line !== "");
   assert.deepEqual([...new Set(written.map((line) => Buffer.byteLength(line, "utf8") + 1))], [WORST_LINE_BYTES]);
 
+  const loadStart = performance.now();
   const history = must(loadTaskHistory(dataDir));
+  const loadMs = performance.now() - loadStart;
+  t.diagnostic(`Freeze and write ${TASK_HISTORY_MAX} history lines (${size} bytes): ${freezeMs.toFixed(3)} ms`);
+  t.diagnostic(`Load ${TASK_HISTORY_MAX} history lines (${size} bytes): ${loadMs.toFixed(3)} ms`);
+  assert.ok(Math.max(freezeMs, loadMs) < IO_SANITY_MS);
   assert.equal(history.entries.length, TASK_HISTORY_MAX);
   assert.equal(history.featuresRefused, 0);
   assert.ok(history.entries.every((e) => Object.keys(e.features).length === MAX_FEATURES));
   assert.deepEqual(history.entries[TASK_HISTORY_MAX - 1]?.features, WORST_FEATURES);
+});
+
+test("attribution at the made-window cap keeps each covered row on one window", (t) => {
+  const start = Date.UTC(2026, 9, 1);
+  const slots = (Date.UTC(2026, 11, 1) - start) / SLOT_MS;
+  for (const count of [1, 4]) {
+    const folderKeys = Array.from({ length: count }, (_, i) => `-work-proj-${i}`);
+    const rows = Array.from({ length: slots }, (_, i) => start + i * SLOT_MS).flatMap((at) =>
+      folderKeys.flatMap((key) => [row(at, key, { input: 1 }), row(at, key, { input: 2 }, "codex")]));
+    const windows = Array.from({ length: MADE_RECORDS_MAX }, (_, i) => {
+      const at = start + Math.floor(i * slots / MADE_RECORDS_MAX) * SLOT_MS;
+      const folderTimes = new Map(folderKeys.map((key) => [key, { start: at, end: at + SLOT_MS }]));
+      return window({ label: `made:${at.toString(36)}`, start: at, end: at + SLOT_MS, folderKeys, folderTimes, tags: { made: "1" } });
+    });
+    const measureStart = performance.now();
+    const usage = attribute(windows, rows, undefined, new Map());
+    const elapsed = performance.now() - measureStart;
+    t.diagnostic(`Attribute ${windows.length} made windows and ${rows.length} rows on ${count} folders: ${elapsed.toFixed(3)} ms`);
+    assert.ok(elapsed < IO_SANITY_MS);
+    assert.equal(usage.length, MADE_RECORDS_MAX);
+    assert.ok(usage.every(({ totals, shared }) => totals.claude.input === count && totals.codex.input === 2 * count && !shared));
+  }
 });
 
 // The body holds windows only. Open items add to a real sync, and the room that

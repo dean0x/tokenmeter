@@ -19,7 +19,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
+import { ERROR_CODES, PROVIDERS_REGISTRY, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { createCursorAdapter } from "../src/cursor-limits.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
@@ -36,7 +36,7 @@ import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
-import { LEDGER_FILE } from "../src/store.ts";
+import { LEDGER_FILE, fileKeyOf } from "../src/store.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 import { observeStarts, probeStarts } from "./spawn-probe.ts";
@@ -385,6 +385,109 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
   assert.ok(filesUnder(dataDir).length >= 3, "the data folder holds files");
 });
 
+function plantMadeSessions(w: World, repo: string): string {
+  const cwd = join(repo, "src");
+  const remote = `https://${CANARY}@example.invalid/sample.git`;
+  mkdirSync(assertGuarded(cwd), { recursive: true });
+  plant(join(repo, ".git", "config"), `[remote "origin"]\n\turl = ${remote}\n`, NOW);
+
+  const project = join(w.claude, "project");
+  const claudeRow = (id: string, minute: string, isSidechain: boolean) => JSON.stringify({
+    type: "assistant", timestamp: `${FIXTURE_DATE}T07:${minute}:00Z`, cwd, isSidechain,
+    sessionId: `${CANARY}-${id}`, gitBranch: `branch-${CANARY}`, requestId: `req-${id}`,
+    message: { id: `msg-${id}`, model: "claude-sonnet-5-5", usage: { input_tokens: 1000, output_tokens: 10 } },
+  }) + "\n";
+  const session = join(project, `session-${CANARY}`);
+  plant(`${session}.jsonl`, claudeRow("parent", "50", false), NOW - HOUR_MS);
+  plant(join(session, "subagents", "agent-sample.jsonl"), claudeRow("child", "51", true), NOW - HOUR_MS);
+
+  const [meta, ...rows] = fixtureText("codex-basic.jsonl").replaceAll('"/work/alpha"', JSON.stringify(cwd)).split("\n");
+  assert.ok(meta !== undefined);
+  const row = jsonObject(meta);
+  const payload = { ...asRow(row.payload), id: `codex-${CANARY}`,
+    git: { commit_hash: CANARY, branch: CANARY, repository_url: remote } };
+  plant(join(w.codex, ...FIXTURE_DATE.split("-"), "rollout-sample.jsonl"),
+    [JSON.stringify({ ...row, payload }), ...rows].join("\n"), NOW - HOUR_MS);
+  return cwd;
+}
+
+test("made tasks keep only the sanitized repo name from session folders in task files and output", async (t) => {
+  const sb = makeSandbox(t);
+  const w = { sb, claude: sb.path("home", ".claude", "projects"), codex: sb.path("home", ".codex", "sessions") };
+  const rawRepo = "Sample Répo";
+  const repo = "Sample-R-po";
+  const cwd = plantMadeSessions(w, sb.path("home", CANARY, rawRepo));
+  const tags = { made: "1", repo };
+  const label = `made:${repo}:${Date.parse(`${FIXTURE_DATE}T07:50:00Z`).toString(36)}`;
+  const read = (file: string) => readFileSync(sb.path("data", file), "utf8");
+  function clean(text: string, where: string): void {
+    assertCleanText(text, where);
+    // The sanitized repo name is the only folder name that may appear here.
+    assert.equal(text.includes(rawRepo), false, `${where}: raw repo name`);
+  }
+
+  async function check(step: Step): Promise<Output> {
+    const out = await runHere(w, step);
+    assert.equal(out.code, 0, step.name);
+    clean(out.stdout, `${step.name}: stdout`);
+    clean(out.stderr, `${step.name}: stderr`);
+    return out;
+  }
+  const collect: Step = { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" };
+  const first = await check(collect);
+  assert.partialDeepStrictEqual(countersOf(first.stdout), { made_new: 2, repo_found: 2, tasks_frozen: 2 });
+  for (const name of ["status", "usage", "tasks"]) {
+    const { stdout } = await check({ name, args: [name], stdin: "" });
+    const tasks = asRow(jsonObject(stdout).data)?.tasks;
+    assert.ok(Array.isArray(tasks));
+    assert.deepEqual(asRow(tasks.find((task: unknown) => asRow(task)?.label === label))?.tags, tags, name);
+  }
+  const history = read("tasks.jsonl").trimEnd().split("\n").map(jsonObject);
+  assert.equal(history.length, 2);
+  assert.deepEqual(history.map((row) => row.tags), [tags, tags]);
+  assert.equal(history[0]?.label, label);
+  const made = jsonObject(read("made-tasks.json")).records;
+  assert.ok(Array.isArray(made));
+  assert.deepEqual(made.map((record: unknown) => asRow(record)?.repo), [repo, repo]);
+  const firstAt = Date.parse(`${FIXTURE_DATE}T07:50:00Z`);
+  const lastAt = Date.parse(`${FIXTURE_DATE}T07:51:00Z`);
+  assert.equal(asRow(made[0])?.last, lastAt, "the subagent row reached the parent span");
+  assert.deepEqual(asRow(made[0])?.folders, [[fileKeyOf(folderKey(cwd)), firstAt, lastAt]]);
+  for (const name of ["tasks.jsonl", "status.json"]) assert.doesNotMatch(read(name), /"folderTimes"/);
+  for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
+
+  // Buckets and the Codex ledger keep folder keys by design. These files are not task records.
+  const key = folderKey(cwd);
+  assert.ok(key.includes(CANARY), "the cwd marker fits in the key");
+  for (const name of ["buckets-2026-11.json", LEDGER_FILE]) assert.ok(read(name).includes(key), name);
+
+  for (const step of [
+    { name: "sessions", args: ["sessions"], stdin: "" },
+    { name: "sessions table", args: ["sessions", "--format", "table"], stdin: "" },
+    { name: "config", args: ["config"], stdin: "" },
+    { name: "tasks sync", args: ["tasks", "sync"], stdin: syncBody(FIXTURE_DATE) },
+    { name: "tasks sync-source", args: ["tasks", "sync-source", "sample"], stdin: "{}" },
+    { ...collect, name: "collect after sync" },
+    { name: "estimate", args: ["estimate"], stdin: ESTIMATE_BODY },
+    { name: "doctor", args: ["doctor", ...collect.args.slice(1)], stdin: "" },
+  ]) await check(step);
+  for (const name of ["estimates-2026-11.jsonl", "provider-estimates-2026-11.jsonl"]) {
+    const text = read(name);
+    assert.ok(text.includes('"key":"I-1"'), `${name}: estimate was logged`);
+    clean(text, name);
+  }
+  for (const name of ["tasks.jsonl", "made-tasks.json", "status.json"]) clean(read(name), name);
+  assert.doesNotMatch(read("windows.json"), /"folderTimes"/);
+
+  for (const name of ["record", "statusline"]) {
+    const out = runChild([name], sb.env, statuslineJson(false), [clockAt(NOW)]);
+    assert.equal(out.code, 0, name);
+    clean(out.stdout, `${name}: stdout`);
+    clean(out.stderr, `${name}: stderr`);
+  }
+  clean(JSON.stringify(readHud(BIN, () => ok(null), { env: sb.env, deps: DEPS })), "hud");
+});
+
 test("proxy collection and parser re-read keep reply text out of output and the store", async (t) => {
   const w = makeWorld(t);
   const { dataDir } = w.sb;
@@ -413,7 +516,7 @@ test("proxy collection and parser re-read keep reply text out of output and the 
   const [[key, value] = []] = Object.entries(files);
   const entry = asRow(value);
   assert.ok(key !== undefined && entry !== null);
-  assert.equal(entry.rev, 2);
+  assert.equal(entry.rev, 3);
   writeFileSync(path, JSON.stringify({ ...ledger, files: { [key]: { ...entry, rev: 1 } } }));
 
   const replay = await collectWithoutText("re-read");
@@ -972,6 +1075,45 @@ test("TP-57 and sessions TP-33: read commands do not import refresh, network or 
     }
     assert.equal(pending.size, 0, `${command}: import graph exceeds the build`);
   }
+});
+
+test("static: network and process modules do not reach task data", () => {
+  const dist = join(REPO, "dist");
+  const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
+    moduleSpecifiers(readFileSync(file, "utf8")),
+  ]));
+  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "gemini-limits", "appserver", "limits-refresh", "refresh"];
+  const taskData = new Set(["tasks", "made-tasks", "repo", "status", "estimate-log", "provider-estimates", "estimator", "store", "collect"]
+    .map((name) => join(dist, `${name}.js`)));
+  // The Codex limits read shares the log discovery of collect, and nothing else.
+  const tail = join(dist, "codex-tail.js");
+  const collect = join(dist, "collect.js");
+  assert.match(readFileSync(tail, "utf8"), /^import \{ CODEX_PREFILTER, findCodexFiles \} from "\.\/collect\.js";$/m);
+  assert.equal(shipped.get(tail)?.filter((specifier) => specifier === "./collect.js").length, 1);
+  const paths: string[] = [];
+  // Only the build has runtime imports without type-only imports.
+  for (const entry of entries) {
+    const pending = new Map([[join(dist, `${entry}.js`), entry]]);
+    const seen = new Set(pending.keys());
+    for (let i = 0; i < shipped.size && pending.size > 0; i += 1) {
+      const next = pending.entries().next().value;
+      assert.ok(next !== undefined);
+      const [file, path] = next;
+      pending.delete(file);
+      if (taskData.has(file)) paths.push(path);
+      const imports = shipped.get(file);
+      assert.ok(imports !== undefined, `${path}: module missing from build`);
+      for (const specifier of imports) {
+        if (!specifier.startsWith(".")) continue;
+        const target = resolve(dirname(file), specifier);
+        if (seen.has(target) || (file === tail && target === collect)) continue;
+        seen.add(target);
+        pending.set(target, `${path} -> ${basename(target, ".js")}`);
+      }
+    }
+    assert.equal(pending.size, 0, `${entry}: import graph exceeds the build`);
+  }
+  assert.deepEqual(paths, [], "outbound modules reach task data");
 });
 
 const CREDENTIAL_PROVIDERS = ["kimi", "cursor"] as const;

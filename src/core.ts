@@ -192,8 +192,21 @@ const FEATURE_DECIMALS = 6;
 export const SYNC_MAX_FOLDERS = 16;
 export const SYNC_PATH_MAX_CHARS = 4096;
 export const TASK_FREEZE_DELAY_MS = HOUR_MS;
-// The task history keeps the newest entries; older ones drop out.
+// Line cap of tasks.jsonl.
 export const TASK_HISTORY_MAX = 5000;
+
+export const MADE_LABEL_PREFIX = "made:";
+export const MADE_INCOMPLETE_WAIT_MS = 24 * HOUR_MS;
+export const MADE_RECORDS_MAX = 4096;
+export const MADE_FOLDERS_PER_RECORD = 16;
+// Beyond the first folder of each record.
+export const MADE_EXTRA_FOLDERS_MAX = 7_168;
+export const MADE_TASKS_FILE = "made-tasks.json";
+export const MADE_TASKS_MAX_BYTES = 2 * MIB;
+export const REPO_LOOKUPS_PER_PASS = 256;
+export const REPO_WALK_LEVELS = 32;
+export const REPO_GIT_FILE_MAX_BYTES = KIB;
+export const REPO_CWD_MAX_BYTES = 4 * KIB;
 
 // Store (3.8)
 export const SLOT_MS = 15 * MINUTE_MS;
@@ -505,6 +518,14 @@ export function utcMonthOf(atMs: number): string | null {
 
 export function isLabel(value: unknown): value is string {
   return typeof value === "string" && LABEL_PATTERN.test(value);
+}
+
+export function isMadeLabel(label: string): boolean {
+  return label.startsWith(MADE_LABEL_PREFIX);
+}
+
+export function windowId(label: string, start: number): string {
+  return `${label}|${start}`;
 }
 
 const FEATURE_NAME_PATTERN = new RegExp(`^[a-z][a-z0-9_]{0,${FEATURE_NAME_MAX - 1}}$`);

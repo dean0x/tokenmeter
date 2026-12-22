@@ -34,7 +34,8 @@ import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, asRow, errorRecord, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
+import { loadBucketRows } from "../src/analysis.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
@@ -48,9 +49,12 @@ import {
   QUOTA_MONTH_CAP_BYTES,
   type QuotaReading,
   type StatuslineQuota,
+  readQuotaSamples,
   recordStatuslineQuota,
 } from "../src/quota.ts";
-import { FILE_CAPS, bucketKey, loadDayRows, slotOf } from "../src/store.ts";
+import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
+import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
+import { TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import type { PeriodsJson } from "../src/rollup.ts";
@@ -171,7 +175,7 @@ test("config reports all defaults without creation of a data folder", async (t) 
   const w = makeWorld(t);
   const run = await cli(w, ["config"]);
   assert.equal(run.code, 0, run.text);
-  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual(run.env.data, { app_server: DEFAULT_APP_SERVER, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
   assert.equal(existsSync(w.sb.dataDir), false);
 });
 
@@ -183,7 +187,7 @@ test("config writes to the selected folder, reports it, and reads the saved valu
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { app_server, data_dir: dataDir });
     const read = await cli(w, ["config", "--data-dir", dataDir]);
-    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual(read.env.data, { app_server, gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
@@ -195,10 +199,10 @@ test("TP-1: config saves and reports each Cursor switch value", async (t) => {
     assert.equal(set.code, 0, set.text);
     assert.deepEqual(set.env.data, { [CURSOR_SWITCH]: setting, data_dir: w.sb.dataDir });
     const saved = JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8"));
-    assert.deepEqual(saved, { version: 1, app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(saved, { version: 1, app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });
     const read = await cli(w, ["config"]);
     assert.equal(read.code, 0, read.text);
-    assert.deepEqual(read.env.data, { app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF });
+    assert.deepEqual(read.env.data, { app_server: "on", [CURSOR_SWITCH]: setting, gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });
   }
 });
 
@@ -208,7 +212,7 @@ test("a Gemini write to a missing config keeps app_server on", async (t) => {
   assert.equal(set.code, 0, set.text);
   assert.deepEqual(set.env.data, { gemini_limits: "on", data_dir: w.sb.dataDir });
   assert.deepEqual(JSON.parse(readFileSync(join(w.sb.dataDir, "config.json"), "utf8")), {
-    version: 1, app_server: "on", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF,
+    version: 1, app_server: "on", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on",
   });
 });
 
@@ -219,21 +223,40 @@ test("a Gemini write keeps app_server off in an old config", async (t) => {
   writeFileSync(path, '{"version":1,"app_server":"off"}', { mode: 0o600 });
   const set = await cli(w, ["config", "gemini_limits", "on"]);
   assert.equal(set.code, 0, set.text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("config reports Gemini off when an old writer omits its key", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"app_server":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "on", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("a valid config without app_server keeps it off", async (t) => {
   const w = makeWorld(t);
   mkdirSync(w.sb.dataDir, { mode: 0o700 });
   writeFileSync(join(w.sb.dataDir, "config.json"), '{"version":1,"gemini_limits":"on"}', { mode: 0o600 });
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
+});
+
+test("config sets repo_tags and keeps it off after another switch changes", async (t) => {
+  const w = makeWorld(t);
+  const off = await cli(w, ["config", "repo_tags", "off"]);
+  assert.equal(off.code, 0, off.text);
+  assert.deepEqual(off.env.data, { repo_tags: "off", data_dir: w.sb.dataDir });
+  assert.equal((await cli(w, ["config", "app_server", "off"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "off");
+  assert.equal((await cli(w, ["config", "repo_tags", "on"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "on");
+});
+
+test("a write over a damaged config does not enable repo tags", async (t) => {
+  const w = makeWorld(t);
+  mkdirSync(w.sb.dataDir, { mode: 0o700 });
+  writeFileSync(join(w.sb.dataDir, "config.json"), "{", { mode: 0o600 });
+  assert.equal((await cli(w, ["config", "app_server", "on"])).code, 0);
+  assert.equal((await cli(w, ["config"])).env.data.repo_tags, "off");
 });
 
 test("config rejects invalid keys and values without creation of a data folder", async (t) => {
@@ -263,7 +286,7 @@ test("config rejects a held write lock but still reads all saved switches", asyn
   assert.equal(set.code, 1, set.text);
   assert.deepEqual(set.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("lock_held") });
   assert.equal(readFileSync(path, "utf8"), text);
-  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+  assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "on", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "on" });
 });
 
 test("config reports all switches off for an invalid version or setting", async (t) => {
@@ -274,9 +297,10 @@ test("config reports all switches off for an invalid version or setting", async 
     '{"version":2,"app_server":"on","gemini_limits":"on"}',
     '{"version":1,"app_server":true,"gemini_limits":"on"}',
     '{"version":1,"app_server":"on","gemini_limits":true}',
+    '{"version":1,"app_server":"on","repo_tags":true}',
   ]) {
     writeFileSync(path, text, { mode: 0o600 });
-    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual((await cli(w, ["config"])).env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "off" });
   }
 });
 
@@ -288,7 +312,7 @@ test("config reports off for a damaged, group-readable, or linked file", async (
   const expectOff = async () => {
     const run = await cli(w, ["config"]);
     assert.equal(run.code, 0, run.text);
-    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF });
+    assert.deepEqual(run.env.data, { app_server: "off", gemini_limits: "off", ...CURSOR_CONFIG_OFF, ...KIMI_CONFIG_OFF, repo_tags: "off" });
   };
   await expectOff();
   writeFileSync(config, '{"version":1,"app_server":"on"}');
@@ -1097,7 +1121,9 @@ test("status: the top level fields, the subscriptions and the token columns", as
       ["claude", "claude-sonnet-5-5"],
     ],
   );
-  assert.deepEqual(data.tasks, []);
+  const taskRows: StatusData["tasks"] = data.tasks;
+  assert.equal(taskRows.length, 2);
+  assert.ok(taskRows.every(({ tags, open }) => tags.made === "1" && !open));
   assert.deepEqual(data.estimates, []);
 });
 
@@ -2160,6 +2186,37 @@ async function syncCostTasks(w: World, tasks: readonly CostTask[], open: readonl
 
 const THREE_COSTS: readonly CostTask[] = [1000, 2000, 4000].map((cost, index): CostTask => ({ label: `T${index + 1}`, cost }));
 
+test("synced task and estimate rows match the pre-session-task release", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, THREE_COSTS, items);
+  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-sonnet-5-5", input: 100 }));
+  await collectOk(w);
+
+  const { tasks, estimates } = await dataOf(w, "status");
+  const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  // These rows come from the same fixture on main before session tasks.
+  const baselineTasks = [1.4115168539325842, 2.816011235955056, 5.625].map((pct, i) => {
+    const { label, cost } = at(THREE_COSTS, i);
+    const weighted = cost + 5;
+    return {
+      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false,
+      shares: [{ subscription: "claude", weighted, raw: cost + 1, pct,
+        today_weighted: weighted, week_weighted: weighted, month_weighted: weighted, week_pct: pct }],
+      pool_pct: null, routes: { proxy: { today_weighted: 0, week_weighted: 0, month_weighted: 0 } },
+    };
+  });
+  const baselineEstimates = [{
+    key: "queued", subscription: "claude", basis: "wide", basis_name: "all", count: 3,
+    low_pct: 1.6924157303370786, high_pct: 5.063202247191011,
+    raw_low: 1202.5960099750623, raw_high: 3597.8079800498754,
+    typical_pct: 2.816011235955056, budget_pct: 4.501404494382022, guide_pct: null, basis_project: null,
+  }];
+  assert.deepEqual(tasks, baselineTasks);
+  assert.deepEqual(estimates, baselineEstimates);
+  assert.deepEqual(direct.estimates, baselineEstimates);
+});
+
 function projectCosts(alpha: string, beta: string): readonly CostTask[] {
   return [alpha, beta].flatMap((project, group) => Array.from({ length: 9 }, (_, index) => ({
     label: `T${group}-${index}`, cost: (1_000 + 10 * index) * (group === 0 ? 1 : 100), tags: { project },
@@ -2458,10 +2515,11 @@ test("estimate: three finished tasks of different costs give a wide range over a
     { key: "B", tags: { type: "doc" } },
     { key: "C", tags: {} },
     { key: "bad key!", tags: {} },
+    { key: "made:reserved", tags: {} },
   ];
   const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ items }) });
   assert.equal(run.code, 0, run.text);
-  assert.equal(run.env.data.refused, 1);
+  assert.equal(run.env.data.refused, 2);
   assert.equal(run.env.data.refused_features, 0);
   assert.equal(run.env.data.estimates.length, 3);
   // No task has a type or a feature, so every item reads the 10th to 90th
@@ -3483,6 +3541,769 @@ test("doctor: a quota month file at its cap shows in codex_quota_full, apart fro
   assert.equal(run.env.data.counters.codex_quota_appended, 0);
   assert.equal(run.env.data.counters.codex_quota_skipped, 1);
   assert.equal(run.env.data.counters.codex_quota_full, 7);
+});
+
+// ---------------------------------------------------------------------------
+// Session tasks
+// ---------------------------------------------------------------------------
+
+const SESSION_CWD = "/work/session";
+
+function sessionLine(id: string, at: number, cwd = SESSION_CWD): string {
+  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-sonnet-5-5", input: 195 });
+}
+
+function sessionRepo(w: World, name: string): string {
+  const root = w.sb.path("home", name);
+  mkdirSync(join(root, ".git"), { recursive: true });
+  return root;
+}
+
+function putCostSession(w: World, id: string, start: number, cost: number, root: string): void {
+  const cwd = join(root, id);
+  mkdirSync(cwd, { recursive: true });
+  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-sonnet-5-5", input: cost, output: 0 }));
+}
+
+function collectAt(w: World, nowMs: number): Promise<Envelope> {
+  return collectOk(w, { io: { deps: { ...DEPS, nowMs: () => nowMs } } });
+}
+
+function sessionHistory(w: World) {
+  const history = loadTaskHistory(dataDir(w), DEPS);
+  assert.ok(history.ok);
+  return history.value.entries;
+}
+
+async function syncSessionFixture(w: World, windows: readonly object[], open: readonly object[] = []): Promise<void> {
+  const run = await cli(w, ["tasks", "sync"], { stdin: JSON.stringify({ windows, open }) });
+  assert.equal(run.code, 0, run.text);
+}
+
+function syncedSessionWindow(start: number) {
+  return { label: "synced", start: new Date(start - MINUTE_MS).toISOString(),
+    end: new Date(start + MINUTE_MS).toISOString(), tags: {}, match: { folders: [SESSION_CWD] } };
+}
+
+function savedMadeTask(label: string, start: number, cost: number, tags: Readonly<Record<string, string>>) {
+  return JSON.stringify({ version: 2, label, start, end: start + 1, tags, shared: false,
+    claude: [cost, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], features: {} });
+}
+
+function seedMadeHistory(w: World, lines: readonly string[]): void {
+  const dir = prepareDataDir(dataDir(w), DEPS);
+  assert.ok(dir.ok);
+  writeFileSync(join(dir.value, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
+}
+
+test("a row without a folder counts tokens but shows no task", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "no-folder"), sessionLine("no-folder", NOW - 30 * MINUTE_MS, ""));
+
+  const { data: { counters } } = await collectOk(w);
+  assert.partialDeepStrictEqual(counters, { counted: 1, made_new: 0 });
+  assert.deepEqual((await dataOf(w, "status")).tasks, []);
+  assert.deepEqual((await dataOf(w, "tasks")).tasks, []);
+});
+
+test("a Claude session shows week shares, freezes once, and never enters the synced windows", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  const cwd = join(sessionRepo(w, "my Répo"), "src");
+  mkdirSync(cwd);
+  put(claudeFile(w, "session"), sessionLine("recent", start, cwd));
+  recordPoints(w, 5, 40);
+  await syncSessionFixture(w, []);
+
+  const first = await collectOk(w);
+  assert.partialDeepStrictEqual(first.data.counters, { made_new: 1, repo_found: 1 });
+  const { tasks } = await dataOf(w, "status");
+  assert.equal(tasks.length, 1);
+  const tags = { made: "1", repo: "my-R-po" };
+  const label = `made:my-R-po:${start.toString(36)}`;
+  assert.partialDeepStrictEqual(tasks[0], { label, start, open: true,
+    shares: [{ subscription: "claude", weighted: 200, week_weighted: 200, week_pct: 40 }] });
+  assert.deepEqual(tasks[0].tags, tags);
+  const savedWindows = () => JSON.parse(readFileSync(join(dataDir(w), "windows.json"), "utf8")).windows;
+  assert.deepEqual(savedWindows(), [], "after capture");
+
+  const closed = await collectAt(w, start + HOUR_MS + 2);
+  assert.equal(closed.data.counters.tasks_frozen, 1);
+  const entry = at(sessionHistory(w), 0);
+  assert.partialDeepStrictEqual(entry, { label, start, end: start + 1, totals: { claude: { weighted: 200 } } });
+  assert.deepEqual(entry.tags, tags);
+  assert.deepEqual(savedWindows(), [], "after freeze");
+  assert.equal((await collectAt(w, start + 2 * HOUR_MS)).data.counters.tasks_frozen, 0);
+  assert.deepEqual(savedWindows(), [], "after the next collect");
+  assert.equal(sessionHistory(w).length, 1);
+});
+
+test("collect and doctor show the number of rows beyond the span folder limit", async (t) => {
+  const w = makeWorld(t);
+  const rows = Array.from({ length: 17 }, (_, i) => sessionLine(`folder-${i}`, NOW - 20 * MINUTE_MS + i, `/work/folder${i}`));
+  put(claudeFile(w, "many-folders"), rows.join(""));
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { made_new: 1, made_folder_skipped: 1 });
+  assert.equal((await dataOf(w, "doctor")).counters.made_folder_skipped, 1);
+});
+
+test("an older session can add a folder without taking cost from its frozen task", async (t) => {
+  const w = makeWorld(t);
+  const at = NOW - 2 * HOUR_MS;
+  const older = claudeFile(w, "older");
+  const shared = "/work/shared";
+  put(older, [-1, 50, 90].map((minutes) => sessionLine(`older-${minutes}`, at + minutes * MINUTE_MS, "/work/other")).join(""));
+  put(claudeFile(w, "shared"), sessionLine("shared", at, shared));
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+  appendFileSync(older, claudeLine({ id: "new-folder", at: new Date(at + 1).toISOString(), cwd: shared,
+    model: "claude-sonnet-5-5", input: 100, output: 0 }));
+  assert.equal((await collectAt(w, at + 3 * HOUR_MS)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map(({ start, totals }) => [start, totals.claude.weighted]),
+    [[at, 200], [at - MINUTE_MS, 700]]);
+});
+
+test("a November session keeps its full task cost after the month changes", async (t) => {
+  const w = makeWorld(t);
+  const last = Date.parse("2026-11-20T17:50:00Z");
+  const december = Date.parse("2026-12-02T12:00:00Z");
+  put(claudeFile(w, "session"), sessionLine("november", last), last);
+  assert.equal((await collectAt(w, last + 10 * MINUTE_MS)).data.counters.tasks_frozen, 0);
+  assert.equal((await collectAt(w, december)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+});
+
+test("status and estimate use the same ranges after made history and the first open item sync", async (t) => {
+  const w = makeWorld(t);
+  const root = sessionRepo(w, "alpha");
+  const items = [{ key: "queued", tags: { repo: "alpha" } }];
+  for (const [i, { cost }] of THREE_COSTS.entries()) {
+    putCostSession(w, `fit${i}`, NOW - (i + 2) * HOUR_MS, cost, root);
+  }
+  recordPoints(w, 5, 10);
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 3, repo_found: 3 });
+  await syncSessionFixture(w, [], items);
+  await collectOk(w);
+
+  const { estimates } = await dataOf(w, "status");
+  assert.partialDeepStrictEqual(estimates, [{ key: "queued", basis: "wide", basis_name: "all", count: 3 }]);
+  assert.deepEqual((await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates, estimates);
+});
+
+test("made history with a repo adjusts the shared range and supplies past costs", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "session"), sessionLine("calibration", NOW - 5 * MINUTE_MS));
+  recordPoints(w, 5, 10);
+  const older = [1000, 2000, 4000];
+  const repoCosts = [4000, 2000, 1000, 1000, 2000, 2000, 4000, 4000, 4000];
+  const sharedCosts = [...Array<number>(8).fill(1000), ...Array<number>(4).fill(2000), ...Array<number>(6).fill(4000)];
+  const alpha = sessionRepo(w, "alpha");
+  const plain = w.sb.path("home", "plain");
+  for (const [i, cost] of [...older, ...repoCosts, ...sharedCosts].entries()) {
+    const start = NOW - (i < older.length ? 4 : 2) * HOUR_MS - i;
+    putCostSession(w, `shift-${i}`, start, cost, i >= older.length && i < older.length + repoCosts.length ? alpha : plain);
+  }
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 30, repo_found: 9, repo_none: 21 });
+
+  const items = [{ key: "A", tags: { repo: "alpha" } }, { key: "B", tags: {} }];
+  const [shifted, shared]: StatusData["estimates"] = (await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates;
+  assert.ok(shifted?.basis === "wide" && shared?.basis === "wide");
+  assert.equal(shifted.basis_project, null);
+  for (const field of ["low_pct", "typical_pct", "budget_pct", "high_pct"] as const) {
+    const base = shared[field];
+    const value = shifted[field];
+    assert.ok(base !== null && value !== null, field);
+    near(value / base, 2 ** (2 / 18), field);
+  }
+  const perPct = await perPctOf(w);
+  assert.deepEqual(shifted.guide_pct, repoCosts.slice(0, 3).map((cost) => cost / perPct));
+});
+
+test("made history keeps repo tags and takes the project range without the shared shift", async (t) => {
+  const prototypeKeys = Reflect.ownKeys(Object.prototype);
+  const w = makeWorld(t);
+  const repos = ["__proto__", "constructor"];
+  const items = repos.map((repo, i) => ({ key: `queued${i}`, tags: { repo } }));
+  const start = NOW - 2 * HOUR_MS;
+  const roots = new Map(repos.map((repo) => [repo, sessionRepo(w, repo)]));
+  for (const [i, { label, cost, tags }] of projectCosts("__proto__", "constructor").entries()) {
+    const root = roots.get(tags?.project ?? "");
+    assert.ok(root !== undefined);
+    putCostSession(w, label, start - i, cost, root);
+  }
+  for (const [repo, root] of roots) {
+    putCostSession(w, `${repo}-active`, NOW - 5 * MINUTE_MS, 200, root);
+  }
+  recordPoints(w, 5, 100);
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 18, repo_found: 20 });
+
+  const history = sessionHistory(w);
+  assert.deepEqual([...new Set(history.map(({ tags }) => tags.repo))].sort(), repos);
+  assert.ok(history.every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+  const { tasks } = await dataOf(w, "status");
+  const tagged = (tasks as StatusData["tasks"]).filter(({ tags }) => tags.repo !== undefined);
+  assert.deepEqual([...new Set(tagged.map(({ tags }) => tags.repo))].sort(), repos);
+  assert.ok(tagged.every(({ tags }) => Object.getPrototypeOf(tags) === Object.prototype));
+
+  await syncSessionFixture(w, [], items);
+  await collectOk(w);
+  const { estimates } = await dataOf(w, "status");
+  const estimate = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  const estimatedRanges: StatusData["estimates"] = estimate.estimates;
+  assert.deepEqual(estimatedRanges.map((range) => {
+    assert.ok(range.basis === "wide");
+    return range.basis_project;
+  }), repos);
+  assert.equal(Object.getPrototypeOf(estimate), Object.prototype);
+  assert.ok(estimatedRanges.every((range) => Object.getPrototypeOf(range) === Object.prototype));
+  assert.deepEqual(estimatedRanges, estimates);
+  const perPct = await perPctOf(w);
+  const ranges: StatusData["estimates"] = estimates;
+  for (const [i, range] of ranges.entries()) {
+    const min = i === 0 ? 1_000 : 100_000;
+    assert.ok(range.basis === "wide" && range.high_pct !== null);
+    assert.equal(range.basis_project, repos[i]);
+    near(range.low_pct, min / perPct, "project low");
+    near(range.high_pct, min * 1.08 / perPct, "project high");
+    assert.deepEqual(range.guide_pct, [min, min * 1.01, min * 1.02].map((cost) => cost / perPct));
+  }
+  assert.equal(ranges.length, repos.length);
+  assert.deepEqual(Reflect.ownKeys(Object.prototype), prototypeKeys);
+});
+
+test("Codex logs alone give a finished session task", async (t) => {
+  const w = makeWorld(t);
+  const cwd = sessionRepo(w, "codex-repo");
+  put(codexFile(w, "parent"), fixtureText("codex-basic.jsonl").replaceAll('"/work/alpha"', JSON.stringify(cwd)));
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { tasks_frozen: 1, repo_found: 1 });
+  const entry = at(sessionHistory(w), 0);
+  assert.deepEqual(entry.tags, { made: "1", repo: "codex-repo" });
+  assert.ok(entry.label.startsWith("made:codex-repo:"));
+  assert.equal(entry.totals.codex.input, 1300);
+  assert.equal(entry.totals.claude.weighted, 0);
+});
+
+const NO_REPO_LOOKUPS = { repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 };
+
+function watchGitProbes(t: TestContext, w: World) {
+  const paths: string[] = [];
+  const original = fs.lstatSync;
+  const spy = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof original>) => {
+    const path = String(args[0]);
+    if (path.includes("/.git")) {
+      paths.push(path);
+      assert.ok(path.startsWith(`${w.sb.root}/`), "repo probe left the sandbox");
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return paths;
+}
+
+test("repo_tags off keeps saved identity and makes new spans without repo tags or probes", async (t) => {
+  const w = makeWorld(t);
+  const cwd = sessionRepo(w, "alpha");
+  const paths = watchGitProbes(t, w);
+  const first = NOW - 30 * MINUTE_MS;
+  const file = claudeFile(w, "repeat");
+  put(file, sessionLine("first", first, cwd));
+  assert.equal((await collectOk(w)).data.counters.repo_found, 1);
+  assert.deepEqual(paths, [join(cwd, ".git")]);
+
+  assert.equal((await cli(w, ["config", "repo_tags", "off"])).code, 0);
+  const same = first + 2 * HOUR_MS;
+  put(file, sessionLine("first", first, cwd) + sessionLine("same", same, cwd));
+  put(claudeFile(w, "new"), sessionLine("new", same, sessionRepo(w, "beta")));
+  const pass = await collectAt(w, same + HOUR_MS + 2);
+  assert.partialDeepStrictEqual(pass.data.counters, { ...NO_REPO_LOOKUPS, made_new: 2, tasks_frozen: 3 });
+  assert.deepEqual(paths, [join(cwd, ".git")]);
+  assert.deepEqual(tasksByStart(w).map(({ label, start, tags }) => [label, start, tags]), [
+    [`made:alpha:${first.toString(36)}`, first, { made: "1", repo: "alpha" }],
+    [`made:${same.toString(36)}`, same, { made: "1" }],
+    [`made:${same.toString(36)}:1`, same, { made: "1" }],
+  ]);
+});
+
+test("repo lookup uses the injected home and reports refusals without path text", async (t) => {
+  const w = makeWorld(t);
+  const home = w.sb.path("repo-home");
+  const inside = join(home, "inside");
+  const outside = sessionRepo(w, "outside");
+  mkdirSync(join(inside, ".git"), { recursive: true });
+  const paths = watchGitProbes(t, w);
+  put(claudeFile(w, "inside"), sessionLine("inside", NOW - 30 * MINUTE_MS, inside));
+  put(claudeFile(w, "outside"), sessionLine("outside", NOW - 30 * MINUTE_MS, outside));
+  put(claudeFile(w, "network"), sessionLine("network", NOW - 30 * MINUTE_MS, "/Volumes/fixture"));
+
+  const run = await cli(w, collectArgs(w), { io: { homeDir: home } });
+  assert.equal(run.code, 0, run.text);
+  assert.partialDeepStrictEqual(run.env.data.counters, { ...NO_REPO_LOOKUPS, repo_found: 1, repo_refused: 1, repo_skipped: 1 });
+  assert.deepEqual(paths, [join(inside, ".git")]);
+  assert.equal(run.stderr, "");
+  const doctor = await dataOf(w, "doctor");
+  assert.deepEqual(doctor.counters, run.env.data.counters);
+  for (const forbidden of [home, outside, "outside", "inside"]) {
+    assert.equal(JSON.stringify(doctor.counters).includes(forbidden), false);
+  }
+});
+
+test("a two-hour gap in one session gives two tasks with separate bucket totals", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 4 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("early", start) + sessionLine("late", start + 2 * HOUR_MS));
+
+  await collectOk(w);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.start, entry.totals.claude.weighted, entry.shared]),
+    [[start, 200, false], [start + 2 * HOUR_MS, 200, false]]);
+});
+
+test("an earlier frozen span still splits its slot with the span that closes later", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  put(claudeFile(w, "session-a"), sessionLine("split-a", start));
+  put(claudeFile(w, "session-b"), sessionLine("split-b", start + 5 * MINUTE_MS));
+
+  await collectOk(w);
+  assert.equal((await collectAt(w, start + HOUR_MS + 2)).data.counters.tasks_frozen, 1);
+  assert.equal((await collectAt(w, start + HOUR_MS + 6 * MINUTE_MS)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.totals.claude.weighted, entry.shared]), [[200, true], [200, true]]);
+});
+
+test("each synced task input on its own prevents session tasks", async (t) => {
+  for (const source of ["window", "open item", "history"] as const) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("blocked", start));
+    if (source === "window") await syncSessionFixture(w, [syncedSessionWindow(start)]);
+    if (source === "open item") await syncSessionFixture(w, [], [{ key: "queued", tags: {} }]);
+    if (source === "history") seedMadeHistory(w, [savedMadeTask("made:old", start, 200, {})]);
+
+    assert.equal((await collectOk(w)).data.counters.made_new, 0, source);
+    assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]),
+      source === "window" ? [["synced", 200]] : source === "history" ? [["made:old", 200]] : [], source);
+    assert.equal(existsSync(join(dataDir(w), MADE_TASKS_FILE)), false, source);
+  }
+});
+
+test("the first sync clears pending spans, keeps history, and can count a past made window again", async (t) => {
+  const w = makeWorld(t);
+  const done = NOW - 2 * HOUR_MS;
+  put(claudeFile(w, "session-done"), sessionLine("done", done));
+  put(claudeFile(w, "session-pending"), sessionLine("pending", NOW - 30 * MINUTE_MS));
+  await collectOk(w);
+  await syncSessionFixture(w, [syncedSessionWindow(done)]);
+
+  await collectAt(w, NOW + HOUR_MS);
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), MADE_TASKS_FILE), "utf8")).records, []);
+  assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]),
+    [[`made:${done.toString(36)}`, 200], ["synced", 200]]);
+});
+
+test("an incomplete Claude replay postpones session freezes until its backlog is empty", async (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const early = sessionLine("replay-a", NOW - 4 * HOUR_MS);
+  put(path, early + sessionLine("replay-b", NOW - 2 * HOUR_MS));
+  await syncSessionFixture(w, [], [{ key: "queued", tags: {} }]);
+  await collectOk(w);
+  await syncSessionFixture(w, []);
+  const ledger = join(dataDir(w), LEDGER_FILE);
+  const saved = JSON.parse(readFileSync(ledger, "utf8"));
+  saved.files[fileKeyOf(path)].rev = 2;
+  writeFileSync(ledger, JSON.stringify(saved));
+
+  const partial = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(early) },
+    deps: { ...DEPS, nowMs: () => NOW + 2 * DAY_MS } } });
+  assert.partialDeepStrictEqual(partial.data, { state: "counting", counters: { made_new: 1, tasks_frozen: 0 } });
+  assert.equal(Object.hasOwn(partial.data, "note"), false);
+  assert.equal(sessionHistory(w).length, 0);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 2);
+});
+
+test("an unsafe log root delays session tasks but leaves synced tasks unchanged", async (t) => {
+  for (const synced of [false, true]) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("unsafe", start));
+    rmdirSync(w.codex);
+    writeFileSync(w.codex, "not a folder");
+    if (synced) await syncSessionFixture(w, [syncedSessionWindow(start)]);
+
+    const pass = await collectOk(w);
+    assert.partialDeepStrictEqual(pass.data.counters, { roots: { codex: "unsafe" }, backlog_bytes: 0,
+      made_new: synced ? 0 : 1, tasks_frozen: synced ? 1 : 0 });
+  }
+});
+
+const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
+
+for (const source of ["kimi", "cursor"] as const) {
+  test(`a refused ${source} file does not delay a session task`, async (t) => {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    const root = source === "kimi" ? join(w.sb.home, ".kimi-code", "sessions") : w.sb.path("cursor");
+    const name = source === "kimi"
+      ? "wd_work_0123456789ab/session_00000000-0000-4000-8000-000000000001/agents/main/wire.jsonl"
+      : "12345/cursor-usage.jsonl";
+    put(claudeFile(w, "session"), sessionLine("session", start));
+    put(join(root, name), "{}\n", Date.parse("2025-01-01T00:00:00Z"));
+    chmodSync(join(root, name), 0o644);
+
+    const args = source === "kimi" ? collectArgs(w) : [...collectArgs(w), "--cursor-root", root];
+    const run = await cli(w, args);
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.env.data.counters.unreadable, 1);
+    assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+    assert.equal(run.env.data.counters.made_incomplete, 0);
+    assert.equal(Object.hasOwn(run.env.data, "note"), false);
+  });
+}
+
+test("a Cursor backlog does not delay a session task", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const line = sessionLine("session", start);
+  const root = w.sb.path("cursor");
+  const path = join(root, "12345", "cursor-usage.jsonl");
+  put(claudeFile(w, "session"), line, NOW);
+  put(path, "{}\n");
+  chmodSync(path, 0o600);
+
+  const run = await cli(w, [...collectArgs(w), "--cursor-root", root], {
+    io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(line) } },
+  });
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.env.data.state, "counting");
+  assert.ok(run.env.data.counters.backlog_bytes > 0);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+  assert.equal(run.env.data.counters.made_incomplete, 0);
+  assert.equal(Object.hasOwn(run.env.data, "note"), false);
+});
+
+for (const source of ["Claude file", "Codex file", "capped Claude folder"] as const) {
+  test(`a ${source} that cannot be read delays a session task for 24 hours after it closes`, async (t) => {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("session", start));
+    if (source === "capped Claude folder") {
+      const folder = join(w.claude, "capped");
+      mkdirSync(folder);
+      for (let i = 0; i <= MAX_ENTRIES_PER_FOLDER; i += 1) writeFileSync(join(folder, `entry-${i}`), "");
+    } else {
+      const path = source === "Claude file" ? claudeFile(w, "refused") : codexFile(w, "refused");
+      put(path, "{}\n");
+      chmodSync(path, 0o000);
+    }
+
+    for (const nowMs of [start + DAY_MS, start + DAY_MS + HOUR_MS]) {
+      const pass = await collectAt(w, nowMs);
+      assert.equal(sessionHistory(w).length, 0);
+      assert.equal(pass.data.state, "ok");
+      assert.equal(pass.data.counters.backlog_bytes, 0);
+    }
+    const late = await collectAt(w, start + DAY_MS + HOUR_MS + 1);
+    assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+    assert.partialDeepStrictEqual(late.data, { state: "ok", note: SESSION_LOG_NOTE, counters: { made_incomplete: 1 } });
+    assert.equal((await dataOf(w, "doctor")).counters.made_incomplete, 1);
+    const next = await collectAt(w, start + DAY_MS + HOUR_MS + MINUTE_MS);
+    assert.partialDeepStrictEqual(next.data, { note: SESSION_LOG_NOTE, counters: { made_incomplete: 0 } });
+  });
+}
+
+function unreadableSubagent(w: World, start: number): string {
+  const path = join(dirname(claudeFile(w, "session")), "session", "subagents", "agent-child.jsonl");
+  put(claudeFile(w, "session"), sessionLine("parent", start));
+  put(path, sessionLine("child", start + MINUTE_MS));
+  chmodSync(path, 0o000);
+  return path;
+}
+
+test("a subagent file that becomes readable before the limit adds its cost to the same task", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const path = unreadableSubagent(w, start);
+
+  const blocked = await collectOk(w);
+  assert.equal(blocked.data.counters.unreadable, 1);
+  assert.equal(sessionHistory(w).length, 0);
+  assert.equal(blocked.data.note, SESSION_LOG_NOTE);
+
+  chmodSync(path, 0o600);
+  const restored = await collectAt(w, NOW + HOUR_MS);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [400]);
+  assert.equal(restored.data.counters.made_incomplete, 0);
+  assert.equal(Object.hasOwn(restored.data, "note"), false);
+});
+
+test("rows read after the wait limit do not count any tokens twice", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const path = unreadableSubagent(w, start);
+  const finish = start + DAY_MS + 2 * HOUR_MS;
+
+  await collectAt(w, finish);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+  chmodSync(path, 0o600);
+  const restored = await collectAt(w, finish + HOUR_MS);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200, 200]);
+  assert.equal(savedTokens(w), 390);
+  assert.equal(restored.data.counters.made_incomplete, 0);
+});
+
+test("a failed session store write leaves the store unchanged and the next pass saves the rows once", async (t) => {
+  const w = makeWorld(t);
+  const dir = dataDir(w);
+  const start = NOW - 2 * HOUR_MS;
+  const last = start + MINUTE_MS;
+  const path = claudeFile(w, "session");
+  put(path, sessionLine("first", start), start);
+  await collectAt(w, start + 2 * MINUTE_MS);
+  appendFileSync(path, sessionLine("second", last));
+  const savedFiles = () => readdirSync(dir).sort().map((name) => [name, readFileSync(join(dir, name))] as const);
+  const before = savedFiles();
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    const name = String(args[0]);
+    if (dirname(name) === dir && basename(name).startsWith(`.${MADE_TASKS_FILE}.`)) {
+      throw Object.assign(new Error("stage refused"), { code: "EACCES" });
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const failed = await cli(w, collectArgs(w));
+    assert.equal(failed.code, 1);
+    assert.equal(failed.text, '{"schema":"tokenmeter.v1","ok":false,"error":{"code":"internal_error","hint":"Could not save made-tasks.json."}}\n');
+    assert.equal(failed.stderr, "");
+    assert.deepEqual(savedFiles(), before);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const retry = await collectOk(w);
+  assert.partialDeepStrictEqual(retry.data.counters, { counted: 1, tasks_frozen: 1 });
+  assert.equal(savedTokens(w), 390);
+  const made = loadMadeRecords(dir, DEPS);
+  assert.equal(made.state, "ready");
+  assert.deepEqual(made.records.map((record) => [record.start, record.last]), [[start, last]]);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [400]);
+});
+
+for (const [kind, text] of Object.entries({ damaged: "{bad", newer: '{"version":100}', "over cap": " ".repeat(FILE_CAPS.made + 1) })) {
+  test(`a ${kind} session store does not stop token collection or a synced freeze`, async (t) => {
+    for (const synced of [false, true]) {
+      const w = makeWorld(t);
+      const start = NOW - 2 * HOUR_MS;
+      put(claudeFile(w, "session"), sessionLine("refused", start));
+      await syncSessionFixture(w, synced ? [syncedSessionWindow(start)] : []);
+      const path = join(dataDir(w), MADE_TASKS_FILE);
+      writeFileSync(path, text, { mode: 0o600 });
+
+      const pass = await collectOk(w);
+      assert.partialDeepStrictEqual(pass.data.counters, { made_store_refused: 1, counted: 1, tasks_frozen: synced ? 1 : 0 });
+      assert.equal(savedTokens(w), 195);
+      assert.ok(readFileSync(path, "utf8") === text, "the file changed");
+    }
+  });
+}
+
+test("session labels that exhaust the retry bound count as skipped", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 30 * MINUTE_MS;
+  const names = Array.from({ length: 10 }, (_, i) => `session${i}`);
+  for (const name of names) put(claudeFile(w, name), sessionLine(name, start));
+
+  assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { made_new: 10, made_skipped: 1 });
+});
+
+test("a saved frozen span out of history only splits the new span's cost", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const savedPath = claudeFile(w, "session-saved");
+  put(savedPath, sessionLine("saved", start));
+  put(claudeFile(w, "session-new"), sessionLine("new", start + MINUTE_MS));
+  await syncSessionFixture(w, []);
+  writeFileSync(join(dataDir(w), MADE_TASKS_FILE), madeTasksText([{
+    key: fileKeyOf(savedPath), folders: [{ key: fileKeyOf(folderKey(SESSION_CWD)), first: start, last: start }],
+    start, last: start, repo: null, frozen: true,
+  }]), { mode: 0o600 });
+
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map((entry) => [entry.start, entry.totals.claude.weighted, entry.shared]), [[start + MINUTE_MS, 200, true]]);
+});
+
+test("a span too old for a full history does not count as frozen", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 3 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("too-old", start));
+  seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
+    savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
+  const path = join(dataDir(w), TASK_HISTORY_FILE);
+  const before = statSync(path).ino;
+
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 0);
+  assert.equal(statSync(path).ino, before);
+});
+
+const TASK_FILES = [TASK_HISTORY_FILE, TASK_WINDOWS_FILE] as const;
+
+function savedTokens(w: World): number {
+  const rows = loadBucketRows(dataDir(w), NOW, DEPS);
+  assert.ok(rows.ok);
+  return rows.value.reduce((sum, { tokens }) => sum + tokens.input, 0);
+}
+
+function tasksByStart(w: World) {
+  return [...sessionHistory(w)].sort((a, b) => a.start - b.start);
+}
+
+async function collectDamaged(w: World, nowMs: number): Promise<void> {
+  const taskFiles = () => TASK_FILES.map((name) => readFileSync(join(dataDir(w), name), "utf8"));
+  const before = taskFiles();
+  const run = await cli(w, collectArgs(w), { io: { deps: { ...DEPS, nowMs: () => nowMs } } });
+  assert.equal(run.code, 1);
+  assert.equal(failureOf(run), "store_corrupt");
+  assert.deepEqual(taskFiles(), before);
+  assert.equal(failureOf(await cli(w, ["status"])), "store_corrupt");
+}
+
+test("a damaged task file still saves spans and respects repo_tags", async (t) => {
+  for (const enabled of [true, false]) {
+    const w = makeWorld(t);
+    const cwd = sessionRepo(w, "retry");
+    await syncSessionFixture(w, []);
+    if (!enabled) assert.equal((await cli(w, ["config", "repo_tags", "off"])).code, 0);
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "{bad\n", { mode: 0o600 });
+    put(claudeFile(w, "new"), sessionLine("pending", NOW - 30 * MINUTE_MS, cwd));
+
+    await collectDamaged(w, NOW);
+    const made = loadMadeRecords(dataDir(w), DEPS);
+    assert.equal(made.state, "ready");
+    assert.deepEqual(made.records.map(({ repo }) => repo), [enabled ? "retry" : null]);
+    assert.equal(savedTokens(w), 195);
+  }
+});
+
+for (const file of TASK_FILES) {
+  test(`collect saves Codex quota samples before it stops for a damaged ${file}`, async (t) => {
+    const w = makeWorld(t);
+    await syncSessionFixture(w, []);
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "", { mode: 0o600 });
+    writeFileSync(join(dataDir(w), file), "{bad\n", { mode: 0o600 });
+    put(codexFile(w, "limits"), fixtureText("codex-basic.jsonl"));
+
+    await collectDamaged(w, NOW);
+
+    assert.deepEqual(readQuotaSamples(dataDir(w), ["2026-11"], NOW, DEPS).map(({ provider, window, usedPercent }) =>
+      [provider, window, usedPercent]), [
+      ["codex", "five_hour", 12.5], ["codex", "week", 40],
+      ["codex", "five_hour", 15], ["codex", "week", 41],
+      ["codex", "five_hour", 16],
+      ["codex", "five_hour", 20], ["codex", "week", 42],
+    ]);
+  });
+
+  for (const runs of [1, 2]) {
+    test(`a damaged ${file} saves the tokens in ${runs} run(s), and the repaired run makes each task once`, async (t) => {
+      const done = NOW - 2 * HOUR_MS;
+      const live = NOW - 30 * MINUTE_MS;
+      const steps = [
+        { at: NOW + 2 * HOUR_MS, lines: { done: sessionLine("late", done + MINUTE_MS),
+          live: sessionLine("live-2", live + 50 * MINUTE_MS), fresh: sessionLine("fresh-1", NOW + 90 * MINUTE_MS) } },
+        { at: NOW + 4 * HOUR_MS, lines: { live: sessionLine("live-3", live + 100 * MINUTE_MS),
+          fresh: sessionLine("fresh-2", NOW + 3 * HOUR_MS) } },
+      ].slice(0, runs);
+      const start = async () => {
+        const w = makeWorld(t);
+        await syncSessionFixture(w, []);
+        put(claudeFile(w, "done"), sessionLine("done-1", done));
+        put(claudeFile(w, "live"), sessionLine("live-1", live));
+        assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
+        return w;
+      };
+      const addLines = (w: World, lines: Readonly<Record<string, string>>) => {
+        for (const [name, text] of Object.entries(lines)) {
+          const path = claudeFile(w, name);
+          put(path, (existsSync(path) ? readFileSync(path, "utf8") : "") + text);
+        }
+      };
+
+      const w = await start();
+      const path = join(dataDir(w), file);
+      const good = readFileSync(path, "utf8");
+      writeFileSync(path, "{bad\n", { mode: 0o600 });
+      let tokens = savedTokens(w);
+      for (const { at: nowMs, lines } of steps) {
+        addLines(w, lines);
+        await collectDamaged(w, nowMs);
+        tokens += 195 * Object.keys(lines).length;
+        assert.equal(savedTokens(w), tokens);
+      }
+
+      // The logs can be gone at the repair: the spans are saved with the tokens.
+      for (const name of ["done", "live", "fresh"]) fs.unlinkSync(claudeFile(w, name));
+      writeFileSync(path, good, { mode: 0o600 });
+      const repaired = NOW + 6 * HOUR_MS;
+      await collectAt(w, repaired);
+      assert.equal(savedTokens(w), tokens);
+
+      // The same logs with no pass between the good runs.
+      const control = await start();
+      for (const { lines } of steps) addLines(control, lines);
+      await collectAt(control, repaired);
+      assert.deepEqual(tasksByStart(w), tasksByStart(control));
+      assert.equal(tasksByStart(w).length, 3 + runs);
+      assert.equal((await collectAt(w, repaired + HOUR_MS)).data.counters.tasks_frozen, 0);
+    });
+  }
+}
+
+test("a damaged task file gives a synced user no session task and loses no synced cost", async (t) => {
+  for (const file of TASK_FILES) {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    await syncSessionFixture(w, [syncedSessionWindow(start)]);
+    const path = join(dataDir(w), file);
+    const good = existsSync(path) ? readFileSync(path, "utf8") : "";
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "", { mode: 0o600 });
+    writeFileSync(path, "{bad\n", { mode: 0o600 });
+    put(claudeFile(w, "session"), sessionLine("synced-row", start));
+    await collectDamaged(w, NOW);
+    assert.equal(savedTokens(w), 195, file);
+
+    writeFileSync(path, good, { mode: 0o600 });
+    await collectOk(w);
+    assert.deepEqual(sessionHistory(w).map(({ label, totals }) => [label, totals.claude.weighted]), [["synced", 200]], file);
+    const made = loadMadeRecords(dataDir(w), DEPS);
+    assert.deepEqual(made, { state: "ready", records: [] }, file);
+  }
+});
+
+test("a lock takeover before publication prevents a session history write", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("takeover", start));
+  await collectAt(w, start + 30 * MINUTE_MS);
+  const path = join(dataDir(w), "collect.lock");
+  const rival = { ...DEPS, nowMs: () => NOW + LOCK_STALE_MS + 1 };
+  const original = fs.openSync;
+  let replacement: ReturnType<typeof acquireLock> | undefined;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (String(args[0]) === join(dataDir(w), "buckets-2026-11.json") && replacement === undefined) {
+      replacement = acquireLock(path, rival);
+      assert.ok(replacement.ok);
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(failureOf(await cli(w, collectArgs(w))), "lock_held");
+    assert.equal(existsSync(join(dataDir(w), TASK_HISTORY_FILE)), false);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+    if (replacement?.ok) releaseLock(replacement.value, rival);
+  }
 });
 
 // ---------------------------------------------------------------------------

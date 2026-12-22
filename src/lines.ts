@@ -35,6 +35,8 @@ export interface LineOptions {
   readonly prefilter?: readonly string[];
   // A tail offset need not be on a line boundary. Drop the first fragment.
   readonly discardFirstLine?: boolean;
+  // Stop at the first newline, even if the line is empty or skipped.
+  readonly firstLineOnly?: boolean;
   // Check the opened descriptor against the file found during discovery.
   readonly identity?: { readonly dev: number; readonly ino: number };
 }
@@ -68,7 +70,7 @@ export type Row = Readonly<Record<string, unknown>>;
 
 export const CURSOR_LINE_CAP_BYTES = 4 * 1024;
 
-type OnLine = (line: string, raw: Uint8Array) => void;
+type OnLine = (line: string, raw: Uint8Array, end: number) => void;
 
 const NEWLINE = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
@@ -102,14 +104,14 @@ interface Counts {
 
 // Strips a trailing CR, skips an empty line, applies the pre-filter, then
 // decodes (invalid UTF-8 replaced) and delivers.
-function deliver(raw: Buffer, needles: readonly Buffer[], counts: Counts, onLine: OnLine): void {
+function deliver(raw: Buffer, lineEnd: number, needles: readonly Buffer[], counts: Counts, onLine: OnLine): void {
   const end = raw.length > 0 && raw[raw.length - 1] === CARRIAGE_RETURN ? raw.length - 1 : raw.length;
   if (end === 0) return;
   const line = raw.subarray(0, end);
   counts.lines += 1;
   if (needles.length > 0 && !needles.some((needle) => line.includes(needle))) return;
   counts.delivered += 1;
-  onLine(DECODER.decode(line), raw);
+  onLine(DECODER.decode(line), raw, lineEnd);
 }
 
 function scanOpened(
@@ -134,7 +136,7 @@ function scanOpened(
 
   const { stopAtMs } = options;
   const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
-  for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
+  chunks: for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
     if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
       stopped = true;
       break;
@@ -161,12 +163,13 @@ function scanOpened(
         counts.skippedLong += 1;
       } else {
         const piece = view.subarray(start, newline);
-        deliver(pendingLen === 0 ? piece : Buffer.concat([...pending, piece]), needles, counts, onLine);
+        deliver(pendingLen === 0 ? piece : Buffer.concat([...pending, piece]), pos + newline + 1, needles, counts, onLine);
       }
       pending = [];
       pendingLen = 0;
       start = newline + 1;
       committed = pos + start;
+      if (options.firstLineOnly) break chunks;
     }
 
     if (start < n && !skipping) {
@@ -225,7 +228,7 @@ export function readLines(
 export function readRows(
   path: string,
   options: LineOptions,
-  onRow: (row: Row, raw: Uint8Array) => void,
+  onRow: (row: Row, raw: Uint8Array, lineEnd: number) => void,
   deps: FsDeps = defaultDeps(),
 ): Result<RowScan, FsError> {
   let rows = 0;
@@ -234,11 +237,11 @@ export function readRows(
   const scanned = readLines(
     path,
     options,
-    (line, raw) => {
+    (line, raw, lineEnd) => {
       const parsed = parseRow(line);
       if (parsed.ok) {
         rows += 1;
-        onRow(parsed.value, raw);
+        onRow(parsed.value, raw, lineEnd);
       } else if (parsed.error === "bad_json") {
         badJson += 1;
       } else {

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { asRow, err, ok, parseJson, switchKeys, type Result, type SwitchKey } from "./core.ts";
+import { asRow, err, ok, parseJson, switchKeys, type Result } from "./core.ts";
 import { acquireLock, defaultDeps, readOwnFile, releaseLock, writeOwnFile, type FsDeps, type FsError } from "./fsafe.ts";
 
 export type SwitchSetting = "on" | "off";
@@ -10,12 +10,14 @@ const CONFIG_CAP_BYTES = 4 * 1024;
 const CONFIG_VERSION = 1;
 const UNKNOWN_KEY = /^[a-z][a-z0-9_]{0,31}$/;
 const UNKNOWN_KEY_CAP = 16;
-const switchKeySet: ReadonlySet<unknown> = new Set(switchKeys);
+const configKeys = [...switchKeys, "repo_tags"] as const;
+const configKeySet: ReadonlySet<unknown> = new Set(configKeys);
 
+export type ConfigKey = (typeof configKeys)[number];
 type Config = Result<ReadonlyMap<string, SwitchSetting>, "missing" | "invalid">;
 
-export function isSwitchKey(value: unknown): value is SwitchKey {
-  return switchKeySet.has(value);
+export function isConfigKey(value: unknown): value is ConfigKey {
+  return configKeySet.has(value);
 }
 
 export function isSwitchSetting(value: unknown): value is SwitchSetting {
@@ -34,7 +36,7 @@ function readConfig(path: string, deps: FsDeps): Config {
   for (const key of Object.keys(row)) {
     if (!Object.hasOwn(row, key)) continue;
     const value = row[key];
-    if (isSwitchKey(key)) {
+    if (isConfigKey(key)) {
       if (!isSwitchSetting(value)) return err("invalid");
       settings.set(key, value);
     } else if (unknownCount < UNKNOWN_KEY_CAP && UNKNOWN_KEY.test(key) && isSwitchSetting(value)) {
@@ -45,23 +47,25 @@ function readConfig(path: string, deps: FsDeps): Config {
   return ok(settings);
 }
 
-function settingOf(config: Config, key: SwitchKey): SwitchSetting {
-  if (config.ok) return config.value.get(key) ?? "off";
-  return config.error === "missing" && key === "app_server" ? DEFAULT_APP_SERVER : "off";
+function settingOf(config: Config, key: ConfigKey): SwitchSetting {
+  if (!config.ok && config.error === "invalid") return "off";
+  if (!config.ok && key === "app_server") return DEFAULT_APP_SERVER;
+  const saved = config.ok ? config.value.get(key) : undefined;
+  return saved ?? (key === "repo_tags" ? "on" : "off");
 }
 
-export function readSwitch(dataDir: string, key: SwitchKey, deps: FsDeps = defaultDeps()): SwitchSetting {
+export function readSwitch(dataDir: string, key: ConfigKey, deps: FsDeps = defaultDeps()): SwitchSetting {
   return settingOf(readConfig(join(dataDir, CONFIG_FILE), deps), key);
 }
 
 export function readSwitches(dataDir: string | null, deps: FsDeps = defaultDeps()): Readonly<Record<string, SwitchSetting>> {
   const config: Config = dataDir === null ? err("missing") : readConfig(join(dataDir, CONFIG_FILE), deps);
-  return Object.fromEntries(switchKeys.map((key) => [key, settingOf(config, key)]));
+  return Object.fromEntries(configKeys.map((key) => [key, settingOf(config, key)]));
 }
 
 export function writeSwitch(
   dataDir: string,
-  key: SwitchKey,
+  key: ConfigKey,
   setting: SwitchSetting,
   deps: FsDeps = defaultDeps(),
 ): Result<null, FsError> {
@@ -71,12 +75,12 @@ export function writeSwitch(
     const path = join(dataDir, CONFIG_FILE);
     const config = readConfig(path, deps);
     const merged = new Map<string, number | SwitchSetting>([["version", CONFIG_VERSION]]);
-    for (const knownKey of switchKeys) {
+    for (const knownKey of configKeys) {
       merged.set(knownKey, knownKey === key ? setting : settingOf(config, knownKey));
     }
     if (config.ok) {
       for (const [savedKey, value] of config.value) {
-        if (!isSwitchKey(savedKey)) merged.set(savedKey, value);
+        if (!isConfigKey(savedKey)) merged.set(savedKey, value);
       }
     }
     return writeOwnFile(path, JSON.stringify(Object.fromEntries(merged)), deps);
