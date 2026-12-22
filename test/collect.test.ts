@@ -2276,7 +2276,8 @@ test("Claude replay keeps its old extent across passes and excludes appended rep
   assert.equal(openTestStore(w).ledgerGet(fileKeyOf(path))?.replayEnd, Buffer.byteLength(a + b));
 
   const next = passOk(w, { made: MADE });
-  assert.deepEqual(next.made, { added: 1, skipped: 0, folderSkipped: 0, refused: 0, complete: true, repo: NO_REPO_RESULTS });
+  assert.deepEqual(next.made, { added: 1, skipped: 0, folderSkipped: 0, refused: 0, complete: true,
+    backlogBytes: 0, logsUnavailable: false, repo: NO_REPO_RESULTS });
   assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]), [
     [Date.parse("2026-11-03T07:00:00Z"), Date.parse("2026-11-03T07:00:00Z")],
     [Date.parse("2026-11-03T09:00:00Z"), Date.parse("2026-11-03T09:00:00Z")],
@@ -2440,6 +2441,20 @@ test("a row without a folder gives no record and a capped walk is incomplete", (
   assert.equal(passOk(w, { made: MADE, maxFilesPerPass: 1 }).made?.complete, false);
 });
 
+test("an unreadable subagent file makes the session scan incomplete", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:00:00Z";
+  put(claudeFile(w, "parent"), claudeLines({ id: "parent", at }));
+  const child = join(dirname(claudeFile(w, "parent")), "parent", "subagents", "agent-child.jsonl");
+  put(child, claudeLines({ id: "child", at }));
+  chmodSync(child, 0o000);
+
+  const report = passOk(w, { made: MADE });
+  assert.equal(report.unreadable, 1);
+  assert.equal(report.backlogBytes, 0);
+  assert.equal(report.made?.complete, false);
+});
+
 test("capture accepts the same row times as the scan after a backfill", (t) => {
   const w = makeWorld(t);
   const at = NOW + 2 * MINUTE_MS;
@@ -2493,7 +2508,8 @@ test("an optional stage failure drops only the made file and counts the lost spa
   try {
     const report = passOk(w, { made: MADE });
     assert.equal(report.rows.counted, 1);
-    assert.deepEqual(report.made, { added: 0, skipped: 1, folderSkipped: 0, refused: 1, complete: false, repo: NO_REPO_RESULTS });
+    assert.deepEqual(report.made, { added: 0, skipped: 1, folderSkipped: 0, refused: 1, complete: false,
+      backlogBytes: 0, logsUnavailable: false, repo: NO_REPO_RESULTS });
     assert.equal(existsSync(join(w.data, MADE_TASKS_FILE)), false);
   } finally {
     mock.mock.restore();

@@ -361,6 +361,8 @@ function stopOn(dataDir: string, error: StoreError | CollectError, deps: FsDeps)
 // collect
 // ---------------------------------------------------------------------------
 
+const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
+
 function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps } = ctx.io;
   const flag = ctx.flags.get("--backfill-ms");
@@ -436,6 +438,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   if (!published.ok) return published;
   return ok({
     ...update.value.built.data.collect,
+    ...(madeIds !== null && scanned.value.made?.logsUnavailable ? { note: SESSION_LOG_NOTE } : {}),
     counters: update.value.counters,
     ...published.value,
     days_backfill: scanned.value.backfill,
@@ -470,10 +473,11 @@ function buildPublication(
   const extraWindows = made.entries.map(({ window }) => window);
   const attributionOnly = new Set(made.entries.filter(({ record }) => record.frozen).map(({ window }) => window));
   const complete = report.backlogBytes === 0;
-  // Keep the synced freeze rule. A made freeze also needs complete discovery and a ready store.
-  const freezeComplete = madeIds === null ? complete : report.made?.complete === true && saved?.state === "ready";
-  const frozen = freezeTasks(dataDir, nowMs, freezeComplete, deps, {
-    lock, extraWindows, attributionOnly, preloaded: { windows: tasks, history, rows: rows.value },
+  const madeCanFreeze = saved?.state === "ready" && report.made?.backlogBytes === 0;
+  const madeIncomplete = madeCanFreeze && report.made?.complete === false;
+  const canFreeze = madeIds === null ? complete : madeCanFreeze;
+  const frozen = freezeTasks(dataDir, nowMs, canFreeze, deps, {
+    lock, extraWindows, attributionOnly, madeIncomplete, preloaded: { windows: tasks, history, rows: rows.value },
   });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
 
@@ -506,7 +510,8 @@ function buildPublication(
   // A history write leaves no bad features in the saved entries.
   const featuresRefused = tasks.featuresRefused + (frozen.value.frozen === 0 ? history.featuresRefused : 0);
   const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
-    madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused" });
+    madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused",
+    madeIncomplete: madeIncomplete ? frozen.value.frozen : 0 });
   return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
 }
 

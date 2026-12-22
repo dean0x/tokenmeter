@@ -196,6 +196,7 @@ export const TASK_FREEZE_DELAY_MS = HOUR_MS;
 export const TASK_HISTORY_MAX = 5000;
 
 export const MADE_LABEL_PREFIX = "made:";
+export const MADE_INCOMPLETE_WAIT_MS = 24 * HOUR_MS;
 export const MADE_RECORDS_MAX = 4096;
 export const MADE_FOLDERS_PER_RECORD = 16;
 // Beyond the first folder of each record.

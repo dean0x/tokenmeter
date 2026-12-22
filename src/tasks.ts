@@ -29,6 +29,7 @@ import { isAbsolute, join, normalize } from "node:path";
 import {
   EARLIEST_TIME_MS,
   type ErrorRecord,
+  MADE_INCOMPLETE_WAIT_MS,
   MAX_FEATURES,
   MAX_TAGS,
   providerOf,
@@ -219,6 +220,7 @@ export interface FreezeInput {
   readonly rows: readonly BucketRow[];
   readonly nowMs: number;
   readonly attributionOnly?: ReadonlySet<TaskWindow>;
+  readonly madeIncomplete?: boolean;
 }
 
 export interface FreezeReport {
@@ -232,6 +234,7 @@ export interface FreezeOptions {
   readonly extraWindows?: readonly TaskWindow[];
   // These windows still split rows but cannot freeze again.
   readonly attributionOnly?: ReadonlySet<TaskWindow>;
+  readonly madeIncomplete?: boolean;
   // Use the inputs from the same collect pass under its lock.
   readonly preloaded?: {
     readonly windows: StoredTasks;
@@ -947,7 +950,9 @@ export function attribute(
 // item has a new start, so it is a new window.
 function dueWindows(input: Omit<FreezeInput, "rows">): readonly TaskWindow[] {
   const frozen = new Set(input.history.map((entry) => windowId(entry.label, entry.start)));
-  return input.windows.filter((w) => w.end !== null && input.nowMs - w.end > TASK_FREEZE_DELAY_MS &&
+  // A made window ends one millisecond after its last row. Start the extra wait at the close.
+  const delay = input.madeIncomplete ? TASK_FREEZE_DELAY_MS + MADE_INCOMPLETE_WAIT_MS - 1 : TASK_FREEZE_DELAY_MS;
+  return input.windows.filter((w) => w.end !== null && input.nowMs - w.end > delay &&
     !input.attributionOnly?.has(w) && !frozen.has(windowId(w.label, w.start)));
 }
 
@@ -981,16 +986,16 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   return entries.sort((a, b) => a.end - b.end);
 }
 
-// Write due windows to tasks.jsonl only after a complete scan.
+// Write due windows to tasks.jsonl when the scan permits a freeze.
 // Keep the newest TASK_HISTORY_MAX entries.
 export function freezeTasks(
   dataDir: string,
   nowMs: number,
-  scanComplete: boolean,
+  canFreeze: boolean,
   deps: FsDeps = defaultDeps(),
   options: FreezeOptions = {},
 ): Result<FreezeResult, CollectError> {
-  const { lock, extraWindows, attributionOnly, preloaded } = options;
+  const { lock, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
   const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
@@ -999,8 +1004,8 @@ export function freezeTasks(
   const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
   const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
-  const input = { windows, history: entries, nowMs, ...(made ? { attributionOnly } : {}) };
-  if (!scanComplete || dueWindows(input).length === 0) {
+  const input = { windows, history: entries, nowMs, ...(made ? { attributionOnly, madeIncomplete: madeIncomplete === true } : {}) };
+  if (!canFreeze || dueWindows(input).length === 0) {
     return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
   }
 

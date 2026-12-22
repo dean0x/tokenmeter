@@ -34,7 +34,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
 import { loadBucketRows } from "../src/analysis.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
@@ -3910,13 +3910,15 @@ test("an incomplete Claude replay postpones session freezes until its backlog is
   saved.files[fileKeyOf(path)].rev = 2;
   writeFileSync(ledger, JSON.stringify(saved));
 
-  const partial = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(early) } } });
+  const partial = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(early) },
+    deps: { ...DEPS, nowMs: () => NOW + 2 * DAY_MS } } });
   assert.partialDeepStrictEqual(partial.data, { state: "counting", counters: { made_new: 1, tasks_frozen: 0 } });
+  assert.equal(Object.hasOwn(partial.data, "note"), false);
   assert.equal(sessionHistory(w).length, 0);
   assert.equal((await collectOk(w)).data.counters.tasks_frozen, 2);
 });
 
-test("unsafe discovery blocks made freezes but leaves the synced freeze rule intact", async (t) => {
+test("an unsafe log root delays session tasks but leaves synced tasks unchanged", async (t) => {
   for (const synced of [false, true]) {
     const w = makeWorld(t);
     const start = NOW - 2 * HOUR_MS;
@@ -3929,6 +3931,121 @@ test("unsafe discovery blocks made freezes but leaves the synced freeze rule int
     assert.partialDeepStrictEqual(pass.data.counters, { roots: { codex: "unsafe" }, backlog_bytes: 0,
       made_new: synced ? 0 : 1, tasks_frozen: synced ? 1 : 0 });
   }
+});
+
+const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
+
+for (const source of ["kimi", "cursor"] as const) {
+  test(`a refused ${source} file does not delay a session task`, async (t) => {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    const root = source === "kimi" ? join(w.sb.home, ".kimi-code", "sessions") : w.sb.path("cursor");
+    const name = source === "kimi"
+      ? "wd_work_0123456789ab/session_00000000-0000-4000-8000-000000000001/agents/main/wire.jsonl"
+      : "12345/cursor-usage.jsonl";
+    put(claudeFile(w, "session"), sessionLine("session", start));
+    put(join(root, name), "{}\n", Date.parse("2025-01-01T00:00:00Z"));
+    chmodSync(join(root, name), 0o644);
+
+    const args = source === "kimi" ? collectArgs(w) : [...collectArgs(w), "--cursor-root", root];
+    const run = await cli(w, args);
+    assert.equal(run.code, 0, run.text);
+    assert.equal(run.env.data.counters.unreadable, 1);
+    assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+    assert.equal(run.env.data.counters.made_incomplete, 0);
+    assert.equal(Object.hasOwn(run.env.data, "note"), false);
+  });
+}
+
+test("a Cursor backlog does not delay a session task", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const line = sessionLine("session", start);
+  const root = w.sb.path("cursor");
+  const path = join(root, "12345", "cursor-usage.jsonl");
+  put(claudeFile(w, "session"), line, NOW);
+  put(path, "{}\n");
+  chmodSync(path, 0o600);
+
+  const run = await cli(w, [...collectArgs(w), "--cursor-root", root], {
+    io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(line) } },
+  });
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.env.data.state, "counting");
+  assert.ok(run.env.data.counters.backlog_bytes > 0);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+  assert.equal(run.env.data.counters.made_incomplete, 0);
+  assert.equal(Object.hasOwn(run.env.data, "note"), false);
+});
+
+for (const source of ["Claude file", "Codex file", "capped Claude folder"] as const) {
+  test(`a ${source} that cannot be read delays a session task for 24 hours after it closes`, async (t) => {
+    const w = makeWorld(t);
+    const start = NOW - 2 * HOUR_MS;
+    put(claudeFile(w, "session"), sessionLine("session", start));
+    if (source === "capped Claude folder") {
+      const folder = join(w.claude, "capped");
+      mkdirSync(folder);
+      for (let i = 0; i <= MAX_ENTRIES_PER_FOLDER; i += 1) writeFileSync(join(folder, `entry-${i}`), "");
+    } else {
+      const path = source === "Claude file" ? claudeFile(w, "refused") : codexFile(w, "refused");
+      put(path, "{}\n");
+      chmodSync(path, 0o000);
+    }
+
+    for (const nowMs of [start + DAY_MS, start + DAY_MS + HOUR_MS]) {
+      const pass = await collectAt(w, nowMs);
+      assert.equal(sessionHistory(w).length, 0);
+      assert.equal(pass.data.state, "ok");
+      assert.equal(pass.data.counters.backlog_bytes, 0);
+    }
+    const late = await collectAt(w, start + DAY_MS + HOUR_MS + 1);
+    assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+    assert.partialDeepStrictEqual(late.data, { state: "ok", note: SESSION_LOG_NOTE, counters: { made_incomplete: 1 } });
+    assert.equal((await dataOf(w, "doctor")).counters.made_incomplete, 1);
+    const next = await collectAt(w, start + DAY_MS + HOUR_MS + MINUTE_MS);
+    assert.partialDeepStrictEqual(next.data, { note: SESSION_LOG_NOTE, counters: { made_incomplete: 0 } });
+  });
+}
+
+function unreadableSubagent(w: World, start: number): string {
+  const path = join(dirname(claudeFile(w, "session")), "session", "subagents", "agent-child.jsonl");
+  put(claudeFile(w, "session"), sessionLine("parent", start));
+  put(path, sessionLine("child", start + MINUTE_MS));
+  chmodSync(path, 0o000);
+  return path;
+}
+
+test("a subagent file that becomes readable before the limit adds its cost to the same task", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const path = unreadableSubagent(w, start);
+
+  const blocked = await collectOk(w);
+  assert.equal(blocked.data.counters.unreadable, 1);
+  assert.equal(sessionHistory(w).length, 0);
+  assert.equal(blocked.data.note, SESSION_LOG_NOTE);
+
+  chmodSync(path, 0o600);
+  const restored = await collectAt(w, NOW + HOUR_MS);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [400]);
+  assert.equal(restored.data.counters.made_incomplete, 0);
+  assert.equal(Object.hasOwn(restored.data, "note"), false);
+});
+
+test("rows read after the wait limit do not count any tokens twice", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  const path = unreadableSubagent(w, start);
+  const finish = start + DAY_MS + 2 * HOUR_MS;
+
+  await collectAt(w, finish);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+  chmodSync(path, 0o600);
+  const restored = await collectAt(w, finish + HOUR_MS);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200, 200]);
+  assert.equal(savedTokens(w), 390);
+  assert.equal(restored.data.counters.made_incomplete, 0);
 });
 
 test("a refused session store does not stop token collection or a synced freeze", async (t) => {

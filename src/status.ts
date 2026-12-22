@@ -1376,6 +1376,7 @@ const COUNTER_FIELDS = [
   "made_new",
   "made_skipped",
   "made_folder_skipped",
+  "made_incomplete",
   "made_store_refused",
   "repo_found",
   "repo_none",
@@ -1403,6 +1404,7 @@ export interface CounterInput {
   // read, and the month files at the cap.
   readonly estimateLog: { readonly damaged: number; readonly atCap: number };
   readonly madeWindowsSkipped?: number;
+  readonly madeIncomplete?: number;
   readonly madeReadRefused?: boolean;
 }
 
@@ -1453,6 +1455,7 @@ export function countersOf(input: CounterInput): Counters {
     made_new: report.made?.added ?? 0,
     made_skipped: (report.made?.skipped ?? 0) + madeWindowsSkipped,
     made_folder_skipped: report.made?.folderSkipped ?? 0,
+    made_incomplete: input.madeIncomplete ?? 0,
     made_store_refused: madeReadRefused ? 1 : report.made?.refused ?? 0,
     repo_found: repo?.found ?? 0,
     repo_none: repo?.none ?? 0,
@@ -1642,6 +1645,7 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "made_new",
   "made_skipped",
   "made_folder_skipped",
+  "made_incomplete",
   "made_store_refused",
   "repo_found",
   "repo_none",

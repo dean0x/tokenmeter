@@ -175,6 +175,8 @@ export interface MadeCollectReport {
   readonly folderSkipped: number;
   readonly refused: number;
   readonly complete: boolean;
+  readonly backlogBytes: number;
+  readonly logsUnavailable: boolean;
   readonly repo: Readonly<RepoCounts>;
 }
 
@@ -241,6 +243,7 @@ type Source =
   | { readonly provider: Exclude<ScanId, "claude" | "cursor"> }
   | { readonly provider: "cursor"; readonly port: number };
 type ScanSource = Source["provider"];
+const MADE_SOURCES = ["claude", "codex"] as const;
 
 export type Candidate = Source & {
   readonly path: string;
@@ -274,6 +277,8 @@ interface Finder {
   routeUnreadable: number;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
   readonly incomplete: Set<ScanSource>;
+  // Logs the walk could not inspect, apart from the normal scan deadline.
+  readonly unavailable: Set<ScanSource>;
   // True when the walk of a provider ended early, at the file cap or at the deadline.
   readonly halted: Set<ScanSource>;
 }
@@ -339,6 +344,11 @@ function isInside(realRoot: string, path: string): boolean {
   return resolved.ok && (resolved.value === realRoot || resolved.value.startsWith(`${realRoot}${sep}`));
 }
 
+function markUnavailable(finder: Finder, provider: ScanSource): void {
+  finder.incomplete.add(provider);
+  finder.unavailable.add(provider);
+}
+
 function haltWalk(finder: Finder, provider: ScanSource): void {
   finder.halted.add(provider);
   finder.incomplete.add(provider);
@@ -355,13 +365,13 @@ function listFolder(finder: Finder, provider: ScanSource, path: string): readonl
   if (walkStopped(finder, provider)) return [];
   const listing = listDir(path, finder.maxEntries);
   if (!listing.ok) {
-    finder.incomplete.add(provider);
+    markUnavailable(finder, provider);
     if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
     return [];
   }
   if (listing.value.capped) {
     finder.cappedFolders += 1;
-    finder.incomplete.add(provider);
+    markUnavailable(finder, provider);
   }
   return listing.value.names;
 }
@@ -370,7 +380,7 @@ function listFolder(finder: Finder, provider: ScanSource, path: string): readonl
 function enterFolder(finder: Finder, provider: Provider, realRoot: string, path: string): boolean {
   const info = lstatEntry(path);
   if (!info.ok) {
-    if (info.error.code !== "not_found") finder.incomplete.add(provider);
+    if (info.error.code !== "not_found") markUnavailable(finder, provider);
     return false;
   }
   if (info.value.isSymbolicLink()) {
@@ -379,7 +389,7 @@ function enterFolder(finder: Finder, provider: Provider, realRoot: string, path:
   }
   if (!info.value.isDirectory()) return false;
   if (isInside(realRoot, path)) return true;
-  finder.incomplete.add(provider);
+  markUnavailable(finder, provider);
   return false;
 }
 
@@ -388,13 +398,14 @@ function enterFolder(finder: Finder, provider: Provider, realRoot: string, path:
 function addFile(finder: Finder, source: Source, path: string, checkAge: boolean, realRoot?: string): void {
   const { provider } = source;
   if (finder.found.length >= finder.maxFiles) {
+    markUnavailable(finder, provider);
     haltWalk(finder, provider);
     return;
   }
   const info = lstatEntry(path);
   if (!info.ok) {
     if (info.error.code !== "not_found") {
-      finder.incomplete.add(provider);
+      markUnavailable(finder, provider);
       if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
     }
     return;
@@ -414,6 +425,7 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
   if (realRoot !== undefined && !isInside(realRoot, path)) {
     if (provider === "cursor" || provider === "kimi") finder.routeUnreadable += 1;
+    else markUnavailable(finder, provider);
     return;
   }
   const { size, mtimeMs, birthtimeMs, dev, ino } = stats;
@@ -662,6 +674,7 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     invalidCursorPorts: 0,
     routeUnreadable: 0,
     incomplete: new Set(),
+    unavailable: new Set(),
     halted: new Set(),
   };
 }
@@ -1329,7 +1342,8 @@ function runPass(
     store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldCursorRows, quota: [], backfill: null, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
   };
-  let discoveryComplete = found.finder.incomplete.size === 0 && !Object.values(found.roots).includes("unsafe");
+  let logsUnavailable = MADE_SOURCES.some((source) => found.finder.unavailable.has(source) || found.roots[source] === "unsafe");
+  let madeReplayPending = false;
   if (found.finder.invalidCursorPorts > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidCursorPorts;
   const seen = new Map(SCAN_SOURCES.map((source) => [source, new Set<string>()]));
 
@@ -1339,7 +1353,7 @@ function runPass(
   let filesRead = 0;
   let unreadable = found.finder.routeUnreadable + backfill.oldCursorUnreadable;
   let totalBytes = 0;
-  let backlogBytes = 0;
+  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, cursor: 0, kimi: 0 };
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
@@ -1352,7 +1366,7 @@ function runPass(
     totalBytes += file.size;
 
     if (stoppedBy !== "none") {
-      backlogBytes += remaining;
+      backlogBySource[file.provider] += remaining;
       continue;
     }
     const codexStart = codexStateAt(saved, start);
@@ -1363,14 +1377,14 @@ function runPass(
     }
     if (bytesLeft <= 0) {
       stoppedBy = "bytes";
-      backlogBytes += remaining;
+      backlogBySource[file.provider] += remaining;
       continue;
     }
     if (filesRead > 0) {
       const nowMs = deps.nowMs();
       if (nowMs - scanStartMs >= input.budget.ms) {
         stoppedBy = "time";
-        backlogBytes += remaining;
+        backlogBySource[file.provider] += remaining;
         continue;
       }
       const held = holdLock(hold, deps, nowMs, false);
@@ -1381,16 +1395,16 @@ function runPass(
     const scanned = scanFile(pass, file, start, allowed, codexStart, marks);
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
-      discoveryComplete = false;
+      if (MADE_SOURCES.some((source) => source === file.provider)) logsUnavailable = true;
       unreadable += 1;
       continue;
     }
     filesRead += 1;
     bytesRead += allowed;
     bytesLeft -= allowed;
-    backlogBytes += remaining - allowed;
+    backlogBySource[file.provider] += remaining - allowed;
     const { scan } = scanned.value;
-    if (scan.offset < (marks.replayEnd ?? 0)) discoveryComplete = false;
+    if (scan.offset < (marks.replayEnd ?? 0)) madeReplayPending = true;
     noteScan(pass.tally, scan);
     store.ledgerSet(fileKey, ledgerEntryFor(file, scan, scanned.value.codex, marks));
   }
@@ -1421,13 +1435,18 @@ function runPass(
   const flushed = store.flush(changedText);
   if (!flushed.ok) return err(toCollectError(flushed.error));
 
+  const backlogBytes = SCAN_SOURCES.reduce((sum, source) => sum + backlogBySource[source], 0);
+  const madeBacklogBytes = MADE_SOURCES.reduce((sum, source) => sum + backlogBySource[source], 0);
+  const listingIncomplete = MADE_SOURCES.some((source) => found.finder.incomplete.has(source));
   const refused = flushed.value.madeRefused || made?.state === "refused";
   const madeReport: MadeCollectReport | undefined = made === undefined ? undefined : {
     added: flushed.value.madeRefused ? 0 : result?.added ?? 0,
     skipped: (result?.skipped ?? 0) + (flushed.value.madeRefused ? result?.added ?? 0 : 0),
     folderSkipped: result?.folderSkipped ?? 0,
     refused: Number(refused),
-    complete: discoveryComplete && backlogBytes === 0 && !refused,
+    complete: !listingIncomplete && !logsUnavailable && !madeReplayPending && madeBacklogBytes === 0 && !refused,
+    backlogBytes: madeBacklogBytes,
+    logsUnavailable,
     repo: repoCounts,
   };
   const { tally } = pass;
