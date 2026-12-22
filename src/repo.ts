@@ -130,9 +130,10 @@ function probeRepo(cwd: string, home: string, fs: RepoFs, uid: number): RepoResu
 }
 
 // Use one lookup per scan. A cache entry uses one slot in the probe budget.
+// Git writes the `.git` file of a worktree as 0644, so this one read permits shared read.
 export function createRepoLookup({
   home: homePath, deadlineMs, deps = defaultDeps(),
-  fs = { lstat: lstatEntry, openSmall: (path) => readStrictText(path, REPO_GIT_FILE_MAX_BYTES, deps) },
+  fs = { lstat: lstatEntry, openSmall: (path) => readStrictText(path, REPO_GIT_FILE_MAX_BYTES, deps, true) },
   budget = REPO_LOOKUPS_PER_PASS, knownByFolder,
 }: RepoLookupOptions): (cwd: string, folderDigest: string) => RepoResult {
   const home = absolutePath(homePath);

@@ -455,8 +455,8 @@ It changes each character outside `A-Z a-z 0-9 . _ -` to `-` and keeps at most 6
 It saves no path, branch, remote address or session ID for this lookup.
 
 - The lookup works only for repos inside your home folder. It reads only `.git` entries, never `.git/config`.
-- A linked worktree gets no name if its `.git` file permits group or other access. Git often uses mode 0644.
-- If a private `.git` file has a relative `gitdir` path, the linked worktree gets its own folder name.
+- A linked worktree gets the name of its main repo. It gets no name if group or other can write its `.git` file.
+- If the `.git` file has a relative `gitdir` path, the linked worktree gets its own folder name.
 - Two repos with the same saved name count as one for estimates.
 - On macOS, a scheduled `collect` can cause a permission prompt. If macOS blocks the lookup, the task gets no repo name.
 

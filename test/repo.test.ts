@@ -1,6 +1,7 @@
 import "./isolate.ts";
 import assert from "node:assert/strict";
-import { linkSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, linkSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DEFAULT_BUDGET, collect } from "../src/collect.ts";
@@ -26,7 +27,7 @@ function fixture(t: TestContext, override?: (path: string) => ReturnType<RepoFs[
     },
     openSmall(path) {
       note(path, reads);
-      return readStrictText(path, 1024, deps);
+      return readStrictText(path, 1024, deps, true);
     },
   };
   return {
@@ -42,7 +43,9 @@ function fixture(t: TestContext, override?: (path: string) => ReturnType<RepoFs[
     worktree(name: string, text: string, mode = 0o600) {
       const path = sb.path("home", name);
       mkdirSync(path);
-      writeFileSync(join(path, ".git"), text, { mode });
+      const git = join(path, ".git");
+      writeFileSync(git, text);
+      chmodSync(git, mode);
       return path;
     },
   };
@@ -136,18 +139,48 @@ test("a private linked worktree gets the main repo name without a target probe",
   assert.deepEqual(f.reads, [join(cwd, ".git")]);
 });
 
-test("a 0644 worktree file gives no repo", (t) => {
+test("a worktree file that others can read but not write gives the main repo name", (t) => {
   const f = fixture(t);
   const target = join(f.repo("main"), ".git", "worktrees", "linked");
-  const cwd = f.worktree("linked", `gitdir: ${target}\n`, 0o644);
-
-  assert.deepEqual(f.pass()(cwd, digest(1)), refused);
+  const lookup = f.pass();
+  const cases = [
+    [0o600, found("main")], [0o640, found("main")], [0o644, found("main")],
+    [0o664, refused], [0o646, refused], [0o622, refused], [0o755, refused],
+  ] as const;
+  for (const [index, [mode, expected]] of cases.entries()) {
+    const cwd = f.worktree(`linked-${index}`, `gitdir: ${target}\n`, mode);
+    assert.deepEqual(lookup(cwd, digest(index)), expected, `mode ${mode.toString(8)}`);
+  }
   assert.ok(!f.probes.includes(target));
 });
 
-test("a private git file with a second hard link gives no repo", (t) => {
+test("the strict reader refuses a 0644 file unless the caller permits shared read", (t) => {
   const f = fixture(t);
-  const cwd = f.worktree("linked", "gitdir: ../.git/modules/linked\n");
+  const git = join(f.worktree("linked", "text", 0o644), ".git");
+  assert.deepEqual(readStrictText(git, 1024), { ok: false, error: { code: "unsafe_file", sys: null } });
+  assert.deepEqual(readStrictText(git, 1024, defaultDeps(), true), { ok: true, value: "text" });
+});
+
+test("a worktree that git makes gets the main repo name through the default reader", (t) => {
+  const sb = makeSandbox(t);
+  const main = sb.path("home", "main");
+  const linked = sb.path("home", "linked");
+  mkdirSync(main);
+  const env = { ...sb.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const git = (...args: string[]) => execFileSync("git", ["-C", main, ...args], { env, stdio: "pipe" });
+  git("init", "--quiet");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "first");
+  git("worktree", "add", "--quiet", "--detach", linked);
+  // The usual umask gives this mode. Set it, so the test does not follow the umask of the runner.
+  chmodSync(join(linked, ".git"), 0o644);
+
+  const lookup = createRepoLookup({ home: sb.home, deadlineMs: Date.now() + 60_000 });
+  assert.deepEqual(lookup(linked, digest(1)), found("main"));
+});
+
+test("a git file with a second hard link gives no repo", (t) => {
+  const f = fixture(t);
+  const cwd = f.worktree("linked", "gitdir: ../.git/modules/linked\n", 0o644);
   linkSync(join(cwd, ".git"), f.sb.path("home", "other"));
   assert.deepEqual(f.pass()(cwd, digest(1)), refused);
   assert.deepEqual(f.reads, [join(cwd, ".git")]);
