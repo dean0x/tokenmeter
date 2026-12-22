@@ -2180,6 +2180,13 @@ function madeRecords(w: World) {
   return made.records;
 }
 
+function madeUsage(w: World) {
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const folders = new Map(rows.map(({ folderKey }) => [fileKeyOf(folderKey), folderKey]));
+  const { entries } = madeWindows(madeRecords(w), folders, NOW);
+  return attribute(entries.map(({ window }) => window), rows);
+}
+
 test("Claude parent and subagent use one fixed start and repeat copies do not extend it", (t) => {
   const w = makeWorld(t);
   const parent = claudeFile(w, "parent");
@@ -2308,8 +2315,80 @@ test("Claude replay assigns old copies to one effective location across budget c
     assert.deepEqual(madeRecords(w).map(({ key, folders }) => [key, ...folders]), [
       [fileKeyOf(reverse ? b : a), fileKeyOf(PROJECT)],
     ]);
+    assert.deepEqual(madeUsage(w).map(({ totals: { claude } }) => [claude.input, claude.output]), [[1, 20]]);
   }
 });
+
+test("a Claude replacement in an earlier slot adds its folder to the same span", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  const last = minuteIso(at, 40);
+  put(path, claudeLines({ id: "anchor", at, input: 11, output: 3 },
+    { id: "edit", at: last, input: 13, output: 5 }));
+  passOk(w, { made: MADE });
+  append(path, claudeLines({ id: "edit", at: minuteIso(at, 20), cwd: "/work/beta", input: 23, output: 7 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeUsage(w).map(({ window, totals: { claude } }) =>
+    [window.start, window.end, window.folderKeys, claude.input, claude.output]), [
+    [Date.parse(at), Date.parse(last) + 1, [PROJECT, "-work-beta"], 34, 10],
+  ]);
+});
+
+test("a Claude copy with more output in a later slot adds no span", (t) => {
+  const w = makeWorld(t);
+  const path = claudeFile(w, "session");
+  const at = "2026-11-03T08:01:00Z";
+  put(path, claudeLines({ id: "edit", at, input: 11, output: 3 }));
+  passOk(w, { made: MADE });
+  append(path, claudeLines({ id: "edit", at: minuteIso(at, 120), input: 23, output: 7 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeUsage(w).map(({ window, totals: { claude } }) =>
+    [window.start, window.end, claude.input, claude.output]), [[Date.parse(at), Date.parse(at) + 1, 23, 7]]);
+});
+
+test("Claude replay gives the earlier session its span even when it reads the later copy first", (t) => {
+  const w = makeWorld(t);
+  const original = claudeFile(w, "original");
+  const copy = claudeFile(w, "copy");
+  const at = "2026-11-03T08:01:00Z";
+  put(original, claudeLines({ id: "edit", at, input: 11, output: 3 }), NOW - 2 * MINUTE_MS);
+  put(copy, claudeLines({ id: "edit", at: minuteIso(at, 120), input: 11, output: 3 }), NOW - MINUTE_MS);
+  passOk(w);
+  for (const path of [original, copy]) rewriteLedgerEntry(w, path, (entry) => ({ ...entry, rev: 2 }));
+  passOk(w, { made: MADE });
+
+  assert.deepEqual(madeRecords(w).map(({ key, start }) => [key, start]), [[fileKeyOf(original), Date.parse(at)]]);
+  assert.deepEqual(madeUsage(w).map(({ totals: { claude } }) => [claude.input, claude.output]), [[11, 3]]);
+});
+
+for (const first of ["parent", "child"] as const) {
+  test(`a copied Codex event goes to the parent span when the ${first} file is read first`, (t) => {
+    const w = makeWorld(t);
+    const parent = codexFile(w, "parent");
+    const child = codexFile(w, "child");
+    const at = "2026-11-03T06:01:00Z";
+    const copyAt = minuteIso(at, 120);
+    const ownAt = minuteIso(copyAt, 1);
+    const parentFirst = first === "parent";
+    put(parent, codexMeta(at, "parent", "/work/alpha") + codexEvent({ at, n: 1 }), NOW - (parentFirst ? 1 : 2) * MINUTE_MS);
+    put(child, codexMeta(copyAt, "child", "/work/beta") + codexEvent({ at: copyAt, n: 1 }) + codexEvent({ at: ownAt, n: 2 }),
+      NOW - (parentFirst ? 2 : 1) * MINUTE_MS);
+
+    const report = passOk(w, { made: MADE });
+    assert.equal(report.rows[parentFirst ? "repeats" : "moved"], 1);
+    const childStart = Date.parse(parentFirst ? ownAt : copyAt);
+    assert.deepEqual(madeRecords(w).map(({ key, start }) => [key, start]), [
+      [fileKeyOf(parent), Date.parse(at)], [fileKeyOf(child), childStart],
+    ]);
+    assert.deepEqual(madeUsage(w).map(({ window, totals: { codex } }) =>
+      [window.start, window.folderKeys, codex.input, codex.cacheRead, codex.output]), [
+      [Date.parse(at), [PROJECT], 91, 10, 5], [childStart, ["-work-beta"], 92, 10, 5],
+    ]);
+  });
+}
 
 test("only new Codex files capture and the mark survives a metadata-only pass", (t) => {
   const w = makeWorld(t);

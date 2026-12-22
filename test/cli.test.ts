@@ -49,6 +49,7 @@ import {
   QUOTA_MONTH_CAP_BYTES,
   type QuotaReading,
   type StatuslineQuota,
+  readQuotaSamples,
   recordStatuslineQuota,
 } from "../src/quota.ts";
 import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
@@ -4183,6 +4184,24 @@ test("a damaged task file still saves spans and respects repo_tags", async (t) =
 });
 
 for (const file of TASK_FILES) {
+  test(`collect saves Codex quota samples before it stops for a damaged ${file}`, async (t) => {
+    const w = makeWorld(t);
+    await syncSessionFixture(w, []);
+    writeFileSync(join(dataDir(w), TASK_HISTORY_FILE), "", { mode: 0o600 });
+    writeFileSync(join(dataDir(w), file), "{bad\n", { mode: 0o600 });
+    put(codexFile(w, "limits"), fixtureText("codex-basic.jsonl"));
+
+    await collectDamaged(w, NOW);
+
+    assert.deepEqual(readQuotaSamples(dataDir(w), ["2026-11"], NOW, DEPS).map(({ provider, window, usedPercent }) =>
+      [provider, window, usedPercent]), [
+      ["codex", "five_hour", 12.5], ["codex", "week", 40],
+      ["codex", "five_hour", 15], ["codex", "week", 41],
+      ["codex", "five_hour", 16],
+      ["codex", "five_hour", 20], ["codex", "week", 42],
+    ]);
+  });
+
   for (const runs of [1, 2]) {
     test(`a damaged ${file} saves the tokens in ${runs} run(s), and the repaired run makes each task once`, async (t) => {
       const done = NOW - 2 * HOUR_MS;
