@@ -2271,13 +2271,107 @@ test("only new Codex files capture and the mark survives a metadata-only pass", 
   assert.equal(passOk(w, { made: MADE }).made?.added, 1);
   append(parent, codexEvent({ at: minuteIso(at, 120), n: 4 }));
   put(child, codexMeta(at, "child", cwd) + codexEvent({ at, n: 5 }));
-  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 2, repo: { ...NO_REPO_RESULTS, found: 1 } });
+  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 2, repo: { ...NO_REPO_RESULTS, found: 2 } });
   const records = madeRecords(w);
-  assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(parent)).map(({ repo }) => repo), [null, null]);
+  assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(parent)).map(({ repo }) => repo), [null, "repo"]);
   assert.deepEqual(records.filter(({ key }) => key === fileKeyOf(child)).map(({ repo }) => repo), ["repo"]);
   assert.deepEqual(probes, [git]);
   assert.equal(readFileSync(join(w.data, LEDGER_FILE), "utf8").includes(cwd), false);
 });
+
+function passWithCodexOpens(
+  t: TestContext, w: World, path: string, made: NonNullable<CollectInput["made"]>, refuseMetadata = false,
+) {
+  let opens = 0;
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[0] === path) {
+      opens += 1;
+      if (opens > 1 && refuseMetadata) throw Object.assign(new Error("read refused"), { code: "EACCES" });
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const report = passOk(w, { made });
+    return { report, opens };
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test("a resumed Codex scan recovers the repo and later spans reuse it", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "resume");
+  const at = "2026-11-03T08:00:00Z";
+  const { cwd, git, made, probes } = madeRepo(w);
+  const meta = codexMeta(at, "resume", cwd);
+  put(path, meta);
+  assert.equal(passOk(w, { made }).made?.added, 0);
+  assert.equal(ledgerOffset(w, path), Buffer.byteLength(meta));
+  assert.deepEqual(probes, []);
+
+  const event = codexEvent({ at, n: 1 });
+  append(path, event);
+  const { report, opens } = passWithCodexOpens(t, w, path, made);
+  assert.deepEqual(madeRecords(w).map(({ repo }) => repo), ["repo"]);
+  assert.equal(opens, 2);
+  assert.equal(report.rows.counted, 1);
+  assert.equal(report.bytesRead, Buffer.byteLength(event));
+  assert.equal(ledgerOffset(w, path), Buffer.byteLength(meta + event));
+  assert.equal(readFileSync(join(w.data, LEDGER_FILE), "utf8").includes(cwd), false);
+  assert.equal(readFileSync(join(w.data, MADE_TASKS_FILE), "utf8").includes(cwd), false);
+
+  append(path, codexEvent({ at: minuteIso(at, 120), n: 2 }));
+  assert.equal(passWithCodexOpens(t, w, path, made).opens, 1);
+  assert.deepEqual(madeRecords(w).map(({ repo }) => repo), ["repo", "repo"]);
+  assert.deepEqual(probes, [git]);
+});
+
+for (const mode of ["make", "clear"] as const) {
+  test(`a resumed Codex scan does not reread metadata with no repo lookup in ${mode} mode`, (t) => {
+    const w = makeWorld(t);
+    const path = codexFile(w, "no-lookup");
+    const at = "2026-11-03T08:00:00Z";
+    const { cwd, made, probes } = madeRepo(w);
+    put(path, codexMeta(at, "no-lookup", cwd));
+    passOk(w, { made });
+    append(path, codexEvent({ at, n: 1 }));
+    const { report, opens } = passWithCodexOpens(t, w, path, mode === "make" ? MADE : { mode, repo: null });
+    assert.equal(opens, 1);
+    assert.equal(report.rows.counted, 1);
+    assert.deepEqual(madeRecords(w).map(({ repo }) => repo), mode === "make" ? [null] : []);
+    assert.deepEqual(probes, []);
+  });
+}
+
+for (const kind of ["unreadable", "too long", "not metadata"] as const) {
+  test(`a resumed Codex scan counts tokens but saves no repo if the first line is ${kind}`, (t) => {
+    const w = makeWorld(t);
+    const path = codexFile(w, "no-header");
+    const at = "2026-11-03T08:00:00Z";
+    const { cwd, made, probes } = madeRepo(w);
+    const meta = codexMeta(at, "no-header", cwd);
+    let prefix = meta;
+    if (kind === "too long") prefix = " ".repeat(128 * 1024) + meta;
+    if (kind === "not metadata") prefix = codexTurn(at, "gpt-5.1") + meta;
+    put(path, prefix);
+    passOk(w, { made });
+
+    const events = codexEvent({ at, n: 1 }) + codexEvent({ at: minuteIso(at, 120), n: 2 });
+    append(path, events);
+    const { report, opens } = passWithCodexOpens(t, w, path, made, kind === "unreadable");
+    assert.equal(opens, 2);
+    assert.equal(report.unreadable, 0);
+    assert.partialDeepStrictEqual(report.rows, { counted: 2, skipped: {}, badJson: 0, skippedLong: 0 });
+    assert.equal(report.bytesRead, Buffer.byteLength(events));
+    assert.equal(ledgerOffset(w, path), Buffer.byteLength(prefix + events));
+    assert.deepEqual(Object.values(totals(w)).sort(), [[91, 0, 0, 10, 5], [92, 0, 0, 10, 5]]);
+    assert.deepEqual(madeRecords(w).map(({ repo }) => repo), [null, null]);
+    assert.deepEqual(probes, []);
+  });
+}
 
 test("a row without a folder gives no record and a capped walk is incomplete", (t) => {
   const w = makeWorld(t);

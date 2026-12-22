@@ -35,6 +35,8 @@ export interface LineOptions {
   readonly prefilter?: readonly string[];
   // A tail offset need not be on a line boundary. Drop the first fragment.
   readonly discardFirstLine?: boolean;
+  // Stop at the first newline, even if the line is empty or skipped.
+  readonly firstLineOnly?: boolean;
   // Check the opened descriptor against the file found during discovery.
   readonly identity?: { readonly dev: number; readonly ino: number };
 }
@@ -134,7 +136,7 @@ function scanOpened(
 
   const { stopAtMs } = options;
   const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
-  for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
+  chunks: for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
     if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
       stopped = true;
       break;
@@ -167,6 +169,7 @@ function scanOpened(
       pendingLen = 0;
       start = newline + 1;
       committed = pos + start;
+      if (options.firstLineOnly) break chunks;
     }
 
     if (start < n && !skipping) {

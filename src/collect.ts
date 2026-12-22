@@ -44,7 +44,7 @@ import {
   refreshLock,
   releaseLock,
 } from "./fsafe.ts";
-import { CURSOR_LINE_CAP_BYTES, type RowScan, readRows } from "./lines.ts";
+import { CURSOR_LINE_CAP_BYTES, type Row, type RowScan, readRows } from "./lines.ts";
 import { type MadeCapture, type MadeRecord, type RepoLookup, captureMadeTasks, loadMadeRecords, madeTasksText } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { type RepoLookupOptions, type RepoResult, createRepoLookup } from "./repo.ts";
@@ -211,6 +211,7 @@ export const DEFAULT_BUDGET: CollectBudget = { bytes: SCAN_BUDGET_BYTES, ms: SCA
 const LOCK_FILE = "collect.lock";
 const CLAUDE_PREFILTER: readonly string[] = ['"usage"'];
 export const CODEX_PREFILTER: readonly string[] = ["token_count", "session_meta", "turn_context"];
+const CODEX_META_READ_MAX_BYTES = 64 * 1024;
 const CURSOR_PREFILTER: readonly string[] = ['"outcome"'];
 const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
 const KIMI_WORK_DIR = /^wd_.+_[0-9a-f]{12}$/s;
@@ -931,6 +932,20 @@ function scanClaude(
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
 
+function codexMetaCwd(row: Row): string | undefined {
+  if (row["type"] !== "session_meta") return undefined;
+  const cwd = asRow(row["payload"])?.["cwd"];
+  return typeof cwd === "string" ? cwd : undefined;
+}
+
+function readCodexMetaCwd(file: Candidate, start: number, deps: FsDeps): string | undefined {
+  let cwd: string | undefined;
+  const read = readRows(file.path, {
+    offset: 0, maxBytes: Math.min(start, CODEX_META_READ_MAX_BYTES), firstLineOnly: true, identity: file,
+  }, (row) => { cwd = codexMetaCwd(row); }, deps);
+  return read.ok ? cwd : undefined;
+}
+
 function scanCodex(
   pass: Pass,
   file: Candidate,
@@ -943,13 +958,16 @@ function scanCodex(
   const capture = made ? pass.made : undefined;
   const key = capture === undefined ? "" : fileKeyOf(file.path);
   let cwd: string | undefined;
+  let mayReadMeta = start > 0;
+  const readCwd = () => {
+    if (!mayReadMeta) return undefined;
+    mayReadMeta = false;
+    return readCodexMetaCwd(file, start, pass.deps);
+  };
   const runs = new QuotaRuns(pass.quota);
   const scanned = readRows(file.path, { offset: start, maxBytes, prefilter: CODEX_PREFILTER }, (row) => {
     if (pass.failure !== null) return;
-    if (capture !== undefined && !state.metaSeen && row["type"] === "session_meta") {
-      const value = asRow(row["payload"])?.["cwd"];
-      if (typeof value === "string") cwd = value;
-    }
+    if (capture !== undefined && !state.metaSeen) cwd = codexMetaCwd(row);
     const step = stepCodexRow(state, row, pass.nowMs);
     state = step.state;
     for (const reason of step.skips) noteSkip(pass.tally, reason);
@@ -971,7 +989,7 @@ function scanCodex(
     }
     noteApplied(pass.tally, applied.value);
     if (capture !== undefined && entry.folderKey !== UNKNOWN_FOLDER && (applied.value === "added" || applied.value === "moved")) {
-      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, ...(cwd === undefined ? {} : { cwd }) });
+      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, ...(cwd === undefined ? {} : { cwd }) }, readCwd);
       cwd = undefined;
     }
     // Only the first count of an event: a copy in another file or a later pass is a repeat.

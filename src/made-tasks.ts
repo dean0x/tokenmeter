@@ -45,7 +45,7 @@ export interface MadeCaptureResult {
 }
 
 export interface MadeCapture {
-  capture(row: MadeRow): void;
+  capture(row: MadeRow, readCwd?: () => string | undefined): void;
   finish(): MadeCaptureResult;
 }
 
@@ -227,7 +227,7 @@ export function captureMadeTasks(
   let opened = 0;
   let skipped = 0;
   return {
-    capture({ key, folderKey, at, cwd }) {
+    capture({ key, folderKey, at, cwd }, readCwd) {
       if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok || at < horizon) return;
       const folder = fileKeyOf(folderKey);
       const session = sessions.get(key) ?? sessionOf(folder, null);
@@ -253,7 +253,10 @@ export function captureMadeTasks(
         return;
       }
       let repo: string | null = null;
-      if (repoLookup !== null) repo = cwd === undefined ? session.repo : repoLookup(cwd, folder);
+      if (repoLookup !== null) {
+        const path = cwd ?? (session.repo === null ? readCwd?.() : undefined);
+        repo = path === undefined ? session.repo : repoLookup(path, folder);
+      }
       const record: MadeRecord = { key, folder, start: at, last: at, repo: isRepoName(repo) ? repo : null, frozen: false };
       session.repo ??= record.repo;
       active.splice(index, 0, { record, saved: false });
