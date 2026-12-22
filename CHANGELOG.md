@@ -8,6 +8,7 @@
   The newest 5,000 stay at any age. Of the rest, `collect` removes tasks more than 400 whole UTC days old.
 - If tokenmeter cannot read the archive, it leaves the file unchanged and uses only `tasks.jsonl`.
   `collect`, `estimate` and `doctor` report the archive problem.
+- `collect` preserves task history files that change during a pass. It reports `history_changed` and keeps the last snapshot.
 - Version 0.13.0 can still read `tasks.jsonl`, but it ignores the archive and can discard older recent tasks.
   It can freeze a task again or make session tasks if it cannot see synced tasks in the archive.
   It also drops provider estimate rows based on more than 5,000 tasks until its next `collect`.

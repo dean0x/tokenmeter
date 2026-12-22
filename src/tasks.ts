@@ -31,6 +31,7 @@
 // Only the archive is different: its error is a part of the loaded history, the
 // tasks of tasks.jsonl still count, and that file still takes new tasks.
 
+import type { Stats } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import {
   EARLIEST_TIME_MS,
@@ -88,7 +89,7 @@ import {
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
-import { type FsDeps, type Lock, defaultDeps, fsyncDir, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
+import { type FsDeps, type Lock, defaultDeps, fsyncDir, lstatEntry, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   DAY_MS,
@@ -229,6 +230,9 @@ export interface HistoryFile {
   readonly featuresRefused: number;
 }
 
+type HistoryIdentity = Readonly<Pick<Stats, "dev" | "ino" | "size" | "mtimeMs">> | "missing" | "unknown";
+type HistoryIdentities = Readonly<Record<typeof TASK_HISTORY_FILE | typeof TASK_ARCHIVE_FILE, HistoryIdentity>>;
+
 export interface TaskHistory {
   // The newest tasks of both files, each task once. With an archive, sorted by end.
   readonly entries: readonly TaskEntry[];
@@ -238,6 +242,7 @@ export interface TaskHistory {
   // Empty if the archive is missing or cannot be read.
   readonly archive: HistoryFile;
   readonly archiveError: "store_corrupt" | "store_newer" | null;
+  readonly identities: HistoryIdentities;
 }
 
 export interface FreezeInput {
@@ -675,10 +680,25 @@ const RECENT_SOURCE: HistorySource = { name: TASK_HISTORY_FILE, maxBytes: FILE_C
 const ARCHIVE_SOURCE: HistorySource = { name: TASK_ARCHIVE_FILE, maxBytes: FILE_CAPS.tasksArchive, maxLines: TASK_HISTORY_TOTAL_MAX };
 const NO_HISTORY: HistoryFile = { entries: [], featuresRefused: 0 };
 
+function historyIdentity(path: string): HistoryIdentity {
+  const stat = lstatEntry(path);
+  if (!stat.ok) return stat.error.sys === "ENOENT" ? "missing" : "unknown";
+  const { dev, ino, size, mtimeMs } = stat.value;
+  return { dev, ino, size, mtimeMs };
+}
+
+function sameHistoryIdentity(path: string, expected: HistoryIdentity): boolean {
+  const current = historyIdentity(path);
+  if (expected === "missing") return current === "missing";
+  return typeof expected === "object" && typeof current === "object" &&
+    current.dev === expected.dev && current.ino === expected.ino &&
+    current.size === expected.size && current.mtimeMs === expected.mtimeMs;
+}
+
 function readHistoryFile(
-  dataDir: string, { name, maxBytes, maxLines }: HistorySource, deps: FsDeps,
+  path: string, { name, maxBytes, maxLines }: HistorySource, deps: FsDeps,
 ): Result<HistoryFile, StoreError> {
-  const read = safeRead(join(dataDir, name), maxBytes, deps);
+  const read = safeRead(path, maxBytes, deps);
   if (!read.ok) return read.error.code === "not_found" ? ok(NO_HISTORY) : failure("store_corrupt", name);
   // A full file has one part for each line and an empty one after its last newline.
   // With one part more, the split can hide the end of the file, so refuse it.
@@ -755,9 +775,13 @@ function archiveErrorOf(read: Result<HistoryFile, StoreError>): TaskHistory["arc
 // Read tasks.jsonl first. A task moves only to the archive, so a read with no lock
 // can see a moved task in both files, but never in none.
 export function loadTaskHistory(dataDir: string, deps: FsDeps = defaultDeps()): Result<TaskHistory, StoreError> {
-  const recent = readHistoryFile(dataDir, RECENT_SOURCE, deps);
+  const recentPath = join(dataDir, TASK_HISTORY_FILE);
+  const recentIdentity = historyIdentity(recentPath);
+  const recent = readHistoryFile(recentPath, RECENT_SOURCE, deps);
   if (!recent.ok) return recent;
-  const read = readHistoryFile(dataDir, ARCHIVE_SOURCE, deps);
+  const archivePath = join(dataDir, TASK_ARCHIVE_FILE);
+  const archiveIdentity = historyIdentity(archivePath);
+  const read = readHistoryFile(archivePath, ARCHIVE_SOURCE, deps);
   const archive = read.ok ? read.value : NO_HISTORY;
   return ok({
     entries: mergeHistory(archive.entries, recent.value.entries),
@@ -765,6 +789,7 @@ export function loadTaskHistory(dataDir: string, deps: FsDeps = defaultDeps()): 
     recent: recent.value,
     archive,
     archiveError: archiveErrorOf(read),
+    identities: { [TASK_HISTORY_FILE]: recentIdentity, [TASK_ARCHIVE_FILE]: archiveIdentity },
   });
 }
 
@@ -1162,7 +1187,7 @@ export function planHistory({ recent, archive, fresh, nowMs, archiveReadable }: 
 }
 
 function writeHistory(
-  dataDir: string, plan: HistoryPlan, deps: FsDeps, lock: Lock | undefined,
+  dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock | undefined,
 ): Result<null, CollectError> {
   const files = plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
   const texts = files.map((file) => {
@@ -1183,10 +1208,17 @@ function writeHistory(
       staged.add(temp.value);
       renames.push({ temp: temp.value, target, file });
     }
-    for (const { temp, target, file } of renames) {
+    for (const [i, { temp, target, file }] of renames.entries()) {
       if (lock !== undefined) {
         const held = refreshCollectLock(lock, deps);
         if (!held.ok) return held;
+      }
+      if (!sameHistoryIdentity(join(dataDir, TASK_HISTORY_FILE), identities[TASK_HISTORY_FILE])) {
+        return err({ code: "history_changed", file: TASK_HISTORY_FILE });
+      }
+      // After the first rename of a rotation, the archive is our own file.
+      if (i === 0 && !sameHistoryIdentity(join(dataDir, TASK_ARCHIVE_FILE), identities[TASK_ARCHIVE_FILE])) {
+        return err({ code: "history_changed", file: TASK_ARCHIVE_FILE });
       }
       if (!renameFile(temp, target).ok) return failure("internal_error", file.name);
       staged.delete(temp);
@@ -1231,7 +1263,7 @@ export function freezeTasks(
   const plan = planHistory({ recent: recent.entries, archive: withoutCopies(archive.entries, recent.entries),
     fresh, nowMs, archiveReadable: archiveError === null });
   if (!plan.writeRecent) return report(0, entries, history.value.featuresRefused);
-  const wrote = writeHistory(dataDir, plan, deps, lock);
+  const wrote = writeHistory(dataDir, plan, history.value.identities, deps, lock);
   if (!wrote.ok) return wrote;
   const merged = mergeHistory(plan.writeArchive ? plan.archive : archive.entries, plan.recent);
   return report(plan.frozen, merged, plan.writeArchive ? 0 : archive.featuresRefused);

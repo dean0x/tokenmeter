@@ -128,7 +128,7 @@ export interface CollectInput {
 }
 
 export interface CollectError {
-  readonly code: "store_corrupt" | "store_newer" | "store_too_large" | "lock_held" | "internal_error";
+  readonly code: "store_corrupt" | "store_newer" | "store_too_large" | "lock_held" | "history_changed" | "internal_error";
   // The store file name when a store file is the cause, else null.
   readonly file: string | null;
 }

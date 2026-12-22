@@ -281,6 +281,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 17 o
 | Estimate log damaged | ok, `estimate_log_damaged` above 0 | `collect` did not read a month file of the estimate log, or did not list the data folder in full. See the section about the estimate log for the steps that clear it. |
 | Estimate log at the cap | ok, `estimate_log_at_cap` above 0 | A month file of the estimate log holds 1 MiB and takes no new line. See the section about the estimate log. |
 | Another tokenmeter process holds the lock | `lock_held` | No data changed. Try again later. |
+| A task history file changed during `collect` | `history_changed` | `collect` saves tokens but does not replace the changed file. The last snapshot stays. Run `collect` again. |
 | Bad command, flag or input | `usage_error` | The exit code is 2. |
 | Node older than 22.0 | `node_too_old` | Install a newer Node. |
 | Unexpected failure | `internal_error` | No text of the failure is printed. |
@@ -812,6 +813,8 @@ A restored file can keep a mode other than 0600 until tokenmeter writes that fil
 - **If two tasks in the archive have the same label, start and end:** one can be lost after an archive repair. This can occur if one froze again with a different cost while tokenmeter could not read the archive. At the next archive write, the wrong task can be removed. The count stays correct, but one estimate sample has the wrong cost.
 - **If an archived task freezes again after its bucket month leaves the store horizon:** its new cost can be too low. After an archive repair, the new copy counts once and its cost is used. This can occur if about 4,000 newer tasks finish in about eight days.
 - **If a pass stops between history writes:** the history can have one fewer task than the 5,000 it would usually keep. This can occur at the age limit if sync withdraws the new task before the next pass.
+- **If a pass pauses for at least 120 seconds after its last checks and before the archive write:** another pass can write a newer archive. When the older pass resumes, it can replace that archive and lose moved tasks. This is very improbable, but can occur if the Mac sleeps at that moment.
+- **If you change a history file after the last check and before the write:** the same small gap applies. Stop scheduled `collect` runs before you repair the archive.
 - **If two tasks with the same label and start end at the same time:** a move to the archive can change their order. A tie can then give a different example task.
 
 ### The estimate log and the self-check

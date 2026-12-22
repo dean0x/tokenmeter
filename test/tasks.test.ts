@@ -42,12 +42,14 @@ import {
   type PeriodName,
   type PeriodSlots,
   type SlotRange,
+  loadBucketRows,
 } from "../src/analysis.ts";
 import { type SignalEstimate, estimateFromSignals } from "../src/estimator.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { FILE_CAPS, type Provider, bucketKey, isCount, slotOf } from "../src/store.ts";
 import {
   type Features,
+  type FreezeOptions,
   type OpenItem,
   SHARE_NOT_READY_LABEL,
   TASK_ARCHIVE_FILE,
@@ -598,7 +600,7 @@ test("collision: the warning line counts the keys, names the windows, and holds 
 test("a window file that is absent reads as empty", (t) => {
   const dataDir = prepare(t);
   assert.deepEqual(must(loadTaskWindows(dataDir)), { windows: [], open: [], featuresRefused: 0 });
-  assert.deepEqual(must(loadTaskHistory(dataDir)), { ...EMPTY_FILE, recent: EMPTY_FILE, archive: EMPTY_FILE, archiveError: null });
+  assert.partialDeepStrictEqual(must(loadTaskHistory(dataDir)), { ...EMPTY_FILE, recent: EMPTY_FILE, archive: EMPTY_FILE, archiveError: null });
 });
 
 test("plain sync counts reserved labels and tags and stores the other entries", (t) => {
@@ -1089,7 +1091,7 @@ test("freeze uses the preloaded rows and returns the final history and both refu
   const held = { entries: freezeDue({ windows: [saved], history: [], rows: [], nowMs: NOW }), featuresRefused: 3 };
   const preloaded = {
     windows: { windows: [saved, fresh], open: [], featuresRefused: 2 },
-    history: { ...held, recent: held, archive: EMPTY_FILE, archiveError: null },
+    history: { ...must(loadTaskHistory(dataDir)), ...held, recent: held },
     rows,
   };
   const result = must(freezeTasks(dataDir, NOW, true, defaultDeps(), { preloaded }));
@@ -1855,6 +1857,145 @@ function taskInodes(dataDir: string): number[] {
 function failIo(): never {
   throw Object.assign(new Error("simulated I/O failure"), { code: "EIO" });
 }
+
+function preloadHistory(dataDir: string): NonNullable<FreezeOptions["preloaded"]> {
+  return {
+    history: must(loadTaskHistory(dataDir)),
+    windows: must(loadTaskWindows(dataDir)),
+    rows: must(loadBucketRows(dataDir, NOW)),
+  };
+}
+
+function assertHistoryChanged(result: ReturnType<typeof freezeTasks>, file: string, dataDir: string): void {
+  assert.equal(code(result), "history_changed");
+  assert.ok(!result.ok);
+  assert.equal(result.error.file, file);
+  assert.equal(readdirSync(dataDir).some((name) => name.endsWith(".tmp")), false);
+}
+
+for (const { change, file, full } of [
+  { change: "restore", file: TASK_ARCHIVE_FILE, full: true },
+  { change: "replace", file: TASK_ARCHIVE_FILE, full: true },
+  { change: "remove", file: TASK_ARCHIVE_FILE, full: true },
+  { change: "repair", file: TASK_ARCHIVE_FILE, full: true },
+  { change: "edit", file: TASK_HISTORY_FILE, full: true },
+  { change: "replace", file: TASK_HISTORY_FILE, full: false },
+] as const) {
+  test(`a ${change} of ${file} after load stops a history write with ${full ? "full" : "room in"} tasks.jsonl`, (t) => {
+    const dataDir = seeded(t);
+    const recent = historyLines("recent", full ? TASK_HISTORY_MAX : 1);
+    const recentPath = saveLines(dataDir, TASK_HISTORY_FILE, recent);
+    const archivePath = join(dataDir, TASK_ARCHIVE_FILE);
+    if (change === "repair") saveLines(dataDir, TASK_ARCHIVE_FILE, ["{bad"]);
+    else if (change !== "restore") saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("saved", T8 - 2 * HOUR)]);
+    const preloaded = preloadHistory(dataDir);
+    const path = join(dataDir, file);
+    const restored = historyLines("restored", change === "restore" ? 10_000 : 1, T8 - 2 * HOUR);
+    if (change === "remove") fs.unlinkSync(path);
+    else if (change === "replace") {
+      const replacement = saveLines(dataDir, "replacement", file === TASK_HISTORY_FILE ? recent : restored);
+      fs.renameSync(replacement, path);
+    } else if (change === "edit") writeFileSync(path, ` ${recent.join("\n")}\n`);
+    else saveLines(dataDir, file, restored);
+
+    const archiveBytes = () => fs.existsSync(archivePath) ? readFileSync(archivePath, "utf8") : null;
+    const expectedArchive = archiveBytes();
+    const expectedRecent = readFileSync(recentPath, "utf8");
+    assertHistoryChanged(freezeTasks(dataDir, NOW, true, undefined, { preloaded }), file, dataDir);
+    assert.ok(archiveBytes() === expectedArchive, "archive changed");
+    assert.ok(readFileSync(recentPath, "utf8") === expectedRecent, "recent history changed");
+    const retry = must(freezeTasks(dataDir, NOW, true));
+    const archiveCount = change === "restore" ? 10_000 : change === "remove" ? 0 : 1;
+    assert.deepEqual([retry.frozen, retry.total], [1, archiveCount + recent.length + 1]);
+    assert.equal(must(loadTaskHistory(dataDir)).entries.length, retry.total);
+  });
+}
+
+test("a restore just as the archive opens still stops the history write", (t) => {
+  const dataDir = seeded(t);
+  const path = join(dataDir, TASK_ARCHIVE_FILE);
+  const open = fs.openSync;
+  let restored = false;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (args[0] === path && !restored) {
+      restored = true;
+      saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("restored", T8)]);
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const preloaded = preloadHistory(dataDir);
+    assert.equal(preloaded.history.archive.entries.length, 1);
+    assertHistoryChanged(freezeTasks(dataDir, NOW, true, undefined, { preloaded }), TASK_ARCHIVE_FILE, dataDir);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const failure of ["load", "write", "both"] as const) {
+  test(`an archive stat error at ${failure} stops a history write`, (t) => {
+    const dataDir = seeded(t);
+    const path = join(dataDir, TASK_ARCHIVE_FILE);
+    const lstat = fs.lstatSync;
+    let phase: "load" | "write" = "load";
+    const spy = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      if (args[0] === path && (failure === "both" || failure === phase)) failIo();
+      return lstat(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const preloaded = preloadHistory(dataDir);
+      phase = "write";
+      assertHistoryChanged(freezeTasks(dataDir, NOW, true, undefined, { preloaded }), TASK_ARCHIVE_FILE, dataDir);
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
+
+test("a pass with no history write can finish after a history file changes", (t) => {
+  const dataDir = prepare(t);
+  const preloaded = preloadHistory(dataDir);
+  const path = saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("restored", T8)]);
+  const before = readFileSync(path, "utf8");
+  assert.equal(must(freezeTasks(dataDir, NOW, true, undefined, { preloaded })).frozen, 0);
+  assert.equal(readFileSync(path, "utf8"), before);
+  assert.equal(fs.existsSync(join(dataDir, TASK_HISTORY_FILE)), false);
+});
+
+test("a recent edit after the archive rename stops the second rename and the retry counts each task once", (t) => {
+  const dataDir = rotationFixture(t);
+  const path = join(dataDir, TASK_HISTORY_FILE);
+  const userText = ` ${readFileSync(path, "utf8")}`;
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const lock = must(acquireLock(join(dataDir, "collect.lock"), deps));
+  let edited = false;
+  const slow = { ...deps, suffix: () => {
+    if (!edited && fs.existsSync(join(dataDir, TASK_ARCHIVE_FILE))) {
+      writeFileSync(path, userText);
+      edited = true;
+    }
+    return deps.suffix();
+  } };
+  try {
+    assertHistoryChanged(freezeTasks(dataDir, NOW, true, slow, { lock }), TASK_HISTORY_FILE, dataDir);
+    assert.ok(readFileSync(path, "utf8") === userText, "recent edit was lost");
+  } finally {
+    must(releaseLock(lock, deps));
+  }
+  const stopped = must(loadTaskHistory(dataDir));
+  assert.deepEqual([stopped.recent.entries.length, stopped.archive.entries.length, stopped.entries.length],
+    [TASK_HISTORY_MAX, 1002, TASK_HISTORY_MAX + 1]);
+  assert.equal(new Set(stopped.entries.map(({ label }) => label)).size, stopped.entries.length);
+  const retry = must(freezeTasks(dataDir, NOW, true));
+  assert.deepEqual([retry.frozen, retry.total], [1, TASK_HISTORY_MAX + 2]);
+  const complete = must(loadTaskHistory(dataDir));
+  assert.equal(complete.recent.entries.length + complete.archive.entries.length, retry.total);
+  assert.equal(new Set(complete.entries.map(({ label }) => label)).size, retry.total);
+});
 
 for (const { name, bytes } of HISTORY_FILES) {
   test(`a rotation that would exceed the byte cap of ${name} stages neither file`, (t) => {

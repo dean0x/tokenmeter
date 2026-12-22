@@ -58,7 +58,7 @@ import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistor
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import type { PeriodsJson } from "../src/rollup.ts";
-import { readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
+import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
@@ -4395,6 +4395,37 @@ for (const [text, error] of [["{bad", "store_corrupt"], ['{"version":100}', "sto
     assert.deepEqual(taskFiles(), before);
   });
 }
+
+test("collect keeps the last snapshot and saved tokens if the archive returns during the scan", async (t) => {
+  const w = makeWorld(t);
+  await collectAt(w, NOW - 30 * MINUTE_MS);
+  const snapshotPath = join(dataDir(w), STATUS_FILE);
+  const lastSnapshot = readFileSync(snapshotPath, "utf8");
+  const start = NOW - 2 * HOUR_MS;
+  await syncSessionFixture(w, [syncedSessionWindow(start)]);
+  put(claudeFile(w, "session"), sessionLine("restored", start));
+  seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
+    savedMadeTask(`recent${i}`, NOW - HOUR_MS + i, 200, {})));
+  const archivePath = join(dataDir(w), TASK_ARCHIVE_FILE);
+  const restored = savedMadeTask("restored", NOW - DAY_MS, 200, {});
+  let putBack = false;
+  const deps = { ...DEPS, suffix: () => {
+    if (!putBack) {
+      seedMadeHistory(w, [restored], TASK_ARCHIVE_FILE);
+      putBack = true;
+    }
+    return DEPS.suffix();
+  } };
+
+  const run = await cli(w, collectArgs(w), { io: { deps } });
+  assert.equal(run.code, 1);
+  assert.equal(failureOf(run), "history_changed");
+  assert.ok(readFileSync(snapshotPath, "utf8") === lastSnapshot, "the last snapshot changed");
+  assert.equal(readFileSync(archivePath, "utf8"), `${restored}\n`);
+  const retry = await collectOk(w);
+  assert.partialDeepStrictEqual(retry.data.counters, { counted: 0, tasks_frozen: 1, tasks_total: TASK_HISTORY_MAX + 2 });
+  assert.equal(sessionHistory(w).find(({ label }) => label === "synced")?.totals.claude.weighted, 200);
+});
 
 test("a synced task that freezes again while its archive cannot be read counts once after the repair", async (t) => {
   const w = makeWorld(t);
