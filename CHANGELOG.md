@@ -2,15 +2,19 @@
 
 ## [Unreleased]
 
-- Make tasks from Claude and Codex sessions when the data folder has no synced task data.
+## 0.13.0
+
+- New default: `collect` makes tasks from Claude and Codex sessions when the data folder has no synced task data.
   Use `estimate` to get the cost of one session from finished task history.
-- Save the cleaned repo folder name for made tasks on this machine only. Use `tokenmeter config repo_tags off` to stop new repo tags.
-- Reserve the `made:` prefix and `made` tag. Both sync commands and `estimate` refuse them in input.
-- Read Claude logs in the store horizon once more after the update to make tasks from past sessions.
-- Save tokens and available session spans before a damaged `tasks.jsonl` or `windows.json` stops `collect`. No task freezes.
+- Saved on this machine only: session times, digests of log paths and folder keys, and the cleaned repo folder name.
+  Use `tokenmeter config repo_tags off` to stop new repo tags. This does not remove saved names or stop session tasks.
+- **Breaking:** the `made:` prefix and the `made` tag are reserved. Both sync commands and `estimate` refuse them in input.
+- **Breaking:** the first `collect` runs after the update read Claude logs in the store horizon once more, to make tasks from past sessions.
 - Keep a session that changes its folder as one task with all its folders, up to 16.
   Share each folder only from the first row to the last row in that folder.
-- If a Claude or Codex log cannot be read, a session task waits up to 24 hours and then finishes. `collect` shows a note and `made_incomplete` counts the task.
+- If a Claude or Codex log cannot be read, a session task waits up to 24 hours and then finishes.
+  `collect` shows a note and `made_incomplete` counts the task.
+- Save tokens and available session spans before a damaged `tasks.jsonl` or `windows.json` stops `collect`. No task freezes.
 - If `made-tasks.json` cannot be saved, `collect` saves nothing from that pass and names the file. The next pass reads the same rows again.
 
 ## 0.12.0

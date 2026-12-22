@@ -17,7 +17,7 @@ Use it to:
 Use Node 22.0 or newer. Install the package at a fixed version:
 
 ```sh
-npm install --global @dean0x/tokenmeter@0.12.0
+npm install --global @dean0x/tokenmeter@0.13.0
 ```
 
 The examples below use the installed command `tokenmeter`.
@@ -256,7 +256,7 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 16 o
 | `tokenmeter` was not found | `not_installed` | A tool that calls tokenmeter reports this when the command is missing. tokenmeter itself never prints it. |
 | Never collected | `not_collected` | Run `tokenmeter collect`. |
 | Scan backlog | ok, `collect.state: counting` | The scan is not complete. This includes the one-time Claude re-read. `progress_pct` shows the progress. No period row is full and no rolling window is complete. |
-| Damaged `tasks.jsonl` or `windows.json` | `store_corrupt` | `collect` saves tokens and new session spans where capture is possible. It freezes no task and leaves both task files unchanged. It then reports the error and exits with code 1. Restore a good copy of the damaged file, then run `collect`. |
+| Damaged `tasks.jsonl` or `windows.json` | `store_corrupt` | `collect` saves tokens and new session spans where capture is possible. It freezes no task and leaves both task files unchanged. It then reports the error and exits with code 1. Restore a good copy of the damaged file, then run `collect`. Tasks that finished after that copy can be missing. |
 | Refused `made-tasks.json` | ok, `made_store_refused` above 0 | `collect` still saves tokens but does not make or freeze session tasks. Move this file out of the data folder to clear the refusal. You lose the saved spans that have not frozen. Finished task history stays. |
 | `made-tasks.json` cannot be saved | `internal_error` | The hint is `Could not save made-tasks.json.` `collect` saves nothing from this pass and exits with code 1. The next `collect` reads the same rows again. |
 | A Claude or Codex log cannot be read | ok, with a `note` in the `collect` output | This applies only while `collect` makes tasks from sessions. A session task waits up to 24 hours after it closes. Then it finishes with the tokens that tokenmeter could read, and `made_incomplete` counts it. The note names no path. |
