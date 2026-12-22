@@ -2,17 +2,26 @@
 
 ## [Unreleased]
 
-- `collect` and `estimate` calculate task estimates faster. The same history gives the same results.
-- `tasks-archive.jsonl` stores older tasks with their labels, tags, times, token counts and features.
-  The archive can hold 20,000 lines and 48 MiB. Only the newest 20,000 tasks count across both history files.
-  The newest 5,000 stay at any age. Of the rest, `collect` removes tasks more than 400 whole UTC days old.
-- If tokenmeter cannot read the archive, it leaves the file unchanged and uses only `tasks.jsonl`.
-  `collect`, `estimate` and `doctor` report the archive problem.
-- `collect` preserves task history files that change during a pass. It reports `history_changed` and keeps the last snapshot.
-- Version 0.13.0 can still read `tasks.jsonl`, but it ignores the archive and can discard older recent tasks.
-  It can freeze a task again or make session tasks if it cannot see synced tasks in the archive.
-  It also drops provider estimate rows based on more than 5,000 tasks until its next `collect`.
-  To remove saved repo names, use [the current README steps](README.md#the-saved-repo-folder-name). They include both history files.
+## 0.14.0
+
+- `collect` and `estimate` are much faster when the task history is long. The same history gives the same estimates.
+- The history can now hold 20,000 finished tasks. Before, the limit was 5,000 and `collect` removed the oldest tasks.
+  `tasks.jsonl` holds the recent tasks. The new archive file `tasks-archive.jsonl` holds older tasks in the same format.
+  The newest 5,000 tasks stay at any age. `collect` removes an older task when it ended more than 400 whole UTC days ago.
+- You do not have to do anything. `collect` uses your current `tasks.jsonl` and makes the archive when that file is full.
+- If you go back to 0.13.0, it reads `tasks.jsonl` but does not read or change the archive. Thus its estimates use fewer tasks.
+  When `tasks.jsonl` is full, 0.13.0 removes the oldest tasks from it. A removed task that is not in the archive is lost.
+  0.13.0 can also save a task again that is only in the archive. After you update again, that task counts once.
+  If only the archive has synced tasks, 0.13.0 can make session tasks. These can count the same tokens as the synced tasks.
+  See [How to use an older tokenmeter](README.md#how-to-use-an-older-tokenmeter).
+- For scripts: `collect` has a new error code, `history_changed`, with exit code 1. It means that a history file changed during the pass.
+  `collect` does not replace the changed file. No task is lost and the last snapshot stays. The next `collect` reads the new file.
+- For scripts that read `tasks.jsonl`: read `tasks-archive.jsonl` too. If a task is in both files, use the line from `tasks.jsonl`.
+  In `doctor`, `tasks.finished` counts both files. The new counter `tasks_archive_refused` is 1 if `collect` cannot read the archive.
+- If tokenmeter cannot read the archive, it does not change that file, and only `tasks.jsonl` counts.
+  `collect` and `estimate` add a `note`. `doctor` shows `store_corrupt` or `store_newer` in `tasks.archive.error`.
+  Until you repair the archive or update tokenmeter, a task that falls out of `tasks.jsonl` is lost. See [Repair the archive](README.md#repair-the-archive).
+- To remove saved repo names, use [the current README steps](README.md#the-saved-repo-folder-name). They include both history files.
 
 ## 0.13.0
 
