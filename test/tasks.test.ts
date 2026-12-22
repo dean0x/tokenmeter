@@ -1830,6 +1830,20 @@ test("seeded freeze passes keep pairs and retained tasks through stops, outage a
       assert.ok(other === "e1" || other === "e2", "repair lost an unrelated task");
       if (other === "e2") hidden += 1;
     }
+
+    // From the repaired state, a rotation stops after the archive write and then completes.
+    put(TASK_HISTORY_FILE, outagePass.recent);
+    writeFileSync(archivePath, text);
+    const late = Array.from({ length: TASK_HISTORY_MAX + 1 - outagePass.recent.length }, (_, i) => at(`l${i}`, base, newest.end + 1 + i));
+    const rewrite = resume(readHistory(), late);
+    assert.deepEqual([rewrite.writeRecent, rewrite.writeArchive], [true, true], `seed ${seed}: rewrite after repair`);
+    put(TASK_ARCHIVE_FILE, rewrite.archive);
+    const stoppedRewrite = readHistory();
+    assertSamples(stoppedRewrite.entries, expected, `seed ${seed}: stop after repair`);
+    const completed = resume(stoppedRewrite, late);
+    put(TASK_ARCHIVE_FILE, completed.archive);
+    put(TASK_HISTORY_FILE, completed.recent);
+    assertSamples(readHistory().entries, [...expected, ...late], `seed ${seed}: reload after repair`);
   }
   t.diagnostic(`Tasks hidden by an ambiguous changed copy after repair: ${hidden}`);
 });

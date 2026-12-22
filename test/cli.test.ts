@@ -4148,12 +4148,12 @@ test("a span too old for a full history does not count as frozen", async (t) => 
     savedMadeTask(`made:archive${i}`, NOW - HOUR_MS + i, 200, { made: "1" })), TASK_ARCHIVE_FILE);
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
     savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
-  const path = join(dataDir(w), TASK_HISTORY_FILE);
-  const before = statSync(path).ino;
+  const inodes = () => [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE].map((name) => statSync(join(dataDir(w), name)).ino);
+  const before = inodes();
 
   for (const nowMs of [NOW, NOW + HOUR_MS]) {
     assert.partialDeepStrictEqual((await collectAt(w, nowMs)).data.counters, { tasks_frozen: 0, tasks_total: TASK_HISTORY_TOTAL_MAX });
-    assert.equal(statSync(path).ino, before);
+    assert.deepEqual(inodes(), before);
   }
 });
 
