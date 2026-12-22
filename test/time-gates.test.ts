@@ -1,0 +1,132 @@
+import "./isolate.ts";
+
+// Time gates for the estimates and for the built status, at 5,000 and 20,000
+// finished tasks. They run in each test run: there is no skip and no variable.
+// They catch work that grows with the square of the history. The limits leave
+// room for a runner that is several times slower than a developer machine.
+// This file imports only names that version 0.13.0 exports, so the same file
+// also measures that version.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
+import { type EstimateItem, MAX_PROJECTS, estimateFromSignals } from "../src/estimator.ts";
+import { localZone } from "../src/periods.ts";
+import { type BuildInput, buildStatus } from "../src/status.ts";
+import { slotOf } from "../src/store.ts";
+import { type TaskEntry, attribute } from "../src/tasks.ts";
+
+const TASK_COUNTS = [5_000, 20_000];
+const ITEM_COUNT = 500;
+const ESTIMATE_LIMIT_MS = 2_000;
+const STATUS_LIMIT_MS = 5_000;
+
+const HOUR = 3_600_000;
+const NOW = Date.UTC(2026, 11, 1, 12);
+const READY: Calibration = { ready: true, perPctWeighted: 10, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL };
+const CALIBRATIONS = { claude: READY, codex: READY };
+
+// How many repos and types the finished tasks have. With 0 repos, no task has a repo.
+interface Shape {
+  readonly repos: number;
+  readonly types: number;
+}
+
+// A deterministic source of numbers from 0 up to 1.
+function lcg(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function tagsOf(index: number, repos: number, types: number): Record<string, string> {
+  return { type: `type${index % types}`, ...(repos === 0 ? {} : { repo: `repo-${index % repos}` }) };
+}
+
+// Finished tasks, one each two hours, with a cost that follows the features. The
+// last one ends before NOW. The items have one type that no finished task has.
+function fixture(count: number, { repos, types }: Shape) {
+  const random = lcg(101);
+  const names = ["issue_bytes", "plan_bytes", "brief_bytes", "churn", "files", "commits"];
+  const features = (): Record<string, number> => Object.fromEntries(names.flatMap((name) =>
+    random() < 0.7 ? [[name, Math.floor(10 ** (1 + 4 * random()))]] : [],
+  ));
+  const history = Array.from({ length: count }, (_, i): TaskEntry => {
+    const own = features();
+    const size = Object.values(own).reduce((sum, value) => sum + Math.log1p(value), 0);
+    // The costs of two repos lie far apart, so each repo gets a range of its own.
+    const cost = Math.exp(4 + 0.3 * size + random() + (repos === 2 ? 3 * (i % 2) : 0));
+    const start = NOW - (count - i) * 2 * HOUR;
+    return {
+      label: `T${i}`, tags: tagsOf(i, repos, types), start, end: start + HOUR / 2, shared: false,
+      totals: { claude: totalsOf([cost]), codex: totalsOf([cost / 3]) }, routes: { proxy: totalsOf([]) }, features: own,
+    };
+  });
+  const items = Array.from({ length: ITEM_COUNT }, (_, i): EstimateItem =>
+    ({ key: `K${i}`, tags: tagsOf(i, repos, types + 1), features: features() }));
+  return { history, items };
+}
+
+for (const count of TASK_COUNTS) {
+  const shapes: readonly (readonly [string, Shape])[] = [
+    ["no repo", { repos: 0, types: 5 }],
+    ["2 repos", { repos: 2, types: 5 }],
+    ["555 repos", { repos: 555, types: 5 }],
+    ["3 tasks for each type", { repos: 0, types: Math.floor(count / 3) }],
+  ];
+  for (const [name, shape] of shapes) {
+    test(`${ITEM_COUNT} estimates from ${count} tasks with ${name} finish in two seconds`, (t) => {
+      const { history, items } = fixture(count, shape);
+      const start = performance.now();
+      const rows = estimateFromSignals(items, history, CALIBRATIONS);
+      const elapsed = performance.now() - start;
+      t.diagnostic(`${count} tasks, ${name}: ${elapsed.toFixed(0)} ms`);
+      assert.equal(rows.length, ITEM_COUNT);
+      assert.ok(rows.every((row) => row.basis !== "none" && (row.guidePct?.length ?? 0) === (shape.repos === 0 ? 0 : 3)));
+      if (shape.repos > MAX_PROJECTS) {
+        const neutral = estimateFromSignals(items, history.map(({ tags: { repo: _repo, ...tags }, ...entry }) => ({ ...entry, tags })), CALIBRATIONS);
+        const highs = [rows, neutral].map((list) => list.map((row) => row.basis === "none" ? null : row.weightedHigh));
+        assert.notDeepEqual(highs[0], highs[1], "a shared range must shift");
+      }
+      assert.ok(elapsed < ESTIMATE_LIMIT_MS, `${elapsed} ms`);
+    });
+  }
+
+  test(`a status from ${count} tasks with ${ITEM_COUNT} items from ${ITEM_COUNT} sources is built in five seconds`, (t) => {
+    const { history, items } = fixture(count, { repos: 20, types: 5 });
+    const openItems = items.map((item, i) => ({ ...item, source: `source-${i}` }));
+    // Each tenth item is open in a folder of its own and has used some tokens.
+    const windows = openItems.filter((_, i) => i % 10 === 0).map(({ source, key, tags, features }) =>
+      ({ source, label: key, start: NOW - HOUR, end: null, folderKeys: [`folder-${key}`], tags, features }));
+    const usageRows = windows.map(({ folderKeys: [folderKey = ""] }) =>
+      ({ provider: "claude", model: "m", folderKey, slot: slotOf(NOW), tokens: totalsOf([200]) }));
+    const analysis = analyze({ nowMs: NOW, zone: localZone(), rows: usageRows, samples: [], observations: [], collectState: "ok" });
+    const input: BuildInput = {
+      nowMs: NOW,
+      analysis: { ...analysis, subscriptions: analysis.subscriptions.map((entry) => ({ ...entry, calibration: READY })) },
+      collectState: "ok",
+      progressPct: 100,
+      roots: { claude: "scanned", codex: "scanned" },
+      usage: attribute(windows, usageRows, periodSlots(analysis)),
+      history,
+      openItems,
+      pool: { mode: "separate", reason: null },
+      estimateLog: { lines: [], damaged: false },
+    };
+    const start = performance.now();
+    const { data } = buildStatus(input);
+    const elapsed = performance.now() - start;
+    t.diagnostic(`${count} tasks, ${ITEM_COUNT} sources: ${elapsed.toFixed(0)} ms`);
+    const queues = data.queue_by_source ?? [];
+    assert.equal(queues.length, ITEM_COUNT);
+    assert.ok(queues.every((queue) => queue.count === 1 && queue.expected_pct !== null), "each source queue has sums");
+    assert.equal(queues.filter((queue) => (queue.spent_pct ?? 0) > 0).length, windows.length);
+    assert.equal(data.estimates.filter(({ basis }) => basis !== "none").length, ITEM_COUNT);
+    assert.ok(elapsed < STATUS_LIMIT_MS, `${elapsed} ms`);
+  });
+}

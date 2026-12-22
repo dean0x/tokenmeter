@@ -21,6 +21,7 @@ import {
   type SignalEstimate,
   estimateFromSignals,
   hitRateBand,
+  queueSum,
 } from "../src/estimator.ts";
 import { ACCOUNT_MAX_AGE_MS, type AccountUsage } from "../src/account-usage.ts";
 import { runCli } from "../src/cli.ts";
@@ -2206,6 +2207,36 @@ test("TP-43: a built status with no open item has a queue of count 0 and sums of
 test("TP-39, TP-43: a built status with 500 open items has a queue, and with 501 the queue is null", () => {
   assert.equal(buildStatus({ ...buildInput([], []), openItems: openItems(500) }).data.queue?.count, 500);
   assert.equal(buildStatus({ ...buildInput([], []), openItems: openItems(501) }).data.queue, null);
+});
+
+test("each source queue equals the queue sum over the items of that source, in text order of the sources", () => {
+  const calibration = { ready: true, perPctWeighted: 100, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
+  const entries = history(Array.from({ length: 30 }, (_, i) => 100 + ((i * 37) % 30) * 50));
+  const sources = ["beta", "alpha", undefined, "gamma"];
+  const openItems = Array.from({ length: 13 }, (_, i) => {
+    const source = sources[i % sources.length];
+    return { key: `K${i}`, tags: {}, features: {}, ...(source === undefined ? {} : { source }) };
+  });
+  // K0 to K5 are open windows with a cost so far. K5 has used more than any finished task.
+  const spent = new Map(openItems.slice(0, 6).map(({ key }, i) => [key, 300 * (i + 1)]));
+  const windows = openItems.slice(0, 6).map(({ key, ...item }) => ({ ...item, label: key, start: START, end: null, folderKeys: [key] }));
+  const rows = [...spent].map(([key, cost]) => ({ provider: "claude", model: "m", folderKey: key, slot: slotOf(START), tokens: totalsOf([cost]) }));
+  const input = buildInput([], entries);
+  const analysis = { ...input.analysis, subscriptions: input.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
+  const { queue, queue_by_source } = buildStatus({ ...input, analysis, openItems, usage: attribute(windows, rows, periodSlots(analysis)) }).data;
+
+  const expected = (items: BuildInput["openItems"]): QueueJson => {
+    const costed = items.map((item) => ({ ...item, ...(spent.has(item.key) ? { spent: spent.get(item.key) ?? 0 } : {}) }));
+    const sum = queueSum(costed, entries, { claude: calibration, codex: calibration });
+    assert.ok(sum?.sums);
+    const { expectedPct, lowPct, highPct, likelyLowPct, likelyHighPct, spentPct } = sum.sums;
+    return { count: sum.count, expected_pct: expectedPct, low_pct: lowPct, high_pct: highPct, likely_low_pct: likelyLowPct,
+      likely_high_pct: likelyHighPct, spent_pct: spentPct };
+  };
+  assert.deepEqual(queue, expected(openItems));
+  assert.deepEqual(queue_by_source, ["alpha", "beta", "gamma"].map((source) =>
+    ({ source, ...expected(openItems.filter((item) => item.source === source)) })));
+  assert.ok(queue_by_source?.every(({ spent_pct }) => (spent_pct ?? 0) > 0));
 });
 
 test("TP-63: a snapshot from before the change keeps its old fields through refreshShares and reads every new field as null", () => {

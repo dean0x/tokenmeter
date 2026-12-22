@@ -79,7 +79,8 @@ import {
   fitFloorOf,
   hitRateBand,
   newLogLines,
-  queueSum,
+  queueCosts,
+  queueSumOver,
   selfCheck,
 } from "./estimator.ts";
 import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
@@ -915,9 +916,7 @@ function readSourceQueues(value: unknown): readonly SourceQueueJson[] {
   return [...queues].flatMap(([source, queue]) => queue === null ? [] : [{ source, ...queue }]);
 }
 
-function sourceQueues(
-  items: readonly CostedItem[], history: BuildInput["history"], calibrations: Readonly<Record<Provider, Calibration>>,
-): readonly SourceQueueJson[] {
+function sourceQueues(items: readonly CostedItem[], costs: readonly number[], calibration: Calibration): readonly SourceQueueJson[] {
   const groups = new Map<string, CostedItem[]>();
   for (const item of items) {
     const { source } = item;
@@ -927,7 +926,7 @@ function sourceQueues(
     else group.push(item);
   }
   return [...groups].sort(([a], [b]) => compareText(a, b)).flatMap(([source, group]) => {
-    const queue = queueJson(queueSum(group, history, calibrations, ESTIMATE_SUBSCRIPTION));
+    const queue = queueJson(queueSumOver(group, costs, calibration));
     return queue === null ? [] : [{ source, ...queue }];
   });
 }
@@ -1087,7 +1086,10 @@ export function buildStatus(input: BuildInput): BuiltStatus {
   const included = buildProviderEstimates(input, context, input.openItems, calibrations, estimates);
   const providerLog = input.providerLog ?? { lines: [], damaged: false };
   const checks = providerChecks(providerLog, context, input.history, calibrations);
-  const floor = fitFloorOf(calibrations[ESTIMATE_SUBSCRIPTION]);
+  const calibration = calibrations[ESTIMATE_SUBSCRIPTION];
+  const floor = fitFloorOf(calibration);
+  // All queues draw from one list of costs. With no open item, no queue reads it.
+  const costs = items.length === 0 ? [] : queueCosts(input.history, ESTIMATE_SUBSCRIPTION);
   const check = input.estimateLog.damaged ? null : selfCheck(input.estimateLog.lines, input.history, ESTIMATE_SUBSCRIPTION, floor);
   const subscriptions = transcriptIds.map((provider) => {
     const usage = analysis.subscriptions.find((s) => s.provider === provider);
@@ -1123,8 +1125,8 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       ...(checks.codex === null ? UNREADABLE_SELF_CHECK : selfCheckJson(checks.codex)) }, ...checks.rows],
     self_check: check === null ? UNREADABLE_SELF_CHECK : selfCheckJson(check),
     pool: { mode: "separate" },
-    queue: queueJson(queueSum(items, input.history, calibrations, ESTIMATE_SUBSCRIPTION)),
-    queue_by_source: sourceQueues(items, input.history, calibrations),
+    queue: queueJson(queueSumOver(items, costs, calibration)),
+    queue_by_source: sourceQueues(items, costs, calibration),
     codex_raw: {
       today: codex === undefined ? 0 : rawTokens(codex.today),
       week: codex === undefined ? 0 : rawTokens(codex.week),
