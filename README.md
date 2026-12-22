@@ -196,7 +196,10 @@ Each span has a SHA-256 digest of the log file path, a start time and a last tim
 It also has the repo folder name or `null`, and a `frozen` mark that is `true` after the task is in the history.
 Each span has 1 to 16 folder entries. Each entry has a folder key digest and the first and last row times for that folder.
 The file can also hold one time, `heldFrom`, from the first `collect` that could not read the history.
-`tasks.jsonl` holds the newest 5,000 finished tasks, whether synced or made.
+`tasks.jsonl` holds up to 5,000 finished tasks. `tasks-archive.jsonl` holds older finished tasks in the same format.
+Both files hold synced tasks and tasks from sessions. Each task has a label, tags, times, token counts and features.
+Tags can include the saved repo name. For tasks from sessions, neither file stores the log path or session ID.
+Only the newest 20,000 tasks count across both files. See [Task history limits](#task-history-limits).
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
 `status.json` stores Codex raw log totals for today, the week, the month and each UTC date in `codex_raw`.
@@ -218,6 +221,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](#tasks-fr
 | `windows.json` | 4 MiB | JSON wrapper plus up to 500 windows and 500 open items. |
 | `made-tasks.json` | 2 MiB | JSON wrapper plus up to 4,096 session spans, and up to 7,168 folder entries beyond the first of each span. |
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
+| `tasks-archive.jsonl` | 48 MiB | Up to 20,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
 | `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
@@ -247,7 +251,7 @@ If a bucket file in the store horizon exceeds this cap, `collect` stops with `st
 The normal scan can resume when that month leaves the horizon. It cannot recover rows from logs that no longer exist.
 
 The store checks at most 1,000 names in the data folder.
-The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 16 other names, for 253 names.
+The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 17 other names, for 254 names.
 
 ## Error and empty states
 
@@ -260,8 +264,9 @@ The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 16 o
 | Refused `made-tasks.json` | ok, `made_store_refused` above 0 | `collect` still saves tokens but does not make or freeze session tasks. Move this file out of the data folder to clear the refusal. You lose the saved spans that have not frozen. Finished task history stays. |
 | `made-tasks.json` cannot be saved | `internal_error` | The hint is `Could not save made-tasks.json.` `collect` saves nothing from this pass and exits with code 1. The next `collect` reads the same rows again. |
 | A Claude or Codex log cannot be read | ok, with a `note` in the `collect` output | This applies only while `collect` makes tasks from sessions. A session task waits up to 24 hours after it closes. Then it finishes with the tokens that tokenmeter could read, and `made_incomplete` counts it. The note names no path. |
+| `tasks-archive.jsonl` cannot be read | ok, with a `note` in `collect` and `estimate` | Move the archive out of the data folder or repair it. If a newer tokenmeter wrote it, update tokenmeter. Until then, only `tasks.jsonl` counts. It keeps up to 5,000 tasks. A task that falls out of that file is lost. `collect` makes session tasks only if `tasks.jsonl` and `windows.json` have no synced data. See [Task history limits](#task-history-limits). |
 | Other damaged store file | `store_corrupt` | `collect` stops. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Store newer than the program | `store_newer` | A newer tokenmeter wrote the data. Update tokenmeter. If `windows.json` or `tasks.jsonl` is newer, `collect` can save tokens and session spans first. |
+| Store newer than the program, except the archive | `store_newer` | A newer tokenmeter wrote the data. Update tokenmeter. If `windows.json` or `tasks.jsonl` is newer, `collect` can save tokens and session spans first. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window. With `gemini_limits` on, it also keeps Gemini, unless the last outcome is `missing` and there is no saved value. These rows have `use_d30: null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See the section about the data folder. |
@@ -418,6 +423,7 @@ Set `subscription` to a provider ID to select it. The default is `claude`.
 The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other`.
 Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape in `estimates`.
 A provider with no estimate data returns `basis: "none"` and a reason.
+If `estimate` cannot read `tasks-archive.jsonl`, it uses only `tasks.jsonl` and adds a `note` to the result for any provider.
 
 A task or item can have a `project` tag, for example `"tags": {"project": "alpha"}`.
 If it has no `project` tag, tokenmeter uses its `repo` tag. If it has both, `project` wins.
@@ -447,11 +453,15 @@ Each made task has a label that starts with `made:` and a `made` tag with value 
 `tasks sync`, `tasks sync-source` and `estimate` refuse that prefix in labels or item keys.
 They also refuse the `made` tag in input.
 
-`collect` makes tasks only if the data folder has no synced window, open item or finished task.
+`collect` makes session tasks only if `windows.json` has no window or open item.
+A synced task in either readable history file also prevents new session tasks.
 If the first sync adds data, the next `collect` makes no session tasks and clears the saved session spans.
 Frozen made tasks stay in the history. A sync of past windows can count the same tokens in task history twice.
 This can occur only back to the store horizon: 7 days before the start of the current month, in UTC.
 If an empty sync leaves no synced data, `collect` still makes tasks.
+If you stop sync, remove the synced windows and open items with the same sync commands that supplied them.
+Saved synced tasks still prevent new session tasks. It can take up to 20,000 newer finished tasks to replace them.
+This does not happen by itself if no more tasks can finish.
 
 Use `tokenmeter estimate` to use this history. Send an item with a `repo` tag that matches the saved name.
 Use the `claude` or `codex` subscription. A made-task estimate gives the cost of one session in that repo.
@@ -471,7 +481,8 @@ It saves no path, branch, remote address or session ID for this lookup.
 - Two folder paths can give the same folder key, for example `/work/a-b` and `/work/a/b`. Then both can get the repo name that tokenmeter found first.
 - On macOS, a scheduled `collect` can cause a permission prompt. If macOS blocks the lookup, the task gets no repo name.
 
-`made-tasks.json` keeps the name in `repo`. `tasks.jsonl` and `status.json` keep it in `tags.repo`.
+`made-tasks.json` keeps the name in `repo`.
+`tasks.jsonl`, `tasks-archive.jsonl` and `status.json` keep it in `tags.repo`.
 A made label can also hold the first 40 characters of the name.
 If a project range wins, `status.json` and `estimates-YYYY-MM.jsonl` can keep it in `basis_project`.
 `status`, `usage` and `tasks` print the task tag and label.
@@ -481,7 +492,7 @@ The name stays on this machine. No tokenmeter command sends it out. A tool that 
 Run `tokenmeter config repo_tags off` to stop repo tags on new session spans.
 `off` does not remove names that tokenmeter saved before.
 To remove them, stop any scheduled `collect`. Let any current pass finish.
-Move `made-tasks.json`, `tasks.jsonl`, `status.json` and all `estimates-YYYY-MM.jsonl` files out of the data folder.
+Move `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `status.json` and all `estimates-YYYY-MM.jsonl` files out of the data folder.
 You lose saved session spans, all finished task history and the past ranges for the self-check.
 Run `collect` again to rebuild the snapshot. Token counts stay in the data folder.
 
@@ -492,6 +503,7 @@ Run `collect` again to rebuild the snapshot. Token counts stay in the data folde
 - `made_folder_skipped`: rows whose folder did not fit in the folder list of the span. The span still includes the time of the row.
 - `made_incomplete`: tasks that finished after the 24-hour wait while a Claude or Codex scan was not complete.
 - `made_store_refused`: the session store was damaged, newer or over a size limit.
+- `tasks_archive_refused`: 1 if `collect` could not read `tasks-archive.jsonl`, otherwise 0. Old snapshots without this field read as 0.
 - `repo_found`: lookups that found a name, including cache hits.
 - `repo_none`: lookups that found no usable repo.
 - `repo_refused`: lookups that did not pass a check.
@@ -518,7 +530,7 @@ Three counts show refused features. Each command shows its own count:
 
 - `tokenmeter tasks sync` shows `refused.features`. It counts the bad features in the windows and the open items of that input.
 - `tokenmeter estimate` shows `refused_features`, next to `refused`. It counts the bad features in the items of that input. `refused` counts the items that are refused.
-- `collect` shows `features_refused` in `counters`. It counts the bad features that this `collect` finds in the stored windows, open items and finished tasks. This number is for one `collect`. It is not a running total. `doctor` shows the number of the last `collect`.
+- `collect` shows `features_refused` in `counters`. It counts bad features in stored windows, open items and each readable task history file that the pass leaves unchanged. A rewrite removes bad features and clears that file's count. This number is for one `collect`. It is not a total over time. `doctor` shows the number of the last `collect`.
 
 `tasks sync` and `estimate` do not count the features of an item or a window that they refuse or that repeats an earlier one.
 `tasks sync` stores only good features. So after a normal sync, `features_refused` is 0. It is more than 0 only when a stored file holds a bad feature.
@@ -776,6 +788,32 @@ The freeze waits until the one-time re-read is complete.
 A feature that you send after the freeze does not reach the frozen task.
 There is no command to cost a frozen row again, and no command to unfreeze it.
 
+### Task history limits
+
+If a freeze would put more than 5,000 tasks in `tasks.jsonl`, `collect` moves older tasks to `tasks-archive.jsonl`.
+It leaves up to 4,000 tasks in `tasks.jsonl`. Tasks with the same label and start can move together.
+It writes the archive first. If the pass stops before the second write, a moved task can be in both files but counts once.
+
+Only the newest 20,000 tasks across both files count. The newest 5,000 stay at any age.
+`collect` removes tasks outside the newest 5,000 if they ended more than 400 whole UTC days ago.
+This age rule applies only when `collect` can freeze tasks. A read alone does not remove old tasks.
+If the clock is far ahead, `collect` can remove tasks too soon.
+Between archive writes, the files can hold about 21,000 tasks. Only the newest 20,000 count.
+
+`doctor` shows the total in `tasks.finished`. It shows the number of lines read from the archive in `tasks.archive.finished`.
+`tasks.archive.error` is `store_corrupt` or `store_newer` if tokenmeter cannot read the archive, and `null` otherwise.
+A missing archive looks like an empty one. tokenmeter has no record that a missing archive existed.
+A restored file can keep a mode other than 0600 until tokenmeter writes that file again.
+
+- **If the archive cannot be read:** tokenmeter leaves it unchanged and adds no tasks to it. After a repair, both files count again. If either file then has a synced task, no new session tasks can start. Session tasks that already froze stay.
+- **If an unseen synced task and a session task cover the same work:** both can count the same tokens after a repair. This can occur if about 4,000 newer tasks fit in the store horizon. It can also occur if two synced tasks with the same label and start moved together and sync then stopped.
+- **If a session gets its first repo name during an archive outage:** a late log line can change the task label. If the task freezes again, it can count twice after a repair.
+- **If just one of two tasks freezes again during an archive outage:** it can hide the other task after a repair. This can occur if the two tasks have the same label and start and only the other task remains in the archive.
+- **If two tasks in the archive have the same label, start and end:** one can be lost after an archive repair. This can occur if one froze again with a different cost while tokenmeter could not read the archive. At the next archive write, the wrong task can be removed. The count stays correct, but one estimate sample has the wrong cost.
+- **If an archived task freezes again after its bucket month leaves the store horizon:** its new cost can be too low. After an archive repair, the new copy counts once and its cost is used. This can occur if about 4,000 newer tasks finish in about eight days.
+- **If a pass stops between history writes:** the history can have one fewer task than the 5,000 it would usually keep. This can occur at the age limit if sync withdraws the new task before the next pass.
+- **If two tasks with the same label and start end at the same time:** a move to the archive can change their order. A tie can then give a different example task.
+
 ### The estimate log and the self-check
 
 `collect` keeps a log of the ranges that it showed. The self-check compares these ranges with the real cost of the finished tasks.
@@ -934,6 +972,16 @@ When `n` is `null`, `projects` reads as `null` without a change to the other fie
 `tokenmeter estimate` does not read or write the log.
 
 ### How to use an older tokenmeter
+
+Version 0.13.0 can read `tasks.jsonl` after a move to the archive. It and earlier versions never read `tasks-archive.jsonl`.
+If an older version can read your data folder, these history limits apply:
+
+- It keeps at most 5,000 tasks in `tasks.jsonl`. After a move to the archive, at least 1,000 new tasks fit before it removes any. Tasks that it removes are lost.
+- It can freeze a task again if only the archive holds it. When you switch back, the copy in `tasks.jsonl` counts. The next archive write removes the archive copy.
+- Version 0.13.0 drops provider estimate rows based on more than 5,000 tasks. Its next `collect` calculates new rows from the history it can read.
+- Version 0.13.0 can make session tasks when only the archive has synced tasks. Updates keep those session tasks. The two types of task can count the same tokens.
+- Versions 0.4.0 through 0.8.0 drop Kimi counts from task lines that they write again.
+- Use the file list in [The saved repo folder name](#the-saved-repo-folder-name) to remove old repo names. The instructions of an older version omit the archive.
 
 The store uses version 2. The current build can read version 1.
 Before the first `collect` with the new build, make a copy of the data folder.

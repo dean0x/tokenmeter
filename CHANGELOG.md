@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- `collect` and `estimate` calculate task estimates faster. The same history gives the same results.
+- `tasks-archive.jsonl` stores older tasks with their labels, tags, times, token counts and features.
+  The archive can hold 20,000 lines and 48 MiB. Only the newest 20,000 tasks count across both history files.
+  The newest 5,000 stay at any age. Of the rest, `collect` removes tasks more than 400 whole UTC days old.
+- If tokenmeter cannot read the archive, it leaves the file unchanged and uses only `tasks.jsonl`.
+  `collect`, `estimate` and `doctor` report the archive problem.
+- Version 0.13.0 can still read `tasks.jsonl`, but it ignores the archive and can discard older recent tasks.
+  It can freeze a task again or make session tasks if it cannot see synced tasks in the archive.
+  It also drops provider estimate rows based on more than 5,000 tasks until its next `collect`.
+  To remove saved repo names, use [the current README steps](README.md#the-saved-repo-folder-name). They include both history files.
+
 ## 0.13.0
 
 - New default: `collect` makes tasks from Claude and Codex sessions when the data folder has no synced task data.
