@@ -505,14 +505,13 @@ function isFeatureValue(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-// The finished tasks that a fit can learn from: a finite cost above 0 and, with a
-// floor, at least the floor. A NaN floor leaves every task out.
-function observedOf(history: readonly EstimateTask[], subscription: Subscription, floor = 0): Observed[] {
+// The finished tasks with a finite cost above 0.
+function observedOf(history: readonly EstimateTask[], subscription: Subscription): Observed[] {
   const observed: Observed[] = [];
   for (const [index, entry] of history.entries()) {
     const totals = entry.totals[subscription];
     const weightedTokens = totals.weighted;
-    if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens) || !(weightedTokens >= floor)) continue;
+    if (!(weightedTokens > 0) || !Number.isFinite(weightedTokens)) continue;
     const z = new Map<string, number>();
     for (const [name, value] of Object.entries(entry.features)) {
       if (isFeatureValue(value)) z.set(name, Math.log1p(value));
@@ -865,6 +864,7 @@ interface FitPass {
 
 export function fitAll(history: readonly EstimateTask[], subscription: Subscription, floor: number): FitPass {
   const observed = observedOf(history, subscription);
+  // A NaN floor leaves every task out of the fit.
   const forFit = observed.filter(({ weighted }) => weighted >= floor);
   const samples = forFit.length < MIN_GROUP_TASKS ? [] : withBaseline(forFit);
   const standingFor = groupValues((group) => ({
