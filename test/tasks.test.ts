@@ -1094,7 +1094,7 @@ test("freeze uses the preloaded rows and returns the final history and both refu
     frozen: 1,
     total: 2,
     history: must(loadTaskHistory(dataDir)).entries,
-    featuresRefused: { windows: 2, history: 3 },
+    featuresRefused: { windows: 2, history: 0 },
   });
   assert.deepEqual(result.history.map(({ label, totals }) => [label, totals.claude.input]), [["saved", 0], ["fresh", 80]]);
 });
@@ -1221,20 +1221,27 @@ test("a frozen prefix reserves no cost outside its own folder time", () => {
   assert.deepEqual([...history, ...next].map(({ totals }) => totals.claude.input), [70, 20]);
 });
 
-test("the history write refreshes the collect lock before it starts", (t) => {
+test("the history write stages the file and then refreshes the collect lock before the rename", (t) => {
   const dataDir = seeded(t);
   const deps = { ...defaultDeps(), nowMs: () => NOW };
   const lock = must(acquireLock(join(dataDir, "collect.lock"), { ...deps, nowMs: () => NOW - 1 }));
-  const refreshTimes: number[] = [];
+  const events: string[] = [];
   const duringWrite = { ...deps, suffix: () => {
-    const { startedAtMs } = JSON.parse(readFileSync(lock.path, "utf8"));
-    refreshTimes.push(startedAtMs);
+    events.push(String(JSON.parse(readFileSync(lock.path, "utf8")).startedAtMs));
     return deps.suffix();
   } };
+  const rename = fs.renameSync;
+  const spy = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+    events.push(String(args[1]).split("/").at(-1) ?? "");
+    return rename(...args);
+  });
+  syncBuiltinESMExports();
   try {
     assert.equal(must(freezeTasks(dataDir, NOW, true, duringWrite, { lock })).frozen, 1);
-    assert.equal(refreshTimes.at(-1), NOW);
+    assert.deepEqual(events, [String(NOW - 1), String(NOW - 1), "collect.lock", TASK_HISTORY_FILE]);
   } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
     must(releaseLock(lock, deps));
   }
 });
@@ -1333,23 +1340,17 @@ test("the history holds no session id and no path", (t) => {
   assert.deepEqual(Object.keys(line).sort(), ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"]);
 });
 
-test("the history keeps the newest entries when it passes its limit", (t) => {
-  const dataDir = prepare(t);
-  const old = Date.parse("2026-10-26T00:00:00Z");
-  const lines: string[] = [];
-  for (let i = 0; i < TASK_HISTORY_MAX; i += 1) {
-    const label = `OLD-${i}`;
-    lines.push(
-      JSON.stringify({ version: 1, label, tags: {}, start: old + i * 2000, end: old + i * 2000 + 1000, shared: false, claude: [1, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0] }),
-    );
-  }
-  writeFileSync(join(dataDir, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
-  seed(dataDir, input([win({ label: "NEW" })]), [[T8, "claude", "-work-proj", [5, 0, 0, 0, 0]]]);
-  assert.partialDeepStrictEqual(must(freezeTasks(dataDir, NOW, true)), { frozen: 1, total: TASK_HISTORY_MAX });
-  const history = must(loadTaskHistory(dataDir)).entries;
-  assert.equal(history.length, TASK_HISTORY_MAX);
-  assert.equal(history[0]?.label, "OLD-1");
-  assert.equal(history[history.length - 1]?.label, "NEW");
+test("task 5,001 rotates the older 1,001 tasks and leaves the recent file in the older format", (t) => {
+  const dataDir = seeded(t);
+  const path = saveLines(dataDir, TASK_HISTORY_FILE, historyLines("OLD", TASK_HISTORY_MAX));
+
+  const { frozen, total } = must(freezeTasks(dataDir, NOW, true));
+  assert.deepEqual([frozen, total], [1, TASK_HISTORY_MAX + 1]);
+  const { archive, recent } = must(loadTaskHistory(dataDir));
+  assert.deepEqual([archive.entries.length, recent.entries.length], [1001, 4000]);
+  assert.deepEqual([archive.entries[0]?.label, archive.entries.at(-1)?.label, recent.entries[0]?.label, recent.entries.at(-1)?.label],
+    ["OLD-0", "OLD-1000", "OLD-1001", "B-1"]);
+  assert.equal(assertHistoryFormat012(readFileSync(path, "utf8")).length, 4000);
 });
 
 test("a damaged, newer or over-cap history gives a store error and no write", (t) => {
@@ -1401,6 +1402,10 @@ test("a damaged window file stops the freeze with no write", (t) => {
 // ---------------------------------------------------------------------------
 
 const EMPTY_FILE = { entries: [], featuresRefused: 0 };
+
+function historyLines(prefix: string, count: number, start = T8 - HOUR): string[] {
+  return Array.from({ length: count }, (_, i) => savedLine(`${prefix}-${i}`, start + i));
+}
 
 function savedLine(label: string, start: number, over: Record<string, unknown> = {}): string {
   return JSON.stringify({ version: 2, label, tags: {}, start, end: start + 1000, shared: false,
@@ -1606,6 +1611,35 @@ test("a window whose archived task is too old to count does not freeze again", (
   assert.deepEqual([result.frozen, result.total], [0, TASK_HISTORY_TOTAL_MAX]);
   assert.equal(result.history.some(({ label }) => label === "B-1"), false);
   assert.ok(readFileSync(recent, "utf8") === before, "the file changed");
+});
+
+test("an idle freeze rewrites both files only after an unprotected task is more than 400 UTC days old", (t) => {
+  for (const name of [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE]) {
+    const dataDir = prepare(t);
+    const cutoff = Date.parse("2026-11-05T00:00:00Z") - 400 * 86_400_000;
+    const rest = historyLines("kept", TASK_HISTORY_MAX, cutoff - 999);
+    saveLines(dataDir, TASK_ARCHIVE_FILE, name === TASK_ARCHIVE_FILE ? [savedLine("old", cutoff - 1000), rest[0]!, rest[1]!] : rest.slice(0, 3));
+    saveLines(dataDir, TASK_HISTORY_FILE, name === TASK_ARCHIVE_FILE ? rest.slice(2) : [savedLine("old", cutoff - 1000), ...rest.slice(3)]);
+    const bytes = () => HISTORY_FILES.map(({ name: file }) => readFileSync(join(dataDir, file), "utf8").length);
+    const before = bytes();
+    assert.equal(must(freezeTasks(dataDir, NOW, true)).total, TASK_HISTORY_MAX + 1);
+    assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, false)).total, TASK_HISTORY_MAX + 1);
+    assert.deepEqual(bytes(), before);
+    assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
+    const after = bytes();
+    assert.notDeepEqual(after, before);
+    assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
+    assert.deepEqual(bytes(), after);
+  }
+});
+
+test("a known limit after archive repair is that one equal-end task can hide the other", (t) => {
+  const dataDir = prepare(t);
+  const line = (cost: number): string => savedLine("pair", T8, { claude: [cost, 0, 0, 0, 0] });
+  // The new copy froze while the archive was unreadable. After repair, there is no identity to tell the tasks apart.
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [line(10), line(20)]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [line(21)]);
+  assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["pair", 20], ["pair", 21]]);
 });
 
 test("a freeze with an archive that cannot be read writes tasks.jsonl and leaves the archive as it is", (t) => {

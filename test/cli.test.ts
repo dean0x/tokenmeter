@@ -4144,6 +4144,8 @@ test("a span too old for a full history does not count as frozen", async (t) => 
   const w = makeWorld(t);
   const start = NOW - 3 * HOUR_MS;
   put(claudeFile(w, "session"), sessionLine("too-old", start));
+  seedMadeHistory(w, Array.from({ length: TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_MAX }, (_, i) =>
+    savedMadeTask(`made:archive${i}`, NOW - HOUR_MS + i, 200, { made: "1" })), TASK_ARCHIVE_FILE);
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
     savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
   const path = join(dataDir(w), TASK_HISTORY_FILE);

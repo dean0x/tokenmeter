@@ -48,7 +48,9 @@ import {
   SYNC_PATH_MAX_CHARS,
   SLOT_MS,
   TASK_FREEZE_DELAY_MS,
+  TASK_HISTORY_KEEP,
   TASK_HISTORY_MAX,
+  TASK_HISTORY_MAX_AGE_DAYS,
   TASK_HISTORY_TOTAL_MAX,
   TOKEN_BUCKETS,
   type TokenRecord,
@@ -85,9 +87,10 @@ import {
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
-import { type FsDeps, type Lock, defaultDeps, safeRead, writeAtomic } from "./fsafe.ts";
+import { type FsDeps, type Lock, defaultDeps, fsyncDir, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
+  DAY_MS,
   FILE_CAPS,
   type Provider,
   type StoreError,
@@ -267,7 +270,7 @@ export interface FreezeOptions {
 
 export interface FreezeResult extends FreezeReport {
   readonly history: readonly TaskEntry[];
-  // Refusals in the inputs, even if a write removes the bad features.
+  // Refusals in the files that the pass did not write.
   readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
 
@@ -1092,8 +1095,102 @@ export function freezeDue(input: FreezeInput): readonly TaskEntry[] {
   return entries.sort((a, b) => a.end - b.end);
 }
 
-// Write due windows to tasks.jsonl when the scan permits a freeze.
-// Keep the newest TASK_HISTORY_MAX entries of that file. The archive stays as it is.
+interface HistoryPlanInput {
+  readonly recent: readonly TaskEntry[];
+  // Omits copies in tasks.jsonl. Empty if the archive cannot be read.
+  readonly archive: readonly TaskEntry[];
+  readonly fresh: readonly TaskEntry[];
+  readonly nowMs: number;
+  readonly archiveReadable: boolean;
+}
+
+interface HistoryPlan {
+  readonly recent: readonly TaskEntry[];
+  readonly archive: readonly TaskEntry[];
+  readonly writeRecent: boolean;
+  readonly writeArchive: boolean;
+  readonly frozen: number;
+}
+
+function byEnd(a: TaskEntry, b: TaskEntry): number {
+  return a.end - b.end;
+}
+
+export function planHistory({ recent, archive, fresh, nowMs, archiveReadable }: HistoryPlanInput): HistoryPlan {
+  // At a limit, a task on disk ranks ahead of a new task with the same end.
+  if (!archiveReadable) {
+    const keep = new Set([...fresh, ...recent].sort(byEnd).slice(-TASK_HISTORY_MAX));
+    const admitted = fresh.filter((entry) => keep.has(entry));
+    return { recent: admitted.length === 0 ? recent : [...recent.filter((entry) => keep.has(entry)), ...admitted].sort(byEnd),
+      archive, writeRecent: admitted.length > 0, writeArchive: false, frozen: admitted.length };
+  }
+
+  const rank = [...fresh, ...archive, ...recent].sort(byEnd);
+  const cutoff = (Math.floor(nowMs / DAY_MS) - TASK_HISTORY_MAX_AGE_DAYS) * DAY_MS;
+  const firstProtected = rank.length - TASK_HISTORY_MAX;
+  const firstEligible = rank.length - TASK_HISTORY_TOTAL_MAX;
+  const keep = new Set(rank.filter((entry, i) => i >= firstProtected || (i >= firstEligible && entry.end >= cutoff)));
+  const admitted = fresh.filter((entry) => keep.has(entry));
+  const frozen = admitted.length;
+  const old = (entry: TaskEntry): boolean => entry.end < cutoff && !keep.has(entry);
+  if (recent.length + frozen <= TASK_HISTORY_MAX && !archive.some(old) && !recent.some(old)) {
+    return { recent: frozen === 0 ? recent : [...recent, ...admitted].sort(byEnd),
+      archive, writeRecent: frozen > 0, writeArchive: false, frozen };
+  }
+
+  const retainedArchive = archive.filter((entry) => keep.has(entry));
+  const keptPool = [...admitted, ...recent.filter((entry) => keep.has(entry))].sort(byEnd);
+  const cut = keptPool.length > TASK_HISTORY_MAX ? keptPool.length - TASK_HISTORY_KEEP : 0;
+  const moved = keptPool.slice(0, cut);
+  const archiveIds = new Set([...retainedArchive, ...moved].map(entryId));
+  const staying: TaskEntry[] = [];
+  for (const entry of keptPool.slice(cut)) {
+    if (archiveIds.has(entryId(entry))) moved.push(entry);
+    else staying.push(entry);
+  }
+  return { recent: staying, archive: [...retainedArchive, ...moved].sort(byEnd),
+    writeRecent: true, writeArchive: true, frozen };
+}
+
+function writeHistory(
+  dataDir: string, plan: HistoryPlan, deps: FsDeps, lock: Lock | undefined,
+): Result<null, CollectError> {
+  const files = plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
+  const texts = files.map((file) => {
+    const entries = file === ARCHIVE_SOURCE ? plan.archive : plan.recent;
+    return entries.length === 0 ? "" : `${entries.map(entryLine).join("\n")}\n`;
+  });
+  for (const [i, file] of files.entries()) {
+    if (Buffer.byteLength(texts[i]!, "utf8") > file.maxBytes) return failure("internal_error", file.name);
+  }
+
+  const staged = new Set<string>();
+  try {
+    const renames: { temp: string; target: string; file: HistorySource }[] = [];
+    for (const [i, file] of files.entries()) {
+      const target = join(dataDir, file.name);
+      const temp = stageAtomic(target, texts[i]!, deps);
+      if (!temp.ok) return failure("internal_error", file.name);
+      staged.add(temp.value);
+      renames.push({ temp: temp.value, target, file });
+    }
+    for (const { temp, target, file } of renames) {
+      if (lock !== undefined) {
+        const held = refreshCollectLock(lock, deps);
+        if (!held.ok) return held;
+      }
+      if (!renameFile(temp, target).ok) return failure("internal_error", file.name);
+      staged.delete(temp);
+      // Make the archive durable before the recent file can lose a task.
+      if (file === ARCHIVE_SOURCE && !fsyncDir(dataDir).ok) return failure("internal_error", ".");
+    }
+    return ok(null);
+  } finally {
+    for (const temp of staged) removeFile(temp);
+  }
+}
+
+// Write due windows and apply retention when the scan permits a freeze.
 export function freezeTasks(
   dataDir: string,
   nowMs: number,
@@ -1106,38 +1203,29 @@ export function freezeTasks(
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
-  const { entries, recent, archive } = history.value;
-  const featuresRefused = { windows: stored.value.featuresRefused, history: history.value.featuresRefused };
+  const { entries, recent, archive, archiveError } = history.value;
+  const report = (frozen: number, saved: readonly TaskEntry[], refused: number): Result<FreezeResult, CollectError> =>
+    ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: stored.value.featuresRefused, history: refused } });
+  if (!canFreeze) return report(0, entries, history.value.featuresRefused);
+
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
   const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
   // A task in a line of either file is not due, also if it is too old to count.
   const saved = [...archive.entries, ...recent.entries];
   const input = { windows, history: saved, nowMs, ...(made ? { attributionOnly, madeIncomplete: madeIncomplete === true } : {}) };
-  if (!canFreeze || dueWindows(input).length === 0) {
-    return ok({ frozen: 0, total: entries.length, history: entries, featuresRefused });
+  let fresh: readonly TaskEntry[] = [];
+  if (dueWindows(input).length > 0) {
+    const rows = preloaded === undefined ? loadBucketRows(dataDir, nowMs, deps) : ok(preloaded.rows);
+    if (!rows.ok) return rows;
+    fresh = freezeDue({ ...input, rows: rows.value });
   }
-
-  const rows = preloaded === undefined ? loadBucketRows(dataDir, nowMs, deps) : ok(preloaded.rows);
-  if (!rows.ok) return rows;
-  const fresh = freezeDue({ ...input, rows: rows.value });
-  const all = [...recent.entries, ...fresh].sort((a, b) => a.end - b.end).slice(-TASK_HISTORY_MAX);
-  let frozen = fresh.length;
-  // In made mode, a span that does not enter history has not frozen.
-  if (stored.value.windows.length === 0 && recent.entries.length + fresh.length > TASK_HISTORY_MAX) {
-    const retained = new Set(all);
-    frozen = fresh.filter((entry) => retained.has(entry)).length;
-    if (frozen === 0) return ok({ frozen, total: entries.length, history: entries, featuresRefused });
-  }
-  const text = `${all.map(entryLine).join("\n")}\n`;
-  if (Buffer.byteLength(text, "utf8") > FILE_CAPS.tasks) return failure("internal_error", TASK_HISTORY_FILE);
-  if (lock !== undefined) {
-    const held = refreshCollectLock(lock, deps);
-    if (!held.ok) return held;
-  }
-  const wrote = writeAtomic(join(dataDir, TASK_HISTORY_FILE), text, deps);
-  if (!wrote.ok) return failure("internal_error", TASK_HISTORY_FILE);
-  const merged = mergeHistory(archive.entries, all);
-  return ok({ frozen, total: merged.length, history: merged, featuresRefused });
+  const plan = planHistory({ recent: recent.entries, archive: withoutCopies(archive.entries, recent.entries),
+    fresh, nowMs, archiveReadable: archiveError === null });
+  if (!plan.writeRecent) return report(0, entries, history.value.featuresRefused);
+  const wrote = writeHistory(dataDir, plan, deps, lock);
+  if (!wrote.ok) return wrote;
+  const merged = mergeHistory(plan.writeArchive ? plan.archive : archive.entries, plan.recent);
+  return report(plan.frozen, merged, plan.writeArchive ? 0 : archive.featuresRefused);
 }
 
 // ---------------------------------------------------------------------------

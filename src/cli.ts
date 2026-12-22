@@ -528,8 +528,7 @@ function buildPublication(
     providerLog: { lines: providerLog.lines, damaged: providerLog.damaged > 0 },
     estimateLog: { lines: log.lines, damaged: log.damaged > 0 },
   });
-  // A write of tasks.jsonl leaves no bad features in it. The archive keeps its own.
-  const featuresRefused = tasks.featuresRefused + (frozen.value.frozen === 0 ? history : history.archive).featuresRefused;
+  const featuresRefused = frozen.value.featuresRefused.windows + frozen.value.featuresRefused.history;
   const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
     madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused",
     madeIncomplete: madeIncomplete ? frozen.value.frozen : 0, archiveRefused: history.archiveError !== null });
