@@ -104,11 +104,14 @@ function readGitFile(git: string, root: string, home: string, fs: RepoFs, uid: n
   const linked = LINKED_GITDIR.exec(target);
   if (linked === null) return WORKTREE_GITDIR.test(target) ? noRepo("none") : repoOf(root);
 
-  // Check the main repo path only. Never probe the gitdir target.
+  // Check the main repo path and its .git entry. Never probe the gitdir target.
   const main = absolutePath(linked[1] || "/");
   if (main === null || !main.startsWith(`${home}/`) || isNetwork(main) || !allowedRoot(main)) return noRepo("refused");
   const failure = checkDirs(home, main, fs, uid);
-  return failure === null ? repoOf(main) : noRepo(failure);
+  if (failure !== null) return noRepo(failure);
+  const entry = fs.lstat(`${main}/.git`);
+  if (!entry.ok) return noRepo(missing(entry.error) ? "none" : "refused");
+  return entry.value.isDirectory() && entry.value.uid === uid ? repoOf(main) : noRepo("refused");
 }
 
 function probeRepo(cwd: string, home: string, fs: RepoFs, uid: number): RepoResult {

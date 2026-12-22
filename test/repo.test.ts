@@ -135,9 +135,29 @@ test("a private linked worktree gets the main repo name without a target probe",
   mkdirSync(target, { recursive: true });
 
   assert.deepEqual(f.pass()(cwd, digest(1)), found("main"));
-  assert.ok(!f.probes.some((path) => path.startsWith(join(root, ".git"))));
+  assert.deepEqual(f.probes, [f.sb.home, cwd, join(cwd, ".git"), f.sb.home, root, join(root, ".git")]);
   assert.deepEqual(f.reads, [join(cwd, ".git")]);
 });
+
+for (const [state, expected] of [
+  ["absent", none], ["a link", refused], ["a file", refused], ["owned by another user", refused],
+] as const) {
+  test(`a worktree gets no repo name if the main Git folder is ${state}`, (t) => {
+    const f = fixture(t, (path) => state === "owned by another user" && path.endsWith("/main/.git")
+      ? { ok: true, value: { uid: -1, isDirectory: () => true, isFile: () => false } } : undefined);
+    const main = f.sb.path("home", "main");
+    const git = join(main, ".git");
+    mkdirSync(main);
+    if (state === "a link") symlinkSync(f.sb.home, git, "dir");
+    if (state === "a file") writeFileSync(git, "");
+    if (state === "owned by another user") mkdirSync(git);
+    const cwd = f.worktree("linked", `gitdir: ${git}/worktrees/linked\n`);
+
+    assert.deepEqual(f.pass()(cwd, digest(1)), expected);
+    assert.deepEqual(f.probes, [f.sb.home, cwd, join(cwd, ".git"), f.sb.home, main, git]);
+    assert.deepEqual(f.reads, [join(cwd, ".git")]);
+  });
+}
 
 test("a worktree file that others can read but not write gives the main repo name", (t) => {
   const f = fixture(t);
