@@ -1095,19 +1095,61 @@ test("freeze uses the preloaded rows and returns the final history and both refu
   assert.deepEqual(result.history.map(({ label, totals }) => [label, totals.claude.input]), [["saved", 0], ["fresh", 80]]);
 });
 
-test("extra windows split their rows but do not enter the saved windows", (t) => {
+// Keep this expectation independent of the current task reader and its limits.
+function assertHistoryFormat012(text: string): string[] {
+  assert.ok(Buffer.byteLength(text, "utf8") <= 16 * 1024 * 1024);
+  const lines = text.split("\n").filter((line) => line !== "");
+  assert.ok(lines.length <= 5_000);
+  const label = /^[A-Za-z0-9._:-]{1,64}$/;
+  const feature = /^[a-z][a-z0-9_]{0,15}$/;
+  const reserved = new Set(["elapsed_hours", "constructor", "type", "all", "none", "spent"]);
+  const whole = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const object = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const columns = (value: unknown) => Array.isArray(value) && value.length === 5 && value.every(whole);
+
+  return lines.map((line) => {
+    const entry: unknown = JSON.parse(line);
+    assert.ok(object(entry));
+    const expected = ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"];
+    if (Object.hasOwn(entry, "kimi")) expected.push("kimi");
+    assert.deepEqual(Object.keys(entry).sort(), expected.sort());
+    assert.equal(entry.version, 2);
+    assert.ok(typeof entry.label === "string" && label.test(entry.label));
+    assert.ok(whole(entry.start) && entry.start >= Date.UTC(2020, 0, 1));
+    assert.ok(whole(entry.end) && entry.end > entry.start);
+    assert.equal(typeof entry.shared, "boolean");
+    for (const route of ["claude", "codex", "proxy", "kimi"]) {
+      if (Object.hasOwn(entry, route)) assert.ok(columns(entry[route]), route);
+    }
+    assert.ok(object(entry.tags));
+    const tags = Object.entries(entry.tags);
+    assert.ok(tags.length <= 8 && tags.every(([key, value]) => label.test(key) && typeof value === "string" && label.test(value)));
+    assert.ok(object(entry.features));
+    const features = Object.entries(entry.features);
+    assert.ok(features.length <= 16 && features.every(([key, value]) =>
+      feature.test(key) && !reserved.has(key) && typeof value === "number" && value >= 0 && value <= 1e12));
+    return entry.label;
+  });
+}
+
+test("extra windows split their rows and freeze in the same line format as synced windows", (t) => {
   const dataDir = prepare(t);
-  seed(dataDir, input([]), [[T8, "claude", "-a-b", [80, 0, 0, 0, 0]]]);
+  const synced = win({ label: "synced" });
+  seed(dataDir, input([synced]), [[T8, "claude", "-a-b", [80, 0, 0, 0, 0]]]);
   const extraWindows = [
     window({ label: "made:closed", end: T8 + HOUR, tags: { made: "1" } }),
     window({ label: "made:open", end: null, tags: { made: "1" } }),
   ];
   const result = must(freezeTasks(dataDir, NOW, true, defaultDeps(), { extraWindows }));
-  assert.equal(result.frozen, 1);
-  assert.partialDeepStrictEqual(only(result.history), {
+  assert.equal(result.frozen, 2);
+  assert.partialDeepStrictEqual(result.history.find(({ label }) => label === "made:closed"), {
     label: "made:closed", shared: true, tags: { made: "1" }, totals: { claude: { input: 40 } },
   });
-  assert.deepEqual(must(loadTaskWindows(dataDir)).windows, []);
+  assert.deepEqual(must(loadTaskWindows(dataDir)).windows.map(({ label }) => label), ["synced"]);
+  const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
+  assert.deepEqual(assertHistoryFormat012(text).sort(), ["made:closed", "synced"]);
 });
 
 test("a late session in the same slot cannot reuse the cost of a frozen task", () => {
@@ -1586,7 +1628,9 @@ test("a worst-case history at 5000 lines stays under the byte cap and reads back
   const size = statSync(path).size;
   assert.ok(size <= FILE_CAPS.tasks, `the file has ${size} bytes`);
   assert.equal(size, WORST_FILE_BYTES);
-  const written = readFileSync(path, "utf8").split("\n").filter((line) => line !== "");
+  const text = readFileSync(path, "utf8");
+  assert.equal(assertHistoryFormat012(text).length, 5_000);
+  const written = text.split("\n").filter((line) => line !== "");
   assert.deepEqual([...new Set(written.map((line) => Buffer.byteLength(line, "utf8") + 1))], [WORST_LINE_BYTES]);
 
   const loadStart = performance.now();

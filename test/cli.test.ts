@@ -3595,6 +3595,16 @@ function seedMadeHistory(w: World, lines: readonly string[]): void {
   writeFileSync(join(dir.value, TASK_HISTORY_FILE), `${lines.join("\n")}\n`, { mode: 0o600 });
 }
 
+test("a row without a folder counts tokens but shows no task", async (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "no-folder"), sessionLine("no-folder", NOW - 30 * MINUTE_MS, ""));
+
+  const { data: { counters } } = await collectOk(w);
+  assert.partialDeepStrictEqual(counters, { counted: 1, made_new: 0 });
+  assert.deepEqual((await dataOf(w, "status")).tasks, []);
+  assert.deepEqual((await dataOf(w, "tasks")).tasks, []);
+});
+
 test("a Claude session shows week shares, freezes once, and never enters the synced windows", async (t) => {
   const w = makeWorld(t);
   const start = NOW - 30 * MINUTE_MS;
@@ -3613,14 +3623,17 @@ test("a Claude session shows week shares, freezes once, and never enters the syn
   assert.partialDeepStrictEqual(tasks[0], { label, start, open: true,
     shares: [{ subscription: "claude", weighted: 200, week_weighted: 200, week_pct: 40 }] });
   assert.deepEqual(tasks[0].tags, tags);
-  assert.deepEqual(JSON.parse(readFileSync(join(dataDir(w), "windows.json"), "utf8")).windows, []);
+  const savedWindows = () => JSON.parse(readFileSync(join(dataDir(w), "windows.json"), "utf8")).windows;
+  assert.deepEqual(savedWindows(), [], "after capture");
 
   const closed = await collectAt(w, start + HOUR_MS + 2);
   assert.equal(closed.data.counters.tasks_frozen, 1);
   const entry = at(sessionHistory(w), 0);
   assert.partialDeepStrictEqual(entry, { label, start, end: start + 1, totals: { claude: { weighted: 200 } } });
   assert.deepEqual(entry.tags, tags);
+  assert.deepEqual(savedWindows(), [], "after freeze");
   assert.equal((await collectAt(w, start + 2 * HOUR_MS)).data.counters.tasks_frozen, 0);
+  assert.deepEqual(savedWindows(), [], "after the next collect");
   assert.equal(sessionHistory(w).length, 1);
 });
 
@@ -3671,6 +3684,7 @@ test("made history with a repo adjusts the shared range and supplies past costs"
 });
 
 test("made history keeps repo tags and takes the project range without the shared shift", async (t) => {
+  const prototypeKeys = Reflect.ownKeys(Object.prototype);
   const w = makeWorld(t);
   const repos = ["__proto__", "constructor"];
   const items = repos.map((repo, i) => ({ key: `queued${i}`, tags: { repo } }));
@@ -3698,7 +3712,15 @@ test("made history keeps repo tags and takes the project range without the share
   await syncSessionFixture(w, [], items);
   await collectOk(w);
   const { estimates } = await dataOf(w, "status");
-  assert.deepEqual((await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) })).estimates, estimates);
+  const estimate = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  const estimatedRanges: StatusData["estimates"] = estimate.estimates;
+  assert.deepEqual(estimatedRanges.map((range) => {
+    assert.ok(range.basis === "wide");
+    return range.basis_project;
+  }), repos);
+  assert.equal(Object.getPrototypeOf(estimate), Object.prototype);
+  assert.ok(estimatedRanges.every((range) => Object.getPrototypeOf(range) === Object.prototype));
+  assert.deepEqual(estimatedRanges, estimates);
   const perPct = await perPctOf(w);
   const ranges: StatusData["estimates"] = estimates;
   for (const [i, range] of ranges.entries()) {
@@ -3710,6 +3732,7 @@ test("made history keeps repo tags and takes the project range without the share
     assert.deepEqual(range.guide_pct, [min, min * 1.01, min * 1.02].map((cost) => cost / perPct));
   }
   assert.equal(ranges.length, repos.length);
+  assert.deepEqual(Reflect.ownKeys(Object.prototype), prototypeKeys);
 });
 
 test("Codex logs alone give a finished session task", async (t) => {

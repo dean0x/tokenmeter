@@ -82,7 +82,8 @@ import { quotaMonthFile, storeCodexQuota } from "../src/quota.ts";
 import { periodsOf } from "../src/rollup.ts";
 import { CLAUDE_PARSER_REV, CODEX_INITIAL_STATE, type CodexQuotaSample, stepCodexRow } from "../src/sources.ts";
 import { buildStatus } from "../src/status.ts";
-import { MADE_TASKS_FILE, loadMadeRecords } from "../src/made-tasks.ts";
+import { MADE_TASKS_FILE, loadMadeRecords, madeWindows } from "../src/made-tasks.ts";
+import { attribute } from "../src/tasks.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -2195,10 +2196,41 @@ test("Claude parent and subagent use one fixed start and repeat copies do not ex
   }]);
   assert.deepEqual(probes, [git]);
   put(claudeFile(w, "copy"), first);
+  put(join(w.claude, PROJECT, "parent", "subagents", "copy.jsonl"),
+    claudeLines({ id: "later", at: minuteIso(at, 20), cwd }));
   append(parent, claudeLines({ id: "before", at: minuteIso(at, -1), cwd }));
-  assert.partialDeepStrictEqual(passOk(w, { made }).made, { added: 0, repo: NO_REPO_RESULTS });
+  const repeat = passOk(w, { made });
+  assert.equal(repeat.rows.repeats, 2);
+  assert.partialDeepStrictEqual(repeat.made, { added: 0, repo: NO_REPO_RESULTS });
   assert.deepEqual(probes, [git]);
-  assert.equal(madeRecords(w)[0]?.start, Date.parse(at));
+  assert.deepEqual(madeRecords(w).map(({ start, last }) => [start, last]),
+    [[Date.parse(at), Date.parse(minuteIso(at, 10))]]);
+});
+
+test("a quiet gap between a Claude parent and subagent splits one session without shared tokens", (t) => {
+  const w = makeWorld(t);
+  const parent = claudeFile(w, "parent");
+  const child = join(w.claude, PROJECT, "parent", "subagents", "agent.jsonl");
+  const at = "2026-11-03T08:01:00Z";
+  const next = minuteIso(at, 120);
+  put(parent, claudeLines({ id: "early", at, input: 11, output: 3 }));
+  put(child, claudeLines({ id: "late", at: next, input: 23, output: 5 }));
+  assert.partialDeepStrictEqual(passOk(w, { made: MADE }).made, { added: 2, complete: true });
+
+  const records = madeRecords(w);
+  const key = fileKeyOf(parent);
+  const folder = fileKeyOf(PROJECT);
+  assert.deepEqual(records.map((r) => [r.key, r.folder, r.start, r.last]), [
+    [key, folder, Date.parse(at), Date.parse(at)], [key, folder, Date.parse(next), Date.parse(next)],
+  ]);
+  const { entries } = madeWindows(records, new Map([[folder, PROJECT]]), NOW);
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const usage = attribute(entries.map(({ window }) => window), rows);
+  assert.deepEqual(usage.map(({ window, totals: { claude }, shared }) => [window.start, claude.input, claude.output, shared]), [
+    [Date.parse(at), 11, 3, false], [Date.parse(next), 23, 5, false],
+  ]);
+  assert.equal(usage.reduce((sum, { totals: { claude } }) => sum + claude.input + claude.output, 0),
+    rows.reduce((sum, { tokens }) => sum + tokens.input + tokens.output, 0));
 });
 
 test("Claude replay keeps its old extent across passes and excludes appended repeats", (t) => {
@@ -2406,19 +2438,23 @@ test("a committed history ID protects a frozen span before late rows apply", (t)
   assert.deepEqual(madeRecords(w).map((r) => [r.start, r.frozen]), [[start, true], [start + MINUTE_MS, false]]);
 });
 
-test("a refused made file leaves the token flush intact in both modes", (t) => {
-  const at = "2026-11-03T08:00:00Z";
-  for (const [mode, text] of [["make", "{"], ["clear", '{"version":100}'], ["clear", " ".repeat(2 * MIB + 1)]] as const) {
-    const w = makeWorld(t);
-    const path = join(w.data, MADE_TASKS_FILE);
-    writeFileSync(path, text, { mode: 0o600 });
-    put(claudeFile(w, "new"), claudeLines({ at, id: "new" }));
-    const report = passOk(w, { made: { ...MADE, mode } });
-    assert.equal(report.rows.counted, 1);
-    assert.equal(report.made?.refused, 1);
-    assert.equal(readFileSync(path, "utf8"), text);
-  }
-});
+for (const mode of ["make", "clear"] as const) {
+  test(`a refused made file leaves the token flush intact in ${mode} mode`, (t) => {
+    const at = "2026-11-03T08:00:00Z";
+    const cases = { damaged: "{", newer: '{"version":100}', "over cap": " ".repeat(2 * MIB + 1) };
+    for (const [kind, text] of Object.entries(cases)) {
+      const w = makeWorld(t);
+      const path = join(w.data, MADE_TASKS_FILE);
+      writeFileSync(path, text, { mode: 0o600 });
+      put(claudeFile(w, "new"), claudeLines({ at, id: "new" }));
+      const report = passOk(w, { made: { ...MADE, mode } });
+      assert.equal(report.rows.counted, 1, kind);
+      assert.deepEqual(totals(w), { [SONNET_ALPHA]: [1, 0, 0, 0, 1] }, kind);
+      assert.equal(report.made?.refused, 1, kind);
+      assert.ok(readFileSync(path, "utf8") === text, `${kind}: the file changed`);
+    }
+  });
+}
 
 test("an optional stage failure drops only the made file and counts the lost span", (t) => {
   const w = makeWorld(t);

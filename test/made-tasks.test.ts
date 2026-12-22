@@ -1,12 +1,14 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   MADE_NEW_PER_PASS, MADE_RECORDS_MAX, MADE_TASKS_MAX_BYTES, STORE_VERSION, TASK_FREEZE_DELAY_MS, isLabel,
 } from "../src/core.ts";
+import { DEFAULT_BUDGET, collect } from "../src/collect.ts";
+import { defaultDeps, lstatEntry } from "../src/fsafe.ts";
 import {
   MADE_TASKS_FILE, type MadeRecord, captureMadeTasks, loadMadeRecords, madeTasksText, madeWindows,
 } from "../src/made-tasks.ts";
@@ -231,13 +233,45 @@ test("a span that was open at the first held pass still takes rows in later held
   assert.deepEqual(cap.finish().records, [{ ...open, last: NOW }]);
 });
 
-test("the file holds only digests, times, the repo value and the frozen flag", () => {
-  const cap = captureMadeTasks([], NOW, () => "fixture-repo");
-  cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START, cwd: "/fixture/projects/demo" });
-  const { records } = cap.finish();
-  assert.deepEqual(JSON.parse(madeTasksText(records)), {
-    version: STORE_VERSION, records: [record({ repo: "fixture-repo" })],
-  });
+test("the captured file holds only digests, times, the repo value and the frozen flag", (t) => {
+  for (const historyReadable of [true, false]) {
+    const sb = makeSandbox(t);
+    const claude = sb.path("transcripts");
+    const codex = sb.path("codex-fixture");
+    const cwd = sb.path("home", "fixture-repo");
+    const sessionId = "fixture-private-session";
+    const gitBranch = "fixture-private-branch";
+    const folderKey = cwd.replaceAll(/[^A-Za-z0-9-]/g, "-");
+    const path = join(claude, folderKey, `${sessionId}.jsonl`);
+    mkdirSync(join(claude, folderKey), { recursive: true });
+    mkdirSync(join(cwd, ".git"), { recursive: true });
+    mkdirSync(codex);
+    mkdirSync(sb.dataDir, { mode: 0o700 });
+    writeFileSync(path, `${JSON.stringify({
+      type: "assistant", timestamp: new Date(START).toISOString(), cwd, sessionId, gitBranch, transcriptPath: path,
+      requestId: "fixture-request", message: { id: "fixture-message", model: "claude-sonnet-5-5",
+        usage: { input_tokens: 1, output_tokens: 1 } },
+    })}\n`, { mode: 0o600 });
+
+    const repo = { home: sb.home, fs: { lstat: lstatEntry, openSmall: () => assert.fail("unexpected repo file read") } };
+    const result = collect({ dataDir: sb.dataDir, roots: { claude, codex }, budget: DEFAULT_BUDGET,
+      made: { mode: "make", frozen: historyReadable ? new Set() : null, repo: historyReadable ? repo : null },
+    }, { ...defaultDeps(), nowMs: () => NOW });
+    assert.ok(result.ok);
+    assert.equal(result.value.made?.added, 1);
+
+    const text = readFileSync(join(sb.dataDir, MADE_TASKS_FILE), "utf8");
+    const key = fileKeyOf(path);
+    const folder = fileKeyOf(folderKey);
+    for (const digest of [key, folder]) assert.match(digest, /^[0-9a-f]{64}$/);
+    assert.deepEqual(JSON.parse(text), {
+      version: STORE_VERSION, ...(historyReadable ? {} : { heldFrom: NOW }),
+      records: [{ key, folder, start: START, last: START, repo: historyReadable ? "fixture-repo" : null, frozen: false }],
+    });
+    for (const [field, value] of Object.entries({ sessionId, path, cwd, gitBranch })) {
+      assert.ok(!text.includes(value), `${field} must not appear in the file`);
+    }
+  }
 });
 
 test("a reader refuses the whole file on a bad shape, newer version or cap breach", (t) => {
