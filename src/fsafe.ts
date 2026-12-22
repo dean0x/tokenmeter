@@ -792,14 +792,23 @@ export function releaseLock(lock: Lock, deps: FsDeps = defaultDeps()): Result<bo
   return ok(true);
 }
 
-// Writes the current time into the lock, if the lock still holds this lock's
-// token and pid. The stale limit then counts from this write, so a pass that
-// keeps working keeps its lock. A lock that is gone, or that another holder took
-// over, gives lock_held and nothing is written.
-export function refreshLock(lock: Lock, deps: FsDeps = defaultDeps()): Result<null, FsError> {
+function checkLockHolder(lock: Lock, deps: FsDeps): Result<null, FsError> {
   const read = readLockFile(lock.path, deps);
   if (!read.ok) return read.error.code === "not_found" ? err(LOCK_LOST) : read;
   const body = parseLockBody(read.value.text);
   if (body === null || body.token !== lock.token || body.pid !== deps.pid) return err(LOCK_LOST);
-  return writeAtomic(lock.path, lockBodyText(lock.token, deps), deps);
+  return ok(null);
+}
+
+// A slow sync of the new lock file can outlast the old lock. Check the holder
+// again after the sync, before the rename can replace a new holder's lock.
+export function refreshLock(lock: Lock, deps: FsDeps = defaultDeps()): Result<null, FsError> {
+  const held = checkLockHolder(lock, deps);
+  if (!held.ok) return held;
+  const staged = stageAtomic(lock.path, lockBodyText(lock.token, deps), deps);
+  if (!staged.ok) return staged;
+  const current = checkLockHolder(lock, deps);
+  const result = current.ok ? renameFile(staged.value, lock.path) : current;
+  if (!result.ok) removeQuiet(staged.value);
+  return result;
 }

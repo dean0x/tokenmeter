@@ -20,14 +20,14 @@
 // (its own, else the longest cut before a "-" that some window holds) and whose
 // time covers its 15-minute slot. No covering window gives nobody; a shorter
 // key is not a fallback. Several matches split the row evenly and set `shared`.
-// `freezeTasks` writes the totals of a window into tasks.jsonl once, more than
+// `freezeTasks` saves the totals of a window once in the history, more than
 // the freeze delay after its end, when the scan has no backlog. A frozen row
 // keeps its stored value. The history holds no session id, no path and no
 // folder key. Shares use the calibration at read time.
 //
-// Every store file is read with a byte cap and written by writeAtomic. A file
-// that cannot be read, passes its cap or has the wrong shape gives
-// store_corrupt, and nothing is written. A newer version gives store_newer.
+// Each file has a byte cap. A rotation stages both files and makes the archive
+// durable first. If a file cannot be read, exceeds its cap or has the wrong
+// shape, the write stops with store_corrupt. A newer version gives store_newer.
 // Only the archive is different: its error is a part of the loaded history, the
 // tasks of tasks.jsonl still count, and that file still takes new tasks.
 
@@ -55,6 +55,7 @@ import {
   TOKEN_BUCKETS,
   type TokenRecord,
   asRow,
+  compareText,
   err,
   errorRecord,
   folderKey,
@@ -699,10 +700,18 @@ function entryId({ label, start }: TaskEntry): string {
   return windowId(label, start);
 }
 
+// A sync can supply the same tags and features in a different key order.
+// Sort only for the copy check. Keep the original order on disk.
+function orderedFields<T>(fields: Readonly<Record<string, T>>): Record<string, T> {
+  return Object.fromEntries(Object.entries(fields).sort(([a], [b]) => compareText(a, b)));
+}
+
 // How an archive entry matches its copy in tasks.jsonl, the best match first: the
 // same content, the same end, or only the same label and start.
 const COPY_KEYS: ReadonlyArray<(entry: TaskEntry) => string> = [
-  entryLine, (entry) => `${entryId(entry)}|${entry.end}`, entryId,
+  (entry) => entryLine({ ...entry, tags: orderedFields(entry.tags), features: orderedFields(entry.features) }),
+  (entry) => `${entryId(entry)}|${entry.end}`,
+  entryId,
 ];
 
 function takeOne(counts: Map<string, number>, key: string): boolean {

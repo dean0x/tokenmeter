@@ -1508,6 +1508,23 @@ test("an exact copy matches before a changed copy, in any order of the file", (t
   assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["B-1", 3], ["B-1", 1], ["B-1", 9]]);
 });
 
+test("a different order of tags and features does not hide the other task of an equal-end pair", (t) => {
+  const dataDir = seeded(t);
+  const other = savedLine("pair", T8);
+  const cost = { claude: [2, 0, 0, 0, 0] };
+  const archived = savedLine("pair", T8, { ...cost, tags: { repo: "alpha", type: "fix" }, features: { files: 2, churn: 10 } });
+  const copy = savedLine("pair", T8, { ...cost, tags: { type: "fix", repo: "alpha" }, features: { churn: 10, files: 2 } });
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [other, archived]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [copy, ...historyLines("fill", TASK_HISTORY_MAX - 1)]);
+  const pair = () => must(loadTaskHistory(dataDir)).entries.filter(({ label }) => label === "pair");
+  assert.deepEqual(costsOf(pair()), [["pair", 1], ["pair", 2]]);
+  assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 1);
+  const kept = pair();
+  assert.deepEqual(costsOf(kept), [["pair", 1], ["pair", 2]]);
+  assert.deepEqual(Object.keys(kept[1]!.tags), ["type", "repo"]);
+  assert.deepEqual(Object.keys(kept[1]!.features), ["churn", "files"]);
+});
+
 test("an archive that cannot be read gives its error and no entry, and the tasks of tasks.jsonl count", (t) => {
   for (const [kind, expected, write] of refusedHistories(savedLine("A-1", T8), HISTORY_FILES[1])) {
     const dataDir = prepare(t);
@@ -1825,6 +1842,51 @@ function failIo(): never {
   throw Object.assign(new Error("simulated I/O failure"), { code: "EIO" });
 }
 
+for (const { name, bytes } of HISTORY_FILES) {
+  test(`a rotation that would exceed the byte cap of ${name} stages neither file`, (t) => {
+    const dataDir = rotationFixture(t);
+    const before = taskInodes(dataDir);
+    const marker = name === TASK_ARCHIVE_FILE ? '"label":"moved"' : '"label":"B-1"';
+    // The largest valid lines fit. Simulate an extra byte without a huge fixture.
+    const size = Buffer.byteLength;
+    const spy = t.mock.method(Buffer, "byteLength", (...args: Parameters<typeof size>) => {
+      const [text] = args;
+      return typeof text === "string" && text.includes(marker) ? bytes + 1 : size(...args);
+    });
+    const deps = { ...defaultDeps(), suffix: () => assert.fail("unexpected temp file") };
+    try {
+      const result = freezeTasks(dataDir, NOW, true, deps);
+      assert.ok(!result.ok);
+      assert.deepEqual(result.error, { code: "internal_error", file: name });
+    } finally {
+      spy.mock.restore();
+    }
+    assert.deepEqual(taskInodes(dataDir), before);
+  });
+
+  test(`a failure to stage ${name} keeps both files and leaves no temp file`, (t) => {
+    const dataDir = rotationFixture(t);
+    saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("saved", T8 - HOUR)]);
+    const before = taskInodes(dataDir);
+    const open = fs.openSync;
+    const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (String(args[0]).startsWith(join(dataDir, `.${name}.`))) failIo();
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = freezeTasks(dataDir, NOW, true);
+      assert.ok(!result.ok);
+      assert.deepEqual(result.error, { code: "internal_error", file: name });
+    } finally {
+      spy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(taskInodes(dataDir), before);
+    assert.equal(readdirSync(dataDir).some((entry) => entry.endsWith(".tmp")), false);
+  });
+}
+
 for (const point of ["archive rename", "folder sync", "recent rename", "first stage lock", "second rename lock"] as const) {
   test(`a stop at ${point} leaves recent bytes intact before a retry`, (t) => {
     const dataDir = rotationFixture(t);
@@ -1880,6 +1942,35 @@ for (const point of ["archive rename", "folder sync", "recent rename", "first st
     assert.deepEqual(taskInodes(dataDir), inodes);
   });
 }
+
+test("a takeover during the second lock refresh keeps the new holder's task and lock", (t) => {
+  const dataDir = rotationFixture(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const lock = must(acquireLock(join(dataDir, "collect.lock"), deps));
+  const rival = { ...deps, nowMs: () => NOW + LOCK_STALE_MS + 1 };
+  let replacement: typeof lock | undefined;
+  // After the archive rename, the old holder must stage its next lock refresh.
+  const slow = { ...deps, suffix: () => {
+    if (replacement === undefined && fs.existsSync(join(dataDir, TASK_ARCHIVE_FILE))) {
+      replacement = must(acquireLock(lock.path, rival));
+      const extraWindows = [window({ label: "rival" })];
+      must(freezeTasks(dataDir, NOW, true, rival, { lock: replacement, extraWindows }));
+    }
+    return deps.suffix();
+  } };
+  try {
+    const result = freezeTasks(dataDir, NOW, true, slow, { lock });
+    assert.equal(code(result), "lock_held");
+    assert.ok(replacement !== undefined);
+    const history = must(loadTaskHistory(dataDir));
+    assert.equal(history.entries.length, TASK_HISTORY_MAX + 3);
+    assert.ok(history.entries.some(({ label }) => label === "rival"));
+    assert.equal(readdirSync(dataDir).some((name) => name.endsWith(".tmp")), false);
+  } finally {
+    if (replacement !== undefined) assert.ok(must(releaseLock(replacement, rival)));
+    else must(releaseLock(lock, deps));
+  }
+});
 
 test("a second rotation can stop after its archive rename without losing tasks from either pass", (t) => {
   const dataDir = rotationFixture(t);
