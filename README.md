@@ -838,7 +838,7 @@ If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not 
    vi "$work/repaired.jsonl"
    ```
 
-4. Always run this command. A `collect` can make a new archive while the old one is out of the folder. Do not put the old file over it. The command makes a backup of a new archive and joins both files. If both hold a task with the same `label` and `start`, it keeps the new line. If the result exceeds 20,000 lines or 48 MiB, it removes the oldest tasks first. If it shows the number of a damaged line, do step 3 again for that line. Then run the command again.
+4. Always run this command. A `collect` can make a new archive while the old one is out of the folder. Do not put the old file over it. The command makes a backup of a new archive and joins both files. If both hold a task with the same `label` and `start`, it keeps the new line. If the result exceeds 20,000 lines or 48 MiB, it removes the oldest tasks first. If it shows the number of a damaged line, open that file again with `vi "$work/repaired.jsonl"` and correct the line. Then run the command again.
 
    ```sh
    node --input-type=module - "$data" "$work" <<'NODE'
