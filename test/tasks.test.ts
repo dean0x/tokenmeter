@@ -1630,9 +1630,10 @@ test("a freeze with an archive writes only tasks.jsonl, keeps each task and does
 
 test("a window whose archived task is too old to count does not freeze again", (t) => {
   const dataDir = seeded(t);
-  const newer = Array.from({ length: TASK_HISTORY_TOTAL_MAX - 1 }, (_, i) => savedLine(`T-${i}`, T8 + HOUR));
-  saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("B-1", T8, { end: T8 + HOUR }), ...newer]);
-  const recent = saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("last", T8 + HOUR)]);
+  const newer = Array.from({ length: TASK_HISTORY_TOTAL_MAX - 1 }, (_, i) => savedLine(`T-${i}`, T8 + HOUR / 2));
+  // A later sync moved the end of the window, so only its label and start match the saved task.
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("B-1", T8, { end: T8 + HOUR / 4 }), ...newer]);
+  const recent = saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("last", T8 + HOUR / 2)]);
   const before = readFileSync(recent, "utf8");
   const result = must(freezeTasks(dataDir, FREEZE_NOW, true));
   assert.deepEqual([result.frozen, result.total], [0, TASK_HISTORY_TOTAL_MAX]);
@@ -1652,6 +1653,11 @@ test("an idle freeze rewrites both files only after an unprotected task is more 
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, false)).total, TASK_HISTORY_MAX + 1);
     assert.deepEqual(taskInodes(dataDir), before);
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
+    const { archive, recent } = must(loadTaskHistory(dataDir));
+    assert.deepEqual([archive.entries.length, recent.entries.length],
+      name === TASK_ARCHIVE_FILE ? [2, TASK_HISTORY_MAX - 2] : [3, TASK_HISTORY_MAX - 3]);
+    assert.equal([...archive.entries, ...recent.entries].findIndex(({ label }, i) => label !== `kept-${i}`), -1,
+      "index of the first wrong task");
     const after = taskInodes(dataDir);
     assert.ok(after.every((inode, i) => inode !== before[i]), "both files must be rewritten");
     assert.equal(must(freezeTasks(dataDir, NOW + 86_400_000, true)).total, TASK_HISTORY_MAX);
@@ -1668,21 +1674,23 @@ test("a known limit after archive repair is that one equal-end task can hide the
   assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["pair", 20], ["pair", 21]]);
 });
 
-test("with an unreadable archive only the newest 5,000 tasks stay and an old due task causes no write", (t) => {
-  const dataDir = seeded(t);
-  const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, ["{bad"]);
-  const path = saveLines(dataDir, TASK_HISTORY_FILE, historyLines("older", TASK_HISTORY_MAX));
-  const { frozen, total } = must(freezeTasks(dataDir, FREEZE_NOW, true));
-  assert.deepEqual([frozen, total], [1, TASK_HISTORY_MAX]);
-  assert.ok(readFileSync(archive, "utf8") === "{bad\n", "the unreadable archive changed");
-  const { recent } = must(loadTaskHistory(dataDir));
-  assert.deepEqual([recent.entries[0]?.label, recent.entries.at(-1)?.label], ["older-1", "B-1"]);
-  must(sync(dataDir, input([win({ label: "due", start: iso(T8 - 2 * HOUR), end: iso(T8 - HOUR) })]), NOW));
-  const inode = statSync(path).ino;
-  assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
-  assert.equal(statSync(path).ino, inode);
-  assert.ok(readFileSync(archive, "utf8") === "{bad\n", "the unreadable archive changed");
-});
+for (const bad of ["{bad", '{"version":100}']) {
+  test(`with an unreadable archive (${bad}) only the newest 5,000 tasks stay and an old due task causes no write`, (t) => {
+    const dataDir = seeded(t);
+    const archive = saveLines(dataDir, TASK_ARCHIVE_FILE, [bad]);
+    const path = saveLines(dataDir, TASK_HISTORY_FILE, historyLines("older", TASK_HISTORY_MAX));
+    const { frozen, total } = must(freezeTasks(dataDir, FREEZE_NOW, true));
+    assert.deepEqual([frozen, total], [1, TASK_HISTORY_MAX]);
+    assert.ok(readFileSync(archive, "utf8") === `${bad}\n`, "the unreadable archive changed");
+    const { recent } = must(loadTaskHistory(dataDir));
+    assert.deepEqual([recent.entries[0]?.label, recent.entries.at(-1)?.label], ["older-1", "B-1"]);
+    must(sync(dataDir, input([win({ label: "due", start: iso(T8 - 2 * HOUR), end: iso(T8 - HOUR) })]), NOW));
+    const inode = statSync(path).ino;
+    assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
+    assert.equal(statSync(path).ino, inode);
+    assert.ok(readFileSync(archive, "utf8") === `${bad}\n`, "the unreadable archive changed");
+  });
+}
 
 function rotationFixture(t: Parameters<typeof makeSandbox>[0]): string {
   const dataDir = seeded(t);
@@ -2045,6 +2053,8 @@ for (const { name, bytes } of HISTORY_FILES) {
 for (const point of ["archive rename", "folder sync", "recent rename", "first stage lock", "second rename lock"] as const) {
   test(`a stop at ${point} leaves recent bytes intact before a retry`, (t) => {
     const dataDir = rotationFixture(t);
+    const archivePath = saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("saved", T8 - HOUR)]);
+    const archiveBytes = readFileSync(archivePath, "utf8");
     const path = join(dataDir, TASK_HISTORY_FILE);
     const lockDeps = { ...defaultDeps(), nowMs: () => NOW };
     const lock = must(acquireLock(join(dataDir, "collect.lock"), lockDeps));
@@ -2083,14 +2093,15 @@ for (const point of ["archive rename", "folder sync", "recent rename", "first st
       else must(releaseLock(lock, lockDeps));
     }
     assert.ok(readFileSync(path, "utf8") === before, "recent bytes changed");
+    assert.equal(readFileSync(archivePath, "utf8") === archiveBytes, beforeArchive, "archive bytes");
     assert.equal(readdirSync(dataDir).some((name) => name.startsWith(".tasks")), false);
     const stopped = must(loadTaskHistory(dataDir));
-    assert.equal(stopped.entries.length, TASK_HISTORY_MAX + (beforeArchive ? 0 : 1));
+    assert.equal(stopped.entries.length, TASK_HISTORY_MAX + (beforeArchive ? 1 : 2));
     assert.equal(stopped.entries.some(({ label }) => label === "moved"), !beforeArchive);
     const retry = must(freezeTasks(dataDir, NOW, true));
-    assert.deepEqual([retry.frozen, retry.total], [beforeArchive ? 2 : 1, TASK_HISTORY_MAX + 2]);
+    assert.deepEqual([retry.frozen, retry.total], [beforeArchive ? 2 : 1, TASK_HISTORY_MAX + 3]);
     const finished = must(loadTaskHistory(dataDir));
-    assert.equal(finished.entries.length, TASK_HISTORY_MAX + 2);
+    assert.equal(finished.entries.length, TASK_HISTORY_MAX + 3);
     assert.equal(finished.archive.entries.length + finished.recent.entries.length, finished.entries.length);
     const inodes = taskInodes(dataDir);
     assert.equal(must(freezeTasks(dataDir, NOW, true)).frozen, 0);
@@ -2151,6 +2162,7 @@ test("a second rotation can stop after its archive rename without losing tasks f
     syncBuiltinESMExports();
   }
   assert.ok(readFileSync(path, "utf8") === before, "recent bytes changed");
+  assert.equal(readdirSync(dataDir).some((name) => name.endsWith(".tmp")), false, "a temp file stays");
   const retry = must(freezeTasks(dataDir, NOW, true));
   assert.deepEqual([retry.frozen, retry.total], [1, first.total + TASK_HISTORY_MAX - text.length + 1]);
   const labels = new Set(retry.history.map(({ label }) => label));
