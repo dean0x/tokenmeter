@@ -3209,6 +3209,20 @@ test("the weighted point equals a walk over all weights, for each left-out posit
   }
 });
 
+test("the weighted point reads few positions of a long list", () => {
+  const history = Array.from({ length: 20_000 }, (_, i) => tagged(task(1 + i, null), `alpha-${i % 2}`));
+  const sorted = [...fitAll(history, "claude", 0).samples].sort((a, b) => a.weighted - b.weighted);
+  let reads = 0;
+  const counts = new Proxy(projectCounts(sorted, "alpha-0"), {
+    get(list, key) {
+      reads += 1;
+      return Reflect.get(list, key);
+    },
+  });
+  assert.ok(weightedPoint(sorted, counts, 9_999, 5, 10_000) !== null);
+  assert.ok(reads <= 20, `${reads} reads`);
+});
+
 test("TP-146: the rank counts under-floor costs and a nine-task fit clamps to the remaining ends", () => {
   const shared = costSeries(30, 50);
   const cachedTask = (cost: number) => tagged(taskFrom([0, 0, 0, cost * 10, 0], null), "alpha");

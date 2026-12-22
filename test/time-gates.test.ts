@@ -1,10 +1,9 @@
 import "./isolate.ts";
 
 // Time gates for the estimates and for the built status, with a full tasks.jsonl
-// and with the largest history. They run in each test run: there is no skip and
-// no variable. They catch work that grows with the square of the history. The
-// limits leave room for a runner that is several times slower than a developer
-// machine.
+// and with the largest history. They run in each test run. On CI, the limits
+// catch a slowdown of about seven times or more. They do not catch the loss of
+// every speed improvement.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -124,7 +123,9 @@ for (const count of TASK_COUNTS) {
     t.diagnostic(`${count} tasks, ${ITEM_COUNT} sources: ${elapsed.toFixed(0)} ms`);
     const queues = data.queue_by_source ?? [];
     assert.equal(queues.length, ITEM_COUNT);
-    assert.ok(queues.every((queue) => queue.count === 1 && queue.expected_pct !== null), "each source queue has sums");
+    assert.ok(queues.every((queue) => queue.count === 1 && ([
+      "expected_pct", "low_pct", "high_pct", "likely_low_pct", "likely_high_pct", "spent_pct",
+    ] as const).every((key) => Number.isFinite(queue[key]))), "each source queue has sums");
     assert.equal(queues.filter((queue) => (queue.spent_pct ?? 0) > 0).length, windows.length);
     assert.equal(data.estimates.filter(({ basis }) => basis !== "none").length, ITEM_COUNT);
     assert.ok(elapsed < STATUS_LIMIT_MS, `${elapsed} ms`);
