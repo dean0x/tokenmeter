@@ -143,6 +143,7 @@ test("a worktree file that others can read but not write gives the main repo nam
   const f = fixture(t);
   const target = join(f.repo("main"), ".git", "worktrees", "linked");
   const lookup = f.pass();
+  const real = createRepoLookup({ home: f.sb.home, deadlineMs: Date.now() + 60_000 });
   const cases = [
     [0o600, found("main")], [0o640, found("main")], [0o644, found("main")],
     [0o664, refused], [0o646, refused], [0o622, refused], [0o755, refused],
@@ -150,6 +151,7 @@ test("a worktree file that others can read but not write gives the main repo nam
   for (const [index, [mode, expected]] of cases.entries()) {
     const cwd = f.worktree(`linked-${index}`, `gitdir: ${target}\n`, mode);
     assert.deepEqual(lookup(cwd, digest(index)), expected, `mode ${mode.toString(8)}`);
+    assert.deepEqual(real(cwd, digest(index)), expected, `default reader, mode ${mode.toString(8)}`);
   }
   assert.ok(!f.probes.includes(target));
 });
@@ -161,37 +163,73 @@ test("the strict reader refuses a 0644 file unless the caller permits shared rea
   assert.deepEqual(readStrictText(git, 1024, defaultDeps(), true), { ok: true, value: "text" });
 });
 
-test("a worktree that git makes gets the main repo name through the default reader", (t) => {
+function gitWorktree(t: TestContext, bare: boolean) {
   const sb = makeSandbox(t);
   const main = sb.path("home", "main");
+  const bareRepo = sb.path("home", "bare.git");
   const linked = sb.path("home", "linked");
   mkdirSync(main);
   const env = { ...sb.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const git = (...args: string[]) => execFileSync("git", ["-C", main, ...args], { env, stdio: "pipe" });
   git("init", "--quiet");
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "first");
-  git("worktree", "add", "--quiet", "--detach", linked);
-  // The usual umask gives this mode. Set it, so the test does not follow the umask of the runner.
+  if (bare) git("clone", "--quiet", "--bare", ".", bareRepo);
+  git("-C", bare ? bareRepo : main, "worktree", "add", "--quiet", "--detach", linked);
+  // Set the usual mode so the test does not depend on the umask.
   chmodSync(join(linked, ".git"), 0o644);
+  return { home: sb.home, linked };
+}
 
-  const lookup = createRepoLookup({ home: sb.home, deadlineMs: Date.now() + 60_000 });
+test("a worktree that git makes gets the main repo name through the default reader", (t) => {
+  const { home, linked } = gitWorktree(t, false);
+  const lookup = createRepoLookup({ home, deadlineMs: Date.now() + 60_000 });
   assert.deepEqual(lookup(linked, digest(1)), found("main"));
+});
+
+test("a worktree that git makes from a bare repo gets no repo name", (t) => {
+  const { home, linked } = gitWorktree(t, true);
+  const lookup = createRepoLookup({ home, deadlineMs: Date.now() + 60_000 });
+  assert.deepEqual(lookup(linked, digest(1)), none);
 });
 
 test("a git file with a second hard link gives no repo", (t) => {
   const f = fixture(t);
   const cwd = f.worktree("linked", "gitdir: ../.git/modules/linked\n", 0o644);
   linkSync(join(cwd, ".git"), f.sb.path("home", "other"));
+  const real = createRepoLookup({ home: f.sb.home, deadlineMs: Date.now() + 60_000 });
+  assert.deepEqual(real(cwd, digest(1)), refused);
   assert.deepEqual(f.pass()(cwd, digest(1)), refused);
   assert.deepEqual(f.reads, [join(cwd, ".git")]);
 });
 
-test("uses the local folder for a gitdir line outside the linked worktree format", (t) => {
-  const f = fixture(t);
-  const cwd = f.worktree("submodule", "gitdir: ../.git/modules/submodule\n");
+for (const [layout, path] of [
+  ["bare repo", "x.git/worktrees/n"],
+  ["bare repo in a folder", "x/.bare/worktrees/n"],
+  ["submodule", "x/.git/modules/s/worktrees/n"],
+] as const) {
+  test(`a linked worktree of a ${layout} gets no repo name`, (t) => {
+    const f = fixture(t);
+    const cwd = f.worktree("linked", `gitdir: ${join(f.sb.home, path)}\n`);
 
-  assert.deepEqual(f.pass()(cwd, digest(1)), found("submodule"));
-  assert.deepEqual(f.reads, [join(cwd, ".git")]);
+    assert.deepEqual(f.pass()(cwd, digest(1)), none);
+    assert.deepEqual(f.probes, [f.sb.home, cwd, join(cwd, ".git")]);
+    assert.deepEqual(f.reads, [join(cwd, ".git")]);
+  });
+}
+
+test("uses the local name for a relative gitdir, submodule or separate git folder", (t) => {
+  const f = fixture(t);
+  const cases = [
+    ["linked", "../main/.git/worktrees/linked"],
+    ["submodule", join(f.sb.home, "x/.git/modules/s")],
+    ["separate", join(f.sb.home, "metadata")],
+  ] as const;
+  const lookup = f.pass();
+  for (const [index, [name, target]] of cases.entries()) {
+    const cwd = f.worktree(name, `gitdir: ${target}\n`);
+    assert.deepEqual(lookup(cwd, digest(index)), found(name));
+    assert.deepEqual(f.probes.slice(index * 3), [f.sb.home, cwd, join(cwd, ".git")]);
+  }
 });
 
 test("refuses a malformed git file or a main root outside the permitted tree", (t) => {

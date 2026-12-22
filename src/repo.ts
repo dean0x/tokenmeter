@@ -35,6 +35,7 @@ const CONTROLS = /\p{Cc}/u;
 const NETWORK_ROOTS = ["/net", "/Network", "/Volumes", "/afs"] as const;
 const REPO_NAME_MAX = 64;
 const GITDIR_PREFIX = "gitdir: ";
+const WORKTREE_GITDIR = /\/worktrees\/[^/]+$/u;
 const LINKED_GITDIR = /^(.*)\/\.git\/worktrees\/[^/]+$/u;
 
 function noRepo(reason: NoRepoReason): RepoResult {
@@ -99,8 +100,9 @@ function readGitFile(git: string, root: string, home: string, fs: RepoFs, uid: n
   const line = file.value.replace(/\r?\n$/, "");
   if (!line.startsWith(GITDIR_PREFIX) || line.length === GITDIR_PREFIX.length || CONTROLS.test(line)) return noRepo("refused");
   const target = line.slice(GITDIR_PREFIX.length);
-  const linked = posix.isAbsolute(target) ? LINKED_GITDIR.exec(target) : null;
-  if (linked === null) return repoOf(root);
+  if (!posix.isAbsolute(target)) return repoOf(root);
+  const linked = LINKED_GITDIR.exec(target);
+  if (linked === null) return WORKTREE_GITDIR.test(target) ? noRepo("none") : repoOf(root);
 
   // Check the main repo path only. Never probe the gitdir target.
   const main = absolutePath(linked[1] || "/");
