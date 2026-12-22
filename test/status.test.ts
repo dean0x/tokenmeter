@@ -2213,10 +2213,10 @@ test("each source queue equals the queue sum over the items of that source, in t
   const calibration = { ready: true, perPctWeighted: 100, confidence: "medium", intervals: 3, label: CALIBRATION_LABEL } as const;
   const entries = history(Array.from({ length: 30 }, (_, i) => 100 + ((i * 37) % 30) * 50));
   const sources = ["beta", "alpha", undefined, "gamma"];
-  const openItems = Array.from({ length: 13 }, (_, i) => {
-    const source = sources[i % sources.length];
-    return { key: `K${i}`, tags: {}, features: {}, ...(source === undefined ? {} : { source }) };
-  });
+  const openItems = [
+    ...Array.from({ length: 13 }, (_, i) => sources[i % sources.length]),
+    "delta", "delta", "eta", "eta", "zeta",
+  ].map((source, i) => ({ key: `K${i}`, tags: {}, features: {}, ...(source === undefined ? {} : { source }) }));
   // K0 to K5 are open windows with a cost so far. K5 has used more than any finished task.
   const spent = new Map(openItems.slice(0, 6).map(({ key }, i) => [key, 300 * (i + 1)]));
   const windows = openItems.slice(0, 6).map(({ key, ...item }) => ({ ...item, label: key, start: START, end: null, folderKeys: [key] }));
@@ -2234,9 +2234,9 @@ test("each source queue equals the queue sum over the items of that source, in t
       likely_high_pct: likelyHighPct, spent_pct: spentPct };
   };
   assert.deepEqual(queue, expected(openItems));
-  assert.deepEqual(queue_by_source, ["alpha", "beta", "gamma"].map((source) =>
+  assert.deepEqual(queue_by_source, ["alpha", "beta", "delta", "eta", "gamma", "zeta"].map((source) =>
     ({ source, ...expected(openItems.filter((item) => item.source === source)) })));
-  assert.ok(queue_by_source?.every(({ spent_pct }) => (spent_pct ?? 0) > 0));
+  assert.deepEqual(queue_by_source.map(({ spent_pct }) => (spent_pct ?? 0) > 0), [true, true, false, false, true, false]);
 });
 
 test("TP-63: a snapshot from before the change keeps its old fields through refreshShares and reads every new field as null", () => {

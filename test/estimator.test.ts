@@ -54,6 +54,7 @@ import {
   fitPlane,
   hitRateBand,
   keepTime,
+  medianOf,
   newLogLines,
   nextQueueState,
   pctOfWeek,
@@ -198,6 +199,29 @@ function median(values: readonly number[]): number {
   const middle = sorted.length / 2;
   return sorted.length % 2 === 1 ? at(sorted, (sorted.length - 1) / 2) : (at(sorted, middle - 1) + at(sorted, middle)) / 2;
 }
+
+test("the selection median matches the sorted median and leaves its input unchanged", () => {
+  const random = lcg(48);
+  const check = (values: readonly number[]) => {
+    const before = [...values];
+    const sorted = Array.from(Float64Array.from(values).sort());
+    assert.equal(medianOf(values), percentile(sorted, 0.5), `length ${values.length}`);
+    assert.deepEqual(values, before);
+  };
+  for (let size = 1; size <= 200; size += 1) {
+    const values = Array.from({ length: size }, () => (random() - 0.6) * 1000);
+    const ordered = [...values].sort((a, b) => a - b);
+    check(values);
+    check(ordered);
+    check([...ordered].reverse());
+    check(values.map((value) => Math.floor(value / 200)));
+    check(values.map(() => 3));
+  }
+  check([]);
+  check([...Array<number>(40).fill(-0), ...Array<number>(40).fill(0)]);
+  check([...Array<number>(40).fill(1), ...Array<number>(40).fill(Number.POSITIVE_INFINITY)]);
+  check([...Array<number>(39).fill(1), ...Array<number>(41).fill(Number.NaN)]);
+});
 
 // Tasks whose cost follows a feature: log(cost) = 3 + 0.9 log(1 + size) + noise.
 function sizeTasks(count: number, seed: number, name = "size"): EstimateTask[] {
@@ -3027,6 +3051,27 @@ test("TP-108: an eligible type can decide the gate when the whole project has a 
   const row = scoped({ ...ALPHA, tags: { project: "alpha", type: "beta" } }, history);
   assert.deepEqual([ownScope(row), row.count, row.basisName], ["alpha", 30, "all"]);
   assert.equal(projectFits(history, "claude").get("alpha")?.candidate.score, null);
+});
+
+test("the project gate uses each task list's own baseline when features are missing", () => {
+  const common = Array.from({ length: 21 }, () => tagged(task(500, null), "alpha"));
+  const typed = Array.from({ length: 9 }, (_, i) => tagged(task(501 + i, "beta", { size: i % 2, files: i % 2 }), "alpha"));
+  const peers = Array.from({ length: 10 }, (_, i) => task(5000, "beta", { size: i % 2, files: i % 2 }));
+  const pass = fitAll([...common, ...typed, ...peers], "claude", 0);
+  const group = pass.projectGroups.fit.get("alpha");
+  assert.ok(group !== undefined);
+  assert.equal(pass.fitted.filter(({ candidate }) => candidate.model.kind === "single").length, 2);
+
+  let reads = 0;
+  for (const sample of group) {
+    const { baseline } = sample;
+    Object.defineProperty(sample, "baseline", { get: () => { reads += 1; return baseline; } });
+  }
+  const fit = projectFitsOf(pass).get("alpha");
+
+  // The full project has a zero baseline. Its nine typed tasks have a positive baseline and win the gate.
+  assert.deepEqual([fit?.wins, fit?.candidate.score, fit?.kept.length], [true, null, 0]);
+  assert.equal(reads, group.length + typed.length);
 });
 
 test("TP-105: only project tasks at or above the floor count toward the minimum", () => {
