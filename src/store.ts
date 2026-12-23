@@ -80,8 +80,19 @@ export const STORE_FILE = "store.json";
 export const LEDGER_FILE = "ledger.json";
 export const CURSOR_DAY_MAX_KEYS = 100_000;
 const KIMI_DAY_MAX_KEYS = 100_000;
-type LocalRoute = "cursor" | "kimi";
-const LOCAL_DAY_MAX_KEYS = { cursor: CURSOR_DAY_MAX_KEYS, kimi: KIMI_DAY_MAX_KEYS } as const;
+const SUBSWITCH_ROUTES = ["cursor"] as const;
+const LOCAL_ROUTES = [...SUBSWITCH_ROUTES, "kimi"] as const;
+export type SubswitchRoute = (typeof SUBSWITCH_ROUTES)[number];
+export type LocalRoute = (typeof LOCAL_ROUTES)[number];
+const LOCAL_DAY_MAX_KEYS: Readonly<Record<LocalRoute, number>> = { cursor: CURSOR_DAY_MAX_KEYS, kimi: KIMI_DAY_MAX_KEYS };
+
+export function isSubswitchRoute(route: string): route is SubswitchRoute {
+  return SUBSWITCH_ROUTES.some((source) => source === route);
+}
+
+function isLocalRoute(route: string): route is LocalRoute {
+  return Object.hasOwn(LOCAL_DAY_MAX_KEYS, route);
+}
 
 // A file over its cap is refused, not cut.
 export const FILE_CAPS = {
@@ -120,6 +131,9 @@ const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const LEDGER_KEY = /^[0-9a-f]{64}$/;
 const CODEX_KEY = /^[0-9a-f]{32}$/;
 const CLAUDE_KEY = /^[A-Za-z0-9_.:-]{1,128}\|[A-Za-z0-9_.:-]{1,128}$/;
+const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | LocalRoute, RegExp>> = {
+  claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY,
+};
 const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
 const MODEL_NAME = new RegExp(`^${MODEL_TOKEN}$`);
 const FOLDER_TOKEN = `[A-Za-z0-9-]{1,${FOLDER_KEY_MAX}}`;
@@ -246,18 +260,17 @@ interface LedgerPosition {
   readonly mtimeMs: number | null;
 }
 
-export type CursorLedgerEntry = LedgerPosition & {
-  readonly provider: "cursor";
+type LocalLedgerEntry = LedgerPosition & {
+  readonly provider: LocalRoute;
   readonly codex: null;
   readonly rev?: never;
   readonly replayEnd?: never;
   readonly made?: never;
 };
 
-export type LedgerEntry = CursorLedgerEntry | (LedgerPosition & (
+export type LedgerEntry = LocalLedgerEntry | (LedgerPosition & (
   | { readonly provider: "claude"; readonly rev: number; readonly codex: null; readonly replayEnd?: number; readonly made?: never }
   | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot; readonly replayEnd?: never; readonly made?: true }
-  | { readonly provider: "kimi"; readonly rev?: never; readonly codex: null; readonly replayEnd?: never; readonly made?: never }
 ));
 
 export type StoreErrorCode = "store_corrupt" | "store_newer" | "store_too_large" | "internal_error";
@@ -364,9 +377,9 @@ function parseDedupeDay(
   if (!body.ok) return body;
   const entries = asObject(body.value["entries"]);
   if (entries === null) return failure("store_corrupt", name);
-  const keyPattern = { claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY }[provider];
+  const keyPattern = DEDUPE_KEY_PATTERNS[provider];
   const keys = Object.keys(entries);
-  if ((provider === "cursor" || provider === "kimi") && keys.length > LOCAL_DAY_MAX_KEYS[provider]) return failure("store_corrupt", name);
+  if (isLocalRoute(provider) && keys.length > LOCAL_DAY_MAX_KEYS[provider]) return failure("store_corrupt", name);
   const marks = provider === "claude" ? body.value["made"] : undefined;
   const bytes = Math.ceil(keys.length / 8);
   if (marks !== undefined && (typeof marks !== "string" || marks.length !== bytes * 2 || !/^[0-9a-f]*$/.test(marks))) {
@@ -522,7 +535,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
   const position = { dev, ino, size, offset, mtimeMs };
-  if (provider === "cursor" || provider === "kimi") return codex === null ? { provider, ...position, codex: null } : null;
+  if (isLocalRoute(provider)) return codex === null ? { provider, ...position, codex: null } : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
@@ -652,8 +665,8 @@ export interface BackfillStats {
   readonly cut: boolean;
 }
 
-function cursorIdentity(dev: number, ino: number): string {
-  return `${dev}:${ino}`;
+function subswitchIdentity(provider: SubswitchRoute, dev: number, ino: number): string {
+  return `${provider}:${dev}:${ino}`;
 }
 
 function cursorKey(port: number, raw: Uint8Array, runId: string | null): string {
@@ -719,7 +732,7 @@ export class Store {
   readonly #dataDir: string;
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
-  readonly #savedCursor = new Map<string, CursorLedgerEntry>();
+  readonly #savedSubswitch = new Map<string, LocalLedgerEntry>();
   readonly #readRoutes: readonly (typeof READ_ROUTES)[number][];
   readonly #codexDays: readonly number[];
   readonly #expired: readonly string[];
