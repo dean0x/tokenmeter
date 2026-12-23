@@ -732,7 +732,7 @@ export class Store {
   readonly #dataDir: string;
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
-  readonly #savedSubswitch = new Map<string, LocalLedgerEntry>();
+  readonly #savedSubswitch = new Map<string, LedgerEntry>();
   readonly #readRoutes: readonly (typeof READ_ROUTES)[number][];
   readonly #codexDays: readonly number[];
   readonly #expired: readonly string[];
@@ -742,8 +742,8 @@ export class Store {
   readonly #claudeMade = new Map<number, Set<string>>();
   readonly #codex = new Map<string, DedupeEntry>();
   readonly #codexDirty = new Set<number>();
-  readonly #local = { cursor: new Map<number, Map<string, DedupeEntry>>(), kimi: new Map<number, Map<string, DedupeEntry>>() };
-  readonly #localDirty = { cursor: new Set<number>(), kimi: new Set<number>() };
+  readonly #local: Readonly<Record<LocalRoute, Map<number, Map<string, DedupeEntry>>>> = { cursor: new Map(), kimi: new Map() };
+  readonly #localDirty: Readonly<Record<LocalRoute, Set<number>>> = { cursor: new Set(), kimi: new Set() };
   #cursorDayFull = 0;
   #cursorEstimates = 0;
   readonly #months = new Map<string, BucketMonth>();
@@ -757,7 +757,7 @@ export class Store {
   // adds them to the day rows. Claude by "UTC day|key", Codex by key.
   readonly #oldClaude = new Map<string, DedupeEntry>();
   readonly #oldCodex = new Map<string, DedupeEntry>();
-  readonly #oldLocal = { cursor: new Map<number, Set<string>>(), kimi: new Map<number, Set<string>>() };
+  readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { cursor: new Map(), kimi: new Map() };
   #oldLocalCount = 0;
   readonly #keyLimit: number;
   // The first instant and the month of the 15 minute rows. A bucket month before
@@ -788,10 +788,10 @@ export class Store {
     this.#ledger = ledger;
     // Keep the positions from open. A new scan can reuse a rotated file's old path.
     for (const entry of ledger.values()) {
-      if ("unread" in entry || entry.provider !== "cursor") continue;
-      const key = cursorIdentity(entry.dev, entry.ino);
-      const saved = this.#savedCursor.get(key);
-      if (saved === undefined || entry.offset < saved.offset) this.#savedCursor.set(key, entry);
+      if ("unread" in entry || !isSubswitchRoute(entry.provider)) continue;
+      const key = subswitchIdentity(entry.provider, entry.dev, entry.ino);
+      const saved = this.#savedSubswitch.get(key);
+      if (saved === undefined || entry.offset < saved.offset) this.#savedSubswitch.set(key, entry);
     }
     this.#readRoutes = readRoutesFor(setup);
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
@@ -1015,8 +1015,7 @@ export class Store {
     }
     this.#oldClaude.clear();
     this.#oldCodex.clear();
-    this.#oldLocal.cursor.clear();
-    this.#oldLocal.kimi.clear();
+    for (const route of LOCAL_ROUTES) this.#oldLocal[route].clear();
     this.#oldLocalCount = 0;
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
@@ -1032,8 +1031,8 @@ export class Store {
     return entry !== undefined && !("unread" in entry) ? entry : undefined;
   }
 
-  ledgerGetCursor(dev: number, ino: number): CursorLedgerEntry | undefined {
-    return this.#savedCursor.get(cursorIdentity(dev, ino));
+  ledgerGetSubswitch(provider: SubswitchRoute, dev: number, ino: number): LedgerEntry | undefined {
+    return this.#savedSubswitch.get(subswitchIdentity(provider, dev, ino));
   }
 
   ledgerSet(fileKey: string, entry: LedgerEntry): void {
@@ -1347,7 +1346,7 @@ export class Store {
 
     const addedClaude = this.#flushDedupeDays(add, "claude", this.#claudeDirty, this.#claude);
     if (!addedClaude.ok) return addedClaude;
-    for (const route of ["cursor", "kimi"] as const) {
+    for (const route of LOCAL_ROUTES) {
       const added = this.#flushDedupeDays(add, route, this.#localDirty[route], this.#local[route]);
       if (!added.ok) return added;
     }

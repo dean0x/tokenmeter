@@ -459,12 +459,12 @@ test("TP-40: ledger lookup follows eight inodes through rotation and ignores oth
   const reopened = w.open();
   const offsets = Array.from({ length: 8 }, (_, i) => {
     const { dev, ino, size, mtimeMs } = statSync(name(i));
-    const position = reopened.ledgerGetCursor(dev, ino);
+    const position = reopened.ledgerGetSubswitch("cursor", dev, ino);
     reopened.ledgerSet(fileKeyOf(name(i)), { provider: "cursor", dev, ino, size, mtimeMs, offset: 0, codex: null });
     return position?.offset;
   });
   assert.deepEqual(offsets, [8, 1, 2, 3, 4, 5, 6, 7]);
-  assert.equal(reopened.ledgerGetCursor(dev + 1, ino), undefined);
+  assert.equal(reopened.ledgerGetSubswitch("cursor", dev + 1, ino), undefined);
 });
 
 test("TP-40: loss of the ledger does not add usage a second time", (t) => {
@@ -477,7 +477,7 @@ test("TP-40: loss of the ledger does not add usage a second time", (t) => {
   unlinkSync(w.path("data", LEDGER_FILE));
 
   const replay = w.open();
-  assert.equal(replay.ledgerGetCursor(1, 2), undefined);
+  assert.equal(replay.ledgerGetSubswitch("cursor", 1, 2), undefined);
   assert.deepEqual(replay.applyCursor(1234, RAW, ENTRY), REPEAT);
   must(replay.flush());
   assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11"))], [[bucketKey(slotOf(LIVE), "cursor", MODEL, UNKNOWN_FOLDER), COLUMNS]]);
