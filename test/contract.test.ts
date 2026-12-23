@@ -1,9 +1,9 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { runCli } from "../src/cli.ts";
@@ -40,13 +40,17 @@ function agyReply(remaining: number) {
   };
 }
 
-async function run(box: Sandbox, args: readonly string[]): Promise<unknown> {
+async function runBytes(box: Sandbox, args: readonly string[], input?: string): Promise<string> {
   const stdout: string[] = [];
-  const code = await runCli(args, { stdin: Readable.from([]), stdout: { write: (text) => stdout.push(text) },
+  const code = await runCli(args, { stdin: Readable.from(input === undefined ? [] : [input]), stdout: { write: (text) => stdout.push(text) },
     stderr: { write: () => assert.fail("Unexpected diagnostic") }, env: box.env, homeDir: box.home, platform: "linux",
     deps: DEPS, zone: { offsetMs: () => 0 }, locale: "en-US", budget: DEFAULT_BUDGET });
   assert.equal(code, 0, args[0]);
-  return JSON.parse(stdout.join(""));
+  return stdout.join("");
+}
+
+async function run(box: Sandbox, args: readonly string[]): Promise<unknown> {
+  return JSON.parse(await runBytes(box, args));
 }
 
 function hud(env: NodeJS.ProcessEnv) {
@@ -54,10 +58,10 @@ function hud(env: NodeJS.ProcessEnv) {
   return { schema: SCHEMA_ID, ok: true, data };
 }
 
-function assertGolden(name: string, reply: unknown): void {
+function assertGolden(name: string, reply: unknown, update = true): void {
   const path = join(import.meta.dirname, "fixtures", "contract", `${name}.json`);
   const actual = `${JSON.stringify(reply, null, 2)}\n`;
-  if (process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
+  if (update && process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
   assert.ok(existsSync(path), `Missing contract fixture: ${name}`);
   assert.equal(actual, readFileSync(path, "utf8"), `${name} changed`);
 }
@@ -282,4 +286,91 @@ test("TP-29 and TP-30: Cursor month windows match the status and HUD fixtures", 
 
   await t.test("status matches the enabled Cursor fixture", () => assertGolden("status-cursor", status));
   await t.test("HUD matches the enabled Cursor fixture", () => assertGolden("hud-cursor", hudReply));
+});
+
+function seedUsage(box: Sandbox, cursorRoot: string): readonly string[] {
+  const stamp = (minutes: number) => NOW - minutes * 60_000;
+  const iso = (minutes: number) => new Date(stamp(minutes)).toISOString();
+  const claudeDir = join(box.home, ".claude", "projects", "project");
+  const claude = join(claudeDir, "00000000-0000-0000-0000-000000000001.jsonl");
+  const proxy = join(claudeDir, "00000000-0000-0000-0000-000000000002.jsonl");
+  const codex = join(box.home, ".codex", "sessions", "2026", "11", "03", "rollout-2026-11-03T11-57-00-00000000-0000-0000-0000-000000000003.jsonl");
+  const cursor = join(cursorRoot, "1234", "cursor-usage.jsonl");
+  const kimi = join(box.home, ".kimi-code", "sessions", "wd_project_aabbccddeeff",
+    "session_00000000-0000-0000-0000-000000000004", "agents", "main", "wire.jsonl");
+  const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30 };
+  seedSessionLog(claude, { type: "assistant", timestamp: iso(1), requestId: "req_test",
+    message: { id: "msg_test", model: "claude-example", usage } }, stamp(1));
+  seedSessionLog(proxy, { type: "assistant", timestamp: iso(2),
+    message: { id: "msg_proxy_test", model: "proxy-example", usage } }, stamp(2));
+  seedSessionLog(codex, { type: "event_msg", timestamp: iso(3), payload: { type: "token_count", info: {
+    last_token_usage: { input_tokens: 120, cached_input_tokens: 20, output_tokens: 10, total_tokens: 130 },
+    total_token_usage: { input_tokens: 120, cached_input_tokens: 20, output_tokens: 10, total_tokens: 130 },
+    model_context_window: 10_000,
+  } } }, stamp(3));
+  seedSessionLog(cursor, { v: 1, ts: iso(4), day: iso(4).slice(0, 10), runId: "contract-cursor", model: "cursor-test",
+    inputTokens: 11, outputTokens: 7, cacheReadTokens: 0, cacheWriteTokens: 0, source: "result", outcome: "end_turn" }, stamp(4));
+  seedSessionLog(kimi, { type: "usage.record", time: stamp(5), agentId: "main", usageScope: "turn", model: "kimi-code/k3.1-pro",
+    usage: { inputOther: 13, inputCacheRead: 5, inputCacheCreation: 3, output: 9 } }, stamp(5));
+  return [claude, proxy, codex, cursor, kimi];
+}
+
+function sha256(bytes: Buffer | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function stableFileBytes(path: string, sources: readonly string[]): Buffer | string {
+  if (basename(path) !== "ledger.json") return readFileSync(path);
+  // The paths and file identities are different in each sandbox. Keep all other bytes.
+  return sources.reduce((text, source, index) => {
+    const { dev, ino } = statSync(source);
+    const identity = `"${sha256(source)}":{"dev":${dev},"ino":${ino},`;
+    assert.ok(text.includes(identity), `Missing ledger position for source ${index + 1}`);
+    return text.replace(identity, `"source-${index + 1}":{"dev":0,"ino":${index + 1},`);
+  }, readFileSync(path, "utf8"));
+}
+
+async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Record<string, string>> {
+  const env = await seedProviderContract(box, true);
+  const cursorRoot = box.path("cursor-usage");
+  const sources = seedUsage(box, cursorRoot);
+  if (unsafeParent) {
+    const parent = box.path("xdg-cache", "subswitch");
+    mkdirSync(parent, { mode: 0o700 });
+    chmodSync(parent, 0o777);
+  }
+  const cursorArgs = ["--cursor-root", cursorRoot];
+  const hashes: Record<string, string> = {};
+  for (const [name, args, input] of [
+    ["collect", ["collect", ...cursorArgs]],
+    ["status", ["status", "--week-start", "mon"]],
+    ["usage", ["usage", "--week-start", "mon"]],
+    ["doctor", ["doctor", ...cursorArgs]],
+    ["sessions", ["sessions"]],
+    ["sessions-table", ["sessions", "--format", "table"]],
+    ["tasks", ["tasks"]],
+    ["estimate", ["estimate"], '{"items":[{"key":"test","tags":{}}]}'],
+    ["config", ["config"]],
+  ] as const) hashes[name] = sha256(await runBytes(box, args, input));
+  hashes.hud = sha256(`${JSON.stringify(hud(env))}\n`);
+  for (const name of readdirSync(box.dataDir, { encoding: "utf8", recursive: true }).sort()) {
+    const path = join(box.dataDir, name);
+    const info = lstatSync(path);
+    if (info.isDirectory()) continue;
+    assert.ok(info.isFile(), `Expected a regular file: ${name}`);
+    hashes[`file:${name}`] = sha256(stableFileBytes(path, sources));
+  }
+  const buckets = readFileSync(join(box.dataDir, "buckets-2026-11.json"), "utf8");
+  for (const route of ["claude", "proxy", "codex", "cursor", "kimi"]) assert.ok(buckets.includes(`|${route}|`), route);
+  return hashes;
+}
+
+// These hashes come from 0.14.0 (5d4f61f), before any changes to the reader.
+test("TP-1: commands and stored files match 0.14.0 without Devin", async (t) => {
+  await t.test("Subswitch parent is absent", async (sub) => {
+    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), false));
+  });
+  await t.test("Subswitch parent is unsafe", async (sub) => {
+    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), true), false);
+  });
 });
