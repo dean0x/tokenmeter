@@ -386,6 +386,70 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
   assert.ok(filesUnder(dataDir).length >= 3, "the data folder holds files");
 });
 
+const DEVIN_PORT = "48731";
+
+// Text of each kind in each place that a record can hold it. A model name with
+// the shape of a name shows by design, so the names here have a space.
+function devinCanaryLines(): string {
+  const ts = `${FIXTURE_DATE}T09:00:00.000Z`;
+  const good = {
+    v: 1, ts, day: FIXTURE_DATE, runId: `run-${CANARY}`, model: CANARY_TEXT, resolvedModel: CANARY_TEXT,
+    inputTokens: 11, outputTokens: 7, source: "acp", countScope: "prompt", outcome: "end_turn",
+    cwd: `/work/${CANARY}`, prompt: CANARY_TEXT, port: Number(DEVIN_PORT), [CANARY]: { note: CANARY_TEXT },
+  };
+  const rows = [
+    good,
+    { ...good, runId: `limit-${CANARY}`, outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60, message: CANARY_TEXT },
+    { ...good, runId: CANARY_TEXT, countScope: CANARY_TEXT },
+    { ...good, runId: `tokens-${CANARY}`, inputTokens: CANARY },
+    { ...good, runId: `limit-text-${CANARY}`, outcome: "quota", limitBasis: CANARY, retryAfterSeconds: CANARY },
+    { ...good, outcome: CANARY_TEXT },
+    { ...good, ts: CANARY_TEXT },
+  ];
+  // The reader parses only lines that hold "outcome".
+  return [...rows.map((row) => JSON.stringify(row)), `"outcome" ${CANARY}`, `["outcome","${CANARY}"]`, ""].join("\n");
+}
+
+test("TP-28: no text, run ID, port or path of a Devin record is stored or printed", async (t) => {
+  const w = makeWorld(t);
+  for (const root of [w.claude, w.codex]) mkdirSync(assertGuarded(root), { recursive: true });
+  const cache = w.sb.env.XDG_CACHE_HOME;
+  assert.ok(cache !== undefined);
+  const file = join(cache, "subswitch", "devin-usage", DEVIN_PORT, "devin-usage.jsonl");
+  mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
+  plant(file, devinCanaryLines(), NOW - HOUR_MS);
+  chmodSync(file, 0o600);
+  const assertNoDevinDetail = (text: string, where: string): void => {
+    assertCleanText(text, where);
+    assert.doesNotMatch(text, new RegExp(`\\b${DEVIN_PORT}\\b|devin-usage`), `${where}: port or file name`);
+    assert.equal(text.includes(cache), false, `${where}: path`);
+  };
+  for (const step of jsonSteps(w)) {
+    const run = await runHere(w, step);
+    assert.equal(run.code, 0, `${step.name}: ${run.stdout.slice(0, 200)}`);
+    assertNoDevinDetail(run.stdout, `${step.name}: stdout`);
+    assert.equal(run.stderr, "", `${step.name}: stderr`);
+    for (const stored of filesUnder(w.sb.dataDir)) {
+      const name = relative(w.sb.dataDir, stored);
+      assertNoDevinDetail(name, `${step.name}: file name`);
+      assertNoDevinDetail(readFileSync(stored, "utf8"), `${step.name}: ${name}`);
+    }
+    if (step.name === "collect") {
+      const counters = countersOf(run.stdout);
+      assert.equal(asRow(counters.roots)?.devin, "scanned");
+      assert.deepEqual(counters.skipped, { devin_no_scope: 1, bad_token: 1, bad_field: 1, bad_time: 1 });
+      assert.deepEqual([counters.counted, counters.bad_json, counters.not_object], [3, 1, 1]);
+    }
+    if (step.name === "status") {
+      const limits = asRow(jsonObject(run.stdout).data)?.limits;
+      assert.ok(Array.isArray(limits));
+      assert.partialDeepStrictEqual(limits.find((row) => asRow(row)?.id === "devin"), {
+        use_d30: { in: 33, out: 21, uncounted: true }, last_limit: { retry_at: NOW - 3 * HOUR_MS + 60_000 },
+      });
+    }
+  }
+});
+
 function plantMadeSessions(w: World, repo: string): string {
   const cwd = join(repo, "src");
   const remote = `https://${CANARY}@example.invalid/sample.git`;

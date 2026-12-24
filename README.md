@@ -92,14 +92,14 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. New data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi`, `limits.cursor`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.cursor`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
 | `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini` and `kimi`. It can start one detached refresh. |
@@ -120,6 +120,7 @@ If another process holds `config.lock`, the command reports `lock_held` and make
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
 See [Cursor through subswitch](#cursor-through-subswitch) for the Cursor root rule.
+The Devin root has no flag. See [Devin through Subswitch](#devin-through-subswitch).
 Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See "Days, weeks and months".
 An unknown command or flag gives `usage_error`.
@@ -223,7 +224,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](#tasks-fr
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `tasks-archive.jsonl` | 48 MiB | Up to 20,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
-| `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and four route totals per day. |
+| `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and all route totals per day. |
 | `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
@@ -324,6 +325,7 @@ The model name must not start with `claude-` or `gpt-`, and must not be `other`.
 For these proxy rows, `collect` skips shared IDs such as `msg_codex` as `shared_id`.
 It skips names of more than 64 characters as `bad_model`. A native row with a long model name counts under `other`.
 It skips IDs that start with `msg_cursor_` as `cursor_route`. The Cursor usage log supplies the count instead.
+It skips IDs that start with `msg_devin_` as `devin_route`. The Devin usage log supplies the count instead.
 
 Within the store horizon, a proxy reply counts once across adjacent UTC dates. The earliest slot and the largest output apply.
 A copy two or more UTC dates after the earliest row can count again.
@@ -364,6 +366,45 @@ The `cursor_estimates` counter shows new estimate rows. `cursor_day_full` and `c
 A run ID counts once per UTC date. With no run ID, two byte-equal lines in the same port count as one.
 If you copy a port folder to a different port, lines without run IDs can count twice.
 Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI use are outside this count.
+
+### Devin through Subswitch
+
+`collect` reads the Devin usage records that Subswitch writes. It adds tokens by model and local day.
+Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
+The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if `XDG_CACHE_HOME` is absolute. Otherwise it is `~/.cache/subswitch/devin-usage`.
+If the folder does not exist, the output shows no Devin entry until Devin use is stored.
+
+The folder, file, port and line rules are the same as for Cursor. The files are `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`.
+`doctor` shows the current state in `roots.devin`. If it is `unsafe`, `collect` reads no Devin record.
+The first `collect` with a usable folder also runs the backfill for Devin.
+
+Each prompt counts once per UTC date. These rules decide what counts:
+
+- A record with `source: "acp"` counts only if its `countScope` is `prompt`. For any other scope, it is not known what the counts cover. The record adds no tokens, and `collect` counts it in `devin_no_scope`.
+- A record with `source: "estimate"` counts under the model name with `:estimate` at the end, for example `swe:estimate`. This number is an estimate. A program that shows the name to a person writes "swe (estimate)". tokenmeter prints model names only in JSON.
+- An estimate for a prompt that ended with an error or a limit adds no tokens. `collect` counts it in `devin_error`.
+- If a record has cache counts, its total decides if the input includes them. If the total cannot decide, tokenmeter subtracts the cache from the input and sets the sign `uncounted`.
+
+Two signs tell you how far to trust a Devin number:
+
+- `estimated` is `true` if the number includes estimates.
+- `uncounted` is `true` if the number can be too low. At least one prompt in the window can have use that is not in the number, or the folder is unsafe.
+
+`last_uncounted_at` is the time of the last prompt with use that did not count in full.
+A past week or month can be too low if `last_uncounted_at` is on or after its start.
+
+`last_limit` has the last limit that Devin reported: `at` is its time, and `retry_at` is the reported retry time or `null`.
+`null` in `last_limit` means that no limit is stored. It does not mean that no limit applies.
+If `retry_at` has a time, the limit can still apply only if that time is later than now. If it is `null`, the end of the limit is not known.
+Devin gives no percent of its limit. Thus the state is always `unknown`, with the reason `no_percent`.
+
+Versions up to 0.14.0 count Devin replies in Claude logs as `proxy` use. That use stays there.
+To prevent a double count, records from a UTC date that has such stored replies add no Devin tokens.
+`collect` counts these records in `devin_stored_reply`, and `uncounted` is `true`.
+For a date before the store horizon, only a stored `proxy` row with the same model name has this effect.
+Update tokenmeter before you use the Devin route.
+
+A Devin reply with no record does not count. Devin tokens do not count toward tasks.
 
 ### Direct Kimi use
 
@@ -421,7 +462,7 @@ See "The estimate log and the self-check".
 `tokenmeter estimate` reads `{"items": [{"key": "I-1", "tags": {"type": "feature"}, "features": {"size": 150}}]}` from stdin.
 It uses the type and the features to find similar tasks. See "The estimate".
 Set `subscription` to a provider ID to select it. The default is `claude`.
-The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other`.
+The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `devin`, `together` and `proxy_other`.
 Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape in `estimates`.
 A provider with no estimate data returns `basis: "none"` and a reason.
 If `estimate` cannot read `tasks-archive.jsonl`, it uses only `tasks.jsonl` and adds a `note` to the result for any provider.
@@ -1051,6 +1092,7 @@ If an older version can read your data folder, these history limits apply:
 - Version 0.13.0 can make session tasks when only the archive has synced tasks. Updates keep those session tasks. The two types of task can count the same tokens.
 - Versions 0.4.0 through 0.8.0 drop Kimi counts from task lines that they write again.
 - Use the file list in [The saved repo folder name](#the-saved-repo-folder-name) to remove old repo names. The instructions of an older version omit the archive.
+- Versions up to 0.14.0 do not know Devin. They count Devin replies in Claude logs as `proxy` use, also replies that a newer version already counted.
 
 The store uses version 2. The current build can read version 1.
 Before the first `collect` with the new build, make a copy of the data folder.
@@ -1172,7 +1214,7 @@ If only `days.json` is damaged, delete that one file. The next `collect` builds 
 ### The backfill
 
 `collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
-A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy`, `cursor` and `kimi` routes get their own marks.
+A completed version 1 backfill supplies the marks for Claude and Codex. The `proxy`, `cursor`, `kimi` and `devin` routes get their own marks.
 A new route gets history only from logs that still exist. The normal scan handles rows inside the store horizon.
 
 - If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
@@ -1219,6 +1261,7 @@ A row has these fields:
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
 - `current`: `true` when now is inside the row. A current row is never full. Its totals are the totals so far.
 - `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
+  The `devin` entry also has `estimated`. See [Devin through Subswitch](#devin-through-subswitch).
   If a route name is `total`, its own entry uses `route:total`.
 - `models`: the totals by family name, largest first. A family can combine models from more than one route.
   A day row has at most 40 families. A week or month row has at most 16. `subs` totals include all models.
@@ -1374,6 +1417,7 @@ The top-level `routes` list has totals for `proxy`, `cursor` and direct `kimi` u
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
 Proxy uses the Claude log root. Cursor uses the subswitch usage root. Kimi uses the Kimi sessions root.
 In `status.json`, `routes` contains only Proxy and Cursor. `routes_extra` contains Kimi.
+Devin is in neither list, because older versions refuse a snapshot with a route that they do not know. Its use is in `periods`, `rolling` and `limits`.
 An older snapshot can have an empty `routes` list until the next `collect`.
 Proxy, Cursor and Kimi use the last seven days for their status week. Claude and Codex use their quota weeks when available.
 The status family week adds each route's own week.
@@ -1394,6 +1438,7 @@ All `rolling` totals come from log day rows only, including Codex totals.
 The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
 - `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
+  If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated` and `uncounted`.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
 - `models` lists up to 16 families by weighted tokens, largest first. Ties go in name order.
@@ -1436,6 +1481,9 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   `windows` omits expired windows. If the last attempt failed, the list is empty.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"negative"` if the used percent falls in the same reset period.
+- Devin appears if tokenmeter knows a Devin folder or Devin use. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
+  It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted` and `estimated`.
+  See [Devin through Subswitch](#devin-through-subswitch).
 - Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
   Their entries have only `id`, `has_limit: false` and `use_d30`.
 

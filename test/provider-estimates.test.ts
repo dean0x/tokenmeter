@@ -164,6 +164,22 @@ test("TP-92/98: relay history gives token ranges even with provider limits off",
   }
 });
 
+test("TP-29: Devin use in the task history adds no Devin row to the estimates or the queue", () => {
+  const history = kimiRelayHistory();
+  const withDevin = history.map((entry) => {
+    const routes = { ...entry.routes, devin: totalsOf([100]) };
+    return { ...entry, routes };
+  });
+  const listsOf = (entries: readonly TaskEntry[]) => {
+    const { provider_estimates, provider_queue } = buildStatus(input(entries, [])).data;
+    return { provider_estimates, provider_queue };
+  };
+  const plain = listsOf(history);
+  assert.ok(plain.provider_estimates?.some(({ subscription }) => subscription === "kimi"));
+  assert.deepEqual(listsOf(withDevin), plain);
+  assert.equal(JSON.stringify(plain).includes("devin"), false);
+});
+
 test("Kimi prefers relay tokens for both estimates and queue totals when weekly limits are known", () => {
   const { data } = buildStatus(kimiInput(kimiRelayHistory()));
   assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {

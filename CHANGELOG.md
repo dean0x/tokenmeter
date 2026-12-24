@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- `collect` counts Devin use that goes through Subswitch. `status` and `usage` show it by model for each day, week and month.
+  Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
+- `limits` shows the last limit that Devin reported and its retry time. Devin gives no percent of its limit.
+- The sign `estimated` shows that a Devin number includes estimates. The sign `uncounted` shows that it can be too low.
+  See [Devin through Subswitch](README.md#devin-through-subswitch).
+- Update tokenmeter before you use the Devin route. Versions up to 0.14.0 count Devin replies as `proxy` use.
+  That use stays under `proxy`. On a UTC date with such use, the Devin records add no tokens and `uncounted` is `true`.
+- If you go back to 0.14.0, it can count Devin replies as `proxy` use that this version already counted.
+- For scripts: if the Devin folder does not exist and no Devin use is stored, the output has no Devin entry.
+
 ## 0.14.0
 
 - `collect` and `estimate` are much faster when the task history is long. The same history gives the same estimates.
