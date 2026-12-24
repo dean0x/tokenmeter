@@ -345,6 +345,7 @@ A Codex row that `collect` stored before this rule keeps its old split. tokenmet
 ### Cursor through subswitch
 
 `collect` reads Cursor usage from subswitch 0.10.0 or newer. It adds tokens by model and local day.
+A model name with other characters than letters, digits, `.`, `_` and `-` counts as `other`. The output also shows such a name from an older version as `other`.
 The root is `--cursor-root` if set. Otherwise it is `$XDG_CACHE_HOME/subswitch/cursor-usage` if `XDG_CACHE_HOME` is absolute.
 The default is `~/.cache/subswitch/cursor-usage`. A relative `XDG_CACHE_HOME` has no effect.
 Use folders that you own for the root, its parent and each port.
@@ -372,7 +373,7 @@ Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI us
 `collect` reads the Devin usage records that Subswitch writes. It adds tokens by model and local day.
 Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if `XDG_CACHE_HOME` is absolute. Otherwise it is `~/.cache/subswitch/devin-usage`.
-If the folder does not exist, the output shows no Devin entry until Devin use is stored.
+If the folder does not exist, no earlier `collect` read it and no Devin use is stored, the output shows no Devin entry.
 
 The folder, file, port and line rules are the same as for Cursor. The files are `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`.
 `doctor` shows the current state in `roots.devin`. If it is `unsafe`, `collect` reads no Devin record.
@@ -384,19 +385,29 @@ Each prompt counts once per UTC date. These rules decide what counts:
 - A record with `source: "estimate"` counts under the model name with `:estimate` at the end, for example `swe:estimate`. This number is an estimate. A program that shows the name to a person writes "swe (estimate)". tokenmeter prints model names only in JSON.
 - An estimate for a prompt that ended with an error or a limit adds no tokens. `collect` counts it in `devin_error`.
 - If a record has cache counts, its total decides if the input includes them. If the total cannot decide, tokenmeter subtracts the cache from the input and sets the sign `uncounted`.
+  A cache above the input cannot be a part of it. Then the input stays as it is, and only a total that does not agree sets the sign.
+- tokenmeter never adds thought tokens. If a record has more thought tokens than output, or a total above the counted sum, it sets `uncounted`.
 
 Two signs tell you how far to trust a Devin number:
 
-- `estimated` is `true` if the number includes estimates.
-- `uncounted` is `true` if the number can be too low. At least one prompt in the window can have use that is not in the number, or the folder is unsafe.
+- `estimated` is `true` if the number includes estimates, or if tokenmeter cannot exclude them.
+- `uncounted` is `true` if the number can be too low. The sign can also be on for a number that is complete.
 
-`last_uncounted_at` is the time of the last prompt with use that did not count in full.
+These cases set `uncounted`:
+
+- A record in the window has use that is not in the number, or possibly not in full. An optional count that is not valid also has this effect.
+- `collect` could not use a line. If the line has no usable time, the file time applies.
+- `collect` first read a record after its date left the store horizon, or the backfill did not read all old records.
+- The folder is unsafe, or the last `collect` could not read all of it. Examples are a refused file or port folder, too many ports and a byte limit.
+  Then the sign is on in each window until a later `collect` can read everything. `collect` shows this state in `devin_unread`.
+
+`last_uncounted_at` is the last known time for which use is possibly not in full in the number. It can be a file time. It is `null` if no such time is known.
 A past week or month can be too low if `last_uncounted_at` is on or after its start.
 
-`last_limit` has the last limit that Devin reported: `at` is its time, and `retry_at` is the reported retry time or `null`.
+`last_limit` has the last limit that Devin reported: `at` is its time. `retry_at` is that time plus the wait that Devin suggested, or `null` without a wait of 1 to 86,400 whole seconds.
 `null` in `last_limit` means that no limit is stored. It does not mean that no limit applies.
-If `retry_at` has a time, the limit can still apply only if that time is later than now. If it is `null`, the end of the limit is not known.
-Devin gives no percent of its limit. Thus the state is always `unknown`, with the reason `no_percent`.
+The record does not say when the limit ends. You can try again after `retry_at`, but the limit can still apply.
+The Subswitch record has no percent of the Devin limit. Thus the state is always `unknown`, with the reason `no_percent`.
 
 Versions up to 0.14.0 count Devin replies in Claude logs as `proxy` use. That use stays there.
 To prevent a double count, records from a UTC date that has such stored replies add no Devin tokens.
@@ -1458,6 +1469,7 @@ The other routes keep their own provider IDs. This includes Codex replies from C
 The named proxy totals are lower bounds for this split. The store folds names past 32 per route per month, and each day keeps at most 40 models.
 For each day and token column, `proxy_other` is the proxy route total minus the named parts, with a minimum of zero.
 Each provider's `cache_hit_rate` is `raw.cache_read / in`, or `null` if `in` is zero.
+For Devin, it is also `null` if a counted record in the window does not give its cache reads for sure. Then the rate is not known.
 If a proxy reports cache reads as input, those reads do not count toward the hit rate.
 
 `limits` lists providers in the same order as `providers`. `use_d30` is the provider's `{in, out}` from `d30`, or `null` if `rolling` is `null`.
