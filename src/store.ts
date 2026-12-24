@@ -60,7 +60,10 @@ import {
   ok,
   routeOfClaudeKey,
 } from "./core.ts";
-import { DAYS_FILE, type DayMark, DayRows, type DayTotals, type READ_ROUTES, cutoffDateOf, isDateName, localDateOf, readRoutesFor } from "./days.ts";
+import {
+  DAYS_FILE, type DayMark, DayRows, type DayTotals, NO_ROUTE_TIMES, type READ_ROUTES, type RouteTimes,
+  cutoffDateOf, isDateName, localDateOf, mergeTimes, readRoutesFor,
+} from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
 import { type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
@@ -767,6 +770,7 @@ export class Store {
   // The first dedupe day of the horizon. The days before it are pruned.
   readonly #horizonDay: number;
   readonly #guards = new Map<string, BackfillGuard>();
+  readonly #newTimes = new Map<string, RouteTimes>();
   #backfillCut = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -1022,6 +1026,12 @@ export class Store {
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
     for (const route of this.#readRoutes) this.#days.markBackfilled(route, cutThrough);
     return ok({ rows, cut: ended });
+  }
+
+  // Holds times of a route until the flush, which puts them in its mark in the
+  // same commit as the counts and the offsets.
+  noteTimes(route: string, times: RouteTimes): void {
+    this.#newTimes.set(route, mergeTimes(this.#newTimes.get(route) ?? NO_ROUTE_TIMES, times));
   }
 
   // --- ledger ---
@@ -1336,6 +1346,10 @@ export class Store {
   // next read give store_corrupt, so it stops the flush before anything is
   // written. Then removes expired days.
   flush(madeText?: string): Result<FlushStats, StoreError> {
+    // The offsets of this pass go past the rows of these times: without a mark, write nothing.
+    for (const [route, times] of this.#newTimes) {
+      if (!this.#days.addTimes(route, times, this.#deps.nowMs())) return failure("internal_error", DAYS_FILE);
+    }
     const pending: PendingFile[] = [];
     const add: AddPending = (name, cap, value) => {
       const text = JSON.stringify(value);

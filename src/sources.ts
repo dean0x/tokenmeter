@@ -10,14 +10,18 @@ import {
   CLAUDE_KEY_SEPARATOR,
   CODEX_PROXY_KEY_TAG,
   CURSOR_ROUTE_ID_PREFIX,
+  DEVIN_ROUTE_ID_PREFIX,
+  ESTIMATE_SUFFIX,
   KIMI_MODEL_IDS,
   MODEL_NAME_MAX,
   RESERVED_KEY_TAGS,
+  type ReportedLimit,
   type Result,
   type TokenRecord,
   asRow,
   err,
   folderKey as toFolderKey,
+  isLimitRetry,
   ok,
   quotaPoint,
   rawTokens,
@@ -39,6 +43,7 @@ export const SKIP_REASONS = [
   "synthetic",
   "no_usage",
   "cursor_route",
+  "devin_route",
   "missing_id",
   "bad_model",
   "shared_id",
@@ -47,6 +52,8 @@ export const SKIP_REASONS = [
   "bad_version",
   "bad_field",
   "cursor_error",
+  "devin_error",
+  "devin_no_scope",
   "ignored_type",
   "repeat_event",
   "other_limit",
@@ -110,6 +117,13 @@ function claudeKeySuffix(messageId: string, rawRequestId: unknown, model: string
   return ok("proxy");
 }
 
+// Subswitch writes its own record for these replies, so a transcript copy must not count.
+function relayRouteOf(messageId: unknown): "cursor_route" | "devin_route" | null {
+  if (typeof messageId !== "string") return null;
+  if (messageId.startsWith(CURSOR_ROUTE_ID_PREFIX)) return "cursor_route";
+  return messageId.startsWith(DEVIN_ROUTE_ID_PREFIX) ? "devin_route" : null;
+}
+
 function readOneHourWrite(creation: unknown): Result<number, "bad_token"> {
   if (creation === undefined || creation === null) return ok(0);
   const nested = asRow(creation);
@@ -148,7 +162,8 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
   if (usage === null) return err("no_usage");
 
   const rawId = message["id"];
-  if (typeof rawId === "string" && rawId.startsWith(CURSOR_ROUTE_ID_PREFIX)) return err("cursor_route");
+  const relayed = relayRouteOf(rawId);
+  if (relayed !== null) return err(relayed);
   const messageId = readId(rawId);
   if (messageId === null) return err("missing_id");
   const model = sanitizeModel(message["model"]);
@@ -182,8 +197,8 @@ export function parseClaudeContext(row: Row): Result<ClaudeContext, SkipReason> 
   if (message["model"] === "<synthetic>") return err("synthetic");
   const usage = asRow(message["usage"]);
   if (usage === null) return err("no_usage");
-  const id = message["id"];
-  if (typeof id === "string" && id.startsWith(CURSOR_ROUTE_ID_PREFIX)) return err("cursor_route");
+  const relayed = relayRouteOf(message["id"]);
+  if (relayed !== null) return err(relayed);
 
   const input = sanitizeTokens(usage["input_tokens"]);
   if (!input.ok) return input;
@@ -195,6 +210,27 @@ export function parseClaudeContext(row: Row): Result<ClaudeContext, SkipReason> 
   if (!total.ok) return total;
   const model = sanitizeModel(message["model"]);
   return ok({ model: model === "other" ? null : model, tokens: total.value });
+}
+
+// ---------------------------------------------------------------------------
+// Subswitch records
+// ---------------------------------------------------------------------------
+
+function ownField(row: Row, field: string): unknown {
+  return Object.hasOwn(row, field) ? row[field] : undefined;
+}
+
+// The version and the time that each Subswitch record starts with. Returns epoch milliseconds.
+function readSubswitchEnvelope(row: Row, nowMs: number): Result<number, SkipReason> {
+  if (Object.hasOwn(row, "__proto__")) return err("bad_field");
+  if (ownField(row, "v") !== 1) return err("bad_version");
+  const ts = ownField(row, "ts");
+  if (typeof ts !== "string" || !ts.endsWith("Z")) return err("bad_time");
+  const at = sanitizeTime(ts, nowMs);
+  if (!at.ok) return at;
+  const day = ownField(row, "day");
+  if (day !== ts.slice(0, 10) || day !== new Date(at.value).toISOString().slice(0, 10)) return err("bad_time");
+  return at;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,18 +247,14 @@ export interface CursorEntry {
   readonly tokens: TokenRecord;
 }
 
-function ownCursorField(row: Row, field: string): unknown {
-  return Object.hasOwn(row, field) ? row[field] : undefined;
-}
-
 function readCursorTokens(row: Row): Result<TokenRecord, "bad_token"> {
-  const input = sanitizeTokens(ownCursorField(row, "inputTokens"));
+  const input = sanitizeTokens(ownField(row, "inputTokens"));
   if (!input.ok) return input;
-  const output = sanitizeTokens(ownCursorField(row, "outputTokens"));
+  const output = sanitizeTokens(ownField(row, "outputTokens"));
   if (!output.ok) return output;
-  const cacheRead = sanitizeTokens(ownCursorField(row, "cacheReadTokens"));
+  const cacheRead = sanitizeTokens(ownField(row, "cacheReadTokens"));
   if (!cacheRead.ok) return cacheRead;
-  const cacheWrite = sanitizeTokens(ownCursorField(row, "cacheWriteTokens"));
+  const cacheWrite = sanitizeTokens(ownField(row, "cacheWriteTokens"));
   if (!cacheWrite.ok) return cacheWrite;
   return ok({
     input: input.value,
@@ -234,19 +266,12 @@ function readCursorTokens(row: Row): Result<TokenRecord, "bad_token"> {
 }
 
 export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, SkipReason> {
-  if (Object.hasOwn(row, "__proto__")) return err("bad_field");
-  if (ownCursorField(row, "v") !== 1) return err("bad_version");
-
-  const ts = ownCursorField(row, "ts");
-  if (typeof ts !== "string" || !ts.endsWith("Z")) return err("bad_time");
-  const at = sanitizeTime(ts, nowMs);
+  const at = readSubswitchEnvelope(row, nowMs);
   if (!at.ok) return at;
-  const day = ownCursorField(row, "day");
-  if (day !== ts.slice(0, 10) || day !== new Date(at.value).toISOString().slice(0, 10)) return err("bad_time");
 
-  const basis = ownCursorField(row, "source");
+  const basis = ownField(row, "source");
   if (basis !== "result" && basis !== "estimate") return err("bad_field");
-  const outcome = ownCursorField(row, "outcome");
+  const outcome = ownField(row, "outcome");
   if (outcome !== "end_turn" && outcome !== "tool_use" && outcome !== "max_tokens" && outcome !== "stopped" && outcome !== "error") {
     return err("bad_field");
   }
@@ -257,12 +282,116 @@ export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, Ski
 
   return ok({
     at: at.value,
-    model: sanitizeModel(ownCursorField(row, "model")),
-    runId: readId(ownCursorField(row, "runId")),
+    model: sanitizeModel(ownField(row, "model")),
+    runId: readId(ownField(row, "runId")),
     basis,
     outcome,
     tokens: tokens.value,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Devin
+// ---------------------------------------------------------------------------
+
+export interface DevinEntry {
+  // Epoch milliseconds.
+  readonly at: number;
+  readonly runId: string | null;
+  // The name that counts. An estimate ends with ESTIMATE_SUFFIX.
+  readonly model: string;
+  // The name that a relay reply of the same prompt has.
+  readonly requestedModel: string;
+  // Null when the record adds no sum.
+  readonly tokens: TokenRecord | null;
+  // Why a record with use adds no sum.
+  readonly skip: "devin_no_scope" | "devin_error" | "bad_token" | null;
+  // True when the stored sum can miss use of this prompt.
+  readonly uncounted: boolean;
+  readonly limit: ReportedLimit | null;
+}
+
+const DEVIN_OUTCOMES: readonly unknown[] = ["end_turn", "max_tokens", "refusal", "cancelled", "error", "quota"];
+// The character rule of the writer. It has no ":", so a measured name cannot end with ESTIMATE_SUFFIX.
+const DEVIN_MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DEVIN_OPTIONAL_COUNTS = ["cacheReadTokens", "cacheWriteTokens", "thoughtTokens", "totalTokens"] as const;
+
+function devinModel(row: Row, suffix: string): string {
+  const names = [ownField(row, "resolvedModel"), ownField(row, "model")];
+  const name = names.find((value): value is string =>
+    typeof value === "string" && value.length + suffix.length <= MODEL_NAME_MAX && DEVIN_MODEL.test(value));
+  return `${name ?? "other"}${suffix}`;
+}
+
+function devinLimit(row: Row, at: number): ReportedLimit | null {
+  if (ownField(row, "outcome") !== "quota" || ownField(row, "limitBasis") !== "reported") return null;
+  const seconds = ownField(row, "retryAfterSeconds");
+  const retryAt = typeof seconds === "number" ? at + seconds * 1000 : null;
+  return { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null };
+}
+
+// It is not known if the input holds the cache. The total decides; without it,
+// a cache above the input cannot be a part of the input.
+function devinInput(input: number, output: number, cache: number, total: number | null): { readonly input: number; readonly sure: boolean } {
+  if (cache === 0) return { input, sure: true };
+  if (total === input + output) return { input: input - cache, sure: true };
+  if (total === input + output + cache || cache > input) return { input, sure: true };
+  return { input: input - cache, sure: false };
+}
+
+interface DevinCounts {
+  readonly tokens: TokenRecord;
+  // False when an optional count is not valid, or when the cache rule cannot decide.
+  readonly complete: boolean;
+}
+
+function readDevinCounts(row: Row): Result<DevinCounts, "bad_token"> {
+  const input = sanitizeTokens(ownField(row, "inputTokens"));
+  if (!input.ok) return input;
+  const output = sanitizeTokens(ownField(row, "outputTokens"));
+  if (!output.ok) return output;
+  let complete = true;
+  const optional: Partial<Record<(typeof DEVIN_OPTIONAL_COUNTS)[number], number>> = {};
+  for (const name of DEVIN_OPTIONAL_COUNTS) {
+    const value = ownField(row, name);
+    if (value === undefined) continue;
+    const count = sanitizeTokens(value);
+    if (count.ok) optional[name] = count.value;
+    else complete = false;
+  }
+  const { cacheReadTokens: cacheRead = 0, cacheWriteTokens: cacheWrite = 0, totalTokens = null } = optional;
+  const own = devinInput(input.value, output.value, cacheRead + cacheWrite, totalTokens);
+  const checked = sanitizeTokens(own.input);
+  if (!checked.ok) return checked;
+  const tokens = { input: checked.value, cacheWrite5m: cacheWrite, cacheWrite1h: 0, cacheRead, output: output.value };
+  return ok({ tokens, complete: complete && own.sure });
+}
+
+// A record with a good envelope always gives an entry, so that counts that
+// cannot be used never hide a limit or the need for the sign "not complete".
+export function parseDevinRow(row: Row, nowMs: number): Result<DevinEntry, SkipReason> {
+  const envelope = readSubswitchEnvelope(row, nowMs);
+  if (!envelope.ok) return envelope;
+  const at = envelope.value;
+  const source = ownField(row, "source");
+  const outcome = ownField(row, "outcome");
+  if ((source !== "acp" && source !== "estimate") || !DEVIN_OUTCOMES.includes(outcome)) return err("bad_field");
+
+  const entry = {
+    at,
+    runId: readId(ownField(row, "runId")),
+    model: devinModel(row, source === "estimate" ? ESTIMATE_SUFFIX : ""),
+    requestedModel: sanitizeModel(ownField(row, "model")),
+    limit: devinLimit(row, at),
+  };
+  const refuse = (skip: DevinEntry["skip"]): Result<DevinEntry, never> => ok({ ...entry, tokens: null, skip, uncounted: true });
+  if (source === "acp" && ownField(row, "countScope") !== "prompt") return refuse("devin_no_scope");
+  const counts = readDevinCounts(row);
+  if (!counts.ok) return refuse(counts.error);
+  const { tokens, complete } = counts.value;
+  if (rawTokens(tokens) === 0) return ok({ ...entry, tokens: null, skip: null, uncounted: !complete });
+  if (source === "estimate" && (outcome === "error" || outcome === "quota")) return refuse("devin_error");
+  return ok({ ...entry, tokens, skip: null, uncounted: !complete });
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,8 @@
 //
 // A mark ends the one-time backfill for a route. `cutThrough` is null when the
 // backfill read all rows, or the last day that a limit may have left incomplete.
+// A mark can also hold the times of its route (see RouteTimes). Older releases keep
+// them, because they keep each field of a mark that they do not know.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -19,8 +21,8 @@
 // store (the store imports it) and nothing at run time from periods.ts.
 
 import {
-  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
-  compareText, scanEnabled, scanIds, weighted,
+  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
+  compareText, isLimitRetry, sanitizeEpochMs, scanEnabled, scanIds, weighted,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 
@@ -125,6 +127,42 @@ export interface DayMark extends Readonly<Record<string, unknown>> {
   readonly cutThrough: string | null;
 }
 
+// What a mark can say about its route, apart from the counts. The file has them as
+// `last_uncounted_at`, `limit_at` and `limit_retry_at`, in epoch milliseconds or null.
+export interface RouteTimes {
+  // The last prompt whose use is not in the sums, or only in part.
+  readonly uncountedAt: number | null;
+  readonly limit: ReportedLimit | null;
+}
+
+export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, limit: null };
+
+function checkedTime(value: unknown, nowMs: number): number | null {
+  const time = sanitizeEpochMs(value, nowMs);
+  return time.ok ? time.value : null;
+}
+
+// Each time stands alone: one that is not valid reads as absent.
+function checkedTimes(uncountedAt: unknown, limitAt: unknown, retryAt: unknown, nowMs: number): RouteTimes {
+  const at = checkedTime(limitAt, nowMs);
+  return {
+    uncountedAt: checkedTime(uncountedAt, nowMs),
+    limit: at === null ? null : { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null },
+  };
+}
+
+// The newer limit brings its own retry time. For equal limits, the later retry time wins.
+function newerLimit(a: ReportedLimit | null, b: ReportedLimit | null): ReportedLimit | null {
+  if (a === null || b === null) return a ?? b;
+  if (a.at !== b.at) return a.at > b.at ? a : b;
+  return (a.retryAt ?? 0) >= (b.retryAt ?? 0) ? a : b;
+}
+
+export function mergeTimes(a: RouteTimes, b: RouteTimes): RouteTimes {
+  const uncountedAt = Math.max(a.uncountedAt ?? 0, b.uncountedAt ?? 0);
+  return { uncountedAt: uncountedAt === 0 ? null : uncountedAt, limit: newerLimit(a.limit, b.limit) };
+}
+
 export class DayRows {
   readonly #days = new Map<string, DayTotals>();
   readonly #fromFile = new WeakSet<DayTotals>();
@@ -160,6 +198,28 @@ export class DayRows {
     if (this.hasMark(route)) return;
     this.#marks.set(route, { cutThrough });
     this.#dirty = true;
+  }
+
+  timesOf(route: string, nowMs: number): RouteTimes {
+    const mark = this.#marks.get(route);
+    if (mark === undefined) return NO_ROUTE_TIMES;
+    const own = (field: string): unknown => (Object.hasOwn(mark, field) ? mark[field] : undefined);
+    return checkedTimes(own("last_uncounted_at"), own("limit_at"), own("limit_retry_at"), nowMs);
+  }
+
+  // Adds new times to the mark of a route. False when the route has no mark to hold them.
+  addTimes(route: string, times: RouteTimes, nowMs: number): boolean {
+    const mark = this.#marks.get(route);
+    if (mark === undefined) return false;
+    const saved = this.timesOf(route, nowMs);
+    const added = checkedTimes(times.uncountedAt, times.limit?.at, times.limit?.retryAt, nowMs);
+    const { uncountedAt, limit } = mergeTimes(saved, added);
+    if (uncountedAt === saved.uncountedAt && limit?.at === saved.limit?.at && limit?.retryAt === saved.limit?.retryAt) return true;
+    this.#marks.set(route, {
+      ...mark, last_uncounted_at: uncountedAt, limit_at: limit?.at ?? null, limit_retry_at: limit?.retryAt ?? null,
+    });
+    this.#dirty = true;
+    return true;
   }
 
   // The dates with a row, the oldest first.

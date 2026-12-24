@@ -1178,3 +1178,12 @@ test("TP-40: Kimi refuses bad wire fields without a use record", () => {
   assert.deepEqual(parseKimi({ ...usage, usage: { inputOther: 6735, output: 71, inputCacheRead: "12288", inputCacheCreation: 0 } }), { ok: false, error: "bad_token" });
   assert.deepEqual(parseKimi({ ...usage, usage: [6735, 71] }), { ok: false, error: "no_usage" });
 });
+
+test("TP-21: a Devin relay reply and its session context are skipped, and the Claude parser revision stays 3", () => {
+  const row = assistantRow(BASE_USAGE, { id: "msg_devin_A", model: "swe-test" }, { requestId: undefined });
+  const skipped = { ok: false, error: "devin_route" };
+  assert.deepEqual(parseClaudeRow(row, NOW), skipped);
+  assert.deepEqual(parseClaudeRow({ ...row, requestId: "req_devin_A" }, NOW), skipped);
+  assert.deepEqual(sources.parseClaudeContext(row), skipped);
+  assert.equal(sources.CLAUDE_PARSER_REV, 3);
+});

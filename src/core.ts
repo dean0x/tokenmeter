@@ -450,6 +450,22 @@ export const RESERVED_KEY_TAGS = [CODEX_PROXY_KEY_TAG, "proxy"] as const;
 export const KIMI_MODEL_IDS = ["kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"] as const;
 
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
+export const DEVIN_ROUTE_ID_PREFIX = "msg_devin_";
+export const ESTIMATE_SUFFIX = ":estimate";
+
+// The last limit that a provider reported, in epoch milliseconds. `retryAt` is
+// normally in the future, so only `isLimitRetry` can check it.
+export interface ReportedLimit {
+  readonly at: number;
+  readonly retryAt: number | null;
+}
+
+const LIMIT_RETRY_MAX_SECONDS = 86_400;
+
+export function isLimitRetry(limitAt: number, retryAt: unknown): retryAt is number {
+  const seconds = typeof retryAt === "number" ? (retryAt - limitAt) / 1000 : Number.NaN;
+  return Number.isInteger(seconds) && seconds >= 1 && seconds <= LIMIT_RETRY_MAX_SECONDS;
+}
 
 export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {
   for (const tag of RESERVED_KEY_TAGS) {

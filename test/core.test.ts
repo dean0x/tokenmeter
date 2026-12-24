@@ -23,6 +23,7 @@ import {
   BASIS_SPENT,
   CHUNK_BYTES,
   CURSOR_ROUTE_ID_PREFIX,
+  DEVIN_ROUTE_ID_PREFIX,
   ERROR_CODES,
   LINE_CAP_BYTES,
   LOCK_STALE_MS,
@@ -210,8 +211,9 @@ test("only a final reserved tag makes a Claude key a proxy key", () => {
   }
 });
 
-test("the Cursor marker and monthly route model cap match the route contract", () => {
+test("the relay markers and monthly route model cap match the route contract", () => {
   assert.equal(CURSOR_ROUTE_ID_PREFIX, "msg_cursor_");
+  assert.equal(DEVIN_ROUTE_ID_PREFIX, "msg_devin_");
   assert.equal(ROUTE_MAX_MODELS_PER_MONTH, 32);
 });
 
