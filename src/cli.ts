@@ -53,13 +53,16 @@ import {
   type CollectReport,
   type CollectRoots,
   type MadeMode,
+  type RootState,
   DEFAULT_BUDGET,
   collectLocked,
+  devinRootStateOf,
   localRootStateOf,
   refreshCollectLock,
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
+import { NO_ROUTE_TIMES } from "./days.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -316,6 +319,7 @@ function rootsOf(ctx: Ctx): CollectRoots {
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
     cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
     kimi: resolve(ctx.io.homeDir, ".kimi-code", "sessions"),
+    devin: resolve(cache, "subswitch", "devin-usage"),
   };
 }
 
@@ -631,7 +635,7 @@ interface Current {
   readonly dataDir: string;
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
-  readonly devinRoot: string | undefined;
+  readonly devinRoot: RootState | undefined;
   readonly quotas: LatestQuotas;
   readonly providers: ReturnType<typeof providerLimitInputs>;
   readonly nowMs: number;
@@ -709,7 +713,8 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   const rolling_error = rows.ok ? null : rows.error.code;
   if (rolling_error === "internal_error") return fail(rolling_error);
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot }) : null;
-  const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs });
+  const devin = { root: devinRoot, times: rows.ok ? rows.value.timesOf("devin", nowMs) : NO_ROUTE_TIMES };
+  const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devin });
   const shaped = { ...shape(data), rolling, rolling_error, limits };
   const room = statusRowsBudget(shaped);
   const frame = rows.ok ? PERIODS_FRAME_BYTES : NULL_PERIODS_BYTES;
@@ -815,6 +820,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 
   const snap = snapshot.value;
   const roots = rootsOf(ctx);
+  const devin = devinRootStateOf(roots.devin ?? null, deps.uid);
   const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
@@ -830,6 +836,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       codex: rootStateOf(roots.codex),
       cursor: localRootStateOf(roots.cursor ?? null, deps.uid),
       kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
+      ...(devin === "missing" ? {} : { devin }),
     },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {

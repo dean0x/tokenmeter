@@ -24,6 +24,7 @@
 
 import {
   DAYS_MAX_MODELS,
+  ESTIMATE_SUFFIX,
   PERIODS_LONG_ROW_MODELS,
   PERIODS_MAX_DAYS,
   PERIODS_MAX_MONTHS,
@@ -100,6 +101,7 @@ export interface PeriodRowJson {
   readonly subs: {
     readonly claude: TotalJson;
     readonly codex: TotalJson & { readonly account: number | null };
+    readonly devin?: TotalJson & { readonly estimated: boolean };
     readonly total: TotalJson;
     readonly [route: string]: TotalJson | undefined;
   };
@@ -129,10 +131,12 @@ interface FamilySum {
 export interface Sum {
   readonly routes: RouteSums;
   readonly models: Map<string, FamilySum>;
+  // The Devin use holds an estimate, or can hold one.
+  devinEstimated: boolean;
 }
 
 export function newSum(): Sum {
-  return { routes: new Map(), models: new Map() };
+  return { routes: new Map(), models: new Map(), devinEstimated: false };
 }
 
 export function addInto(target: number[], columns: readonly number[]): void {
@@ -147,8 +151,25 @@ function addRoute(routes: RouteSums, route: string, columns: readonly number[]):
   routes.set(route, into);
 }
 
+const DEVIN_PREFIX = "devin|";
+
+// A day row at its cap of names can lose a Devin name. Then its use is above the
+// sum of the names, and no one can tell if the lost use was an estimate.
+function holdsDevinEstimate(day: DayTotals): boolean {
+  const total = day.routes.get("devin");
+  if (total === undefined) return false;
+  const named = zeroColumns();
+  for (const [key, columns] of day.models) {
+    if (!key.startsWith(DEVIN_PREFIX)) continue;
+    if (key.endsWith(ESTIMATE_SUFFIX)) return true;
+    addInto(named, columns);
+  }
+  return total.some((count, index) => count > (named[index] ?? 0));
+}
+
 export function addDay(sum: Sum, day: DayTotals | undefined, routes?: ReadonlySet<string>): void {
   if (day === undefined) return;
+  if (holdsDevinEstimate(day)) sum.devinEstimated = true;
   for (const [route, columns] of day.routes) {
     if (routes === undefined || routes.has(route)) addRoute(sum.routes, route, columns);
   }
@@ -201,14 +222,15 @@ function modelsOf(sum: Sum, limit: number): PeriodRowJson["models"] {
 
 const NO_COLUMNS: readonly number[] = [];
 
-function subsOf(routes: RouteSums, account: number | null): PeriodRowJson["subs"] {
+function subsOf({ routes, devinEstimated }: Sum, account: number | null): PeriodRowJson["subs"] {
   const total = zeroColumns();
-  const other = new Map<string, TotalJson>();
+  const other = new Map<string, TotalJson & { readonly estimated?: boolean }>();
   for (const [id, columns] of routes) {
     addInto(total, columns);
     if (id === "claude" || id === "codex" || columns.every((value) => value === 0)) continue;
     // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
-    other.set(id === "total" ? "route:total" : id, totalJson(columns));
+    const counts = totalJson(columns);
+    other.set(id === "total" ? "route:total" : id, id === "devin" ? { ...counts, estimated: devinEstimated } : counts);
   }
   const codex = { ...totalJson(routes.get("codex") ?? NO_COLUMNS), account };
   return {
@@ -268,7 +290,7 @@ function rowOf(clock: Clock, start: string, next: string, sum: Sum, modelLimit: 
     end_ms: endMs,
     full: covered && endMs <= clock.coveredUntilMs,
     current: startMs <= clock.nowMs && clock.nowMs < endMs,
-    subs: subsOf(sum.routes, account),
+    subs: subsOf(sum, account),
     models: modelsOf(sum, modelLimit),
   };
 }

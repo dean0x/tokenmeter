@@ -429,7 +429,7 @@ function calibrationJson(calibration: Calibration): CalibrationJson | null {
   };
 }
 
-function rootName(state: RootState): RootName {
+export function rootName(state: RootState): RootName {
   if (state === "scanned") return "ok";
   return state === "missing" ? "root_missing" : state;
 }

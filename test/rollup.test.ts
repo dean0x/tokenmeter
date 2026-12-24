@@ -276,6 +276,28 @@ test("TP-18: route sums include all routes and do not count the Codex account ov
   }
 });
 
+test("TP-11: a period says that its Devin use is an estimate only if it holds one or can hold one", () => {
+  const rows = rowsOf([
+    ["2026-10-26", "devin", "swe", [1, 0, 0, 0, 2]],
+    ["2026-10-26", "proxy", "swe", [4, 0, 0, 0, 8]],
+    ["2026-11-02", "devin", "swe:estimate", [2, 0, 0, 0, 4]],
+    ["2026-11-10", "devin", "swe", [3, 0, 0, 0, 6]],
+  ]);
+  const { weeks, months } = periodsOf(inputOf(rows));
+  assert.deepEqual(weeks.map(({ start, subs }) => [start, subs.devin?.in, subs.devin?.estimated]), [
+    ["2026-10-25", 1, false], ["2026-11-01", 2, true], ["2026-11-08", 3, false],
+  ]);
+  assert.deepEqual(months.map(({ subs }) => subs.devin?.estimated), [false, true]);
+  assert.deepEqual(weeks[0]?.models["swe"]?.routes, { devin: [1, 2], proxy: [4, 8] });
+  assert.deepEqual(weeks[1]?.models["swe:estimate"]?.routes, { devin: [2, 4] });
+  assert.equal("estimated" in (weeks[0]?.subs["proxy"] ?? {}), false);
+
+  // The day row lost a name at its cap.
+  const lost = rowsOf([]);
+  lost.load("2026-11-10", { routes: new Map([["devin", [3, 0, 0, 0, 0]]]), models: new Map([["devin|swe", [2, 0, 0, 0, 0]]]) });
+  assert.equal(periodsOf(inputOf(lost)).days[0]?.subs.devin?.estimated, true);
+});
+
 test("TP-19: all routes start a new week at the configured local midnight", () => {
   const entries: readonly Entry[] = ROUTES.flatMap((route): Entry[] => [
     ["2026-11-01", route, "shared", [1, 0, 0, 0, 0]],

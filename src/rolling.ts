@@ -1,13 +1,14 @@
 // Rolling views of the log day rows and the saved provider limits.
 import { type CollectState, forecastFrom, projectForecast } from "./analysis.ts";
+import type { RootState } from "./collect.ts";
 import type { SwitchSetting } from "./config.ts";
 import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type LimitId, type LimitWindow, type RefreshableId, type ViewId, isTranscriptId, providerOf, viewIds } from "./core.ts";
-import { type DayRows, type DayTotals, shiftDate, topModels, zeroColumns } from "./days.ts";
+import { type DayRows, type DayTotals, NO_ROUTE_TIMES, type RouteTimes, localDateOf, shiftDate, topModels, zeroColumns } from "./days.ts";
 import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
 import { HOUR_MS, type Zone } from "./periods.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
 import { type TotalJson, addDay, addInto, datesInHorizon, newSum, totalJson } from "./rollup.ts";
-import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type SubscriptionJson, forecastJson } from "./status.ts";
+import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type RootName, type SubscriptionJson, forecastJson, rootName } from "./status.ts";
 
 export const PROVIDER_IDS = viewIds;
 export type ProviderId = ViewId;
@@ -22,6 +23,10 @@ const NO_COLUMNS: readonly number[] = [];
 interface ProviderJson extends TotalJson {
   readonly id: ProviderId;
   readonly cache_hit_rate: number | null;
+  // Only the Devin entry has these signs: the sum holds an estimate or can hold
+  // one, and the use of a prompt is not in the sum or only in part.
+  readonly estimated?: boolean;
+  readonly uncounted?: boolean;
 }
 
 interface ModelJson extends TotalJson {
@@ -51,7 +56,7 @@ export interface RollingInput {
   readonly nowMs: number;
   readonly collect: { readonly state: CollectState };
   // The Devin folder as the last collect found it. Absent: no folder.
-  readonly devinRoot?: string | undefined;
+  readonly devinRoot?: RootState | undefined;
 }
 
 function addProxyDay(providers: Map<ProviderId, number[]>, day: DayTotals): void {
@@ -76,7 +81,7 @@ function addProxyDay(providers: Map<ProviderId, number[]>, day: DayTotals): void
 }
 
 // A user without Devin sees no Devin entry.
-function hasDevin(rows: DayRows, dates: readonly string[], root: string | undefined): boolean {
+function hasDevin(rows: DayRows, dates: readonly string[], root: RootState | undefined): boolean {
   return root !== undefined || rows.hasMark("devin") || dates.some((date) => rows.get(date)?.routes.has("devin"));
 }
 
@@ -84,6 +89,8 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot }: RollingInpu
   const { today, dates } = datesInHorizon(rows, zone, nowMs);
   const first = dates[0];
   const cutThrough = rows.cutThrough;
+  const { uncountedAt } = rows.timesOf("devin", nowMs);
+  const uncountedDate = uncountedAt === null ? null : localDateOf(zone, uncountedAt);
   const ids = hasDevin(rows, dates, devinRoot) ? PROVIDER_IDS : PROVIDER_IDS.filter((id) => id !== "devin");
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
@@ -102,7 +109,10 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot }: RollingInpu
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
       if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
       const counts = totalJson(columns);
-      return { id, ...counts, cache_hit_rate: counts.in === 0 ? null : counts.raw.cache_read / counts.in };
+      const entry = { id, ...counts, cache_hit_rate: counts.in === 0 ? null : counts.raw.cache_read / counts.in };
+      if (id !== "devin") return entry;
+      const uncounted = devinRoot === "unsafe" || (uncountedDate !== null && uncountedDate >= start);
+      return { ...entry, estimated: sum.devinEstimated, uncounted };
     });
     // Route rows keep the full count even when retained model rows omit use.
     const total = zeroColumns();
@@ -147,6 +157,21 @@ type ProviderLimitJson = Pick<Availability, "last_good_at"> & {
   readonly windows: readonly ProviderWindowJson[];
 } & ({ readonly state: "known"; readonly reason: null } | { readonly state: "unknown"; readonly reason: NonNullable<Availability["reason"]> });
 
+// Devin gives no percent of its limit. No field says that a limit applies now.
+interface DevinLimitJson {
+  readonly id: "devin";
+  readonly has_limit: true;
+  readonly state: "unknown";
+  readonly reason: "no_percent";
+  readonly last_good_at: null;
+  readonly windows: readonly [];
+  readonly use_d30: UseJson & { readonly uncounted: boolean; readonly estimated: boolean } | null;
+  readonly scope: "subswitch_only";
+  readonly root: RootName;
+  readonly last_limit: { readonly at: number; readonly retry_at: number | null } | null;
+  readonly last_uncounted_at: number | null;
+}
+
 export type LimitJson =
   | {
     readonly id: Subscription["id"];
@@ -159,8 +184,9 @@ export type LimitJson =
     readonly windows: readonly LegacyWindowJson[];
   }
   | ProviderLimitJson
+  | DevinLimitJson
   | {
-    readonly id: Exclude<ProviderId, LimitId> | RefreshableId;
+    readonly id: Exclude<ProviderId, LimitId | "devin"> | RefreshableId;
     readonly has_limit: false;
     readonly use_d30: UseJson;
   };
@@ -170,6 +196,8 @@ interface ProviderLimitInput {
   readonly good: Parameters<typeof judgeProvider>[1];
   readonly switches: Readonly<Partial<Record<string, SwitchSetting>>>;
   readonly nowMs: number;
+  // The Devin folder as the last collect found it, and the times of its mark.
+  readonly devin?: { readonly root: RootState | undefined; readonly times: RouteTimes };
 }
 
 function limitPoint(point: QuotaPointJson | null, reading: QuotaReading | CodexQuotaReading): LimitPointJson | null {
@@ -205,6 +233,20 @@ function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, 
   };
 }
 
+// A user without Devin gets no row. With no day rows, only the folder can tell.
+function devinLimit(provider: ProviderJson | undefined, devin: ProviderLimitInput["devin"]): DevinLimitJson | null {
+  const root = devin?.root;
+  if (provider === undefined && root === undefined) return null;
+  const { uncountedAt, limit } = devin?.times ?? NO_ROUTE_TIMES;
+  const use = provider === undefined ? null
+    : { in: provider.in, out: provider.out, uncounted: provider.uncounted === true, estimated: provider.estimated === true };
+  return {
+    id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [], use_d30: use,
+    scope: "subswitch_only", root: rootName(root ?? "missing"),
+    last_limit: limit === null ? null : { at: limit.at, retry_at: limit.retryAt }, last_uncounted_at: uncountedAt,
+  };
+}
+
 function hasLimit(id: ProviderId): id is Extract<ProviderId, LimitId> {
   return PROVIDERS_REGISTRY[id].limits !== null;
 }
@@ -215,6 +257,11 @@ export function limitsOf(
   const limits: LimitJson[] = [];
   for (const id of PROVIDER_IDS) {
     const provider = rolling?.d30.providers.find((entry) => entry.id === id);
+    if (id === "devin") {
+      const row = devinLimit(provider, providers.devin);
+      if (row !== null) limits.push(row);
+      continue;
+    }
     const use = provider === undefined ? null : { in: provider.in, out: provider.out };
     const hasUse = use !== null && (use.in > 0 || use.out > 0);
     if (!hasLimit(id) || (!isTranscriptId(id) && providers.switches[PROVIDERS_REGISTRY[id].limits.switchKey] !== "on")) {

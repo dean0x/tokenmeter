@@ -13,7 +13,7 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, u
 import { dirname, join } from "node:path";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
-import { DAYS_FILE, DayRows, localDateOf } from "../src/days.ts";
+import { DAYS_FILE, DayRows, READ_ROUTES, localDateOf } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
@@ -819,11 +819,12 @@ test("the days file reads back as it was written", (t) => {
   ]);
 });
 
-test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) => {
+test("TP-23, TP-31: 800 days with 40 models and all routes fit the day file cap", (t) => {
   const w = makeWorld(t);
   const rows = new DayRows(true);
   const dayCount = 2 * DAYS_HORIZON_DAYS;
-  const routes = ["claude", "codex", "proxy", "cursor"] as const;
+  const routes = READ_ROUTES;
+  assert.ok(routes.includes("devin"));
   const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
   const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) => [
     `${routes[i % routes.length]}|${String(i).padStart(MODEL_NAME_MAX, "m")}`, columns,
