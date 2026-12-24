@@ -6,7 +6,7 @@ import "./isolate.ts";
 import assert from "node:assert/strict";
 import fs, { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { type CollectInput, DEFAULT_BUDGET, collect, devinRootStateOf } from "../src/collect.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
@@ -310,15 +310,36 @@ test("TP-19: new times with no mark stop the flush before a write", (t) => {
 // A collect pass
 // ---------------------------------------------------------------------------
 
+const CLAUDE_REPLY: Row = {
+  type: "assistant", timestamp: AT_ISO, cwd: "/work/alpha", requestId: "req_a",
+  message: { id: "msg_a", model: "claude-opus-4-8", usage: { input_tokens: 10, output_tokens: 5 } },
+};
+// The use that `addOthers` adds to 2026-11-03: the reply, and the four Codex counts.
+const OTHER_ROWS = 5;
+const OTHER_USE = { claude: [10, 0, 0, 0, 5], codex: [1300, 0, 0, 850, 255] };
+
 function devinRun(t: TestContext) {
   const { dataDir, path } = makeSandbox(t);
   mkdirSync(dataDir, { mode: 0o700 });
   const devin = path("devin-usage");
+  let others: Pick<CollectInput["roots"], "claude" | "codex"> = { claude: null, codex: null };
   const tryPass = (patch: Partial<CollectInput> = {}) => collect({
-    dataDir, zone: ZONE, roots: { claude: null, codex: null, devin }, budget: DEFAULT_BUDGET, ...patch,
+    dataDir, zone: ZONE, roots: { ...others, devin }, budget: DEFAULT_BUDGET, ...patch,
   }, DEPS);
+  const putOther = (file: string, text: string) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+    fs.utimesSync(file, NOW / 1000, NOW / 1000);
+  };
   return {
     dataDir, devin,
+    // One Claude reply and one Codex session. The passes after this call read them too.
+    addOthers: () => {
+      others = { claude: path("src-claude"), codex: path("src-codex") };
+      putOther(join(path("src-claude"), "-work-proj", "sess-a.jsonl"), `${JSON.stringify(CLAUDE_REPLY)}\n`);
+      putOther(join(path("src-codex"), "2026", "11", "03", "rollout-a.jsonl"),
+        readFileSync(join(import.meta.dirname, "fixtures", "codex-basic.jsonl"), "utf8"));
+    },
     log: (port: string, lines: readonly Row[], name = "devin-usage.jsonl") => {
       mkdirSync(join(devin, port), { recursive: true, mode: 0o700 });
       const file = join(devin, port, name);
@@ -375,10 +396,11 @@ const USE = [11, 0, 0, 0, 7];
 const REPORTED = { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60 };
 const REPORTED_LIMIT = { at: AT, retryAt: AT + 60_000 };
 
-test("TP-2: a pass skips unsafe Devin files and folders, a changed file and a line that is too long", (t) => {
+test("TP-2: a pass skips unsafe Devin files and folders, a changed file and a line that is too long, and counts the other providers", (t) => {
   const w = devinRun(t);
   mkdirSync(w.devin, { mode: 0o700 });
   w.pass();
+  w.addOthers();
   w.log("1234", [line(1), line(2, { model: "m".repeat(5 * 1024) })]);
   fs.chmodSync(w.log("2001", [line(3)]), 0o640);
   fs.linkSync(w.log("2002", [line(4)]), join(w.dataDir, "..", "second-name"));
@@ -412,7 +434,8 @@ test("TP-2: a pass skips unsafe Devin files and folders, a changed file and a li
   }
   assert.equal(swapped, true);
   assert.deepEqual(w.days().get("2026-11-03")?.models.get("devin|swe-test"), USE);
-  assert.deepEqual([report.rows.counted, report.rows.skippedLong], [1, 1]);
+  assert.partialDeepStrictEqual(Object.fromEntries(w.days().get("2026-11-03")?.routes ?? []), OTHER_USE);
+  assert.deepEqual([report.rows.counted, report.rows.skippedLong], [1 + OTHER_ROWS, 1]);
   assert.ok(report.unreadable >= 5, String(report.unreadable));
   assert.deepEqual([report.rows.skipped["devin_unread"], w.signs().uncountedAt], [1, NOW]);
 
@@ -574,14 +597,17 @@ test("TP-4: a reused inode starts at zero, and a Cursor position with the same i
   assert.equal(saved.ledgerGetSubswitch("cursor", dev, ino)?.offset, 5);
 });
 
-test("TP-8: refused counts add no sum and stop no pass", (t) => {
+test("TP-8: refused counts add no sum and stop no pass of any provider", (t) => {
   const w = devinRun(t);
+  w.addOthers();
   w.log("1234", [line(1, { cacheReadTokens: 12, totalTokens: 18 }), line(2, { inputTokens: TOKEN_MAX + 1 }), line(3)]);
   const first = w.pass();
-  assert.deepEqual([first.rows.counted, first.rows.skipped["bad_token"]], [1, 2]);
+  assert.deepEqual([first.rows.counted, first.rows.skipped["bad_token"]], [1 + OTHER_ROWS, 2]);
   w.log("4321", [line(4)]);
   assert.equal(w.pass().rows.counted, 1);
-  assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), USE.map((count) => 2 * count));
+  assert.deepEqual(Object.fromEntries(w.days().get("2026-11-03")?.routes ?? []), {
+    ...OTHER_USE, devin: USE.map((count) => 2 * count),
+  });
 });
 
 test("TP-12: an estimate past the month cap of names stays an estimate", (t) => {
@@ -633,13 +659,14 @@ test("TP-14: a full day adds no sum, and it keeps the limit and the sign", (t) =
   assert.deepEqual(w.signs(), { uncountedAt: AT, limit: REPORTED_LIMIT });
 });
 
-test("TP-19: a damaged Devin dedupe day stops the pass before a write", (t) => {
+test("TP-19: a damaged Devin dedupe day stops the pass for all providers before a write", (t) => {
   const w = devinRun(t);
   w.log("1234", [line(1)]);
   w.pass();
   const name = "devin-dedupe-2026-11-03.json";
   writeFileSync(join(w.dataDir, name), JSON.stringify({ version: 2, entries: { invalid: [] } }), { mode: 0o600 });
   w.log("4321", [line(2, REPORTED)]);
+  w.addOthers();
   const before = w.bytes();
   assert.deepEqual(w.tryPass(), { ok: false, error: { code: "store_corrupt", file: name } });
   assert.deepEqual(w.bytes(), before);

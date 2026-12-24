@@ -368,7 +368,7 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
 // These hashes come from 0.14.0 (5d4f61f), before any changes to the reader.
 test("TP-1: commands and stored files match 0.14.0 without Devin", async (t) => {
   await t.test("Subswitch parent is absent", async (sub) => {
-    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), false));
+    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), false), false);
   });
   await t.test("Subswitch parent is unsafe", async (sub) => {
     assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), true), false);

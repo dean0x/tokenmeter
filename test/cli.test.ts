@@ -5502,7 +5502,7 @@ test("TP-11, TP-25: status, usage and doctor show the Devin use, its signs and t
   assert.equal((await dataOf(w, "doctor")).roots.devin, "scanned");
 });
 
-test("TP-26: an unsafe Devin folder gives a row with the sign in each window, and a missing one gives nothing", async (t) => {
+test("TP-26: an unsafe Devin folder gives a row with the sign in each window and hides no Claude use, and a missing one gives nothing", async (t) => {
   const w = makeWorld(t);
   await collectOk(w);
   const none = await dataOf(w, "status");
@@ -5512,8 +5512,14 @@ test("TP-26: an unsafe Devin folder gives a row with the sign in each window, an
 
   putDevin(w, [{}]);
   chmodSync(devinFolder(w), 0o777);
+  put(claudeFile(w, "sess-a"), claudeLine({
+    id: "a", at: new Date(DEVIN_AT).toISOString(), model: "claude-opus-4-8", input: 10, output: 5,
+  }));
   await collectOk(w);
   const data = await dataOf(w, "status");
+  for (const { providers } of [data.rolling.d1, data.rolling.d7, data.rolling.d30]) {
+    assert.partialDeepStrictEqual(providers.find(({ id }: { id: string }) => id === "claude"), { in: 10, out: 5 });
+  }
   assert.partialDeepStrictEqual(devinLimitOf(data), {
     root: "unsafe", use_d30: { in: 0, out: 0, uncounted: true, estimated: false }, last_limit: null, last_uncounted_at: null,
   });

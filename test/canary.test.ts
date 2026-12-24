@@ -388,15 +388,16 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
 
 const DEVIN_PORT = "48731";
 
-// Text of each kind in each place that a record can hold it. A model name with
-// the shape of a name shows by design, so the names here have a space.
+// A model name with the shape of a name shows by design, so the names here have a space.
+const DEVIN_RECORD = {
+  v: 1, ts: `${FIXTURE_DATE}T09:00:00.000Z`, day: FIXTURE_DATE, runId: `run-${CANARY}`, model: CANARY_TEXT, resolvedModel: CANARY_TEXT,
+  inputTokens: 11, outputTokens: 7, source: "acp", countScope: "prompt", outcome: "end_turn",
+  cwd: `/work/${CANARY}`, prompt: CANARY_TEXT, port: Number(DEVIN_PORT), [CANARY]: { note: CANARY_TEXT },
+};
+
+// Text of each kind in each place that a record can hold it. The last line has no newline.
 function devinCanaryLines(): string {
-  const ts = `${FIXTURE_DATE}T09:00:00.000Z`;
-  const good = {
-    v: 1, ts, day: FIXTURE_DATE, runId: `run-${CANARY}`, model: CANARY_TEXT, resolvedModel: CANARY_TEXT,
-    inputTokens: 11, outputTokens: 7, source: "acp", countScope: "prompt", outcome: "end_turn",
-    cwd: `/work/${CANARY}`, prompt: CANARY_TEXT, port: Number(DEVIN_PORT), [CANARY]: { note: CANARY_TEXT },
-  };
+  const good = DEVIN_RECORD;
   const rows = [
     good,
     { ...good, runId: `limit-${CANARY}`, outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60, message: CANARY_TEXT },
@@ -405,9 +406,14 @@ function devinCanaryLines(): string {
     { ...good, runId: `limit-text-${CANARY}`, outcome: "quota", limitBasis: CANARY, retryAfterSeconds: CANARY },
     { ...good, outcome: CANARY_TEXT },
     { ...good, ts: CANARY_TEXT },
+    { ...good, runId: `old-${CANARY}`, ts: "2026-09-10T09:00:00.000Z", day: "2026-09-10" },
+    { ...good, runId: undefined },
+    { ...good, runId: `estimate-${CANARY}`, source: "estimate", countScope: undefined },
+    { ...good, runId: `long-${CANARY}`, prompt: CANARY_TEXT.repeat(KIB) },
   ];
   // The reader parses only lines that hold "outcome".
-  return [...rows.map((row) => JSON.stringify(row)), `"outcome" ${CANARY}`, `["outcome","${CANARY}"]`, ""].join("\n");
+  return [...rows.map((row) => JSON.stringify(row)), `"outcome" ${CANARY}`, `["outcome","${CANARY}"]`,
+    JSON.stringify({ ...good, runId: `open-${CANARY}` })].join("\n");
 }
 
 test("TP-28: no text, run ID, port or path of a Devin record is stored or printed", async (t) => {
@@ -415,39 +421,69 @@ test("TP-28: no text, run ID, port or path of a Devin record is stored or printe
   for (const root of [w.claude, w.codex]) mkdirSync(assertGuarded(root), { recursive: true });
   const cache = w.sb.env.XDG_CACHE_HOME;
   assert.ok(cache !== undefined);
-  const file = join(cache, "subswitch", "devin-usage", DEVIN_PORT, "devin-usage.jsonl");
-  mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
-  plant(file, devinCanaryLines(), NOW - HOUR_MS);
-  chmodSync(file, 0o600);
+  const devin = join(cache, "subswitch", "devin-usage");
+  const file = join(devin, DEVIN_PORT, "devin-usage.jsonl");
+  const plantDevin = (path: string, text: string): void => {
+    mkdirSync(dirname(assertGuarded(path)), { recursive: true, mode: 0o700 });
+    plant(path, text, NOW - HOUR_MS);
+    chmodSync(path, 0o600);
+  };
+  const oneLine = (runId: string): string => `${JSON.stringify({ ...DEVIN_RECORD, runId })}\n`;
+  plantDevin(file, devinCanaryLines());
+  plantDevin(join(devin, DEVIN_PORT, "devin-usage.1.jsonl"), oneLine(`rotated-${CANARY}`));
+  plantDevin(join(devin, CANARY, "devin-usage.jsonl"), oneLine(`folder-${CANARY}`));
+  plant(join(w.claude, "-work-proj", "sess-devin.jsonl"), `${JSON.stringify({
+    type: "assistant", timestamp: DEVIN_RECORD.ts, cwd: `/work/${CANARY}`, requestId: `req_${CANARY}`,
+    message: { id: `msg_devin_${CANARY}`, model: CANARY_TEXT, content: CANARY_TEXT, usage: { input_tokens: 11, output_tokens: 7 } },
+  })}\n`, NOW - HOUR_MS);
   const assertNoDevinDetail = (text: string, where: string): void => {
     assertCleanText(text, where);
     assert.doesNotMatch(text, new RegExp(`\\b${DEVIN_PORT}\\b|devin-usage`), `${where}: port or file name`);
     assert.equal(text.includes(cache), false, `${where}: path`);
   };
-  for (const step of jsonSteps(w)) {
-    const run = await runHere(w, step);
-    assert.equal(run.code, 0, `${step.name}: ${run.stdout.slice(0, 200)}`);
-    assertNoDevinDetail(run.stdout, `${step.name}: stdout`);
-    assert.equal(run.stderr, "", `${step.name}: stderr`);
+  const assertCleanRun = (name: string, run: Output, code: number): void => {
+    assert.equal(run.code, code, `${name}: ${run.stdout.slice(0, 200)}`);
+    assertNoDevinDetail(run.stdout, `${name}: stdout`);
+    assert.equal(run.stderr, "", `${name}: stderr`);
     for (const stored of filesUnder(w.sb.dataDir)) {
-      const name = relative(w.sb.dataDir, stored);
-      assertNoDevinDetail(name, `${step.name}: file name`);
-      assertNoDevinDetail(readFileSync(stored, "utf8"), `${step.name}: ${name}`);
+      const storedName = relative(w.sb.dataDir, stored);
+      assertNoDevinDetail(storedName, `${name}: file name`);
+      assertNoDevinDetail(readFileSync(stored, "utf8"), `${name}: ${storedName}`);
     }
+  };
+  const steps = [
+    ...jsonSteps(w),
+    { name: "sessions", args: ["sessions"], stdin: "" },
+    { name: "sessions table", args: ["sessions", "--format", "table"], stdin: "" },
+  ];
+  for (const step of steps) {
+    const run = await runHere(w, step);
+    assertCleanRun(step.name, run, 0);
     if (step.name === "collect") {
       const counters = countersOf(run.stdout);
       assert.equal(asRow(counters.roots)?.devin, "scanned");
-      assert.deepEqual(counters.skipped, { devin_no_scope: 1, bad_token: 1, bad_field: 1, bad_time: 1 });
-      assert.deepEqual([counters.counted, counters.bad_json, counters.not_object], [3, 1, 1]);
+      assert.deepEqual(counters.skipped, { devin_no_scope: 1, bad_token: 1, bad_field: 1, bad_time: 1, devin_port: 1, devin_route: 1 });
+      // Counted: the first record, the two limits, the one with no run ID, the estimate and the rotated file.
+      assert.deepEqual([counters.counted, counters.before_horizon, counters.skipped_long, counters.bad_json, counters.not_object], [6, 1, 1, 1, 1]);
     }
     if (step.name === "status") {
       const limits = asRow(jsonObject(run.stdout).data)?.limits;
       assert.ok(Array.isArray(limits));
       assert.partialDeepStrictEqual(limits.find((row) => asRow(row)?.id === "devin"), {
-        use_d30: { in: 33, out: 21, uncounted: true }, last_limit: { retry_at: NOW - 3 * HOUR_MS + 60_000 },
+        use_d30: { in: 66, out: 42, uncounted: true, estimated: true }, last_limit: { retry_at: NOW - 3 * HOUR_MS + 60_000 },
       });
     }
   }
+  assertCleanRun("statusline", runChild(["statusline"], w.sb.env, statuslineJson(false), [clockAt(NOW)]), 0);
+  assertNoDevinDetail(JSON.stringify(readHud(BIN, () => ok(null), { env: w.sb.env, deps: DEPS })), "hud");
+
+  // A new record makes the next pass read the dedupe file of its day, and that file is damaged.
+  const damaged = `devin-dedupe-${FIXTURE_DATE}.json`;
+  writeFileSync(join(w.sb.dataDir, damaged), JSON.stringify({ version: 2, entries: { invalid: [] } }));
+  plantDevin(join(devin, "48732", "devin-usage.jsonl"), oneLine(`late-${CANARY}`));
+  const stopped = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
+  assertCleanRun("collect that stops", stopped, 1);
+  assert.partialDeepStrictEqual(jsonObject(stopped.stdout).error, { code: "store_corrupt" });
 });
 
 function plantMadeSessions(w: World, repo: string): string {
