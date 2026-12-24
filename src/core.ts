@@ -507,12 +507,21 @@ export function sanitizeModel(value: unknown): string {
   return typeof value === "string" && MODEL_PATTERN.test(value) ? value : "other";
 }
 
+// The model names that Subswitch writes for its own providers. An email address or a path does not fit.
+const SUBSWITCH_MODEL_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${MODEL_NAME_MAX - 1}}$`);
+
+export function isSubswitchModel(value: unknown): value is string {
+  return typeof value === "string" && SUBSWITCH_MODEL_PATTERN.test(value);
+}
+
 const FAMILY_DATE_SUFFIX = /-\d{4}(?:\d{4})?$/;
 const CURSOR_EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
 const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-k3.1-pro"]]);
 
 /** D3: Normalize the view name without a change to the stored model name. */
 export function familyOf(route: string, model: string): string {
+  // Older versions stored Cursor names with no check for an address or a path.
+  if (route === "cursor" && !isSubswitchModel(model)) return "other";
   const lower = model.toLowerCase();
   const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
   const name =

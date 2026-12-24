@@ -24,7 +24,7 @@ interface ProviderJson extends TotalJson {
   readonly id: ProviderId;
   readonly cache_hit_rate: number | null;
   // Only the Devin entry has these signs: the sum holds an estimate or can hold
-  // one, and the use of a prompt is not in the sum or only in part.
+  // one, and the sum can be too low.
   readonly estimated?: boolean;
   readonly uncounted?: boolean;
 }
@@ -57,6 +57,9 @@ export interface RollingInput {
   readonly collect: { readonly state: CollectState };
   // The Devin folder as the last collect found it. Absent: no folder.
   readonly devinRoot?: RootState | undefined;
+  // The last collect could not read all of the Devin folder. It is not known which
+  // days the rest holds.
+  readonly devinUnread?: boolean;
 }
 
 function addProxyDay(providers: Map<ProviderId, number[]>, day: DayTotals): void {
@@ -85,15 +88,16 @@ function hasDevin(rows: DayRows, dates: readonly string[], root: RootState | und
   return root !== undefined || rows.hasMark("devin") || dates.some((date) => rows.get(date)?.routes.has("devin"));
 }
 
-export function rollingOf({ rows, zone, nowMs, collect, devinRoot }: RollingInput): RollingJson {
+export function rollingOf({ rows, zone, nowMs, collect, devinRoot, devinUnread = false }: RollingInput): RollingJson {
   const { today, dates } = datesInHorizon(rows, zone, nowMs);
   const first = dates[0];
   const cutThrough = rows.cutThrough;
-  const { uncountedAt } = rows.timesOf("devin", nowMs);
-  const uncountedDate = uncountedAt === null ? null : localDateOf(zone, uncountedAt);
+  const { uncountedAt, cacheUnknownAt } = rows.timesOf("devin", nowMs);
+  const devinFault = devinRoot === "unsafe" || devinUnread;
   const ids = hasDevin(rows, dates, devinRoot) ? PROVIDER_IDS : PROVIDER_IDS.filter((id) => id !== "devin");
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
+    const holds = (at: number | null): boolean => at !== null && localDateOf(zone, at) >= start;
     const sum = newSum();
     const proxy = new Map<ProviderId, number[]>();
     for (const date of dates) {
@@ -111,8 +115,10 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot }: RollingInpu
       const counts = totalJson(columns);
       const entry = { id, ...counts, cache_hit_rate: counts.in === 0 ? null : counts.raw.cache_read / counts.in };
       if (id !== "devin") return entry;
-      const uncounted = devinRoot === "unsafe" || (uncountedDate !== null && uncountedDate >= start);
-      return { ...entry, estimated: sum.devinEstimated, uncounted };
+      return {
+        ...entry, cache_hit_rate: holds(cacheUnknownAt) ? null : entry.cache_hit_rate,
+        estimated: sum.devinEstimated, uncounted: devinFault || holds(uncountedAt),
+      };
     });
     // Route rows keep the full count even when retained model rows omit use.
     const total = zeroColumns();
@@ -157,7 +163,7 @@ type ProviderLimitJson = Pick<Availability, "last_good_at"> & {
   readonly windows: readonly ProviderWindowJson[];
 } & ({ readonly state: "known"; readonly reason: null } | { readonly state: "unknown"; readonly reason: NonNullable<Availability["reason"]> });
 
-// Devin gives no percent of its limit. No field says that a limit applies now.
+// The record has no percent of the limit. No field says that a limit applies now.
 interface DevinLimitJson {
   readonly id: "devin";
   readonly has_limit: true;

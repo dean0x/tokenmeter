@@ -128,14 +128,17 @@ export interface DayMark extends Readonly<Record<string, unknown>> {
 }
 
 // What a mark can say about its route, apart from the counts. The file has them as
-// `last_uncounted_at`, `limit_at` and `limit_retry_at`, in epoch milliseconds or null.
+// `last_uncounted_at`, `cache_unknown_at`, `limit_at` and `limit_retry_at`, in epoch
+// milliseconds or null.
 export interface RouteTimes {
-  // The last prompt whose use is not in the sums, or only in part.
+  // The last time for which the use is possibly not in full in the sums.
   readonly uncountedAt: number | null;
+  // The last prompt in the sums whose record does not give its cache reads for sure.
+  readonly cacheUnknownAt: number | null;
   readonly limit: ReportedLimit | null;
 }
 
-export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, limit: null };
+export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null, limit: null };
 
 function checkedTime(value: unknown, nowMs: number): number | null {
   const time = sanitizeEpochMs(value, nowMs);
@@ -143,10 +146,14 @@ function checkedTime(value: unknown, nowMs: number): number | null {
 }
 
 // Each time stands alone: one that is not valid reads as absent.
-function checkedTimes(uncountedAt: unknown, limitAt: unknown, retryAt: unknown, nowMs: number): RouteTimes {
+function checkedTimes(
+  { uncountedAt, cacheUnknownAt, limitAt, retryAt }: Readonly<Record<"uncountedAt" | "cacheUnknownAt" | "limitAt" | "retryAt", unknown>>,
+  nowMs: number,
+): RouteTimes {
   const at = checkedTime(limitAt, nowMs);
   return {
     uncountedAt: checkedTime(uncountedAt, nowMs),
+    cacheUnknownAt: checkedTime(cacheUnknownAt, nowMs),
     limit: at === null ? null : { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null },
   };
 }
@@ -158,9 +165,16 @@ function newerLimit(a: ReportedLimit | null, b: ReportedLimit | null): ReportedL
   return (a.retryAt ?? 0) >= (b.retryAt ?? 0) ? a : b;
 }
 
+function laterTime(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? a ?? b : Math.max(a, b);
+}
+
 export function mergeTimes(a: RouteTimes, b: RouteTimes): RouteTimes {
-  const uncountedAt = Math.max(a.uncountedAt ?? 0, b.uncountedAt ?? 0);
-  return { uncountedAt: uncountedAt === 0 ? null : uncountedAt, limit: newerLimit(a.limit, b.limit) };
+  return {
+    uncountedAt: laterTime(a.uncountedAt, b.uncountedAt),
+    cacheUnknownAt: laterTime(a.cacheUnknownAt, b.cacheUnknownAt),
+    limit: newerLimit(a.limit, b.limit),
+  };
 }
 
 export class DayRows {
@@ -204,7 +218,10 @@ export class DayRows {
     const mark = this.#marks.get(route);
     if (mark === undefined) return NO_ROUTE_TIMES;
     const own = (field: string): unknown => (Object.hasOwn(mark, field) ? mark[field] : undefined);
-    return checkedTimes(own("last_uncounted_at"), own("limit_at"), own("limit_retry_at"), nowMs);
+    return checkedTimes({
+      uncountedAt: own("last_uncounted_at"), cacheUnknownAt: own("cache_unknown_at"),
+      limitAt: own("limit_at"), retryAt: own("limit_retry_at"),
+    }, nowMs);
   }
 
   // Adds new times to the mark of a route. False when the route has no mark to hold them.
@@ -212,11 +229,13 @@ export class DayRows {
     const mark = this.#marks.get(route);
     if (mark === undefined) return false;
     const saved = this.timesOf(route, nowMs);
-    const added = checkedTimes(times.uncountedAt, times.limit?.at, times.limit?.retryAt, nowMs);
-    const { uncountedAt, limit } = mergeTimes(saved, added);
-    if (uncountedAt === saved.uncountedAt && limit?.at === saved.limit?.at && limit?.retryAt === saved.limit?.retryAt) return true;
+    const added = checkedTimes({ ...times, limitAt: times.limit?.at, retryAt: times.limit?.retryAt }, nowMs);
+    const { uncountedAt, cacheUnknownAt, limit } = mergeTimes(saved, added);
+    if (uncountedAt === saved.uncountedAt && cacheUnknownAt === saved.cacheUnknownAt &&
+        limit?.at === saved.limit?.at && limit?.retryAt === saved.limit?.retryAt) return true;
     this.#marks.set(route, {
-      ...mark, last_uncounted_at: uncountedAt, limit_at: limit?.at ?? null, limit_retry_at: limit?.retryAt ?? null,
+      ...mark, last_uncounted_at: uncountedAt, cache_unknown_at: cacheUnknownAt,
+      limit_at: limit?.at ?? null, limit_retry_at: limit?.retryAt ?? null,
     });
     this.#dirty = true;
     return true;

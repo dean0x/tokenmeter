@@ -240,6 +240,11 @@ test("TP-16: only the Cursor route drops a final effort token", () => {
   assert.equal(familyOf("future2", "gpt-5.2-high"), "gpt-5.2-high");
 });
 
+test("a Cursor name with the shape of an address or a path has the family other", () => {
+  for (const name of ["name@example.invalid", "work/project", "work:project"]) assert.equal(familyOf("cursor", name), "other", name);
+  assert.equal(familyOf("proxy", "vendor/model"), "model");
+});
+
 test("TP-16: Cursor keeps Codex max as part of the family name", () => {
   assert.equal(familyOf("cursor", "gpt-5.1-codex-max-high"), "gpt-5.1-codex-max");
   assert.equal(familyOf("cursor", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");

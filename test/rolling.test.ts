@@ -412,7 +412,7 @@ test("TP-42: rolling adds relay and direct Kimi use once each", () => {
 // ---------------------------------------------------------------------------
 
 const DAY_MS = 24 * HOUR_MS;
-const NO_TIMES: RouteTimes = { uncountedAt: null, limit: null };
+const NO_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null, limit: null };
 
 function devinRows(times: RouteTimes = NO_TIMES): DayRows {
   const rows = new DayRows(new Map<string, DayMark>([["devin", { cutThrough: null }]]));
@@ -455,14 +455,27 @@ test("TP-11: a day that lost Devin names at its cap can hold an estimate", () =>
 test("TP-13: a prompt with no known count sets the sign only in the windows that hold its local date", () => {
   // 03:00 UTC is still the day before in New York.
   const sixDaysAgo = Date.parse("2026-11-26T03:00:00Z");
-  assert.deepEqual(devinSigns(devinRows({ uncountedAt: sixDaysAgo, limit: null })).map(({ uncounted }) => uncounted), [false, true, true]);
-  assert.deepEqual(devinSigns(devinRows({ uncountedAt: sixDaysAgo - DAY_MS, limit: null })).map(({ uncounted }) => uncounted), [false, false, true]);
+  assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo })).map(({ uncounted }) => uncounted), [false, true, true]);
+  assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo - DAY_MS })).map(({ uncounted }) => uncounted), [false, false, true]);
   assert.deepEqual(devinSigns(devinRows()).map(({ uncounted }) => uncounted), [false, false, false]);
   assert.deepEqual(devinSigns(new DayRows(), "unsafe").map(({ uncounted }) => uncounted), [true, true, true]);
 });
 
+test("the Devin cache rate is null only in the windows with a record that does not give its cache reads", () => {
+  const rows = devinRows({ ...NO_TIMES, cacheUnknownAt: NOW - 3 * DAY_MS });
+  rows.add(TODAY, "devin", "swe", [6, 0, 0, 2, 1], 1);
+  rows.add(TODAY, "cursor", "auto", [6, 0, 0, 2, 1], 1);
+  const { d1, d7, d30 } = rolling(rows);
+  const rates = (id: string) => [d1, d7, d30].map(({ providers }) => providers.find((entry) => entry.id === id)?.cache_hit_rate);
+  assert.deepEqual(rates("devin"), [0.25, null, null]);
+  assert.deepEqual(rates("cursor"), [0.25, 0.25, 0.25]);
+  const zero = devinRows();
+  zero.add(TODAY, "devin", "swe", [6, 0, 0, 0, 1], 1);
+  assert.equal(rolling(zero).d1.providers.find(({ id }) => id === "devin")?.cache_hit_rate, 0);
+});
+
 test("TP-25: a limit before the first prompt gives the full Devin row, and no Devin gives no row", () => {
-  const times: RouteTimes = { uncountedAt: null, limit: { at: NOW - HOUR_MS, retryAt: NOW } };
+  const times: RouteTimes = { ...NO_TIMES, limit: { at: NOW - HOUR_MS, retryAt: NOW } };
   const rows = devinRows(times);
   const input = { ...EMPTY_LIMITS, devin: { root: "scanned", times } } as const;
   assert.deepEqual(limitsOf([], QUOTAS, rolling(rows, { state: "ok" }, "scanned"), input), [{

@@ -5521,6 +5521,21 @@ test("TP-26: an unsafe Devin folder gives a row with the sign in each window, an
   assert.equal((await dataOf(w, "doctor")).roots.devin, "unsafe");
 });
 
+test("a Devin file that collect cannot read sets the sign in each window until it is repaired", async (t) => {
+  const w = makeWorld(t);
+  putDevin(w, [{}]);
+  const file = join(devinFolder(w), "1234", "devin-usage.jsonl");
+  for (const [mode, input, uncounted] of [[0o600, 11, false], [0o640, 11, true], [0o600, 11, false]] as const) {
+    chmodSync(file, mode);
+    await collectOk(w);
+    for (const command of ["status", "usage"]) {
+      const data = await dataOf(w, command);
+      assert.deepEqual(devinWindows(data), Array(3).fill([input, 7, false, uncounted]), command);
+      assert.partialDeepStrictEqual(devinLimitOf(data), { root: "ok", use_d30: { uncounted }, last_uncounted_at: null });
+    }
+  }
+});
+
 test("TP-27: with a damaged days file, the Devin row stays with null use and null times", async (t) => {
   const w = makeWorld(t);
   putDevin(w, [{ outcome: "quota", limitBasis: "reported" }]);

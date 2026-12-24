@@ -97,6 +97,13 @@ test("TP-36: collect sums measured and estimated usage from two ports by model a
   assert.deepEqual([report.rows.counted, report.rows.cursorEstimates, report.rows.skipped.cursor_error, report.rows.badJson], [3, 1, 2, 0]);
 });
 
+test("a Cursor model name with the shape of an address or a path is stored as other", (t) => {
+  const w = cursorRun(t);
+  w.log("1234", usageLine(1, { model: "name@example.invalid" }) + usageLine(2, { model: "work/project" }));
+  assert.equal(w.pass().rows.counted, 2);
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).keys()], [bucketKey(slotOf(LIVE), "cursor", "other", UNKNOWN_FOLDER)]);
+});
+
 test("TP-37: the same run counts once in totals and the family view", (t) => {
   const w = cursorRun(t);
   const [transcript, usage] = readFileSync(join(import.meta.dirname, "fixtures", "cursor-same-run.jsonl"), "utf8").split("\n");

@@ -997,18 +997,18 @@ test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cu
 
 test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a later limit replaces it", (t) => {
   const limitMs = NOW - HOUR_MS;
-  const absent = { uncountedAt: null, limit: null };
+  const absent = { uncountedAt: null, cacheUnknownAt: null, limit: null };
   for (const [times, expected] of [
     ['"last_uncounted_at":9e15,"limit_at":9e15,"limit_retry_at":9e15', absent],
     [`"last_uncounted_at":${NOW + 2 * MINUTE_MS},"limit_at":${NOW + 2 * MINUTE_MS}`, absent],
     ['"last_uncounted_at":"soon","limit_at":"soon","limit_retry_at":"soon"', absent],
     ['"last_uncounted_at":-1,"limit_at":-1,"limit_retry_at":-1', absent],
     [`"__proto__":{"last_uncounted_at":${limitMs},"limit_at":${limitMs}}`, absent],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs}`, { uncountedAt: null, limit: { at: limitMs, retryAt: null } }],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + 1500}`, { uncountedAt: null, limit: { at: limitMs, retryAt: null } }],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS + 1000}`, { uncountedAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + 1500}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS + 1000}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
     [`"last_uncounted_at":true,"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS}`,
-      { uncountedAt: null, limit: { at: limitMs, retryAt: limitMs + DAY_MS } }],
+      { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: limitMs + DAY_MS } }],
   ] as const) {
     const w = makeWorld(t);
     writeFileSync(join(w.data, DAYS_FILE), `{"version":2,"marks":{"devin":{"cutThrough":null,${times}}},"days":{}}`, { mode: 0o600 });
@@ -1017,8 +1017,8 @@ test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a l
 
     const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
     const limit = { at: limitMs + MINUTE_MS, retryAt: limitMs + 2 * MINUTE_MS };
-    store.noteTimes("devin", { uncountedAt: null, limit });
+    store.noteTimes("devin", { uncountedAt: null, cacheUnknownAt: null, limit });
     must(store.flush());
-    assert.deepEqual(dayRows(w).timesOf("devin", NOW), { uncountedAt: null, limit }, times);
+    assert.deepEqual(dayRows(w).timesOf("devin", NOW), { uncountedAt: null, cacheUnknownAt: null, limit }, times);
   }
 });

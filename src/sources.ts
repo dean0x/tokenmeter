@@ -22,6 +22,7 @@ import {
   err,
   folderKey as toFolderKey,
   isLimitRetry,
+  isSubswitchModel,
   ok,
   quotaPoint,
   rawTokens,
@@ -233,6 +234,12 @@ function readSubswitchEnvelope(row: Row, nowMs: number): Result<number, SkipReas
   return at;
 }
 
+// The first name that can be a model name, with room for the suffix.
+function subswitchModel(names: readonly unknown[], suffix = ""): string {
+  const name = names.find((value): value is string => isSubswitchModel(value) && value.length + suffix.length <= MODEL_NAME_MAX);
+  return `${name ?? "other"}${suffix}`;
+}
+
 // ---------------------------------------------------------------------------
 // Cursor
 // ---------------------------------------------------------------------------
@@ -282,7 +289,7 @@ export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, Ski
 
   return ok({
     at: at.value,
-    model: sanitizeModel(ownField(row, "model")),
+    model: subswitchModel([ownField(row, "model")]),
     runId: readId(ownField(row, "runId")),
     basis,
     outcome,
@@ -305,23 +312,16 @@ export interface DevinEntry {
   // Null when the record adds no sum.
   readonly tokens: TokenRecord | null;
   // Why a record with use adds no sum.
-  readonly skip: "devin_no_scope" | "devin_error" | "bad_token" | null;
+  readonly skip: "bad_field" | "devin_no_scope" | "devin_error" | "bad_token" | null;
   // True when the stored sum can miss use of this prompt.
   readonly uncounted: boolean;
+  // True when the sum has this prompt, but its record does not give the cache reads for sure.
+  readonly cacheUnknown: boolean;
   readonly limit: ReportedLimit | null;
 }
 
 const DEVIN_OUTCOMES: readonly unknown[] = ["end_turn", "max_tokens", "refusal", "cancelled", "error", "quota"];
-// The character rule of the writer. It has no ":", so a measured name cannot end with ESTIMATE_SUFFIX.
-const DEVIN_MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DEVIN_OPTIONAL_COUNTS = ["cacheReadTokens", "cacheWriteTokens", "thoughtTokens", "totalTokens"] as const;
-
-function devinModel(row: Row, suffix: string): string {
-  const names = [ownField(row, "resolvedModel"), ownField(row, "model")];
-  const name = names.find((value): value is string =>
-    typeof value === "string" && value.length + suffix.length <= MODEL_NAME_MAX && DEVIN_MODEL.test(value));
-  return `${name ?? "other"}${suffix}`;
-}
 
 function devinLimit(row: Row, at: number): ReportedLimit | null {
   if (ownField(row, "outcome") !== "quota" || ownField(row, "limitBasis") !== "reported") return null;
@@ -331,18 +331,22 @@ function devinLimit(row: Row, at: number): ReportedLimit | null {
 }
 
 // It is not known if the input holds the cache. The total decides; without it,
-// a cache above the input cannot be a part of the input.
+// a cache above the input cannot be a part of the input. A total that fits no case
+// can be use that the sum does not have.
 function devinInput(input: number, output: number, cache: number, total: number | null): { readonly input: number; readonly sure: boolean } {
-  if (cache === 0) return { input, sure: true };
-  if (total === input + output) return { input: input - cache, sure: true };
-  if (total === input + output + cache || cache > input) return { input, sure: true };
-  return { input: input - cache, sure: false };
+  const sum = input + output;
+  if (cache === 0) return { input, sure: total === null || total <= sum };
+  if (total === sum) return { input: input - cache, sure: true };
+  if (total === sum + cache) return { input, sure: true };
+  return cache > input ? { input, sure: total === null } : { input: input - cache, sure: false };
 }
 
 interface DevinCounts {
   readonly tokens: TokenRecord;
-  // False when an optional count is not valid, or when the cache rule cannot decide.
+  // False when an optional count is not valid, when the cache rule cannot decide, or
+  // when the record has more thought tokens than output.
   readonly complete: boolean;
+  readonly cacheUnknown: boolean;
 }
 
 function readDevinCounts(row: Row): Result<DevinCounts, "bad_token"> {
@@ -359,12 +363,13 @@ function readDevinCounts(row: Row): Result<DevinCounts, "bad_token"> {
     if (count.ok) optional[name] = count.value;
     else complete = false;
   }
-  const { cacheReadTokens: cacheRead = 0, cacheWriteTokens: cacheWrite = 0, totalTokens = null } = optional;
+  const { cacheReadTokens: cacheRead = 0, cacheWriteTokens: cacheWrite = 0, thoughtTokens = 0, totalTokens = null } = optional;
   const own = devinInput(input.value, output.value, cacheRead + cacheWrite, totalTokens);
   const checked = sanitizeTokens(own.input);
   if (!checked.ok) return checked;
   const tokens = { input: checked.value, cacheWrite5m: cacheWrite, cacheWrite1h: 0, cacheRead, output: output.value };
-  return ok({ tokens, complete: complete && own.sure });
+  const sure = complete && own.sure && thoughtTokens <= output.value;
+  return ok({ tokens, complete: sure, cacheUnknown: !sure || optional.cacheReadTokens === undefined });
 }
 
 // A record with a good envelope always gives an entry, so that counts that
@@ -375,23 +380,26 @@ export function parseDevinRow(row: Row, nowMs: number): Result<DevinEntry, SkipR
   const at = envelope.value;
   const source = ownField(row, "source");
   const outcome = ownField(row, "outcome");
-  if ((source !== "acp" && source !== "estimate") || !DEVIN_OUTCOMES.includes(outcome)) return err("bad_field");
+  const known = (source === "acp" || source === "estimate") && DEVIN_OUTCOMES.includes(outcome);
 
   const entry = {
     at,
     runId: readId(ownField(row, "runId")),
-    model: devinModel(row, source === "estimate" ? ESTIMATE_SUFFIX : ""),
+    // The character rule has no ":", so a measured name cannot end with ESTIMATE_SUFFIX.
+    model: subswitchModel([ownField(row, "resolvedModel"), ownField(row, "model")], source === "estimate" ? ESTIMATE_SUFFIX : ""),
     requestedModel: sanitizeModel(ownField(row, "model")),
-    limit: devinLimit(row, at),
+    limit: known ? devinLimit(row, at) : null,
   };
-  const refuse = (skip: DevinEntry["skip"]): Result<DevinEntry, never> => ok({ ...entry, tokens: null, skip, uncounted: true });
+  const refuse = (skip: DevinEntry["skip"]): Result<DevinEntry, never> =>
+    ok({ ...entry, tokens: null, skip, uncounted: true, cacheUnknown: false });
+  if (!known) return refuse("bad_field");
   if (source === "acp" && ownField(row, "countScope") !== "prompt") return refuse("devin_no_scope");
   const counts = readDevinCounts(row);
   if (!counts.ok) return refuse(counts.error);
-  const { tokens, complete } = counts.value;
-  if (rawTokens(tokens) === 0) return ok({ ...entry, tokens: null, skip: null, uncounted: !complete });
+  const { tokens, complete, cacheUnknown } = counts.value;
+  if (rawTokens(tokens) === 0) return ok({ ...entry, tokens: null, skip: null, uncounted: !complete, cacheUnknown: false });
   if (source === "estimate" && (outcome === "error" || outcome === "quota")) return refuse("devin_error");
-  return ok({ ...entry, tokens, skip: null, uncounted: !complete });
+  return ok({ ...entry, tokens, skip: null, uncounted: !complete, cacheUnknown });
 }
 
 // ---------------------------------------------------------------------------

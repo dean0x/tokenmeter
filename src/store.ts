@@ -690,7 +690,7 @@ function rowDigest(raw: Uint8Array): string {
 
 // One record of a Subswitch route that counts.
 export type SubswitchUse = Pick<CursorEntry, "at" | "model" | "runId" | "tokens">;
-type LocalOutcome = "added" | "skipped" | "day_full" | "stored_reply";
+type LocalOutcome = "added" | "skipped" | "day_full" | "no_room" | "stored_reply";
 
 function subswitchEntry(entry: SubswitchUse): DedupeEntry {
   const { input, cacheWrite5m, cacheWrite1h, cacheRead, output } = entry.tokens;
@@ -999,8 +999,7 @@ export class Store {
   // An older version stored Devin replies as proxy use. That use stays, so a date
   // with such a row for the requested model gets no Devin sum.
   backfillDevin(port: number, raw: Uint8Array, use: SubswitchUse, requestedModel: string): LocalOutcome {
-    const date = this.#backfillDate("devin", slotOf(use.at));
-    if (date === null) return "skipped";
+    const date = localDateOf(this.#zone, use.at);
     if (this.#days.get(date)?.models.has(`proxy|${requestedModel}`)) return "stored_reply";
     return this.#backfillLocal("devin", runKey(port, raw, use.runId), subswitchEntry(use));
   }
@@ -1018,7 +1017,7 @@ export class Store {
       this.#backfillCut = true;
       return "day_full";
     }
-    if (!this.#hasKeyRoom()) return "skipped";
+    if (!this.#hasKeyRoom()) return "no_room";
     if (keys === undefined) days.set(day, new Set([key]));
     else keys.add(key);
     this.#oldLocalCount += 1;
@@ -1057,8 +1056,8 @@ export class Store {
 
   // Holds times of a route until the flush, which puts them in its mark in the
   // same commit as the counts and the offsets.
-  noteTimes(route: SubswitchRoute, times: RouteTimes): void {
-    this.#newTimes.set(route, mergeTimes(this.#newTimes.get(route) ?? NO_ROUTE_TIMES, times));
+  noteTimes(route: SubswitchRoute, times: Partial<RouteTimes>): void {
+    this.#newTimes.set(route, mergeTimes(this.#newTimes.get(route) ?? NO_ROUTE_TIMES, { ...NO_ROUTE_TIMES, ...times }));
   }
 
   // --- ledger ---
@@ -1077,6 +1076,18 @@ export class Store {
     if (before !== undefined && ("unread" in before || sameLedgerEntry(before, entry))) return;
     this.#ledger.set(fileKey, entry);
     this.#ledgerDirty = true;
+  }
+
+  // The next scan reads each file of the route from its start. The dedupe days keep
+  // the counts, so only the signs of rows that did not count come back.
+  ledgerRestart(route: SubswitchRoute): void {
+    for (const [key, entry] of [...this.#ledger]) {
+      if ("unread" in entry || entry.provider !== route || entry.offset === 0) continue;
+      const restarted = { ...entry, offset: 0 };
+      this.#ledger.set(key, restarted);
+      this.#savedSubswitch.set(subswitchIdentity(route, entry.dev, entry.ino), restarted);
+      this.#ledgerDirty = true;
+    }
   }
 
   // Drops the entries of one provider that are not in `keep`. Returns how many.

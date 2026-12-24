@@ -60,8 +60,7 @@ test("TP-5: each fixture line gives its row of the record table", () => {
       return;
     }
     const { model, skip, uncounted, limit } = result.value;
-    seen.push([model, columnsOf(result.value), skip, uncounted, limit === null ? null : limit.retryAt]);
-    if (limit !== null) assert.equal(limit.at, AT);
+    seen.push([model, columnsOf(result.value), skip, uncounted, limit]);
   }));
 
   const use = [11, 0, 0, 0, 7];
@@ -74,14 +73,14 @@ test("TP-5: each fixture line gives its row of the record table", () => {
     ["swe-test:estimate", use, null, false, null],
     ["swe-test:estimate", null, "devin_error", true, null],
     ["swe-test", use, null, false, null],
-    ["swe-test:estimate", null, "devin_error", true, AT + 1000],
-    ["swe-test", use, null, false, AT + 86_400_000],
+    ["swe-test:estimate", null, "devin_error", true, { at: AT, retryAt: AT + 1000 }],
+    ["swe-test", use, null, false, { at: AT, retryAt: AT + 86_400_000 }],
     ["swe-test:estimate", null, null, false, null],
     ["swe-test:estimate", null, null, false, null],
-    ["swe-test", null, "bad_token", true, null],
+    ["swe-test", null, "bad_token", true, { at: AT, retryAt: null }],
     ["swe-test", null, null, false, null],
-    "bad_field",
-    "bad_field",
+    ["swe-test", null, "bad_field", true, null],
+    ["swe-test", null, "bad_field", true, null],
     ["other", use, null, false, null],
     "bad_field",
   ]);
@@ -96,7 +95,7 @@ test("TP-5, TP-15: an inherited field reads as absent", () => {
   assert.equal(inherit("limitBasis", "reported", { outcome: "quota" }).limit, null);
   for (const field of ["source", "outcome"]) {
     const { [field]: value, ...own } = BASE;
-    assert.deepEqual(parseDevinRow(Object.assign(Object.create({ [field]: value }), own), NOW), { ok: false, error: "bad_field" }, field);
+    assert.equal(must(parseDevinRow(Object.assign(Object.create({ [field]: value }), own), NOW)).skip, "bad_field", field);
   }
 });
 
@@ -113,8 +112,12 @@ test("TP-5: a record with a bad envelope gives no entry", () => {
 
 test("TP-7: each case of the cache rule gives its columns, and thought tokens are never added", () => {
   for (const [name, patch, columns, uncounted] of [
-    ["no cache", { thoughtTokens: 90 }, [11, 0, 0, 0, 7], false],
-    ["the total holds the cache in the input", { cacheReadTokens: 5, cacheWriteTokens: 3, totalTokens: 18, thoughtTokens: 90 }, [3, 3, 0, 5, 7], false],
+    ["no cache", { thoughtTokens: 7 }, [11, 0, 0, 0, 7], false],
+    ["more thought tokens than output", { thoughtTokens: 90 }, [11, 0, 0, 0, 7], true],
+    ["no cache and a total of the sum", { totalTokens: 18 }, [11, 0, 0, 0, 7], false],
+    ["no cache and a total above the sum", { totalTokens: 108 }, [11, 0, 0, 0, 7], true],
+    ["a cache above the input and a total that fits no case", { cacheReadTokens: 12, totalTokens: 99 }, [11, 0, 0, 12, 7], true],
+    ["the total holds the cache in the input", { cacheReadTokens: 5, cacheWriteTokens: 3, totalTokens: 18, thoughtTokens: 7 }, [3, 3, 0, 5, 7], false],
     ["the total adds the cache", { cacheReadTokens: 5, cacheWriteTokens: 3, totalTokens: 26 }, [11, 3, 0, 5, 7], false],
     ["no total and a cache above the input", { cacheReadTokens: 12 }, [11, 0, 0, 12, 7], false],
     ["no total and a cache in the input", { cacheReadTokens: 11 }, [0, 0, 0, 11, 7], true],
@@ -124,6 +127,15 @@ test("TP-7: each case of the cache rule gives its columns, and thought tokens ar
   ] as const) {
     const entry = parsed(patch);
     assert.deepEqual([columnsOf(entry), entry.uncounted, entry.skip], [columns, uncounted, null], name);
+  }
+});
+
+test("a record gives the cache share only with a valid cache read count and a full sum", () => {
+  for (const [patch, unknown] of [
+    [{}, true], [{ cacheReadTokens: 0 }, false], [{ cacheReadTokens: 5, totalTokens: 18 }, false],
+    [{ cacheReadTokens: 5 }, true], [{ cacheReadTokens: null }, true], [{ inputTokens: 0, outputTokens: 0 }, false],
+  ] as const) {
+    assert.equal(parsed(patch).cacheUnknown, unknown, JSON.stringify(patch));
   }
 });
 
@@ -149,6 +161,8 @@ test("TP-10: a resolved name that cannot be used falls back to the requested nam
     [{ resolvedModel: "m".repeat(MODEL_NAME_MAX + 1) }, "swe-test"],
     [{ resolvedModel: "swe:estimate" }, "swe-test"],
     [{ resolvedModel: "swe test" }, "swe-test"],
+    [{ resolvedModel: "work/project" }, "swe-test"],
+    [{ resolvedModel: "name@example.invalid", model: "work/project" }, "other"],
     [{ resolvedModel: 7, model: "swe\n" }, "other"],
     [{ ...estimate, resolvedModel: long }, `${long}:estimate`],
     [{ ...estimate, resolvedModel: `${long}m` }, "swe-test:estimate"],
@@ -202,7 +216,7 @@ function markWorld(t: TestContext, devin: Readonly<Record<string, unknown>> | nu
 }
 
 function limitAt(at: number, retryAt: number | null = null): RouteTimes {
-  return { uncountedAt: null, limit: { at, retryAt } };
+  return { ...NO_ROUTE_TIMES, limit: { at, retryAt } };
 }
 
 const POSITION = { provider: "kimi", dev: 1, ino: 2, size: 3, offset: 3, mtimeMs: AT, codex: null } as const;
@@ -235,14 +249,14 @@ test("the mark keeps its other fields, and only a changed time writes the days f
   first.noteTimes("devin", { uncountedAt: AT, limit: null });
   must(first.flush());
   assert.deepEqual(w.mark(), {
-    cutThrough: "2026-10-25", later_field: 7, last_uncounted_at: AT, limit_at: null, limit_retry_at: null,
+    cutThrough: "2026-10-25", later_field: 7, last_uncounted_at: AT, cache_unknown_at: null, limit_at: null, limit_retry_at: null,
   });
 
   const again = w.open();
   again.noteTimes("devin", { uncountedAt: AT - 1000, limit: null });
   again.noteTimes("devin", NO_ROUTE_TIMES);
   assert.equal(must(again.flush()).written, 0);
-  assert.deepEqual(w.times(), { uncountedAt: AT, limit: null });
+  assert.deepEqual(w.times(), { ...NO_ROUTE_TIMES, uncountedAt: AT });
 });
 
 test("TP-18: the times and the offsets change at the same commit point", (t) => {
@@ -317,6 +331,10 @@ function devinRun(t: TestContext) {
     json: (name: string) => JSON.parse(readFileSync(join(dataDir, name), "utf8")),
     bytes: () => bytesOf(dataDir),
     days: () => must(loadDayRows(dataDir, DEPS)),
+    signs: () => {
+      const { uncountedAt, limit } = must(loadDayRows(dataDir, DEPS)).timesOf("devin", NOW);
+      return { uncountedAt, limit };
+    },
   };
 }
 
@@ -331,7 +349,7 @@ test("TP-9, TP-24: records from two ports add by model and local day one time, a
   assert.deepEqual([report.rows.counted, report.rows.repeats, report.rows.skipped["devin_no_scope"]], [2, 1, 1]);
   assert.deepEqual(w.days().get("2026-11-03")?.models.get("devin|swe-test"), [22, 0, 0, 0, 14]);
   assert.deepEqual(w.days().get("2026-09-10")?.models.get("devin|swe-test"), [11, 0, 0, 0, 7]);
-  assert.deepEqual(w.days().timesOf("devin", NOW), { uncountedAt: AT, limit: null });
+  assert.deepEqual(w.signs(), { uncountedAt: AT, limit: null });
   assert.equal(w.pass().filesWritten, 0);
 });
 
@@ -396,10 +414,84 @@ test("TP-2: a pass skips unsafe Devin files and folders, a changed file and a li
   assert.deepEqual(w.days().get("2026-11-03")?.models.get("devin|swe-test"), USE);
   assert.deepEqual([report.rows.counted, report.rows.skippedLong], [1, 1]);
   assert.ok(report.unreadable >= 5, String(report.unreadable));
+  assert.deepEqual([report.rows.skipped["devin_unread"], w.signs().uncountedAt], [1, NOW]);
 
   const { uid } = fs.statSync(w.devin);
   assert.equal(devinRootStateOf(w.devin, uid), "scanned");
   assert.equal(devinRootStateOf(w.devin, uid + 1), "unsafe");
+});
+
+test("a file or folder that a pass cannot read sets a code until it is repaired", (t) => {
+  const outside = (w: ReturnType<typeof devinRun>) => join(w.dataDir, "..", "outside");
+  const moveAndLink = (path: string, to: string) => {
+    fs.renameSync(path, to);
+    fs.symlinkSync(to, path);
+    return () => {
+      fs.unlinkSync(path);
+      fs.renameSync(to, path);
+    };
+  };
+  const cases: Readonly<Record<string, (w: ReturnType<typeof devinRun>, file: string, port: string) => () => void>> = {
+    "file mode": (_w, file) => (fs.chmodSync(file, 0o640), () => fs.chmodSync(file, 0o600)),
+    "second name": (w, file) => (fs.linkSync(file, outside(w)), () => fs.unlinkSync(outside(w))),
+    "linked file": (w, file) => moveAndLink(file, outside(w)),
+    "large file": (_w, file) => {
+      const { size } = fs.statSync(file);
+      fs.truncateSync(file, 4 * 1024 * 1024 + 1);
+      return () => fs.truncateSync(file, size);
+    },
+    "folder mode": (_w, _file, port) => (fs.chmodSync(port, 0o770), () => fs.chmodSync(port, 0o700)),
+    "linked folder": (w, _file, port) => moveAndLink(port, outside(w)),
+    "too many ports": (w) => {
+      const extra = Array.from({ length: 64 }, (_, index) => join(w.devin, String(3000 + index)));
+      for (const path of extra) mkdirSync(path, { mode: 0o700 });
+      return () => extra.forEach((path) => fs.rmdirSync(path));
+    },
+  };
+  for (const [name, breakIt] of Object.entries(cases)) {
+    const w = devinRun(t);
+    w.log("1234", [line(1)]);
+    w.pass();
+    const file = w.log("2001", [line(2)]);
+    const repair = breakIt(w, file, join(w.devin, "2001"));
+    assert.equal(w.pass().rows.skipped["devin_unread"], 1, name);
+    assert.equal(w.signs().uncountedAt, null, name);
+    repair();
+    assert.equal(w.pass().rows.skipped["devin_unread"], undefined, name);
+    assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), USE.map((count) => 2 * count), name);
+  }
+});
+
+test("a pass that stops at its byte limit sets the code until a later pass reads the rest", (t) => {
+  const w = devinRun(t);
+  w.log("1234", [line(1), line(2)]);
+  assert.equal(w.pass({ budget: { ...DEFAULT_BUDGET, bytes: JSON.stringify(line(1)).length + 1 } }).rows.skipped["devin_unread"], 1);
+  assert.equal(w.pass().rows.skipped["devin_unread"], undefined);
+  assert.equal(w.signs().uncountedAt, null);
+});
+
+test("a line that gives no use sets the sign at the file time, or at its own time if that is known", (t) => {
+  const mtimeMs = NOW - 3 * 86_400_000;
+  const at = mtimeMs - 1000;
+  const good = JSON.stringify(line(1, {}, at));
+  const { outcome: _outcome, ...noOutcome } = line(2, {}, at);
+  for (const [name, text, expected] of [
+    ["good line", good, null],
+    ["line too long", JSON.stringify(line(2, { model: "m".repeat(5 * 1024) }, at)), mtimeMs],
+    ["broken line", `${good.slice(0, -5)}`, mtimeMs],
+    ["no object", '["outcome"]', mtimeMs],
+    ["no outcome", JSON.stringify(noOutcome), mtimeMs],
+    ["later version", JSON.stringify(line(2, { v: 2 }, at)), mtimeMs],
+    ["bad time", JSON.stringify(line(2, { ts: "soon" }, at)), mtimeMs],
+    ["unknown outcome", JSON.stringify(line(2, { outcome: "timeout" }, at)), at],
+  ] as const) {
+    const w = devinRun(t);
+    const file = w.log("1234", []);
+    writeFileSync(file, `${good}\n${text}\n`);
+    fs.utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+    w.pass();
+    assert.equal(w.signs().uncountedAt, expected, name);
+  }
 });
 
 test("TP-3: each source has its own 64 ports, and an invalid port is skipped", (t) => {
@@ -507,18 +599,18 @@ test("TP-14: a reported limit stays with refused counts and from before the hori
   const refused = devinRun(t);
   refused.log("1234", [line(1, { ...REPORTED, inputTokens: -1 })]);
   assert.equal(refused.pass().rows.counted, 0);
-  assert.deepEqual(refused.days().timesOf("devin", NOW), { uncountedAt: AT, limit: REPORTED_LIMIT });
+  assert.deepEqual(refused.signs(), { uncountedAt: AT, limit: REPORTED_LIMIT });
 
   const old = devinRun(t);
   const limit = { at: OLD_AT, retryAt: OLD_AT + 60_000 };
   old.log("1234", [line(1, REPORTED, OLD_AT)]);
   old.pass();
-  assert.deepEqual(old.days().timesOf("devin", NOW), { uncountedAt: null, limit });
-  // The mark is there now, so only the live scan reads this record.
+  assert.deepEqual(old.signs(), { uncountedAt: null, limit });
+  // The mark is there now, so only the live scan reads this record, and no pass can count it.
   const later = { at: OLD_AT + 1000, retryAt: OLD_AT + 61_000 };
   old.log("4321", [line(2, REPORTED, OLD_AT + 1000)]);
   assert.equal(old.pass().rows.beforeHorizon, 1);
-  assert.deepEqual(old.days().timesOf("devin", NOW), { uncountedAt: null, limit: later });
+  assert.deepEqual(old.signs(), { uncountedAt: OLD_AT + 1000, limit: later });
 });
 
 test("TP-14: a full day adds no sum, and it keeps the limit and the sign", (t) => {
@@ -538,7 +630,7 @@ test("TP-14: a full day adds no sum, and it keeps the limit and the sign", (t) =
   const { rows } = w.pass();
   assert.deepEqual([rows.counted, rows.skipped["devin_day_full"]], [0, 1]);
   assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), before);
-  assert.deepEqual(w.days().timesOf("devin", NOW), { uncountedAt: AT, limit: REPORTED_LIMIT });
+  assert.deepEqual(w.signs(), { uncountedAt: AT, limit: REPORTED_LIMIT });
 });
 
 test("TP-19: a damaged Devin dedupe day stops the pass before a write", (t) => {
@@ -559,7 +651,7 @@ test("TP-20: a deleted days file gets its times from the logs and its estimates 
   w.pass();
   const saved = { days: w.days().get("2026-11-03"), times: w.days().timesOf("devin", NOW) };
   assert.deepEqual(saved.days?.models.get("devin|swe-test:estimate"), USE);
-  assert.deepEqual(saved.times, { uncountedAt: AT, limit: REPORTED_LIMIT });
+  assert.deepEqual(w.signs(), { uncountedAt: AT, limit: REPORTED_LIMIT });
 
   fs.unlinkSync(join(w.dataDir, DAYS_FILE));
   assert.equal(w.pass().rows.counted, 0);
@@ -573,6 +665,24 @@ test("TP-20: a backfill that stops at its limit still sets the mark with its tim
   assert.equal(w.days().hasMark("devin"), true);
   assert.notEqual(w.days().cutThrough, null);
   assert.deepEqual(w.days().timesOf("devin", NOW).limit, { at: OLD_AT + 1000, retryAt: OLD_AT + 61_000 });
+  assert.equal(w.signs().uncountedAt, OLD_AT + 1000);
+});
+
+test("a backfill that does not read a whole file sets the sign up to the horizon or the file time", (t) => {
+  const horizonMs = Date.parse("2026-10-25T00:00:00Z");
+  for (const [mtimeMs, expected] of [[NOW, horizonMs - 1], [OLD_AT + 5000, OLD_AT + 5000]] as const) {
+    const w = devinRun(t);
+    const file = w.log("1234", [line(1, {}, OLD_AT)]);
+    fs.utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+    assert.equal(w.pass({ maxBackfillBytes: 1 }).backfill.cut, true);
+    assert.equal(w.signs().uncountedAt, expected);
+  }
+
+  const refused = devinRun(t);
+  const file = refused.log("1234", [line(1)]);
+  fs.chmodSync(file, 0o640);
+  refused.pass();
+  assert.equal(refused.signs().uncountedAt, horizonMs - 1);
 });
 
 test("TP-22: a day with stored Devin replies of an older version gets no Devin sum, and other days count", (t) => {
@@ -592,8 +702,40 @@ test("TP-22: a day with stored Devin replies of an older version gets no Devin s
   const days = w.days();
   assert.deepEqual([...days.get("2026-11-03")?.models ?? []], [["proxy|swe-test", USE]]);
   assert.deepEqual([...days.get("2026-11-02")?.models ?? []], [["devin|swe-test", USE]]);
-  assert.deepEqual(days.timesOf("devin", NOW), { uncountedAt: AT, limit: REPORTED_LIMIT });
+  assert.deepEqual(w.signs(), { uncountedAt: AT, limit: REPORTED_LIMIT });
   assert.equal(w.bytes()[replies], before);
+
+  const signs = w.signs();
+  fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+  assert.equal(w.pass().rows.counted, 0);
+  assert.deepEqual(w.signs(), signs);
+  assert.deepEqual([...w.days().get("2026-11-02")?.models ?? []], [["devin|swe-test", USE]]);
+});
+
+// The 0.14.0 source made this folder from one counted record and a stored reply of the same day.
+test("a return from 0.14.0 keeps the counted use one time and adds no new record of that day", (t) => {
+  const w = devinRun(t);
+  const saved: unknown = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "devin-0.14.0-data.json"), "utf8"));
+  assert.ok(typeof saved === "object" && saved !== null);
+  for (const [name, body] of Object.entries(saved)) writeFileSync(join(w.dataDir, name), JSON.stringify(body), { mode: 0o600 });
+  const assertUse = (): void => {
+    assert.deepEqual([...w.days().get("2026-11-03")?.routes ?? []], [["devin", USE], ["proxy", USE]]);
+    assert.equal(w.signs().uncountedAt, AT + 1000);
+  };
+
+  w.log("1234", [line(1), line(2, {}, AT + 1000)]);
+  for (const lost of [null, LEDGER_FILE, DAYS_FILE]) {
+    if (lost !== null) fs.unlinkSync(join(w.dataDir, lost));
+    const { rows } = w.pass();
+    assert.deepEqual([rows.counted, rows.repeats, rows.skipped["devin_stored_reply"]], [0, 1, 1], String(lost));
+    assertUse();
+  }
+
+  // The records are before the horizon now, so only the backfill reads them.
+  fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+  const later = { ...DEPS, nowMs: () => NOW + 20 * 86_400_000 };
+  must(collect({ dataDir: w.dataDir, zone: ZONE, roots: { claude: null, codex: null, devin: w.devin }, budget: DEFAULT_BUDGET }, later));
+  assertUse();
 });
 
 test("TP-23: before the horizon, proxy use of the requested model on a date keeps Devin out of that date", (t) => {
@@ -608,5 +750,5 @@ test("TP-23: before the horizon, proxy use of the requested model on a date keep
   w.pass();
   assert.deepEqual([...w.days().get("2026-09-10")?.models ?? []], [["devin|swe-new", USE], ["proxy|swe-test", USE]]);
   assert.deepEqual([...w.days().get("2026-09-11")?.models ?? []], [["devin|swe-other", USE]]);
-  assert.deepEqual(w.days().timesOf("devin", NOW), { uncountedAt: OLD_AT, limit: null });
+  assert.deepEqual(w.signs(), { uncountedAt: OLD_AT, limit: null });
 });

@@ -55,6 +55,7 @@ import {
   type MadeMode,
   type RootState,
   DEFAULT_BUDGET,
+  DEVIN_UNREAD,
   collectLocked,
   devinRootStateOf,
   localRootStateOf,
@@ -636,6 +637,7 @@ interface Current {
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
   readonly devinRoot: RootState | undefined;
+  readonly devinUnread: boolean;
   readonly quotas: LatestQuotas;
   readonly providers: ReturnType<typeof providerLimitInputs>;
   readonly nowMs: number;
@@ -651,7 +653,11 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
   const providers = providerLimitInputs(dataDir, deps);
   const withQuota = overlayLatestQuota(loaded.value.data, quotas, poolFromEnv(env), nowMs, providers);
   const account = readAccountUsage(dataDir, nowMs, deps);
-  return ok({ dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, devinRoot: loaded.value.snapshot.report?.roots.devin, quotas, providers, nowMs });
+  const { report } = loaded.value.snapshot;
+  return ok({
+    dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, devinRoot: report?.roots.devin,
+    devinUnread: (report?.skipped[DEVIN_UNREAD] ?? 0) > 0, quotas, providers, nowMs,
+  });
 }
 
 // The first day of the week: the flag, else the first weekday of the locale.
@@ -707,12 +713,12 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   if (!weekStart.ok) return weekStart;
   const current = currentStatus(ctx);
   if (!current.ok) return current;
-  const { dataDir, data, devinRoot, quotas, providers, nowMs } = current.value;
+  const { dataDir, data, devinRoot, devinUnread, quotas, providers, nowMs } = current.value;
   const { deps, zone } = ctx.io;
   const rows = loadDayRows(dataDir, deps);
   const rolling_error = rows.ok ? null : rows.error.code;
   if (rolling_error === "internal_error") return fail(rolling_error);
-  const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot }) : null;
+  const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot, devinUnread }) : null;
   const devin = { root: devinRoot, times: rows.ok ? rows.value.timesOf("devin", nowMs) : NO_ROUTE_TIMES };
   const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devin });
   const shaped = { ...shape(data), rolling, rolling_error, limits };

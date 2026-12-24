@@ -211,6 +211,10 @@ export interface CollectReport {
   readonly codexQuota: readonly CodexQuotaSample[];
 }
 
+// The code in `skipped` while a pass cannot read all of the Devin folder. Released
+// builds accept a code that they do not know.
+export const DEVIN_UNREAD = "devin_unread";
+
 export const DEFAULT_BUDGET: CollectBudget = { bytes: SCAN_BUDGET_BYTES, ms: SCAN_BUDGET_MS };
 
 // ---------------------------------------------------------------------------
@@ -283,6 +287,8 @@ interface Finder {
   readonly portsCapped: Record<SubswitchRoute, number>;
   readonly invalidPorts: Record<SubswitchRoute, number>;
   routeUnreadable: number;
+  // The Subswitch routes with a file or folder that the listing did not take.
+  readonly refused: Set<SubswitchRoute>;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
   readonly incomplete: Set<ScanSource>;
   // Logs the walk could not inspect, apart from the normal scan deadline.
@@ -375,6 +381,15 @@ function haltWalk(finder: Finder, provider: ScanSource): void {
   finder.incomplete.add(provider);
 }
 
+function noteRefused(finder: Finder, provider: ScanSource): void {
+  if (isSubswitchRoute(provider)) finder.refused.add(provider);
+}
+
+// Use of the route can be in a file or folder that the listing did not take.
+function missesUse(finder: Finder, route: SubswitchRoute): boolean {
+  return finder.incomplete.has(route) || finder.refused.has(route);
+}
+
 // Collect checks its deadline only after it finds a file for this provider.
 function walkStopped(finder: Finder, provider: ScanSource): boolean {
   if (!finder.halted.has(provider) && (!finder.allowFirstFile || finder.foundBy.has(provider))
@@ -434,6 +449,7 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   const stats = info.value;
   if (stats.isSymbolicLink()) {
     finder.skippedLinks += 1;
+    noteRefused(finder, provider);
     return;
   }
   // Refused files must not spend the one-time backfill budget.
@@ -445,6 +461,7 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   }
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
   if (realRoot !== undefined && !isInside(realRoot, path)) {
+    noteRefused(finder, provider);
     if (STRICT_FILE_CAPS[provider] !== null) finder.routeUnreadable += 1;
     else markUnavailable(finder, provider);
     return;
@@ -539,6 +556,7 @@ function enterOwnedFolder(finder: Finder, provider: LocalRoute, path: string): b
   const info = lstatEntry(path);
   if (info.ok && info.value.isSymbolicLink()) {
     finder.skippedLinks += 1;
+    noteRefused(finder, provider);
     return false;
   }
   const real = info.ok && isOwnedFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
@@ -694,6 +712,7 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     portsCapped: { cursor: 0, devin: 0 },
     invalidPorts: { cursor: 0, devin: 0 },
     routeUnreadable: 0,
+    refused: new Set(),
     incomplete: new Set(),
     unavailable: new Set(),
     halted: new Set(),
@@ -913,6 +932,8 @@ interface Pass {
   // The backfill counts these routes before the horizon. Null means a normal
   // scan, which counts all routes from the horizon on.
   readonly backfill: Store["pendingBackfillRoutes"] | null;
+  // The backfill before this scan counted the Devin records from before the horizon.
+  readonly devinBackfilled: boolean;
   // The first store error. Once set, the rest of the rows are not counted.
   failure: StoreError | null;
 }
@@ -1043,7 +1064,7 @@ function isSubswitchFile(file: Candidate): file is SubswitchFile {
   return isSubswitchRoute(file.provider);
 }
 
-function takeCursorRow(pass: Pass, port: number, row: Row, raw: Uint8Array): void {
+function takeCursorRow(pass: Pass, { port }: SubswitchFile, row: Row, raw: Uint8Array): void {
   const parsed = parseCursorRow(row, pass.nowMs);
   if (!parsed.ok) {
     noteSkip(pass.tally, parsed.error);
@@ -1066,17 +1087,25 @@ function takeCursorRow(pass: Pass, port: number, row: Row, raw: Uint8Array): voi
   if (applied.value !== "day_full") noteApplied(pass.tally, applied.value);
 }
 
+// The writer adds lines at the end, so no line is newer than its file.
+function latestLineTime(pass: Pass, file: SubswitchFile): number {
+  return Math.floor(Math.min(file.mtimeMs, pass.nowMs));
+}
+
 // The times come first, so that no later check can hide a limit or the sign "not complete".
-function takeDevinRow(pass: Pass, port: number, row: Row, raw: Uint8Array): void {
+function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array): void {
   const parsed = parseDevinRow(row, pass.nowMs);
   if (!parsed.ok) {
     noteSkip(pass.tally, parsed.error);
+    pass.store.noteTimes("devin", { uncountedAt: latestLineTime(pass, file) });
     return;
   }
-  const { at, limit, model, requestedModel, runId, skip, tokens, uncounted } = parsed.value;
-  const noteUncounted = (): void => pass.store.noteTimes("devin", { uncountedAt: at, limit: null });
-  if (limit !== null) pass.store.noteTimes("devin", { uncountedAt: null, limit });
+  const { port } = file;
+  const { at, cacheUnknown, limit, model, requestedModel, runId, skip, tokens, uncounted } = parsed.value;
+  const noteUncounted = (): void => pass.store.noteTimes("devin", { uncountedAt: at });
+  if (limit !== null) pass.store.noteTimes("devin", { limit });
   if (uncounted) noteUncounted();
+  if (cacheUnknown) pass.store.noteTimes("devin", { cacheUnknownAt: at });
   if (skip !== null) noteSkip(pass.tally, skip);
   if (tokens === null) return;
 
@@ -1084,11 +1113,14 @@ function takeDevinRow(pass: Pass, port: number, row: Row, raw: Uint8Array): void
   if (pass.backfill !== null) {
     if (at >= pass.horizonMs) return;
     const outcome = pass.store.backfillDevin(port, raw, use, requestedModel);
-    if (outcome === "day_full" || outcome === "stored_reply") noteUncounted();
+    if (outcome !== "added" && outcome !== "skipped") noteUncounted();
     return;
   }
   if (at < pass.horizonMs) {
     pass.tally.beforeHorizon += 1;
+    // Only a backfill can count such a record. With no backfill in this pass, the
+    // record can be one that no pass read in time.
+    if (!pass.devinBackfilled) noteUncounted();
     return;
   }
   const applied = pass.store.applyDevin(port, raw, use);
@@ -1109,13 +1141,19 @@ const SUBSWITCH_ROW_HANDLERS: Readonly<Record<SubswitchRoute, typeof takeCursorR
 };
 
 function scanSubswitch(pass: Pass, file: SubswitchFile, start: number, maxBytes: number): Result<FileScan, FsError> {
-  const takeRow = SUBSWITCH_ROW_HANDLERS[file.provider];
+  const { provider } = file;
+  const takeRow = SUBSWITCH_ROW_HANDLERS[provider];
   const scanned = readRows(file.path, {
     offset: start, maxBytes, strict: true, lineCap: SUBSWITCH_LINE_CAP_BYTES, prefilter: SUBSWITCH_PREFILTER, identity: file,
   }, (row, raw) => {
-    if (pass.failure === null) takeRow(pass, file.port, row, raw);
+    if (pass.failure === null) takeRow(pass, file, row, raw);
   }, pass.deps);
-  return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
+  if (!scanned.ok) return scanned;
+  const { lines, rows, skippedLong } = scanned.value;
+  if (provider === "devin" && lines - rows + skippedLong > 0) {
+    pass.store.noteTimes("devin", { uncountedAt: latestLineTime(pass, file) });
+  }
+  return ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE });
 }
 
 function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number): Result<FileScan, FsError> {
@@ -1323,7 +1361,11 @@ function runBackfill(
   const floorMs = Date.parse(`${cutoffDateOf(zone, startMs)}T00:00:00Z`) - DAY_MS;
   const backfill = store.pendingBackfillRoutes;
   const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps.uid, backfill);
-  const pass: Pass = { store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null };
+  const pass: Pass = {
+    store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, devinBackfilled: false, failure: null,
+  };
+  const readsDevin = backfill.includes("devin");
+  const unreadDevin = new Set(found.candidates.filter((file) => file.provider === "devin" && file.size > 0));
   let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source));
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
   let bytesLeft = byteLimit;
@@ -1354,8 +1396,13 @@ function runBackfill(
       continue;
     }
     if (oldSubswitchFile) noteScan(oldSubswitchPass.tally, scanned.value.scan);
+    if (allowed === file.size) unreadDevin.delete(file);
     files += 1;
   }
+  // No later pass counts an old record that this backfill did not reach.
+  const missedUntil = readsDevin && (found.roots.devin !== "scanned" || missesUse(found.finder, "devin")) ? [horizonMs - 1] : [];
+  for (const file of unreadDevin) missedUntil.push(Math.floor(Math.min(file.mtimeMs, horizonMs - 1)));
+  for (const uncountedAt of missedUntil) store.noteTimes("devin", { uncountedAt });
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
   return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldSubswitchUnreadable, oldSubswitchRows: oldSubswitchPass.tally });
@@ -1384,8 +1431,8 @@ function runPass(
   hold: LockHold,
 ): Result<CollectReport, CollectError> {
   const zone = wanted.zone ?? localZone();
-  // One look at the Devin folder decides for the whole pass. A folder that is not
-  // safe is not read and sets no mark.
+  // This look at the Devin folder decides if the pass reads it and sets its mark. A
+  // folder that is not safe is not read. Each listing looks at the folder again.
   const { devin: devinRoot = null, ...otherRoots } = wanted.roots;
   const devinState = devinRootStateOf(devinRoot, deps.uid);
   const input = devinState === "scanned" ? wanted : { ...wanted, roots: otherRoots };
@@ -1398,11 +1445,14 @@ function runPass(
 
   const horizonMs = horizonStartMs(startMs);
   let backfill: BackfillScan = { report: NO_BACKFILL, oldSubswitchUnreadable: 0, oldSubswitchRows: newTally() };
+  const devinBackfilled = store.pendingBackfillRoutes.includes("devin");
   if (store.needsBackfill) {
     const done = runBackfill(input, deps, { startMs, horizonMs, zone }, hold, store);
     if (!done.ok) return done;
     backfill = done.value;
   }
+  // The new mark has no signs of the records that an earlier pass read and did not count.
+  if (devinBackfilled) store.ledgerRestart("devin");
 
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
@@ -1417,7 +1467,7 @@ function runPass(
     ? captureMadeTasks(made.records, scanStartMs, repoLookupOf(input.made.repo, made.records, deadlineMs, deps, repoCounts),
       input.made.frozen, savedHeld ?? nextHeld) : undefined;
   const pass: Pass = {
-    store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldSubswitchRows, quota: [], backfill: null, failure: null,
+    store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldSubswitchRows, quota: [], backfill: null, devinBackfilled, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
   };
   let logsUnavailable = MADE_SOURCES.some((source) => found.finder.unavailable.has(source) || found.roots[source] === "unsafe");
@@ -1431,6 +1481,7 @@ function runPass(
   let bytesLeft = input.budget.bytes;
   let bytesRead = 0;
   let filesRead = 0;
+  let devinUnread = devinState === "scanned" && (found.roots.devin !== "scanned" || missesUse(found.finder, "devin"));
   let unreadable = found.finder.routeUnreadable + backfill.oldSubswitchUnreadable;
   let totalBytes = 0;
   const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, cursor: 0, kimi: 0, devin: 0 };
@@ -1476,6 +1527,7 @@ function runPass(
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
       if (MADE_SOURCES.some((source) => source === file.provider)) logsUnavailable = true;
+      if (file.provider === "devin") devinUnread = true;
       unreadable += 1;
       continue;
     }
@@ -1503,6 +1555,8 @@ function runPass(
       store.ledgerDropOlder(provider, keys, horizonMs);
     }
   }
+
+  if (devinUnread || backlogBySource.devin > 0) pass.tally.skipped[DEVIN_UNREAD] = 1;
 
   const result = capture?.finish();
   const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
