@@ -1139,7 +1139,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
-    routes: statusRouteIds.map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
+    routes: statusRouteIds.filter((id) => snapshotRoute[id] !== "none").map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs, input.providers),
@@ -1629,7 +1629,7 @@ function isCounters(value: unknown): value is Counters {
   if (roots === null || !ROOT_STATES.includes(String(roots["claude"])) || !ROOT_STATES.includes(String(roots["codex"]))) {
     return false;
   }
-  for (const key of ["cursor", "kimi"]) {
+  for (const key of ["cursor", "kimi", "devin"]) {
     const root = roots[key];
     if (root !== undefined && (typeof root !== "string" || !ROOT_STATES.includes(root))) return false;
   }

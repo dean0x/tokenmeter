@@ -16,11 +16,11 @@ installSuiteGuard();
 const registry = core.PROVIDERS_REGISTRY;
 
 test("registry role lists keep the route, subscription, scan and view order", () => {
-  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi"]);
+  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi", "devin"]);
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
-  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi"]);
-  assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi"]);
-  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"]);
+  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi", "devin"]);
+  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
 });
@@ -53,7 +53,7 @@ test("registry labels cover all routes and views", () => {
   const labels = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.label]));
   assert.deepEqual(labels, {
     claude: "Claude", codex: "Codex", proxy: "Proxy", cursor: "Cursor",
-    gemini: "Gemini", kimi: "Kimi", together: "Together", proxy_other: "Other proxy",
+    gemini: "Gemini", kimi: "Kimi", devin: "Devin", together: "Together", proxy_other: "Other proxy",
   });
 });
 
@@ -62,12 +62,12 @@ test("sample order keeps the latest Claude sample and the highest Codex sample",
 });
 
 test("status route policies keep the Claude proxy root and the legacy snapshot rows", () => {
-  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: "cursor", kimi: "kimi" });
-  assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra" });
+  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: "cursor", kimi: "kimi", devin: "devin" });
+  assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra", devin: "none" });
 });
 
-test("the scan policy requires a flag only for Cursor", () => {
-  assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always" });
+test("the scan policy requires a flag for Cursor and Devin", () => {
+  assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always", devin: "readDevin" });
 });
 
 test("Cursor joins the limit registry before Gemini and Kimi", () => {
@@ -140,7 +140,7 @@ test("estimate policy keeps transcript tokens and Kimi relay tokens separate fro
   const bases = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.estimateBasis]));
   assert.deepEqual(bases, {
     claude: "tokens", codex: "tokens", proxy: "none", cursor: "none",
-    gemini: "pct_delta", kimi: "tokens", together: "none", proxy_other: "none",
+    gemini: "pct_delta", kimi: "tokens", devin: "none", together: "none", proxy_other: "none",
   });
 });
 

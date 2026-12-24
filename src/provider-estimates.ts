@@ -1,7 +1,7 @@
 import type { Calibration } from "./analysis.ts";
 import {
   PROVIDERS_REGISTRY, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_TOTAL_MAX, asRow, isLabel, isRegistryId,
-  isTranscriptId, percentile, refreshableIds, utcMonthOf, viewIds,
+  isTranscriptId, percentile, refreshableIds, snapshotRoute, statusRouteIds, utcMonthOf, viewIds,
   type RefreshableId, type RegistryId, type TranscriptId,
 } from "./core.ts";
 import { predictionOf, type Prediction, type ProviderLogLine } from "./estimate-log.ts";
@@ -17,9 +17,11 @@ import { windowId, type OpenItem, type TaskEntry, type WindowUsage } from "./tas
 const MIN_TASKS = 5;
 const MAX_SAMPLE_GAP_MS = 15 * 60_000;
 const taskSampleIds = refreshableIds.filter((id) => PROVIDERS_REGISTRY[id].estimateBasis !== "none");
-// Only providers with an estimate policy or a view of their own local use.
+const unsavedIds: ReadonlySet<RegistryId> = new Set(statusRouteIds.filter((id) => snapshotRoute[id] === "none"));
+// Only providers with an estimate policy or a view of their own local use. Released
+// builds drop the whole saved list when it holds an ID that they do not know.
 export const taskEstimateIds = viewIds.filter((id) =>
-  PROVIDERS_REGISTRY[id].estimateBasis !== "none" || PROVIDERS_REGISTRY[id].roles.scan);
+  PROVIDERS_REGISTRY[id].estimateBasis !== "none" || (PROVIDERS_REGISTRY[id].roles.scan && !unsavedIds.has(id)));
 const MAX_ROWS = 5 * SYNC_MAX_OPEN_ITEMS;
 
 const REASONS = ["off", "no_limits", "few_tasks", "sample_gap", "ambiguous_pool", "negative",

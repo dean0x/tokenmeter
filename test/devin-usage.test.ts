@@ -8,6 +8,7 @@ import fs, { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { DEFAULT_BUDGET, collect } from "../src/collect.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
 import { MODEL_NAME_MAX, type Result, TOKEN_BUCKETS, TOKEN_MAX } from "../src/core.ts";
 import { DAYS_FILE, NO_ROUTE_TIMES, type RouteTimes } from "../src/days.ts";
@@ -285,4 +286,54 @@ test("TP-19: new times with no mark stop the flush before a write", (t) => {
   store.noteTimes("devin", { uncountedAt: AT, limit: null });
   assert.deepEqual(store.flush(), { ok: false, error: { code: "internal_error", file: DAYS_FILE } });
   assert.deepEqual(w.bytes(), before);
+});
+
+// ---------------------------------------------------------------------------
+// A collect pass
+// ---------------------------------------------------------------------------
+
+function devinRun(t: TestContext) {
+  const { dataDir, path } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const devin = path("devin-usage");
+  return {
+    dataDir, devin,
+    log: (port: string, lines: readonly Row[]) => {
+      mkdirSync(join(devin, port), { recursive: true, mode: 0o700 });
+      const file = join(devin, port, "devin-usage.jsonl");
+      writeFileSync(file, lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
+      fs.utimesSync(file, NOW / 1000, NOW / 1000);
+    },
+    pass: () => must(collect({
+      dataDir, zone: ZONE, roots: { claude: null, codex: null, devin }, budget: DEFAULT_BUDGET,
+    }, DEPS)),
+    days: () => must(loadDayRows(dataDir, DEPS)),
+  };
+}
+
+test("TP-9, TP-24: records from two ports add by model and local day one time, and a second pass writes nothing", (t) => {
+  const w = devinRun(t);
+  const old = { ...BASE, ts: "2026-09-10T08:01:00.000Z", day: "2026-09-10", runId: "old-1" };
+  w.log("1234", [BASE, { ...BASE, runId: "run-2" }, old]);
+  w.log("4321", [BASE, { ...BASE, runId: "run-3", countScope: undefined }]);
+
+  const report = w.pass();
+  assert.equal(report.roots.devin, "scanned");
+  assert.deepEqual([report.rows.counted, report.rows.repeats, report.rows.skipped["devin_no_scope"]], [2, 1, 1]);
+  assert.deepEqual(w.days().get("2026-11-03")?.models.get("devin|swe-test"), [22, 0, 0, 0, 14]);
+  assert.deepEqual(w.days().get("2026-09-10")?.models.get("devin|swe-test"), [11, 0, 0, 0, 7]);
+  assert.deepEqual(w.days().timesOf("devin", NOW), { uncountedAt: AT, limit: null });
+  assert.equal(w.pass().filesWritten, 0);
+});
+
+test("TP-24: an unsafe folder is not read and sets no mark until it is repaired, and no folder leaves no trace", (t) => {
+  const w = devinRun(t);
+  assert.equal("devin" in w.pass().roots, false);
+  w.log("1234", [BASE]);
+  fs.chmodSync(w.devin, 0o777);
+  assert.equal(w.pass().roots.devin, "unsafe");
+  assert.equal(w.days().hasMark("devin"), false);
+  fs.chmodSync(w.devin, 0o700);
+  assert.equal(w.pass().rows.counted, 1);
+  assert.equal(w.days().hasMark("devin"), true);
 });

@@ -332,6 +332,12 @@ export const PROVIDERS_REGISTRY = {
     },
     estimateBasis: "tokens",
   },
+  devin: {
+    label: "Devin",
+    roles: { route: true, transcript: false, view: true, scan: true },
+    limits: null,
+    estimateBasis: "none",
+  },
   together: {
     label: "Together",
     roles: { route: false, transcript: false, view: true, scan: false },
@@ -410,18 +416,23 @@ export const routeRoot = {
   proxy: "claude",
   cursor: "cursor",
   kimi: "kimi",
+  devin: "devin",
 } as const satisfies Readonly<Record<StatusRouteId, ScanId>>;
+// Released builds refuse a snapshot whose route lists hold an ID that they do not know.
+// A route with "none" is in no list of the snapshot.
 export const snapshotRoute = {
   proxy: "legacy",
   cursor: "legacy",
   kimi: "extra",
-} as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra">>;
+  devin: "none",
+} as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
 export const scanFlag = {
   claude: "always",
   codex: "always",
   cursor: "readCursor",
   kimi: "always",
-} as const satisfies Readonly<Record<ScanId, "always" | "readCursor">>;
+  devin: "readDevin",
+} as const satisfies Readonly<Record<ScanId, "always" | "readCursor" | "readDevin">>;
 
 type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
 export type ScanFlags = Readonly<Partial<Record<ScanSwitch, boolean>>>;

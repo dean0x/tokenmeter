@@ -57,6 +57,7 @@ import {
   UNKNOWN_FOLDER,
   parseClaudeRow,
   parseCursorRow,
+  parseDevinRow,
   parseKimiRow,
   stepCodexRow,
 } from "./sources.ts";
@@ -93,6 +94,8 @@ export interface CollectRoots {
   readonly cursor?: string | null;
   // Absolute path of the Kimi sessions folder.
   readonly kimi?: string | null;
+  // Absolute path of the Devin usage folder.
+  readonly devin?: string | null;
 }
 
 type RootStates = Readonly<Record<Provider, RootState> & Partial<Record<Exclude<ScanId, Provider>, RootState>>>;
@@ -230,7 +233,7 @@ const SUBSWITCH_MAX_PORTS = 64;
 const SUBSWITCH_FILE_SUFFIXES = ["", ...Array.from({ length: 7 }, (_, i) => `.${i + 1}`)];
 // The size cap of a file that must pass the strict owner checks. Null: a transcript, with the open checks.
 const STRICT_FILE_CAPS: Readonly<Record<ScanId, number | null>> = {
-  claude: null, codex: null, cursor: STRICT_FILE_CAP_BYTES, kimi: KIMI_WIRE_CAP_BYTES,
+  claude: null, codex: null, cursor: STRICT_FILE_CAP_BYTES, kimi: KIMI_WIRE_CAP_BYTES, devin: STRICT_FILE_CAP_BYTES,
 };
 const MAX_FILES_PER_PASS = 100_000;
 const SUBAGENTS_FOLDER = "subagents";
@@ -342,6 +345,19 @@ export { localRootStateOf as cursorRootStateOf };
 
 export function localRootStateOf(root: string | null, uid: number): RootState {
   return openOwnedRoot(root, uid).state;
+}
+
+// A user without Devin has no folder. That is "missing" also when its parent is not safe.
+function openDevinRoot(root: string | null, uid: number): OpenedRoot {
+  if (root !== null && isAbsolute(root)) {
+    const info = lstatEntry(resolve(root));
+    if (!info.ok && info.error.code === "not_found") return { state: "missing", real: null };
+  }
+  return openOwnedRoot(root, uid);
+}
+
+export function devinRootStateOf(root: string | null, uid: number): RootState {
+  return openDevinRoot(root, uid).state;
 }
 
 function isInside(realRoot: string, path: string): boolean {
@@ -675,8 +691,8 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     foundBy: new Set(),
     skippedLinks: 0,
     cappedFolders: 0,
-    portsCapped: { cursor: 0 },
-    invalidPorts: { cursor: 0 },
+    portsCapped: { cursor: 0, devin: 0 },
+    invalidPorts: { cursor: 0, devin: 0 },
     routeUnreadable: 0,
     incomplete: new Set(),
     unavailable: new Set(),
@@ -739,16 +755,19 @@ function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid:
   const kimi = openOwnedRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
     finder.skippedLinks += 1;
   });
+  const devin = openDevinRoot(backfill === null || backfill.includes("devin") ? input.roots.devin ?? null : null, uid);
   if (claude.real !== null) findClaude(finder, claude.real);
   if (codex.real !== null) findCodex(finder, codex.real);
   if (cursor.real !== null) findSubswitch(finder, "cursor", cursor.real);
   if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
+  if (devin.real !== null) findSubswitch(finder, "devin", devin.real);
   return {
     candidates: [...finder.found].sort(newestFirst),
     roots: {
       claude: claude.state, codex: codex.state,
       ...(input.roots.cursor === undefined ? {} : { cursor: cursor.state }),
       ...(input.roots.kimi === undefined ? {} : { kimi: kimi.state }),
+      ...(input.roots.devin === undefined || devin.state === "missing" ? {} : { devin: devin.state }),
     },
     finder,
   };
@@ -1047,7 +1066,47 @@ function takeCursorRow(pass: Pass, port: number, row: Row, raw: Uint8Array): voi
   if (applied.value !== "day_full") noteApplied(pass.tally, applied.value);
 }
 
-const SUBSWITCH_ROW_HANDLERS: Readonly<Record<SubswitchRoute, typeof takeCursorRow>> = { cursor: takeCursorRow };
+// The times come first, so that no later check can hide a limit or the sign "not complete".
+function takeDevinRow(pass: Pass, port: number, row: Row, raw: Uint8Array): void {
+  const parsed = parseDevinRow(row, pass.nowMs);
+  if (!parsed.ok) {
+    noteSkip(pass.tally, parsed.error);
+    return;
+  }
+  const { at, limit, model, requestedModel, runId, skip, tokens, uncounted } = parsed.value;
+  const noteUncounted = (): void => pass.store.noteTimes("devin", { uncountedAt: at, limit: null });
+  if (limit !== null) pass.store.noteTimes("devin", { uncountedAt: null, limit });
+  if (uncounted) noteUncounted();
+  if (skip !== null) noteSkip(pass.tally, skip);
+  if (tokens === null) return;
+
+  const use = { at, model, runId, tokens };
+  if (pass.backfill !== null) {
+    if (at >= pass.horizonMs) return;
+    const outcome = pass.store.backfillDevin(port, raw, use, requestedModel);
+    if (outcome === "day_full" || outcome === "stored_reply") noteUncounted();
+    return;
+  }
+  if (at < pass.horizonMs) {
+    pass.tally.beforeHorizon += 1;
+    return;
+  }
+  const applied = pass.store.applyDevin(port, raw, use);
+  if (!applied.ok) {
+    pass.failure = applied.error;
+    return;
+  }
+  if (applied.value === "day_full" || applied.value === "stored_reply") {
+    noteUncounted();
+    noteSkip(pass.tally, `devin_${applied.value}`);
+    return;
+  }
+  noteApplied(pass.tally, applied.value);
+}
+
+const SUBSWITCH_ROW_HANDLERS: Readonly<Record<SubswitchRoute, typeof takeCursorRow>> = {
+  cursor: takeCursorRow, devin: takeDevinRow,
+};
 
 function scanSubswitch(pass: Pass, file: SubswitchFile, start: number, maxBytes: number): Result<FileScan, FsError> {
   const takeRow = SUBSWITCH_ROW_HANDLERS[file.provider];
@@ -1319,13 +1378,18 @@ function repoLookupOf(
 }
 
 function runPass(
-  input: CollectInput,
+  wanted: CollectInput,
   deps: FsDeps,
   startMs: number,
   hold: LockHold,
 ): Result<CollectReport, CollectError> {
-  const zone = input.zone ?? localZone();
-  const scanFlags = { readCursor: typeof input.roots.cursor === "string" };
+  const zone = wanted.zone ?? localZone();
+  // One look at the Devin folder decides for the whole pass. A folder that is not
+  // safe is not read and sets no mark.
+  const { devin: devinRoot = null, ...otherRoots } = wanted.roots;
+  const devinState = devinRootStateOf(devinRoot, deps.uid);
+  const input = devinState === "scanned" ? wanted : { ...wanted, roots: otherRoots };
+  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned" };
   const opened = Store.open(input.dataDir, {
     zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, ...scanFlags,
   }, deps);
@@ -1359,6 +1423,8 @@ function runPass(
   let logsUnavailable = MADE_SOURCES.some((source) => found.finder.unavailable.has(source) || found.roots[source] === "unsafe");
   let madeReplayPending = false;
   if (found.finder.invalidPorts.cursor > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidPorts.cursor;
+  if (found.finder.invalidPorts.devin > 0) pass.tally.skipped["devin_port"] = found.finder.invalidPorts.devin;
+  if (found.finder.portsCapped.devin > 0) pass.tally.skipped["devin_ports_capped"] = found.finder.portsCapped.devin;
   const seen = new Map(SCAN_SOURCES.map((source) => [source, new Set<string>()]));
 
   let stoppedBy: CollectReport["stoppedBy"] = "none";
@@ -1367,7 +1433,7 @@ function runPass(
   let filesRead = 0;
   let unreadable = found.finder.routeUnreadable + backfill.oldSubswitchUnreadable;
   let totalBytes = 0;
-  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, cursor: 0, kimi: 0 };
+  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, cursor: 0, kimi: 0, devin: 0 };
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
@@ -1468,7 +1534,7 @@ function runPass(
     ...(madeReport === undefined ? {} : { made: madeReport }),
     // A budget cut in the last file leaves backlog without a next file to stop at.
     stoppedBy: stoppedBy === "none" && backlogBytes > 0 ? "bytes" : stoppedBy,
-    roots: found.roots,
+    roots: devinState === "unsafe" ? { ...found.roots, devin: devinState } : found.roots,
     files: found.candidates.length,
     filesRead,
     bytesRead,

@@ -7,6 +7,7 @@
 //   dedupe-YYYY-MM-DD.json     { version, entries } Claude-format rows, by UTC message day
 //   codex-dedupe-YYYY-MM-DD.json  Codex, by the day of the first-seen event
 //   cursor-dedupe-YYYY-MM-DD.json  Cursor, by the UTC day of the run
+//   devin-dedupe-YYYY-MM-DD.json  Devin, by the UTC day of the prompt
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
 //
@@ -40,6 +41,8 @@ import {
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
+  DEVIN_ROUTE_ID_PREFIX,
+  ESTIMATE_SUFFIX,
   FOLDER_KEY_MAX,
   HORIZON_DAYS,
   LOCK_STALE_MS,
@@ -83,11 +86,14 @@ export const STORE_FILE = "store.json";
 export const LEDGER_FILE = "ledger.json";
 export const CURSOR_DAY_MAX_KEYS = 100_000;
 const KIMI_DAY_MAX_KEYS = 100_000;
-const SUBSWITCH_ROUTES = ["cursor"] as const;
+const DEVIN_DAY_MAX_KEYS = 100_000;
+const SUBSWITCH_ROUTES = ["cursor", "devin"] as const;
 const LOCAL_ROUTES = [...SUBSWITCH_ROUTES, "kimi"] as const;
 export type SubswitchRoute = (typeof SUBSWITCH_ROUTES)[number];
 export type LocalRoute = (typeof LOCAL_ROUTES)[number];
-const LOCAL_DAY_MAX_KEYS: Readonly<Record<LocalRoute, number>> = { cursor: CURSOR_DAY_MAX_KEYS, kimi: KIMI_DAY_MAX_KEYS };
+const LOCAL_DAY_MAX_KEYS: Readonly<Record<LocalRoute, number>> = {
+  cursor: CURSOR_DAY_MAX_KEYS, kimi: KIMI_DAY_MAX_KEYS, devin: DEVIN_DAY_MAX_KEYS,
+};
 
 export function isSubswitchRoute(route: string): route is SubswitchRoute {
   return SUBSWITCH_ROUTES.some((source) => source === route);
@@ -135,7 +141,7 @@ const LEDGER_KEY = /^[0-9a-f]{64}$/;
 const CODEX_KEY = /^[0-9a-f]{32}$/;
 const CLAUDE_KEY = /^[A-Za-z0-9_.:-]{1,128}\|[A-Za-z0-9_.:-]{1,128}$/;
 const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | LocalRoute, RegExp>> = {
-  claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY,
+  claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY, devin: LEDGER_KEY,
 };
 const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
 const MODEL_NAME = new RegExp(`^${MODEL_TOKEN}$`);
@@ -672,7 +678,7 @@ function subswitchIdentity(provider: SubswitchRoute, dev: number, ino: number): 
   return `${provider}:${dev}:${ino}`;
 }
 
-function cursorKey(port: number, raw: Uint8Array, runId: string | null): string {
+function runKey(port: number, raw: Uint8Array, runId: string | null): string {
   const hash = createHash("sha256");
   if (runId === null) return hash.update(`${port}|`).update(raw).digest("hex");
   return hash.update(runId).digest("hex");
@@ -682,7 +688,11 @@ function rowDigest(raw: Uint8Array): string {
   return createHash("sha256").update(raw).digest("hex");
 }
 
-function cursorEntry(entry: CursorEntry): DedupeEntry {
+// One record of a Subswitch route that counts.
+export type SubswitchUse = Pick<CursorEntry, "at" | "model" | "runId" | "tokens">;
+type LocalOutcome = "added" | "skipped" | "day_full" | "stored_reply";
+
+function subswitchEntry(entry: SubswitchUse): DedupeEntry {
   const { input, cacheWrite5m, cacheWrite1h, cacheRead, output } = entry.tokens;
   return [slotOf(entry.at), entry.model, UNKNOWN_FOLDER, input, cacheWrite5m, cacheWrite1h, cacheRead, output];
 }
@@ -706,8 +716,14 @@ interface BucketMonth {
   readonly models: Map<string, Set<string>>;
 }
 
+const OTHER_ESTIMATE = `other${ESTIMATE_SUFFIX}`;
+
+function isOtherModel(model: string): boolean {
+  return model === "other" || model === OTHER_ESTIMATE;
+}
+
 function admitModel(month: BucketMonth, route: string, model: string): void {
-  if (model === "other") return;
+  if (isOtherModel(model)) return;
   const models = month.models.get(route);
   if (models === undefined) month.models.set(route, new Set([model]));
   else models.add(model);
@@ -745,8 +761,8 @@ export class Store {
   readonly #claudeMade = new Map<number, Set<string>>();
   readonly #codex = new Map<string, DedupeEntry>();
   readonly #codexDirty = new Set<number>();
-  readonly #local: Readonly<Record<LocalRoute, Map<number, Map<string, DedupeEntry>>>> = { cursor: new Map(), kimi: new Map() };
-  readonly #localDirty: Readonly<Record<LocalRoute, Set<number>>> = { cursor: new Set(), kimi: new Set() };
+  readonly #local: Readonly<Record<LocalRoute, Map<number, Map<string, DedupeEntry>>>> = { cursor: new Map(), kimi: new Map(), devin: new Map() };
+  readonly #localDirty: Readonly<Record<LocalRoute, Set<number>>> = { cursor: new Set(), kimi: new Set(), devin: new Set() };
   #cursorDayFull = 0;
   #cursorEstimates = 0;
   readonly #months = new Map<string, BucketMonth>();
@@ -760,7 +776,7 @@ export class Store {
   // adds them to the day rows. Claude by "UTC day|key", Codex by key.
   readonly #oldClaude = new Map<string, DedupeEntry>();
   readonly #oldCodex = new Map<string, DedupeEntry>();
-  readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { cursor: new Map(), kimi: new Map() };
+  readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { cursor: new Map(), kimi: new Map(), devin: new Map() };
   #oldLocalCount = 0;
   readonly #keyLimit: number;
   // The first instant and the month of the 15 minute rows. A bucket month before
@@ -770,7 +786,9 @@ export class Store {
   // The first dedupe day of the horizon. The days before it are pruned.
   readonly #horizonDay: number;
   readonly #guards = new Map<string, BackfillGuard>();
-  readonly #newTimes = new Map<string, RouteTimes>();
+  readonly #newTimes = new Map<SubswitchRoute, RouteTimes>();
+  // The UTC days that were looked at for Devin replies of an older version.
+  readonly #devinReplyDays = new Map<number, boolean>();
   #backfillCut = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -970,33 +988,42 @@ export class Store {
 
   // Historical local rows go to day totals only; the UTC day bounds dedupe.
   backfillCursor(port: number, raw: Uint8Array, entry: CursorEntry): void {
-    const added = this.#backfillLocal("cursor", cursorKey(port, raw, entry.runId), cursorEntry(entry));
-    if (added && entry.basis === "estimate") this.#cursorEstimates += 1;
+    const added = this.#backfillLocal("cursor", runKey(port, raw, entry.runId), subswitchEntry(entry));
+    if (added === "added" && entry.basis === "estimate") this.#cursorEstimates += 1;
   }
 
   backfillKimi(raw: Uint8Array, incoming: DedupeEntry): void {
     this.#backfillLocal("kimi", rowDigest(raw), incoming);
   }
 
-  #backfillLocal(route: LocalRoute, key: string, incoming: DedupeEntry): boolean {
+  // An older version stored Devin replies as proxy use. That use stays, so a date
+  // with such a row for the requested model gets no Devin sum.
+  backfillDevin(port: number, raw: Uint8Array, use: SubswitchUse, requestedModel: string): LocalOutcome {
+    const date = this.#backfillDate("devin", slotOf(use.at));
+    if (date === null) return "skipped";
+    if (this.#days.get(date)?.models.has(`proxy|${requestedModel}`)) return "stored_reply";
+    return this.#backfillLocal("devin", runKey(port, raw, use.runId), subswitchEntry(use));
+  }
+
+  #backfillLocal(route: LocalRoute, key: string, incoming: DedupeEntry): LocalOutcome {
     const slot = incoming[SLOT_INDEX];
     const day = dayOfSlot(slot);
-    if (day >= this.#horizonDay) return false;
+    if (day >= this.#horizonDay) return "skipped";
     const date = this.#backfillDate(route, slot);
-    if (date === null || !this.#validBucket(route, incoming)) return false;
+    if (date === null || !this.#validBucket(route, incoming)) return "skipped";
     const days = this.#oldLocal[route];
     const keys = days.get(day);
-    if (keys?.has(key)) return false;
+    if (keys?.has(key)) return "skipped";
     if (this.#localDayIsFull(route, keys?.size ?? 0)) {
       this.#backfillCut = true;
-      return false;
+      return "day_full";
     }
-    if (!this.#hasKeyRoom()) return false;
+    if (!this.#hasKeyRoom()) return "skipped";
     if (keys === undefined) days.set(day, new Set([key]));
     else keys.add(key);
     this.#oldLocalCount += 1;
     this.#days.add(date, route, incoming[MODEL_INDEX], columnsOf(incoming), 1);
-    return true;
+    return "added";
   }
 
   // Adds the collected rows to the day rows and marks the backfill as done. It
@@ -1030,7 +1057,7 @@ export class Store {
 
   // Holds times of a route until the flush, which puts them in its mark in the
   // same commit as the counts and the offsets.
-  noteTimes(route: string, times: RouteTimes): void {
+  noteTimes(route: SubswitchRoute, times: RouteTimes): void {
     this.#newTimes.set(route, mergeTimes(this.#newTimes.get(route) ?? NO_ROUTE_TIMES, times));
   }
 
@@ -1081,13 +1108,37 @@ export class Store {
 
   // Local use events are immutable. Keep only their first record on the UTC day.
   applyCursor(port: number, raw: Uint8Array, entry: CursorEntry): Result<Applied | "day_full", StoreError> {
-    const result = this.#applyLocal("cursor", cursorKey(port, raw, entry.runId), cursorEntry(entry));
+    const result = this.#applyLocal("cursor", runKey(port, raw, entry.runId), subswitchEntry(entry));
     if (result.ok && result.value === "added" && entry.basis === "estimate") this.#cursorEstimates += 1;
     return result;
   }
 
   applyKimi(raw: Uint8Array, incoming: DedupeEntry): Result<Applied | "day_full", StoreError> {
     return this.#applyLocal("kimi", rowDigest(raw), incoming);
+  }
+
+  // As in backfillDevin. The stored replies and the records share no ID, so one
+  // stored reply keeps all records of its UTC day out of the sum.
+  applyDevin(port: number, raw: Uint8Array, use: SubswitchUse): Result<Applied | "day_full" | "stored_reply", StoreError> {
+    const day = dayOfSlot(slotOf(use.at));
+    const key = runKey(port, raw, use.runId);
+    const counted = this.#dedupeDay("devin", day);
+    if (!counted.ok) return counted;
+    if (counted.value.has(key)) return ok("repeat");
+    const stored = this.#holdsDevinReply(day);
+    if (!stored.ok) return stored;
+    return stored.value ? ok("stored_reply") : this.#applyLocal("devin", key, subswitchEntry(use));
+  }
+
+  // One look for each day in a pass: a pass adds no such key.
+  #holdsDevinReply(day: number): Result<boolean, StoreError> {
+    const known = this.#devinReplyDays.get(day);
+    if (known !== undefined) return ok(known);
+    const replies = this.#dedupeDay("claude", day);
+    if (!replies.ok) return replies;
+    const holds = [...replies.value.keys()].some((key) => key.startsWith(DEVIN_ROUTE_ID_PREFIX));
+    this.#devinReplyDays.set(day, holds);
+    return ok(holds);
   }
 
   #applyLocal(route: LocalRoute, key: string, incoming: DedupeEntry): Result<Applied | "day_full", StoreError> {
@@ -1240,18 +1291,19 @@ export class Store {
   // Fit the model to the month that holds the row, also after a dedupe move.
   #foldEntry(route: string, entry: DedupeEntry): Result<DedupeEntry, StoreError> {
     const model = entry[MODEL_INDEX];
-    if (model === "other") return ok(entry);
+    const fallback = route === "devin" && model.endsWith(ESTIMATE_SUFFIX) ? OTHER_ESTIMATE : "other";
+    if (model === fallback) return ok(entry);
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const models = month.value.models.get(route);
     if (models === undefined || models.size < ROUTE_MAX_MODELS_PER_MONTH || models.has(model)) return ok(entry);
     const folded: [...DedupeEntry] = [...entry];
-    folded[MODEL_INDEX] = "other";
+    folded[MODEL_INDEX] = fallback;
     return ok(folded);
   }
 
   #applied(applied: Applied, original: DedupeEntry, fitted: DedupeEntry): Result<Applied, StoreError> {
-    if (fitted[MODEL_INDEX] === "other") this.#rowCounters.other_models += 1;
+    if (isOtherModel(fitted[MODEL_INDEX])) this.#rowCounters.other_models += 1;
     if (fitted[MODEL_INDEX] !== original[MODEL_INDEX]) this.#rowCounters.model_folds += 1;
     return ok(applied);
   }

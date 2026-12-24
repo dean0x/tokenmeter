@@ -50,6 +50,8 @@ export interface RollingInput {
   readonly zone: Zone;
   readonly nowMs: number;
   readonly collect: { readonly state: CollectState };
+  // The Devin folder as the last collect found it. Absent: no folder.
+  readonly devinRoot?: string | undefined;
 }
 
 function addProxyDay(providers: Map<ProviderId, number[]>, day: DayTotals): void {
@@ -73,10 +75,16 @@ function addProxyDay(providers: Map<ProviderId, number[]>, day: DayTotals): void
   providers.set("proxy_other", residual);
 }
 
-export function rollingOf({ rows, zone, nowMs, collect }: RollingInput): RollingJson {
+// A user without Devin sees no Devin entry.
+function hasDevin(rows: DayRows, dates: readonly string[], root: string | undefined): boolean {
+  return root !== undefined || rows.hasMark("devin") || dates.some((date) => rows.get(date)?.routes.has("devin"));
+}
+
+export function rollingOf({ rows, zone, nowMs, collect, devinRoot }: RollingInput): RollingJson {
   const { today, dates } = datesInHorizon(rows, zone, nowMs);
   const first = dates[0];
   const cutThrough = rows.cutThrough;
+  const ids = hasDevin(rows, dates, devinRoot) ? PROVIDER_IDS : PROVIDER_IDS.filter((id) => id !== "devin");
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
     const sum = newSum();
@@ -88,7 +96,7 @@ export function rollingOf({ rows, zone, nowMs, collect }: RollingInput): Rolling
       addDay(sum, day, KNOWN_ROUTES);
       addProxyDay(proxy, day);
     }
-    const providers = PROVIDER_IDS.map((id) => {
+    const providers = ids.map((id) => {
       const direct = sum.routes.get(id);
       const relay = proxy.get(id);
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
