@@ -318,6 +318,9 @@ const CLAUDE_REPLY: Row = {
 const OTHER_ROWS = 5;
 const OTHER_USE = { claude: [10, 0, 0, 0, 5], codex: [1300, 0, 0, 850, 255] };
 
+const LATER = Date.parse("2027-01-02T12:00:00Z");
+const LATER_HORIZON = Date.parse("2026-12-25T00:00:00Z");
+
 function devinRun(t: TestContext) {
   const { dataDir, path } = makeSandbox(t);
   mkdirSync(dataDir, { mode: 0o700 });
@@ -348,6 +351,9 @@ function devinRun(t: TestContext) {
       return file;
     },
     tryPass,
+    // A pass at a time when the records of 2026-11-03 are before the horizon.
+    laterPass: () => must(collect({ dataDir, zone: ZONE, roots: { ...others, devin }, budget: DEFAULT_BUDGET }, { ...DEPS, nowMs: () => LATER })),
+    laterSign: () => must(loadDayRows(dataDir, DEPS)).timesOf("devin", LATER).uncountedAt,
     pass: (patch: Partial<CollectInput> = {}) => must(tryPass(patch)),
     json: (name: string) => JSON.parse(readFileSync(join(dataDir, name), "utf8")),
     bytes: () => bytesOf(dataDir),
@@ -760,9 +766,9 @@ test("a return from 0.14.0 keeps the counted use one time and adds no new record
 
   // The records are before the horizon now, so only the backfill reads them.
   fs.unlinkSync(join(w.dataDir, DAYS_FILE));
-  const later = { ...DEPS, nowMs: () => NOW + 20 * 86_400_000 };
-  must(collect({ dataDir: w.dataDir, zone: ZONE, roots: { claude: null, codex: null, devin: w.devin }, budget: DEFAULT_BUDGET }, later));
-  assertUse();
+  w.laterPass();
+  assert.deepEqual([...w.days().get("2026-11-03")?.routes ?? []], [["devin", USE], ["proxy", USE]]);
+  assert.equal(w.laterSign(), LATER_HORIZON - 1);
 });
 
 test("TP-23: before the horizon, proxy use of the requested model on a date keeps Devin out of that date", (t) => {
@@ -826,11 +832,56 @@ test("a prompt before the horizon counts from its log after the days file is los
   const w = devinRun(t);
   w.log("1234", [line(1), line(2, { countScope: undefined })]);
   w.pass();
-  const later = { ...DEPS, nowMs: () => NOW + 60 * 86_400_000 };
   fs.unlinkSync(join(w.dataDir, DAYS_FILE));
-  must(collect({ dataDir: w.dataDir, zone: ZONE, roots: { claude: null, codex: null, devin: w.devin }, budget: DEFAULT_BUDGET }, later));
+  w.laterPass();
   assert.deepEqual(promptsOf(w), { "swe-test": [2, 1] });
   assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), USE);
+});
+
+test("a lost days file sets the sign up to the horizon, because a rotated log cannot give its prompts back", (t) => {
+  for (const record of [line(1, { source: "estimate" }), line(1, { countScope: undefined })]) {
+    const w = devinRun(t);
+    w.log("1234", [record]);
+    w.pass();
+    w.log("1234", []);
+    w.laterPass();
+    assert.deepEqual(promptsOf(w), { "swe-test": [1, 1] });
+    fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+    w.laterPass();
+    assert.deepEqual(promptsOf(w), {});
+    assert.equal(w.laterSign(), LATER_HORIZON - 1);
+    assert.equal(w.laterPass().filesWritten, 0);
+  }
+
+  const fresh = devinRun(t);
+  fresh.log("1234", [line(1)]);
+  fresh.pass();
+  assert.equal(fresh.signs().uncountedAt, null);
+});
+
+test("with no Devin folder, a lost days file gets its prompts from the dedupe days, and a store with no Devin use gets no mark", (t) => {
+  const w = devinRun(t);
+  w.addOthers();
+  w.log("1234", [line(1, { source: "estimate" }), line(2, { countScope: undefined })]);
+  w.pass();
+  const use = w.days().get("2026-11-03");
+  fs.renameSync(w.devin, `${w.devin}-away`);
+  fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+  w.pass();
+  assert.deepEqual(promptsOf(w), { "swe-test": [2, 2] });
+  assert.deepEqual(w.days().get("2026-11-03"), use);
+  assert.notEqual(w.signs().uncountedAt, null);
+  assert.equal(w.pass().filesWritten, 0);
+  fs.renameSync(`${w.devin}-away`, w.devin);
+  w.pass();
+  assert.deepEqual(promptsOf(w), { "swe-test": [2, 2] });
+
+  const plain = devinRun(t);
+  plain.addOthers();
+  plain.pass();
+  fs.unlinkSync(join(plain.dataDir, DAYS_FILE));
+  plain.pass();
+  assert.equal(plain.days().hasMark("devin"), false);
 });
 
 test("a prompt with a stored reply of an older version counts, and its record is not in the sum", (t) => {

@@ -480,6 +480,18 @@ test("TP-13: a prompt with no known count sets the sign only in the windows that
   assert.deepEqual(devinSigns(new DayRows(), "unsafe").map(({ uncounted }) => uncounted), [true, true, true]);
 });
 
+test("each window with a Devin estimate or the sign has the note, and a window with neither has none", () => {
+  const notes = (rows: DayRows) => [rolling(rows).d1, rolling(rows).d7, rolling(rows).d30].map(({ providers }) => {
+    const entry = providers.find((provider) => provider.id === "devin");
+    return entry !== undefined && "note" in entry ? entry.note : undefined;
+  });
+  assert.deepEqual(notes(devinRows()), [null, null, null]);
+  assert.deepEqual(notes(devinRows({ ...NO_TIMES, uncountedAt: NOW - 3 * DAY_MS })), [null, DEVIN_NOTE, DEVIN_NOTE]);
+  const estimated = devinRows();
+  estimated.add(shiftDate(TODAY, -6), "devin", "swe:estimate", [1, 0, 0, 0, 2], 1);
+  assert.deepEqual(notes(estimated), [null, DEVIN_NOTE, DEVIN_NOTE]);
+});
+
 test("the Devin cache rate is null only in the windows with a record that does not give its cache reads", () => {
   const rows = devinRows({ ...NO_TIMES, cacheUnknownAt: NOW - 3 * DAY_MS });
   rows.add(TODAY, "devin", "swe", [6, 0, 0, 2, 1], 1);

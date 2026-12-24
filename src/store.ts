@@ -598,6 +598,7 @@ interface DayFile {
 interface DayFiles {
   readonly inHorizon: readonly DayFile[];
   readonly expired: readonly string[];
+  readonly holdsDevin: boolean;
 }
 
 function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, StoreError> {
@@ -606,10 +607,12 @@ function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, Sto
   if (listing.value.capped) return failure("store_corrupt", ".");
   const inHorizon: DayFile[] = [];
   const expired: string[] = [];
+  let holdsDevin = false;
   for (const name of [...listing.value.names].sort()) {
     const match = DEDUPE_NAME.exec(name);
     const day = match === null ? null : dayFromName(match[2] ?? "");
     if (match === null || day === null) continue;
+    if (match[1] === "devin") holdsDevin = true;
     if (day < horizonDay) {
       expired.push(name);
     } else {
@@ -617,7 +620,7 @@ function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, Sto
       if (isSubscriptionRoute(provider)) inHorizon.push({ provider, day });
     }
   }
-  return ok({ inHorizon, expired });
+  return ok({ inHorizon, expired, holdsDevin });
 }
 
 // Doctor only: how many native Claude keys sit in more than one day file. A
@@ -750,6 +753,8 @@ interface ClaudeLookup {
 // What open needs besides the folder: the zone of the local days, the time of the
 // pass, and the most message keys that the backfill holds in memory.
 export interface StoreSetup extends ScanFlags {
+  // There is no Devin folder. A store that lost days.json then still restores its own Devin use.
+  readonly devinMissing?: boolean;
   readonly zone: Zone;
   readonly nowMs: number;
   readonly backfillKeys: number;
@@ -760,7 +765,7 @@ export class Store {
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
   readonly #savedSubswitch = new Map<string, LedgerEntry>();
-  readonly #readRoutes: readonly (typeof READ_ROUTES)[number][];
+  #readRoutes: readonly (typeof READ_ROUTES)[number][];
   readonly #codexDays: readonly number[];
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
@@ -799,6 +804,7 @@ export class Store {
   // The UTC days that were looked at for Devin replies of an older version.
   readonly #devinReplyDays = new Map<number, boolean>();
   #backfillCut = false;
+  #lostDays = false;
   #promptsAdded = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -869,6 +875,13 @@ export class Store {
       const folded = store.#foldBucketFiles(days.value === null);
       if (!folded.ok) return folded;
     }
+    if (days.value === null) {
+      store.#lostDays = !writeMeta.value || ledger.value.size > 0 || store.#days.dates().length > 0;
+      const holdsDevin = files.value.holdsDevin
+        || [...ledger.value.values()].some((entry) => !("unread" in entry) && entry.provider === "devin")
+        || store.#days.dates().some((date) => store.#days.get(date)?.routes.has("devin"));
+      if (setup.devinMissing === true && holdsDevin) store.#readRoutes = readRoutesFor({ ...setup, readDevin: true });
+    }
     return ok(store);
   }
 
@@ -896,6 +909,12 @@ export class Store {
 
   get pendingBackfillRoutes(): readonly (typeof READ_ROUTES)[number][] {
     return this.#readRoutes.filter((route) => !this.#days.hasMark(route));
+  }
+
+  // The store is not new, but it has no days.json. The Devin prompts from before the
+  // horizon were only in that file, so the logs possibly do not give all of them back.
+  get lostDays(): boolean {
+    return this.#lostDays;
   }
 
   // Old bucket months stay on disk. The backfill checks each pending route

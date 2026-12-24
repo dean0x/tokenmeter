@@ -36,7 +36,7 @@ import {
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import { totalsOf } from "./analysis.ts";
 import {
-  type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, zeroColumns,
+  type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, topPrompts, zeroColumns,
 } from "./days.ts";
 import { type Zone, localDayStart } from "./periods.ts";
 import { type TokenColumnsJson, tokensJson } from "./status.ts";
@@ -99,7 +99,7 @@ export interface DevinUseJson {
 }
 
 export const DEVIN_NOTE =
-  "Devin gives no full token count. The tokens of the prompts in prompts_without_count are missing here or are an estimate.";
+  "Devin gives no full token count. The numbers here can be missing, too low or an estimate.";
 
 type InOut = readonly [input: number, output: number];
 
@@ -220,9 +220,10 @@ export function addDevinPrompts(sum: Sum, prompts: ReadonlyMap<string, PromptCou
   for (const [model, count] of prompts) addPrompts(sum.devinPrompts, familyOf("devin", model), count);
 }
 
-export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum): DevinUseJson {
+// `uncounted` says that the caller knows of use that is possibly not in the sum.
+export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, uncounted = false): DevinUseJson {
   const counts = totalJson(routes.get("devin") ?? NO_COLUMNS);
-  const byModel = [...devinPrompts].sort(([a, x], [b, y]) => y.prompts - x.prompts || compareText(a, b));
+  const byModel = topPrompts(devinPrompts);
   let prompts = 0;
   let withoutCount = 0;
   for (const [, count] of byModel) {
@@ -234,7 +235,7 @@ export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum): Dev
     ...(unknown ? { raw: null, in: null, out: null } : counts),
     estimated: devinEstimated, prompts, prompts_without_count: withoutCount,
     prompts_by_model: Object.fromEntries(byModel.map(([model, count]) => [model, count.prompts])),
-    note: withoutCount > 0 ? DEVIN_NOTE : null,
+    note: withoutCount > 0 || devinEstimated || uncounted ? DEVIN_NOTE : null,
   };
 }
 

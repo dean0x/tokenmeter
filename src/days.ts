@@ -191,11 +191,26 @@ export type PromptCounts = Map<string, PromptCount>;
 const PROMPT_ROUTE = "devin";
 const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
 
-// Adds to the count of a name. The last name of a full list is "other".
 export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
-  const name = target.has(model) || target.size < PROMPT_MODELS_MAX - 1 ? model : "other";
-  const saved = target.get(name);
-  target.set(name, { prompts: (saved?.prompts ?? 0) + prompts, withoutCount: (saved?.withoutCount ?? 0) + withoutCount });
+  const saved = target.get(model);
+  target.set(model, { prompts: (saved?.prompts ?? 0) + prompts, withoutCount: (saved?.withoutCount ?? 0) + withoutCount });
+}
+
+// A saved day keeps its first names. The last name of a full day is "other".
+function addDayPrompts(day: PromptCounts, model: string, count: PromptCount): void {
+  addPrompts(day, day.has(model) || day.size < PROMPT_MODELS_MAX - 1 ? model : "other", count);
+}
+
+// The names with the most prompts first. Past the cap, the names with the fewest go into "other".
+export function topPrompts(counts: PromptCounts): (readonly [string, PromptCount])[] {
+  const ranked = (from: PromptCounts) => [...from].sort(([a, x], [b, y]) => y.prompts - x.prompts || compareText(a, b));
+  if (counts.size <= PROMPT_MODELS_MAX) return ranked(counts);
+  const named = ranked(counts).filter(([model]) => model !== "other");
+  const kept: PromptCounts = new Map(named.slice(0, PROMPT_MODELS_MAX - 1));
+  for (const [, count] of [...named.slice(PROMPT_MODELS_MAX - 1), ["other", counts.get("other") ?? { prompts: 0, withoutCount: 0 }] as const]) {
+    addPrompts(kept, "other", count);
+  }
+  return ranked(kept);
 }
 
 function checkedPrompts(value: unknown): PromptCount | null {
@@ -215,7 +230,7 @@ function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
     const counts: PromptCounts = new Map();
     for (const [model, saved] of Object.entries(asRow(value) ?? {})) {
       const count = isSubswitchModel(model) ? checkedPrompts(saved) : null;
-      if (count !== null) addPrompts(counts, model, count);
+      if (count !== null) addDayPrompts(counts, model, count);
     }
     if (counts.size > 0) out.set(date, counts);
   }
@@ -295,7 +310,7 @@ export class DayRows {
 
   addPrompt(date: string, model: string, counted: boolean): void {
     const counts = this.#prompts.get(date) ?? new Map<string, PromptCount>();
-    addPrompts(counts, model, { prompts: 1, withoutCount: counted ? 0 : 1 });
+    addDayPrompts(counts, model, { prompts: 1, withoutCount: counted ? 0 : 1 });
     this.#prompts.set(date, counts);
     this.#dirty = true;
   }

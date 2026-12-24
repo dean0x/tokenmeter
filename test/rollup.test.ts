@@ -24,6 +24,7 @@ import {
   SYNC_MAX_OPEN_ITEMS,
   asRow,
   parseJson,
+  PROMPT_MODELS_MAX,
 } from "../src/core.ts";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION, type AccountFile, type AccountUsage } from "../src/account-usage.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
@@ -296,6 +297,17 @@ test("TP-11: a period says that its Devin use is an estimate only if it holds on
   const lost = rowsOf([]);
   lost.load("2026-11-10", { routes: new Map([["devin", [3, 0, 0, 0, 0]]]), models: new Map([["devin|swe", [2, 0, 0, 0, 0]]]) });
   assert.equal(periodsOf(inputOf(lost)).days[0]?.subs.devin?.estimated, true);
+});
+
+test("a period names the Devin models with the most prompts, and the rest go into other", () => {
+  const rows = rowsOf([]);
+  for (let index = 0; index < PROMPT_MODELS_MAX; index += 1) rows.addPrompt("2026-11-02", `m${index}`, false);
+  for (let count = 0; count < 100; count += 1) rows.addPrompt("2026-11-04", "swe-heavy", false);
+  const devin = periodsOf(inputOf(rows)).months[0]?.subs.devin;
+  const names = Object.entries(devin?.prompts_by_model ?? {});
+  assert.equal(devin?.prompts, 100 + PROMPT_MODELS_MAX);
+  assert.equal(names.length, PROMPT_MODELS_MAX);
+  assert.deepEqual(names.slice(0, 2), [["swe-heavy", 100], ["other", 2]]);
 });
 
 test("a period counts the Devin prompts of its days by family, also on a day with no tokens", () => {

@@ -384,9 +384,9 @@ Each prompt counts once per UTC date, also if it ended with an error or a limit.
 The Devin entry in `periods` and `rolling`, and `use_d30` in `limits`, have these fields:
 
 - `prompts` is the number of prompts. `prompts_by_model` splits it by model family.
-  A day keeps up to 16 model names, and each list shows up to 16. The last one is `other` if there are more.
+  A day keeps up to 16 model names, and each list shows up to 16. If there are more, `other` holds the rest.
 - `prompts_without_count` is the number of prompts with no Devin token count in the numbers. Their tokens are missing or are an estimate.
-- `note` says in words that Devin gives no full token count. It is `null` if `prompts_without_count` is 0.
+- `note` says in words that Devin gives no full token count. It is `null` if `prompts_without_count` is 0 and no sign below is on.
 - `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `limits` has no `raw`. A total of all providers does not include missing tokens.
 
 These rules decide which tokens count:
@@ -409,6 +409,7 @@ These cases set `uncounted`:
 - A record in the window has use that is not in the number, or possibly not in full. An optional count that is not valid also has this effect.
 - `collect` could not use a line. If the line has no usable time, the file time applies.
 - `collect` first read a record after its date left the store horizon, or the backfill did not read all old records.
+- `collect` built a lost `days.json` again. Prompts from before the store horizon come back only from logs that still exist.
 - The folder is unsafe, or the last `collect` could not read all of it. Examples are a refused file or port folder, too many ports and a byte limit.
   Then the sign is on in each window until a later `collect` can read everything. `collect` shows this state in `devin_unread`.
 
@@ -1232,6 +1233,7 @@ The normal scan does not change a day older than that horizon. A route's first b
 If you change the time zone, the days already stored keep their dates. New rows use the new zone.
 Damage to `days.json` gives `store_corrupt` in `collect`, a newer version gives `store_newer`, as for every other store file.
 If only `days.json` is damaged, delete that one file. The next `collect` builds it again with the backfill. The other store files stay as they are.
+Old Devin prompts can be lost. See [Devin through Subswitch](#devin-through-subswitch).
 
 ### The backfill
 

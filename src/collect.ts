@@ -1404,7 +1404,7 @@ function runBackfill(
     files += 1;
   }
   // No later pass counts an old record that this backfill did not reach.
-  const missedUntil = readsDevin && (found.roots.devin !== "scanned" || missesUse(found.finder, "devin")) ? [horizonMs - 1] : [];
+  const missedUntil = readsDevin && (store.lostDays || found.roots.devin !== "scanned" || missesUse(found.finder, "devin")) ? [horizonMs - 1] : [];
   for (const file of unreadDevin) missedUntil.push(Math.floor(Math.min(file.mtimeMs, horizonMs - 1)));
   for (const uncountedAt of missedUntil) store.noteTimes("devin", { uncountedAt });
   const done = store.finishBackfill(cut);
@@ -1440,7 +1440,7 @@ function runPass(
   const { devin: devinRoot = null, ...otherRoots } = wanted.roots;
   const devinState = devinRootStateOf(devinRoot, deps.uid);
   const input = devinState === "scanned" ? wanted : { ...wanted, roots: otherRoots };
-  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned" };
+  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned", devinMissing: devinState === "missing" };
   const opened = Store.open(input.dataDir, {
     zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, ...scanFlags,
   }, deps);

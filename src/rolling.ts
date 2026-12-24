@@ -121,10 +121,8 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot, devinUnread =
       const counts = totalJson(columns);
       const cache_hit_rate = counts.in === 0 ? null : counts.raw.cache_read / counts.in;
       if (id !== "devin") return { id, ...counts, cache_hit_rate };
-      return {
-        id, ...devinUseJson(sum), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate,
-        uncounted: devinFault || holds(uncountedAt),
-      };
+      const uncounted = devinFault || holds(uncountedAt);
+      return { id, ...devinUseJson(sum, uncounted), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate, uncounted };
     });
     // Route rows keep the full count even when retained model rows omit use.
     const total = zeroColumns();
