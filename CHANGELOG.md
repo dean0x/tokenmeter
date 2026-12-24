@@ -2,7 +2,8 @@
 
 ## [Unreleased]
 
-- `collect` counts Devin use that goes through Subswitch. `status` and `usage` show it by model for each day, week and month.
+- `collect` counts Devin use that goes through Subswitch. `status` and `usage` show the prompts by model for each day, week and month.
+  Devin gives no full token count. The output says this in a `note`, and it shows `null` in place of 0 for tokens that are not known.
   Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 - `limits` shows the last limit that Devin reported and its retry time. The Subswitch record has no percent of the Devin limit.
 - The sign `estimated` shows that a Devin number includes estimates or can include them. The sign `uncounted` shows that it can be too low.

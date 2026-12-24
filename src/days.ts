@@ -5,7 +5,8 @@
 // A mark ends the one-time backfill for a route. `cutThrough` is null when the
 // backfill read all rows, or the last day that a limit may have left incomplete.
 // A mark can also hold the times of its route (see RouteTimes). Older releases keep
-// them, because they keep each field of a mark that they do not know.
+// them, because they keep each field of a mark that they do not know. The Devin mark
+// also holds `prompts`, the prompts of each day by model (see PromptCount).
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -21,8 +22,8 @@
 // store (the store imports it) and nothing at run time from periods.ts.
 
 import {
-  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
-  compareText, isLimitRetry, sanitizeEpochMs, scanEnabled, scanIds, weighted,
+  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
+  asRow, compareText, isLimitRetry, isSubswitchModel, sanitizeEpochMs, scanEnabled, scanIds, weighted,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 
@@ -177,8 +178,53 @@ export function mergeTimes(a: RouteTimes, b: RouteTimes): RouteTimes {
   };
 }
 
+// The prompts of one Devin model. The file has them as [prompts, withoutCount], by
+// date and model, because a prompt can have no tokens that a day row can hold.
+export interface PromptCount {
+  readonly prompts: number;
+  // The prompts with no count from Devin in the sums: none at all, or an estimate.
+  readonly withoutCount: number;
+}
+
+export type PromptCounts = Map<string, PromptCount>;
+
+const PROMPT_ROUTE = "devin";
+const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
+
+// Adds to the count of a name. The last name of a full list is "other".
+export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
+  const name = target.has(model) || target.size < PROMPT_MODELS_MAX - 1 ? model : "other";
+  const saved = target.get(name);
+  target.set(name, { prompts: (saved?.prompts ?? 0) + prompts, withoutCount: (saved?.withoutCount ?? 0) + withoutCount });
+}
+
+function checkedPrompts(value: unknown): PromptCount | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [prompts, withoutCount] = value as unknown[];
+  if (!Number.isSafeInteger(prompts) || !Number.isSafeInteger(withoutCount)) return null;
+  const count = { prompts: Number(prompts), withoutCount: Number(withoutCount) };
+  return count.prompts > 0 && count.withoutCount >= 0 && count.withoutCount <= count.prompts ? count : null;
+}
+
+// As for the times, each count stands alone: one that is not valid reads as absent.
+function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
+  const out = new Map<string, PromptCounts>();
+  const dates = mark !== undefined && Object.hasOwn(mark, "prompts") ? asRow(mark["prompts"]) : null;
+  for (const [date, value] of Object.entries(dates ?? {})) {
+    if (!isDateName(date)) continue;
+    const counts: PromptCounts = new Map();
+    for (const [model, saved] of Object.entries(asRow(value) ?? {})) {
+      const count = isSubswitchModel(model) ? checkedPrompts(saved) : null;
+      if (count !== null) addPrompts(counts, model, count);
+    }
+    if (counts.size > 0) out.set(date, counts);
+  }
+  return out;
+}
+
 export class DayRows {
   readonly #days = new Map<string, DayTotals>();
+  readonly #prompts: Map<string, PromptCounts>;
   readonly #fromFile = new WeakSet<DayTotals>();
   readonly #marks: Map<string, DayMark>;
   #dirty = false;
@@ -189,6 +235,7 @@ export class DayRows {
     if (marks === true) {
       for (const route of SUBSCRIPTIONS) this.#marks.set(route, { cutThrough });
     }
+    this.#prompts = promptsOfMark(this.#marks.get(PROMPT_ROUTE));
   }
 
   // The last date that any backfill may have left incomplete.
@@ -241,9 +288,21 @@ export class DayRows {
     return true;
   }
 
-  // The dates with a row, the oldest first.
+  // The Devin prompts of a day by model.
+  promptsOn(date: string): ReadonlyMap<string, PromptCount> {
+    return this.#prompts.get(date) ?? NO_PROMPTS;
+  }
+
+  addPrompt(date: string, model: string, counted: boolean): void {
+    const counts = this.#prompts.get(date) ?? new Map<string, PromptCount>();
+    addPrompts(counts, model, { prompts: 1, withoutCount: counted ? 0 : 1 });
+    this.#prompts.set(date, counts);
+    this.#dirty = true;
+  }
+
+  // The dates with a row or a prompt, the oldest first.
   dates(): string[] {
-    return [...this.#days.keys()].sort(compareText);
+    return [...new Set([...this.#days.keys(), ...this.#prompts.keys()])].sort(compareText);
   }
 
   get(date: string): DayTotals | undefined {
@@ -291,12 +350,22 @@ export class DayRows {
 
   // Drops the days before `cutoffDate`.
   prune(cutoffDate: string): void {
-    for (const date of [...this.#days.keys()]) {
+    for (const date of this.dates()) {
       if (date < cutoffDate) {
         this.#days.delete(date);
+        this.#prompts.delete(date);
         this.#dirty = true;
       }
     }
+  }
+
+  #marksJson(): Readonly<Record<string, DayMark>> {
+    const marks = Object.fromEntries(this.#marks);
+    const mark = this.#marks.get(PROMPT_ROUTE);
+    if (mark === undefined || (this.#prompts.size === 0 && !Object.hasOwn(mark, "prompts"))) return marks;
+    const prompts = Object.fromEntries([...this.#prompts].sort(([a], [b]) => compareText(a, b)).map(([date, counts]) =>
+      [date, Object.fromEntries([...counts].map(([model, count]) => [model, [count.prompts, count.withoutCount]]))]));
+    return { ...marks, [PROMPT_ROUTE]: { ...mark, prompts } };
   }
 
   // The file body. A day keeps at most DAYS_MAX_MODELS models. Dates and model
@@ -318,6 +387,6 @@ export class DayRows {
       const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));
       days[date] = { routes: Object.fromEntries(day.routes), models };
     }
-    return { version: STORE_VERSION, marks: Object.fromEntries(this.#marks), days };
+    return { version: STORE_VERSION, marks: this.#marksJson(), days };
   }
 }

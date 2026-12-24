@@ -224,7 +224,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](#tasks-fr
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `tasks-archive.jsonl` | 48 MiB | Up to 20,000 history lines, with one newline per entry. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
-| `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models and all route totals per day. |
+| `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models, all route totals and 16 Devin prompt counts per day. |
 | `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
@@ -370,7 +370,8 @@ Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI us
 
 ### Devin through Subswitch
 
-`collect` reads the Devin usage records that Subswitch writes. It adds tokens by model and local day.
+`collect` reads the Devin usage records that Subswitch writes. It counts the prompts by model and local day.
+Devin gives no full token count today. Thus the prompts are the number to track, and most token numbers are missing or estimated.
 Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if `XDG_CACHE_HOME` is absolute. Otherwise it is `~/.cache/subswitch/devin-usage`.
 If the folder does not exist, no earlier `collect` read it and no Devin use is stored, the output shows no Devin entry.
@@ -379,10 +380,20 @@ The folder, file, port and line rules are the same as for Cursor. The files are 
 `doctor` shows the current state in `roots.devin`. If it is `unsafe`, `collect` reads no Devin record.
 The first `collect` with a usable folder also runs the backfill for Devin.
 
-Each prompt counts once per UTC date. These rules decide what counts:
+Each prompt counts once per UTC date, also if it ended with an error or a limit. A record with an unknown source or outcome does not count.
+The Devin entry in `periods` and `rolling`, and `use_d30` in `limits`, have these fields:
 
-- A record with `source: "acp"` counts only if its `countScope` is `prompt`. For any other scope, it is not known what the counts cover. The record adds no tokens, and `collect` counts it in `devin_no_scope`.
-- A record with `source: "estimate"` counts under the model name with `:estimate` at the end, for example `swe:estimate`. This number is an estimate. A program that shows the name to a person writes "swe (estimate)". tokenmeter prints model names only in JSON.
+- `prompts` is the number of prompts. `prompts_by_model` splits it by model family.
+  A day keeps up to 16 model names, and each list shows up to 16. The last one is `other` if there are more.
+- `prompts_without_count` is the number of prompts with no Devin token count in the numbers. Their tokens are missing or are an estimate.
+- `note` says in words that Devin gives no full token count. It is `null` if `prompts_without_count` is 0.
+- `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `limits` has no `raw`. A total of all providers does not include missing tokens.
+
+These rules decide which tokens count:
+
+- A record with `source: "acp"` adds tokens only if its `countScope` is `prompt`. Without it, the counts are the last ones that Devin sent, most likely for only one of the model requests in the prompt.
+  The record adds no tokens, and `collect` counts it in `devin_no_scope`. Subswitch does not write this scope today.
+- A record with `source: "estimate"` has an estimate that Subswitch makes from the length of the text. It is not a count from Devin. It counts under the model name with `:estimate` at the end, for example `swe:estimate`. A program that shows the name to a person writes "swe (estimate)". tokenmeter prints model names only in JSON.
 - An estimate for a prompt that ended with an error or a limit adds no tokens. `collect` counts it in `devin_error`.
 - If a record has cache counts, its total decides if the input includes them. If the total cannot decide, tokenmeter subtracts the cache from the input and sets the sign `uncounted`.
   A cache above the input cannot be a part of it. Then the input stays as it is, and only a total that does not agree sets the sign.
@@ -410,7 +421,7 @@ The record does not say when the limit ends. You can try again after `retry_at`,
 The Subswitch record has no percent of the Devin limit. Thus the state is always `unknown`, with the reason `no_percent`.
 
 Versions up to 0.14.0 count Devin replies in Claude logs as `proxy` use. That use stays there.
-To prevent a double count, records from a UTC date that has such stored replies add no Devin tokens.
+To prevent a double count, records from a UTC date that has such stored replies add no Devin tokens. Their prompts count.
 `collect` counts these records in `devin_stored_reply`, and `uncounted` is `true`.
 For a date before the store horizon, only a stored `proxy` row with the same model name has this effect.
 Update tokenmeter before you use the Devin route.
@@ -1272,7 +1283,7 @@ A row has these fields:
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
 - `current`: `true` when now is inside the row. A current row is never full. Its totals are the totals so far.
 - `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
-  The `devin` entry also has `estimated`. See [Devin through Subswitch](#devin-through-subswitch).
+  The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. See [Devin through Subswitch](#devin-through-subswitch).
   If a route name is `total`, its own entry uses `route:total`.
 - `models`: the totals by family name, largest first. A family can combine models from more than one route.
   A day row has at most 40 families. A week or month row has at most 16. `subs` totals include all models.
@@ -1449,7 +1460,7 @@ All `rolling` totals come from log day rows only, including Codex totals.
 The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
 - `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
-  If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated` and `uncounted`.
+  If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
 - `models` lists up to 16 families by weighted tokens, largest first. Ties go in name order.
@@ -1494,7 +1505,7 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"negative"` if the used percent falls in the same reset period.
 - Devin appears if tokenmeter knows a Devin folder or Devin use. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
-  It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted` and `estimated`.
+  It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
   See [Devin through Subswitch](#devin-through-subswitch).
 - Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
   Their entries have only `id`, `has_limit: false` and `use_d30`.

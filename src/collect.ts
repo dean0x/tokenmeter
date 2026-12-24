@@ -19,6 +19,7 @@ import {
   LOCK_REFRESH_MS,
   type Result,
   type ScanId,
+  type TokenRecord,
   MAX_ENTRIES_PER_FOLDER,
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
@@ -1092,6 +1093,8 @@ function latestLineTime(pass: Pass, file: SubswitchFile): number {
   return Math.floor(Math.min(file.mtimeMs, pass.nowMs));
 }
 
+const NO_TOKENS: TokenRecord = { input: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 };
+
 // The times come first, so that no later check can hide a limit or the sign "not complete".
 function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array): void {
   const parsed = parseDevinRow(row, pass.nowMs);
@@ -1107,9 +1110,10 @@ function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array
   if (uncounted) noteUncounted();
   if (cacheUnknown) pass.store.noteTimes("devin", { cacheUnknownAt: at });
   if (skip !== null) noteSkip(pass.tally, skip);
-  if (tokens === null) return;
+  if (skip === "bad_field") return;
 
-  const use = { at, model, runId, tokens };
+  // A prompt counts, also when its record adds no tokens.
+  const use = { at, model, runId, tokens: tokens ?? NO_TOKENS };
   if (pass.backfill !== null) {
     if (at >= pass.horizonMs) return;
     const outcome = pass.store.backfillDevin(port, raw, use, requestedModel);
@@ -1128,12 +1132,12 @@ function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array
     pass.failure = applied.error;
     return;
   }
-  if (applied.value === "day_full" || applied.value === "stored_reply") {
+  if (applied.value === "day_full" || applied.value === "stored_reply" || applied.value === "no_sum") {
     noteUncounted();
-    noteSkip(pass.tally, `devin_${applied.value}`);
+    if (applied.value !== "no_sum") noteSkip(pass.tally, `devin_${applied.value}`);
     return;
   }
-  noteApplied(pass.tally, applied.value);
+  if (tokens !== null) noteApplied(pass.tally, applied.value);
 }
 
 const SUBSWITCH_ROW_HANDLERS: Readonly<Record<SubswitchRoute, typeof takeCursorRow>> = {

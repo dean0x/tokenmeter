@@ -36,7 +36,7 @@ import {
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import { totalsOf } from "./analysis.ts";
 import {
-  type DayRows, type DayTotals, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, zeroColumns,
+  type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, zeroColumns,
 } from "./days.ts";
 import { type Zone, localDayStart } from "./periods.ts";
 import { type TokenColumnsJson, tokensJson } from "./status.ts";
@@ -85,6 +85,22 @@ export interface TotalJson {
   readonly out: number;
 }
 
+// Devin use. The token fields are null when prompts ran and none of them gave a
+// number: 0 would say that they used nothing.
+export interface DevinUseJson {
+  readonly raw: TokenColumnsJson | null;
+  readonly in: number | null;
+  readonly out: number | null;
+  readonly estimated: boolean;
+  readonly prompts: number;
+  readonly prompts_without_count: number;
+  readonly prompts_by_model: Readonly<Record<string, number>>;
+  readonly note: string | null;
+}
+
+export const DEVIN_NOTE =
+  "Devin gives no full token count. The tokens of the prompts in prompts_without_count are missing here or are an estimate.";
+
 type InOut = readonly [input: number, output: number];
 
 export interface PeriodModelJson extends TotalJson {
@@ -101,9 +117,9 @@ export interface PeriodRowJson {
   readonly subs: {
     readonly claude: TotalJson;
     readonly codex: TotalJson & { readonly account: number | null };
-    readonly devin?: TotalJson & { readonly estimated: boolean };
+    readonly devin?: DevinUseJson;
     readonly total: TotalJson;
-    readonly [route: string]: TotalJson | undefined;
+    readonly [route: string]: TotalJson | DevinUseJson | undefined;
   };
   readonly models: Readonly<Record<string, PeriodModelJson>>;
 }
@@ -133,10 +149,12 @@ export interface Sum {
   readonly models: Map<string, FamilySum>;
   // The Devin use holds an estimate, or can hold one.
   devinEstimated: boolean;
+  // The Devin prompts by family name.
+  readonly devinPrompts: PromptCounts;
 }
 
 export function newSum(): Sum {
-  return { routes: new Map(), models: new Map(), devinEstimated: false };
+  return { routes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map() };
 }
 
 export function addInto(target: number[], columns: readonly number[]): void {
@@ -151,6 +169,7 @@ function addRoute(routes: RouteSums, route: string, columns: readonly number[]):
   routes.set(route, into);
 }
 
+const NO_COLUMNS: readonly number[] = [];
 const DEVIN_PREFIX = "devin|";
 
 // A day row at its cap of names can lose a Devin name. Then its use is above the
@@ -197,6 +216,28 @@ export function totalJson(columns: readonly number[]): TotalJson {
 
 const ROUTE_ORDER = new Map<string, number>(ROUTES.map((id, index) => [id, index]));
 
+export function addDevinPrompts(sum: Sum, prompts: ReadonlyMap<string, PromptCount>): void {
+  for (const [model, count] of prompts) addPrompts(sum.devinPrompts, familyOf("devin", model), count);
+}
+
+export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum): DevinUseJson {
+  const counts = totalJson(routes.get("devin") ?? NO_COLUMNS);
+  const byModel = [...devinPrompts].sort(([a, x], [b, y]) => y.prompts - x.prompts || compareText(a, b));
+  let prompts = 0;
+  let withoutCount = 0;
+  for (const [, count] of byModel) {
+    prompts += count.prompts;
+    withoutCount += count.withoutCount;
+  }
+  const unknown = withoutCount > 0 && counts.in === 0 && counts.out === 0;
+  return {
+    ...(unknown ? { raw: null, in: null, out: null } : counts),
+    estimated: devinEstimated, prompts, prompts_without_count: withoutCount,
+    prompts_by_model: Object.fromEntries(byModel.map(([model, count]) => [model, count.prompts])),
+    note: withoutCount > 0 ? DEVIN_NOTE : null,
+  };
+}
+
 function modelsOf(sum: Sum, limit: number): PeriodRowJson["models"] {
   const candidates = [...sum.models].map(([name, family]) => [name, family.total] as const);
   const models = new Map<string, PeriodModelJson>();
@@ -220,23 +261,23 @@ function modelsOf(sum: Sum, limit: number): PeriodRowJson["models"] {
   return Object.fromEntries(models);
 }
 
-const NO_COLUMNS: readonly number[] = [];
-
-function subsOf({ routes, devinEstimated }: Sum, account: number | null): PeriodRowJson["subs"] {
+function subsOf(sum: Sum, account: number | null): PeriodRowJson["subs"] {
+  const { routes } = sum;
   const total = zeroColumns();
-  const other = new Map<string, TotalJson & { readonly estimated?: boolean }>();
+  const other = new Map<string, TotalJson>();
   for (const [id, columns] of routes) {
     addInto(total, columns);
-    if (id === "claude" || id === "codex" || columns.every((value) => value === 0)) continue;
+    if (id === "claude" || id === "codex" || id === "devin" || columns.every((value) => value === 0)) continue;
     // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
-    const counts = totalJson(columns);
-    other.set(id === "total" ? "route:total" : id, id === "devin" ? { ...counts, estimated: devinEstimated } : counts);
+    other.set(id === "total" ? "route:total" : id, totalJson(columns));
   }
+  const devin = devinUseJson(sum);
   const codex = { ...totalJson(routes.get("codex") ?? NO_COLUMNS), account };
   return {
     claude: totalJson(routes.get("claude") ?? NO_COLUMNS),
     codex,
     ...Object.fromEntries(other),
+    ...(devin.prompts === 0 && devin.in === 0 && devin.out === 0 ? {} : { devin }),
     total: totalJson(total),
   };
 }
@@ -372,6 +413,7 @@ export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxB
   for (let date = first, count = 0; date <= end && count < PERIODS_MAX_DAYS; date = shiftDate(date, 1), count += 1) {
     const sum = newSum();
     addDay(sum, rows.get(date));
+    addDevinPrompts(sum, rows.promptsOn(date));
     days.push({ date, sum });
     for (const [map, key] of [
       [weeks, weekStartDate(date, weekStart)],
@@ -379,6 +421,7 @@ export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxB
     ] as const) {
       const into = map.get(key) ?? newSum();
       addDay(into, rows.get(date));
+      addDevinPrompts(into, rows.promptsOn(date));
       map.set(key, into);
     }
   }

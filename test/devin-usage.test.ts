@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { type CollectInput, DEFAULT_BUDGET, collect, devinRootStateOf } from "../src/collect.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
-import { MODEL_NAME_MAX, ROUTE_MAX_MODELS_PER_MONTH, type Result, TOKEN_BUCKETS, TOKEN_MAX } from "../src/core.ts";
+import { MODEL_NAME_MAX, PROMPT_MODELS_MAX, ROUTE_MAX_MODELS_PER_MONTH, type Result, TOKEN_BUCKETS, TOKEN_MAX } from "../src/core.ts";
 import { DAYS_FILE, NO_ROUTE_TIMES, type RouteTimes } from "../src/days.ts";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import { type Row, readRows } from "../src/lines.ts";
@@ -778,4 +778,109 @@ test("TP-23: before the horizon, proxy use of the requested model on a date keep
   assert.deepEqual([...w.days().get("2026-09-10")?.models ?? []], [["devin|swe-new", USE], ["proxy|swe-test", USE]]);
   assert.deepEqual([...w.days().get("2026-09-11")?.models ?? []], [["devin|swe-other", USE]]);
   assert.deepEqual(w.signs(), { uncountedAt: OLD_AT, limit: null });
+});
+
+// ---------------------------------------------------------------------------
+// The prompts
+// ---------------------------------------------------------------------------
+
+function promptsOf(w: ReturnType<typeof devinRun>, date = "2026-11-03"): Readonly<Record<string, readonly number[]>> {
+  return Object.fromEntries([...w.days().promptsOn(date)].map(([model, count]) => [model, [count.prompts, count.withoutCount]]));
+}
+
+test("each prompt counts one time by model and local day, also when its record adds no tokens", (t) => {
+  const w = devinRun(t);
+  const records = [
+    line(1), line(2, { countScope: undefined }), line(3, { source: "estimate" }), line(4, { source: "estimate", outcome: "error" }),
+    line(5, REPORTED), line(6, { inputTokens: -1 }), line(7, { model: "glm", countScope: "session" }),
+    line(8, { outcome: "later_outcome" }), line(9, { source: "later_source" }),
+  ];
+  w.log("1234", records);
+  // 03:00 UTC is still the day before in New York.
+  const night = Date.parse("2026-11-03T03:00:00Z");
+  w.log("4321", [...records, line(10, { countScope: undefined }, night), line(11, { countScope: undefined }, OLD_AT)]);
+
+  const check = (step: string): void => {
+    assert.deepEqual(promptsOf(w), { "swe-test": [6, 4], glm: [1, 1] }, step);
+    assert.deepEqual(promptsOf(w, "2026-11-02"), { "swe-test": [1, 1] }, step);
+    assert.deepEqual(promptsOf(w, "2026-09-10"), { "swe-test": [1, 1] }, step);
+    assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), USE.map((count) => 3 * count), step);
+    assert.equal(w.days().get("2026-11-02"), undefined, step);
+  };
+  w.pass();
+  check("first");
+  assert.equal(w.pass().filesWritten, 0);
+  for (const lost of [LEDGER_FILE, DAYS_FILE]) {
+    fs.unlinkSync(join(w.dataDir, lost));
+    w.pass();
+    check(lost);
+  }
+  // With no log, only the dedupe days can give the prompts back.
+  for (const port of ["1234", "4321"]) fs.unlinkSync(join(w.devin, port, "devin-usage.jsonl"));
+  fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+  w.pass();
+  assert.deepEqual(promptsOf(w), { "swe-test": [6, 4], glm: [1, 1] });
+});
+
+test("a prompt before the horizon counts from its log after the days file is lost, and its bucket use stays the same", (t) => {
+  const w = devinRun(t);
+  w.log("1234", [line(1), line(2, { countScope: undefined })]);
+  w.pass();
+  const later = { ...DEPS, nowMs: () => NOW + 60 * 86_400_000 };
+  fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+  must(collect({ dataDir: w.dataDir, zone: ZONE, roots: { claude: null, codex: null, devin: w.devin }, budget: DEFAULT_BUDGET }, later));
+  assert.deepEqual(promptsOf(w), { "swe-test": [2, 1] });
+  assert.deepEqual(w.days().get("2026-11-03")?.routes.get("devin"), USE);
+});
+
+test("a prompt with a stored reply of an older version counts, and its record is not in the sum", (t) => {
+  const w = devinRun(t);
+  const older = must(Store.open(w.dataDir, { zone: ZONE, nowMs: NOW, backfillKeys: 10 }, DEPS));
+  must(older.applyClaude("msg_devin_reply|proxy", [slotOf(AT), "swe-test", UNKNOWN_FOLDER, 11, 0, 0, 0, 7]));
+  must(older.finishBackfill(false));
+  must(older.flush());
+  w.log("1234", [line(1)]);
+  for (const lost of [null, LEDGER_FILE, DAYS_FILE]) {
+    if (lost !== null) fs.unlinkSync(join(w.dataDir, lost));
+    assert.equal(w.pass().rows.skipped["devin_stored_reply"], 1);
+    assert.deepEqual(promptsOf(w), { "swe-test": [1, 1] }, String(lost));
+    assert.equal(w.days().get("2026-11-03")?.routes.has("devin"), false);
+  }
+});
+
+test("a second record of a prompt adds no tokens, and it sets the sign if the first record had none", (t) => {
+  const w = devinRun(t);
+  w.log("1234", [line(1, { inputTokens: 0, outputTokens: 0 })]);
+  w.pass();
+  assert.equal(w.signs().uncountedAt, null);
+  w.log("4321", [line(1)]);
+  w.pass();
+  assert.deepEqual(promptsOf(w), { "swe-test": [1, 1] });
+  assert.equal(w.signs().uncountedAt, AT);
+});
+
+test("a day keeps the prompts of names past the cap as other", (t) => {
+  const w = devinRun(t);
+  w.log("1234", Array.from({ length: PROMPT_MODELS_MAX + 4 }, (_, index) => line(index, { model: `swe-${index}`, countScope: undefined })));
+  w.pass();
+  const prompts = promptsOf(w);
+  assert.equal(Object.keys(prompts).length, PROMPT_MODELS_MAX);
+  assert.deepEqual(prompts["other"], [5, 5]);
+});
+
+test("a damaged prompt count reads as absent, and the other counts stay", (t) => {
+  const prompts = {
+    "2026-11-03": { "swe-test": [3, 1], zero: [0, 0], more: [1, 2], text: ["1", "0"], part: [1.5, 0], "a/path": [1, 0], short: [1] },
+    "2026-11-02": 7, "2026-02-31": { "swe-test": [1, 0] },
+  };
+  for (const [saved, expected] of [[prompts, { "swe-test": [3, 1] }], [7, {}], [null, {}]] as const) {
+    const w = devinRun(t);
+    const marks = { ...MARKS, devin: { cutThrough: null, prompts: saved } };
+    writeFileSync(join(w.dataDir, DAYS_FILE), JSON.stringify({ version: 2, marks, days: {} }), { mode: 0o600 });
+    assert.deepEqual(promptsOf(w), expected);
+    assert.deepEqual(w.days().dates(), saved === prompts ? ["2026-11-03"] : []);
+    w.log("1234", [line(1)]);
+    w.pass();
+    assert.equal(promptsOf(w)["swe-test"]?.[0], saved === prompts ? 4 : 1);
+  }
 });

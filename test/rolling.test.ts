@@ -10,6 +10,7 @@ import { type LimitOutcome, readProviderLimits, writeProviderLimits } from "../s
 import { zoneNamed } from "../src/periods.ts";
 import type { LatestQuotas } from "../src/quota.ts";
 import { PROVIDER_IDS, limitsOf, providerOf, rollingOf } from "../src/rolling.ts";
+import { DEVIN_NOTE } from "../src/rollup.ts";
 import type { StatusData } from "../src/status.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
@@ -423,8 +424,8 @@ function devinRows(times: RouteTimes = NO_TIMES): DayRows {
 function devinSigns(rows: DayRows, root?: RootState) {
   const { d1, d7, d30 } = rolling(rows, { state: "ok" }, root);
   return [d1, d7, d30].map(({ providers }) => {
-    const { estimated, uncounted } = providers.find(({ id }) => id === "devin") ?? {};
-    return { estimated, uncounted };
+    const entry = providers.find((provider) => provider.id === "devin");
+    return { estimated: entry?.estimated, uncounted: entry?.uncounted };
   });
 }
 
@@ -434,7 +435,7 @@ test("TP-11: measured and proxy use of one model split by provider, and an estim
   rows.add(TODAY, "proxy", "swe", [4, 0, 0, 0, 8], 1);
   rows.add(shiftDate(TODAY, -6), "devin", "swe:estimate", [16, 0, 0, 0, 32], 1);
   const { d1, d7 } = rolling(rows);
-  const use = (window: typeof d1) => window.providers.filter((entry) => entry.in > 0).map(({ id, in: input, out }) => [id, input, out]);
+  const use = (window: typeof d1) => window.providers.filter((entry) => entry.in !== null && entry.in > 0).map(({ id, in: input, out }) => [id, input, out]);
   assert.deepEqual(use(d1), [["devin", 1, 2], ["proxy_other", 4, 8]]);
   assert.deepEqual(use(d7), [["devin", 17, 34], ["proxy_other", 4, 8]]);
   assert.deepEqual(d7.models.map(({ model, in: input }) => [model, input]), [["swe:estimate", 16], ["swe", 5]]);
@@ -450,6 +451,24 @@ test("TP-11: a day that lost Devin names at its cap can hold an estimate", () =>
       [`proxy|model-${i}`, [9, 0, 0, 0, 0]] as [string, number[]])]),
   });
   assert.deepEqual(devinSigns(rows).map(({ estimated }) => estimated), [true, true, true]);
+});
+
+test("each window has the Devin prompts of its days, and tokens that no prompt gave are null", () => {
+  const rows = devinRows();
+  rows.addPrompt(TODAY, "swe", false);
+  rows.addPrompt(shiftDate(TODAY, -6), "SWE", true);
+  rows.add(shiftDate(TODAY, -6), "devin", "SWE", [1, 0, 0, 0, 2], 1);
+  rows.addPrompt(shiftDate(TODAY, -29), "glm", false);
+  rows.addPrompt(shiftDate(TODAY, -30), "glm", false);
+  const { d1, d7, d30 } = rolling(rows);
+  assert.deepEqual([d1, d7, d30].map(({ providers }) => {
+    const entry = providers.find((provider) => provider.id === "devin");
+    return [entry?.in, entry?.out, entry?.prompts, entry?.prompts_without_count, entry?.prompts_by_model, entry?.note];
+  }), [
+    [null, null, 1, 1, { swe: 1 }, DEVIN_NOTE],
+    [1, 2, 2, 1, { swe: 2 }, DEVIN_NOTE],
+    [1, 2, 3, 2, { swe: 2, glm: 1 }, DEVIN_NOTE],
+  ]);
 });
 
 test("TP-13: a prompt with no known count sets the sign only in the windows that hold its local date", () => {
@@ -480,7 +499,7 @@ test("TP-25: a limit before the first prompt gives the full Devin row, and no De
   const input = { ...EMPTY_LIMITS, devin: { root: "scanned", times } } as const;
   assert.deepEqual(limitsOf([], QUOTAS, rolling(rows, { state: "ok" }, "scanned"), input), [{
     id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [],
-    use_d30: { ...inOut(0), uncounted: false, estimated: false }, scope: "subswitch_only", root: "ok",
+    use_d30: { ...inOut(0), estimated: false, prompts: 0, prompts_without_count: 0, prompts_by_model: {}, note: null, uncounted: false }, scope: "subswitch_only", root: "ok",
     last_limit: { at: NOW - HOUR_MS, retry_at: NOW }, last_uncounted_at: null,
   }]);
   const absent = { ...EMPTY_LIMITS, devin: { root: undefined, times: NO_TIMES } };

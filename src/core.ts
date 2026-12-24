@@ -174,6 +174,8 @@ export const PERIODS_MAX_MONTHS = 15;
 // Long rows keep up to 16 families. If weeks do not fit the output cap,
 // periods.cut.weeks counts the omitted weeks.
 export const PERIODS_LONG_ROW_MODELS = 16;
+// Model names with a Devin prompt count, per day and per row of the output. The last one is "other" when there are more.
+export const PROMPT_MODELS_MAX = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
 // caps its input at 1 MiB. Allow 50 KiB for up to 500 three-cost guides.
 // Reserve room for the newest day if it fits. Use the rest for months, weeks

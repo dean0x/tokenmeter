@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, PROMPT_MODELS_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, READ_ROUTES, localDateOf } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
@@ -833,7 +833,10 @@ test("TP-23, TP-31: 800 days with 40 models and all routes fit the day file cap"
   const days = Object.fromEntries(Array.from({ length: dayCount }, (_, i) => [
     new Date(NOW - i * DAY_MS).toISOString().slice(0, 10), day,
   ]));
-  const body = JSON.stringify({ ...rows.toJson() as object, days });
+  const prompts = Object.fromEntries(Object.keys(days).map((date) => [date, Object.fromEntries(
+    Array.from({ length: PROMPT_MODELS_MAX }, (_, i) => [String(i).padStart(MODEL_NAME_MAX, "m"), [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]]))]));
+  const { marks } = rows.toJson() as { marks: object };
+  const body = JSON.stringify({ version: 2, marks: { ...marks, devin: { cutThrough: null, prompts } }, days });
 
   assert.equal(FILE_CAPS.days, 8 * 1024 * 1024);
   assert.ok(Buffer.byteLength(body) <= FILE_CAPS.days);
@@ -842,6 +845,7 @@ test("TP-23, TP-31: 800 days with 40 models and all routes fit the day file cap"
   assert.equal(reopened.dates().length, dayCount);
   assert.equal(reopened.get("2026-11-03")?.models.size, DAYS_MAX_MODELS);
   assert.equal(reopened.get("2026-11-03")?.routes.size, routes.length);
+  assert.equal(reopened.promptsOn("2026-11-03").size, PROMPT_MODELS_MAX);
 });
 
 test("a legacy zero total does not keep a day after its last tokens move", (t) => {

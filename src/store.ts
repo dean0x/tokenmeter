@@ -710,6 +710,14 @@ function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   );
 }
 
+function hasTokens(entry: DedupeEntry): boolean {
+  return columnsOf(entry).some((count) => count > 0);
+}
+
+function withoutTokens([slot, model, folder]: DedupeEntry): DedupeEntry {
+  return [slot, model, folder, 0, 0, 0, 0, 0];
+}
+
 interface BucketMonth {
   readonly name: string;
   readonly rows: Map<string, number[]>;
@@ -785,11 +793,13 @@ export class Store {
   readonly #horizonMonth: string;
   // The first dedupe day of the horizon. The days before it are pruned.
   readonly #horizonDay: number;
+  readonly #lastDay: number;
   readonly #guards = new Map<string, BackfillGuard>();
   readonly #newTimes = new Map<SubswitchRoute, RouteTimes>();
   // The UTC days that were looked at for Devin replies of an older version.
   readonly #devinReplyDays = new Map<number, boolean>();
   #backfillCut = false;
+  #promptsAdded = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
   #codexLoaded = false;
@@ -826,6 +836,7 @@ export class Store {
     this.#horizonMs = horizonStartMs(setup.nowMs);
     this.#horizonMonth = monthName(slotOf(this.#horizonMs));
     this.#horizonDay = horizonDayOf(setup.nowMs);
+    this.#lastDay = dayOfSlot(slotOf(setup.nowMs));
   }
 
   // Completes a flush that a stop cut short, removes the temp files of killed
@@ -996,12 +1007,22 @@ export class Store {
     this.#backfillLocal("kimi", rowDigest(raw), incoming);
   }
 
-  // An older version stored Devin replies as proxy use. That use stays, so a date
-  // with such a row for the requested model gets no Devin sum.
+  // Each prompt counts, also with no tokens. An older version stored Devin replies as
+  // proxy use. That use stays, so a date with such a row for the requested model gets
+  // no Devin sum. The buckets can hold the sum of a date, but never its prompts.
   backfillDevin(port: number, raw: Uint8Array, use: SubswitchUse, requestedModel: string): LocalOutcome {
+    const entry = subswitchEntry(use);
+    const slot = entry[SLOT_INDEX];
     const date = localDateOf(this.#zone, use.at);
-    if (this.#days.get(date)?.models.has(`proxy|${requestedModel}`)) return "stored_reply";
-    return this.#backfillLocal("devin", runKey(port, raw, use.runId), subswitchEntry(use));
+    if (dayOfSlot(slot) >= this.#horizonDay || date < this.#cutoffDate || !this.#validBucket("devin", entry)) return "skipped";
+    const claimed = this.#claimOldKey("devin", dayOfSlot(slot), runKey(port, raw, use.runId));
+    if (claimed !== "added") return claimed;
+    const replied = hasTokens(entry) && this.#days.get(date)?.models.has(`proxy|${requestedModel}`) === true;
+    this.#addPrompt(replied ? withoutTokens(entry) : entry);
+    if (replied) return "stored_reply";
+    if (this.#backfillDate("devin", slot) === null) return "skipped";
+    this.#days.add(date, "devin", entry[MODEL_INDEX], columnsOf(entry), 1);
+    return "added";
   }
 
   #backfillLocal(route: LocalRoute, key: string, incoming: DedupeEntry): LocalOutcome {
@@ -1010,6 +1031,13 @@ export class Store {
     if (day >= this.#horizonDay) return "skipped";
     const date = this.#backfillDate(route, slot);
     if (date === null || !this.#validBucket(route, incoming)) return "skipped";
+    const claimed = this.#claimOldKey(route, day, key);
+    if (claimed === "added") this.#days.add(date, route, incoming[MODEL_INDEX], columnsOf(incoming), 1);
+    return claimed;
+  }
+
+  // Takes the key of a row before the horizon. Only "added" lets the row count.
+  #claimOldKey(route: LocalRoute, day: number, key: string): LocalOutcome {
     const days = this.#oldLocal[route];
     const keys = days.get(day);
     if (keys?.has(key)) return "skipped";
@@ -1021,8 +1049,25 @@ export class Store {
     if (keys === undefined) days.set(day, new Set([key]));
     else keys.add(key);
     this.#oldLocalCount += 1;
-    this.#days.add(date, route, incoming[MODEL_INDEX], columnsOf(incoming), 1);
     return "added";
+  }
+
+  #addPrompt(entry: DedupeEntry): void {
+    const name = entry[MODEL_INDEX];
+    const estimate = name.endsWith(ESTIMATE_SUFFIX);
+    this.#promptsAdded = true;
+    this.#days.addPrompt(localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS),
+      estimate ? name.slice(0, -ESTIMATE_SUFFIX.length) : name, !estimate && hasTokens(entry));
+  }
+
+  // A new Devin mark has no prompts. The dedupe days hold each prompt from the horizon on.
+  #restorePrompts(): Result<null, StoreError> {
+    for (let day = this.#horizonDay; day <= this.#lastDay; day += 1) {
+      const entries = this.#dedupeDay("devin", day);
+      if (!entries.ok) return entries;
+      for (const entry of entries.value.values()) this.#addPrompt(entry);
+    }
+    return ok(null);
   }
 
   // Adds the collected rows to the day rows and marks the backfill as done. It
@@ -1033,6 +1078,8 @@ export class Store {
   finishBackfill(cut: boolean): Result<BackfillStats, StoreError> {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
+    const restored = this.pendingBackfillRoutes.includes("devin") ? this.#restorePrompts() : ok(null);
+    if (!restored.ok) return restored;
     let rows = this.#keyless + this.#oldLocalCount;
     const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
       const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
@@ -1129,16 +1176,24 @@ export class Store {
   }
 
   // As in backfillDevin. The stored replies and the records share no ID, so one
-  // stored reply keeps all records of its UTC day out of the sum.
-  applyDevin(port: number, raw: Uint8Array, use: SubswitchUse): Result<Applied | "day_full" | "stored_reply", StoreError> {
+  // stored reply keeps all records of its UTC day out of the sum. A prompt with no
+  // sum has an entry with no tokens, so that it counts one time.
+  applyDevin(port: number, raw: Uint8Array, use: SubswitchUse): Result<Applied | "day_full" | "stored_reply" | "no_sum", StoreError> {
     const day = dayOfSlot(slotOf(use.at));
     const key = runKey(port, raw, use.runId);
     const counted = this.#dedupeDay("devin", day);
     if (!counted.ok) return counted;
-    if (counted.value.has(key)) return ok("repeat");
-    const stored = this.#holdsDevinReply(day);
-    if (!stored.ok) return stored;
-    return stored.value ? ok("stored_reply") : this.#applyLocal("devin", key, subswitchEntry(use));
+    const incoming = subswitchEntry(use);
+    const existing = counted.value.get(key);
+    if (existing !== undefined && (hasTokens(existing) || !hasTokens(incoming))) return ok("repeat");
+    const replies = hasTokens(incoming) ? this.#holdsDevinReply(day) : ok(false);
+    if (!replies.ok) return replies;
+    if (existing !== undefined) return ok(replies.value ? "stored_reply" : "no_sum");
+    const applied = this.#applyLocal("devin", key, replies.value ? withoutTokens(incoming) : incoming);
+    const entry = counted.value.get(key);
+    if (!applied.ok || applied.value !== "added" || entry === undefined) return applied;
+    this.#addPrompt(entry);
+    return replies.value ? ok("stored_reply") : applied;
   }
 
   // One look for each day in a pass: a pass adds no such key.
@@ -1413,6 +1468,7 @@ export class Store {
     for (const [route, times] of this.#newTimes) {
       if (!this.#days.addTimes(route, times, this.#deps.nowMs())) return failure("internal_error", DAYS_FILE);
     }
+    if (this.#promptsAdded && !this.#days.hasMark("devin")) return failure("internal_error", DAYS_FILE);
     const pending: PendingFile[] = [];
     const add: AddPending = (name, cap, value) => {
       const text = JSON.stringify(value);

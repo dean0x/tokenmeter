@@ -31,7 +31,7 @@ import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
-import { type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
+import { DEVIN_NOTE, type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
 import { GUIDE_SIZE } from "../src/estimator.ts";
 import type { ProviderEstimate } from "../src/provider-estimates.ts";
 import { STATUS_FILE, type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
@@ -296,6 +296,26 @@ test("TP-11: a period says that its Devin use is an estimate only if it holds on
   const lost = rowsOf([]);
   lost.load("2026-11-10", { routes: new Map([["devin", [3, 0, 0, 0, 0]]]), models: new Map([["devin|swe", [2, 0, 0, 0, 0]]]) });
   assert.equal(periodsOf(inputOf(lost)).days[0]?.subs.devin?.estimated, true);
+});
+
+test("a period counts the Devin prompts of its days by family, also on a day with no tokens", () => {
+  const rows = rowsOf([["2026-11-02", "devin", "swe", [1, 0, 0, 0, 2]]]);
+  rows.addPrompt("2026-11-01", "swe", false);
+  rows.addPrompt("2026-11-02", "swe", true);
+  rows.addPrompt("2026-11-10", "glm", false);
+  rows.addPrompt("2026-11-10", "glm", false);
+  const { days, weeks, months } = periodsOf(inputOf(rows));
+  const devinOf = (list: typeof days) => list.map(({ start, subs: { devin } }) =>
+    [start, devin === undefined ? null : [devin.in, devin.out, devin.prompts_by_model, devin.prompts_without_count, devin.note]] as const);
+  assert.deepEqual(devinOf(days).filter(([, devin]) => devin !== null), [
+    ["2026-11-01", [null, null, { swe: 1 }, 1, DEVIN_NOTE]],
+    ["2026-11-02", [1, 2, { swe: 1 }, 0, null]],
+    ["2026-11-10", [null, null, { glm: 2 }, 2, DEVIN_NOTE]],
+  ]);
+  assert.deepEqual(devinOf(weeks), [
+    ["2026-11-01", [1, 2, { swe: 2 }, 1, DEVIN_NOTE]], ["2026-11-08", [null, null, { glm: 2 }, 2, DEVIN_NOTE]],
+  ]);
+  assert.deepEqual(devinOf(months), [["2026-11-01", [1, 2, { swe: 2, glm: 2 }, 3, DEVIN_NOTE]]]);
 });
 
 test("TP-19: all routes start a new week at the configured local midnight", () => {
