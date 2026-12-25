@@ -2,19 +2,23 @@
 
 ## [Unreleased]
 
-- A Codex session that you continue in a later month counts again. Before, `collect` skipped its new tokens if the session began before the store horizon.
-  The next `collect` adds the missed tokens from 7 days before the start of the current month. Older missed tokens do not come back.
+## 0.15.1
+
+- New Codex tokens count again when you continue a session in a later month. Before, `collect` could skip the new tokens of such a session.
+  You do not have to do anything. The next `collect` adds the missed tokens from 7 days before the start of the current month.
+  Older missed tokens do not come back.
+- `status` shows the newest Codex percent also when another command used the quota file at the same time.
+- A failed write no longer loses a Claude limit sample.
+- If two `collect` passes read the files of one session, the early work of the session is no longer missing from the tasks.
+- A session task no longer finishes too early when the session writes during a `collect`.
+- `estimate` for Gemini and Kimi leaves out a finished task that an open session overlaps, as `collect` does.
 - If the clock is wrong for one `collect` and shows the next month, tokens and session tasks do not count twice.
   A Codex row without a running total is an exception.
   For this, the data folder keeps the dedupe files for one more month.
-- If two `collect` passes read the files of one session, the early work of the session is no longer missing from the tasks.
-- A session task no longer finishes too early when the session writes during a `collect`.
-- `status` shows the newest Codex percent also when another command used the quota file at the same time.
-- A failed write no longer loses a Claude limit sample.
-- `estimate` for Gemini and Kimi leaves out a finished task that an open session overlaps, as `collect` does.
 - If tokenmeter refuses a log folder on the first `collect`, `days_backfill.cut` is `true` and the old periods show `full: false`.
 - `record` passes its input on when the user has no home folder.
 - For scripts: `made_skipped` counts spans, not rows.
+
 ## 0.15.0
 
 - `collect` counts Devin use that goes through Subswitch 0.17.0 or newer. `status` and `usage` show the prompts by model for each day, week and month.
