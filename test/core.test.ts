@@ -23,6 +23,7 @@ import {
   BASIS_SPENT,
   CHUNK_BYTES,
   CURSOR_ROUTE_ID_PREFIX,
+  DEVIN_ROUTE_ID_PREFIX,
   ERROR_CODES,
   LINE_CAP_BYTES,
   LOCK_STALE_MS,
@@ -174,7 +175,7 @@ test("sanitizeModel keeps good names and maps the rest to other", () => {
 });
 
 test("route registry lists subscriptions separately from known routes", () => {
-  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor", "kimi"]);
+  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor", "kimi", "devin"]);
   assert.deepEqual(SUBSCRIPTIONS, ["claude", "codex"]);
 });
 
@@ -210,8 +211,9 @@ test("only a final reserved tag makes a Claude key a proxy key", () => {
   }
 });
 
-test("the Cursor marker and monthly route model cap match the route contract", () => {
+test("the relay markers and monthly route model cap match the route contract", () => {
   assert.equal(CURSOR_ROUTE_ID_PREFIX, "msg_cursor_");
+  assert.equal(DEVIN_ROUTE_ID_PREFIX, "msg_devin_");
   assert.equal(ROUTE_MAX_MODELS_PER_MONTH, 32);
 });
 
@@ -236,6 +238,11 @@ test("TP-16: only the Cursor route drops a final effort token", () => {
   assert.equal(familyOf("cursor", "gpt-5.2-high-20251211"), "gpt-5.2");
   assert.equal(familyOf("codex", "gpt-5.1-codex-max"), "gpt-5.1-codex-max");
   assert.equal(familyOf("future2", "gpt-5.2-high"), "gpt-5.2-high");
+});
+
+test("a Cursor name with the shape of an address or a path has the family other", () => {
+  for (const name of ["name@example.invalid", "work/project", "work:project"]) assert.equal(familyOf("cursor", name), "other", name);
+  assert.equal(familyOf("proxy", "vendor/model"), "model");
 });
 
 test("TP-16: Cursor keeps Codex max as part of the family name", () => {

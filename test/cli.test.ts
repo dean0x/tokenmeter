@@ -57,7 +57,7 @@ import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } fro
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
-import type { PeriodsJson } from "../src/rollup.ts";
+import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
 import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
@@ -1279,8 +1279,8 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
     assert.deepEqual(month.subs.total, localMonth.subs.total);
     // The period total includes all routes. Each of the two proxy rows has one input and one output.
     const proxyRaw = 2 * (1 + 1);
-    assert.equal(month.subs.proxy?.raw.input, 2);
-    assert.equal(month.subs.proxy?.raw.output, 2);
+    assert.equal(month.subs.proxy?.raw?.input, 2);
+    assert.equal(month.subs.proxy?.raw?.output, 2);
     assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855 + proxyRaw);
   }
   const tasks: { tasks: StatusData["tasks"] } = await dataOf(w, "tasks", options);
@@ -5421,7 +5421,7 @@ test("bin statusline: the median start stays near a bare Node start", async (t) 
 test("TP-52: estimate accepts new provider IDs and rejects an unknown ID", async (t) => {
   const w = makeWorld(t);
   await collectOk(w);
-  for (const subscription of ["proxy", "cursor", "gemini", "kimi", "together", "proxy_other"]) {
+  for (const subscription of ["proxy", "cursor", "gemini", "kimi", "devin", "together", "proxy_other"]) {
     const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription, items: [{ key: "open", tags: {} }] }) });
     assert.equal(run.code, 0, subscription);
     assert.equal(run.env.data.estimates[0].subscription, subscription);
@@ -5442,4 +5442,158 @@ test("TP-54: statusline stays Claude only with every task provider in status", a
   assert.match(text, /^Claude wk 40%/);
   assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);
   assert.ok(text.trimEnd().length <= 80);
+});
+
+// ---------------------------------------------------------------------------
+// Devin through Subswitch
+// ---------------------------------------------------------------------------
+
+const DEVIN_AT = NOW - 2 * HOUR_MS;
+
+function devinFolder(w: World): string {
+  const cache = w.sb.env.XDG_CACHE_HOME;
+  assert.ok(cache !== undefined);
+  return join(cache, "subswitch", "devin-usage");
+}
+
+function putDevin(w: World, records: readonly Readonly<Record<string, unknown>>[]): void {
+  const file = join(devinFolder(w), "1234", "devin-usage.jsonl");
+  mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
+  const ts = new Date(DEVIN_AT).toISOString();
+  put(file, records.map((record, index) => `${JSON.stringify({
+    v: 1, ts, day: ts.slice(0, 10), runId: `run-${index}`, model: "swe-test", inputTokens: 11, outputTokens: 7,
+    source: "acp", countScope: "prompt", outcome: "end_turn", ...record,
+  })}\n`).join(""));
+  chmodSync(file, 0o600);
+}
+
+function devinLimitOf(data: Envelope["data"]) {
+  return data.limits.find(({ id }: LimitJson) => id === "devin");
+}
+
+function devinWindows(data: Envelope["data"]) {
+  return [data.rolling.d1, data.rolling.d7, data.rolling.d30].map(({ providers }: RollingJson["d1"]) => {
+    const entry = providers.find((provider) => provider.id === "devin");
+    return entry === undefined ? null : [entry.in, entry.out, entry.estimated, entry.uncounted];
+  });
+}
+
+test("TP-11, TP-25: status, usage and doctor show the Devin use, its signs and the reported limit", async (t) => {
+  const w = makeWorld(t);
+  putDevin(w, [{}, { source: "estimate" }, { countScope: undefined }, { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60 }]);
+  const { data: collected } = await collectOk(w);
+  assert.equal(collected.counters.roots.devin, "scanned");
+  assert.equal(collected.counters.skipped.devin_no_scope, 1);
+
+  const row = {
+    id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [],
+    use_d30: {
+      in: 33, out: 21, estimated: true, prompts: 4, prompts_without_count: 2, prompts_by_model: { "swe-test": 4 }, note: DEVIN_NOTE, uncounted: true,
+    }, scope: "subswitch_only", root: "ok",
+    last_limit: { at: DEVIN_AT, retry_at: DEVIN_AT + 60_000 }, last_uncounted_at: DEVIN_AT,
+  };
+  for (const command of ["status", "usage"]) {
+    const data = await dataOf(w, command);
+    assert.deepEqual(devinLimitOf(data), row, command);
+    assert.deepEqual(devinWindows(data), Array(3).fill([33, 21, true, true]), command);
+    const [day] = data.periods.days;
+    assert.partialDeepStrictEqual(day.subs.devin, { in: 33, out: 21, estimated: true, prompts: 4, prompts_without_count: 2 });
+    assert.deepEqual(day.models["swe-test"].routes, { devin: [22, 14] });
+    assert.deepEqual(day.models["swe-test:estimate"].routes, { devin: [11, 7] });
+  }
+  assert.equal((await dataOf(w, "doctor")).roots.devin, "scanned");
+});
+
+test("Devin prompts with no full token count show as prompts by model in each period, with null tokens and a note", async (t) => {
+  const w = makeWorld(t);
+  putDevin(w, [
+    { countScope: undefined, inputTokens: 19_685, outputTokens: 16 }, { countScope: undefined, model: "glm" }, { countScope: undefined },
+    { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60, source: "estimate", inputTokens: 0, outputTokens: 0 },
+  ]);
+  await collectOk(w);
+  const use = {
+    in: null, out: null, estimated: false, prompts: 4, prompts_without_count: 4, prompts_by_model: { "swe-test": 3, glm: 1 }, note: DEVIN_NOTE,
+  };
+  for (const command of ["status", "usage"]) {
+    const { periods, rolling, limits } = await dataOf(w, command);
+    for (const list of [periods.days, periods.weeks, periods.months]) {
+      const row = list.at(-1);
+      assert.deepEqual(row.subs.devin, { raw: null, ...use }, command);
+      assert.deepEqual([row.subs.total.in, row.subs.total.out], [0, 0], command);
+    }
+    for (const { providers } of [rolling.d1, rolling.d7, rolling.d30]) {
+      assert.deepEqual(providers.find(({ id }: { id: string }) => id === "devin"),
+        { id: "devin", raw: null, ...use, cache_hit_rate: null, uncounted: true }, command);
+    }
+    assert.partialDeepStrictEqual(limits.find(({ id }: LimitJson) => id === "devin"), {
+      use_d30: { ...use, uncounted: true }, last_limit: { at: DEVIN_AT, retry_at: DEVIN_AT + 60_000 },
+    });
+  }
+});
+
+test("TP-26: an unsafe Devin folder gives a row with the sign in each window and hides no Claude use, and a missing one gives nothing", async (t) => {
+  const w = makeWorld(t);
+  await collectOk(w);
+  const none = await dataOf(w, "status");
+  assert.equal(devinLimitOf(none), undefined);
+  assert.deepEqual(devinWindows(none), [null, null, null]);
+  assert.equal("devin" in (await dataOf(w, "doctor")).roots, false);
+
+  putDevin(w, [{}]);
+  chmodSync(devinFolder(w), 0o777);
+  put(claudeFile(w, "sess-a"), claudeLine({
+    id: "a", at: new Date(DEVIN_AT).toISOString(), model: "claude-opus-4-8", input: 10, output: 5,
+  }));
+  await collectOk(w);
+  const data = await dataOf(w, "status");
+  for (const { providers } of [data.rolling.d1, data.rolling.d7, data.rolling.d30]) {
+    assert.partialDeepStrictEqual(providers.find(({ id }: { id: string }) => id === "claude"), { in: 10, out: 5 });
+  }
+  assert.partialDeepStrictEqual(devinLimitOf(data), {
+    root: "unsafe", use_d30: { in: 0, out: 0, uncounted: true, estimated: false }, last_limit: null, last_uncounted_at: null,
+  });
+  assert.deepEqual(devinWindows(data), Array(3).fill([0, 0, false, true]));
+  assert.equal((await dataOf(w, "doctor")).roots.devin, "unsafe");
+});
+
+test("a Devin file that collect cannot read sets the sign in each window until it is repaired", async (t) => {
+  const w = makeWorld(t);
+  putDevin(w, [{}]);
+  const file = join(devinFolder(w), "1234", "devin-usage.jsonl");
+  for (const [mode, input, uncounted] of [[0o600, 11, false], [0o640, 11, true], [0o600, 11, false]] as const) {
+    chmodSync(file, mode);
+    await collectOk(w);
+    for (const command of ["status", "usage"]) {
+      const data = await dataOf(w, command);
+      assert.deepEqual(devinWindows(data), Array(3).fill([input, 7, false, uncounted]), command);
+      assert.partialDeepStrictEqual(devinLimitOf(data), { root: "ok", use_d30: { uncounted }, last_uncounted_at: null });
+    }
+  }
+});
+
+test("TP-27: with a damaged days file, the Devin row stays with null use and null times", async (t) => {
+  const w = makeWorld(t);
+  putDevin(w, [{ outcome: "quota", limitBasis: "reported" }]);
+  await collectOk(w);
+  writeFileSync(join(w.sb.dataDir, "days.json"), "{", { mode: 0o600 });
+  const data = await dataOf(w, "status");
+  assert.equal(data.rolling, null);
+  assert.partialDeepStrictEqual(devinLimitOf(data), { root: "ok", use_d30: null, last_limit: null, last_uncounted_at: null });
+});
+
+test("TP-29: a snapshot with Devin use has no Devin ID in its lists and no new counter", async (t) => {
+  const plain = makeWorld(t);
+  const devin = makeWorld(t);
+  putDevin(devin, [{}]);
+  const saved = async (w: World) => {
+    await cli(w, ["tasks", "sync"], { stdin: SYNC_BODY });
+    await collectOk(w);
+    return JSON.parse(readFileSync(join(w.sb.dataDir, STATUS_FILE), "utf8"));
+  };
+  const [before, after] = [await saved(plain), await saved(devin)];
+  assert.deepEqual(Object.keys(after.report), Object.keys(before.report));
+  assert.deepEqual(Object.keys(after.data), Object.keys(before.data));
+  for (const list of ["routes", "routes_extra", "provider_estimates", "provider_queue", "subscriptions"]) {
+    assert.equal(JSON.stringify(after.data[list] ?? []).includes("devin"), false, list);
+  }
 });

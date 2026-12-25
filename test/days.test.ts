@@ -11,9 +11,9 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, PROMPT_MODELS_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
-import { DAYS_FILE, DayRows, localDateOf } from "../src/days.ts";
+import { DAYS_FILE, DayRows, READ_ROUTES, localDateOf } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
@@ -819,11 +819,12 @@ test("the days file reads back as it was written", (t) => {
   ]);
 });
 
-test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) => {
+test("TP-23, TP-31: 800 days with 40 models and all routes fit the day file cap", (t) => {
   const w = makeWorld(t);
   const rows = new DayRows(true);
   const dayCount = 2 * DAYS_HORIZON_DAYS;
-  const routes = ["claude", "codex", "proxy", "cursor"] as const;
+  const routes = READ_ROUTES;
+  assert.ok(routes.includes("devin"));
   const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
   const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) => [
     `${routes[i % routes.length]}|${String(i).padStart(MODEL_NAME_MAX, "m")}`, columns,
@@ -832,7 +833,10 @@ test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) 
   const days = Object.fromEntries(Array.from({ length: dayCount }, (_, i) => [
     new Date(NOW - i * DAY_MS).toISOString().slice(0, 10), day,
   ]));
-  const body = JSON.stringify({ ...rows.toJson() as object, days });
+  const prompts = Object.fromEntries(Object.keys(days).map((date) => [date, Object.fromEntries(
+    Array.from({ length: PROMPT_MODELS_MAX }, (_, i) => [String(i).padStart(MODEL_NAME_MAX, "m"), [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]]))]));
+  const { marks } = rows.toJson() as { marks: object };
+  const body = JSON.stringify({ version: 2, marks: { ...marks, devin: { cutThrough: null, prompts } }, days });
 
   assert.equal(FILE_CAPS.days, 8 * 1024 * 1024);
   assert.ok(Buffer.byteLength(body) <= FILE_CAPS.days);
@@ -841,6 +845,7 @@ test("TP-23: 800 days with 40 models and four routes fit the day file cap", (t) 
   assert.equal(reopened.dates().length, dayCount);
   assert.equal(reopened.get("2026-11-03")?.models.size, DAYS_MAX_MODELS);
   assert.equal(reopened.get("2026-11-03")?.routes.size, routes.length);
+  assert.equal(reopened.promptsOn("2026-11-03").size, PROMPT_MODELS_MAX);
 });
 
 test("a legacy zero total does not keep a day after its last tokens move", (t) => {
@@ -991,5 +996,33 @@ test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cu
   const rows = dayRows(w);
   for (const date of ["2026-10-10", "2026-11-03"]) {
     assert.deepEqual(rows.get(date)?.routes.get("kimi"), [6735, 71, 0, 12288, 71]);
+  }
+});
+
+test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a later limit replaces it", (t) => {
+  const limitMs = NOW - HOUR_MS;
+  const absent = { uncountedAt: null, cacheUnknownAt: null, limit: null };
+  for (const [times, expected] of [
+    ['"last_uncounted_at":9e15,"limit_at":9e15,"limit_retry_at":9e15', absent],
+    [`"last_uncounted_at":${NOW + 2 * MINUTE_MS},"limit_at":${NOW + 2 * MINUTE_MS}`, absent],
+    ['"last_uncounted_at":"soon","limit_at":"soon","limit_retry_at":"soon"', absent],
+    ['"last_uncounted_at":-1,"limit_at":-1,"limit_retry_at":-1', absent],
+    [`"__proto__":{"last_uncounted_at":${limitMs},"limit_at":${limitMs}}`, absent],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + 1500}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS + 1000}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
+    [`"last_uncounted_at":true,"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS}`,
+      { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: limitMs + DAY_MS } }],
+  ] as const) {
+    const w = makeWorld(t);
+    writeFileSync(join(w.data, DAYS_FILE), `{"version":2,"marks":{"devin":{"cutThrough":null,${times}}},"days":{}}`, { mode: 0o600 });
+    passOk(w);
+    assert.deepEqual(dayRows(w).timesOf("devin", NOW), expected, times);
+
+    const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
+    const limit = { at: limitMs + MINUTE_MS, retryAt: limitMs + 2 * MINUTE_MS };
+    store.noteTimes("devin", { uncountedAt: null, cacheUnknownAt: null, limit });
+    must(store.flush());
+    assert.deepEqual(dayRows(w).timesOf("devin", NOW), { uncountedAt: null, cacheUnknownAt: null, limit }, times);
   }
 });

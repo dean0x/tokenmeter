@@ -97,6 +97,13 @@ test("TP-36: collect sums measured and estimated usage from two ports by model a
   assert.deepEqual([report.rows.counted, report.rows.cursorEstimates, report.rows.skipped.cursor_error, report.rows.badJson], [3, 1, 2, 0]);
 });
 
+test("a Cursor model name with the shape of an address or a path is stored as other", (t) => {
+  const w = cursorRun(t);
+  w.log("1234", usageLine(1, { model: "name@example.invalid" }) + usageLine(2, { model: "work/project" }));
+  assert.equal(w.pass().rows.counted, 2);
+  assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11")).keys()], [bucketKey(slotOf(LIVE), "cursor", "other", UNKNOWN_FOLDER)]);
+});
+
 test("TP-37: the same run counts once in totals and the family view", (t) => {
   const w = cursorRun(t);
   const [transcript, usage] = readFileSync(join(import.meta.dirname, "fixtures", "cursor-same-run.jsonl"), "utf8").split("\n");
@@ -459,12 +466,12 @@ test("TP-40: ledger lookup follows eight inodes through rotation and ignores oth
   const reopened = w.open();
   const offsets = Array.from({ length: 8 }, (_, i) => {
     const { dev, ino, size, mtimeMs } = statSync(name(i));
-    const position = reopened.ledgerGetCursor(dev, ino);
+    const position = reopened.ledgerGetSubswitch("cursor", dev, ino);
     reopened.ledgerSet(fileKeyOf(name(i)), { provider: "cursor", dev, ino, size, mtimeMs, offset: 0, codex: null });
     return position?.offset;
   });
   assert.deepEqual(offsets, [8, 1, 2, 3, 4, 5, 6, 7]);
-  assert.equal(reopened.ledgerGetCursor(dev + 1, ino), undefined);
+  assert.equal(reopened.ledgerGetSubswitch("cursor", dev + 1, ino), undefined);
 });
 
 test("TP-40: loss of the ledger does not add usage a second time", (t) => {
@@ -477,7 +484,7 @@ test("TP-40: loss of the ledger does not add usage a second time", (t) => {
   unlinkSync(w.path("data", LEDGER_FILE));
 
   const replay = w.open();
-  assert.equal(replay.ledgerGetCursor(1, 2), undefined);
+  assert.equal(replay.ledgerGetSubswitch("cursor", 1, 2), undefined);
   assert.deepEqual(replay.applyCursor(1234, RAW, ENTRY), REPEAT);
   must(replay.flush());
   assert.deepEqual([...must(loadBucketMonth(w.dataDir, "2026-11"))], [[bucketKey(slotOf(LIVE), "cursor", MODEL, UNKNOWN_FOLDER), COLUMNS]]);

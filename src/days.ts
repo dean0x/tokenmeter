@@ -4,6 +4,10 @@
 //
 // A mark ends the one-time backfill for a route. `cutThrough` is null when the
 // backfill read all rows, or the last day that a limit may have left incomplete.
+// A mark can also hold the times of its route (see RouteTimes). Older releases keep
+// them, because they keep each field of a mark that they do not know. The Devin mark
+// also holds `prompts`, the prompts of each day by model (see PromptCount). It has
+// `logs_unread_before` while a rebuild without the logs waits for them.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -19,8 +23,8 @@
 // store (the store imports it) and nothing at run time from periods.ts.
 
 import {
-  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
-  compareText, scanEnabled, scanIds, weighted,
+  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
+  asRow, compareText, isLimitRetry, isSubswitchModel, sanitizeEpochMs, scanEnabled, scanIds, weighted,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 
@@ -125,8 +129,119 @@ export interface DayMark extends Readonly<Record<string, unknown>> {
   readonly cutThrough: string | null;
 }
 
+// What a mark can say about its route, apart from the counts. The file has them as
+// `last_uncounted_at`, `cache_unknown_at`, `limit_at` and `limit_retry_at`, in epoch
+// milliseconds or null.
+export interface RouteTimes {
+  // The last time for which the use is possibly not in full in the sums.
+  readonly uncountedAt: number | null;
+  // The last prompt in the sums whose record does not give its cache reads for sure.
+  readonly cacheUnknownAt: number | null;
+  readonly limit: ReportedLimit | null;
+}
+
+export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null, limit: null };
+
+function checkedTime(value: unknown, nowMs: number): number | null {
+  const time = sanitizeEpochMs(value, nowMs);
+  return time.ok ? time.value : null;
+}
+
+// Each time stands alone: one that is not valid reads as absent.
+function checkedTimes(
+  { uncountedAt, cacheUnknownAt, limitAt, retryAt }: Readonly<Record<"uncountedAt" | "cacheUnknownAt" | "limitAt" | "retryAt", unknown>>,
+  nowMs: number,
+): RouteTimes {
+  const at = checkedTime(limitAt, nowMs);
+  return {
+    uncountedAt: checkedTime(uncountedAt, nowMs),
+    cacheUnknownAt: checkedTime(cacheUnknownAt, nowMs),
+    limit: at === null ? null : { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null },
+  };
+}
+
+// The newer limit brings its own retry time. For equal limits, the later retry time wins.
+function newerLimit(a: ReportedLimit | null, b: ReportedLimit | null): ReportedLimit | null {
+  if (a === null || b === null) return a ?? b;
+  if (a.at !== b.at) return a.at > b.at ? a : b;
+  return (a.retryAt ?? 0) >= (b.retryAt ?? 0) ? a : b;
+}
+
+function laterTime(a: number | null, b: number | null): number | null {
+  return a === null || b === null ? a ?? b : Math.max(a, b);
+}
+
+export function mergeTimes(a: RouteTimes, b: RouteTimes): RouteTimes {
+  return {
+    uncountedAt: laterTime(a.uncountedAt, b.uncountedAt),
+    cacheUnknownAt: laterTime(a.cacheUnknownAt, b.cacheUnknownAt),
+    limit: newerLimit(a.limit, b.limit),
+  };
+}
+
+// The prompts of one Devin model. The file has them as [prompts, withoutCount], by
+// date and model, because a prompt can have no tokens that a day row can hold.
+export interface PromptCount {
+  readonly prompts: number;
+  // The prompts with no count from Devin in the sums: none at all, or an estimate.
+  readonly withoutCount: number;
+}
+
+export type PromptCounts = Map<string, PromptCount>;
+
+const PROMPT_ROUTE = "devin";
+const LOGS_UNREAD = "logs_unread_before";
+const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
+
+export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
+  const saved = target.get(model);
+  target.set(model, { prompts: (saved?.prompts ?? 0) + prompts, withoutCount: (saved?.withoutCount ?? 0) + withoutCount });
+}
+
+// A saved day keeps its first names. The last name of a full day is "other".
+function addDayPrompts(day: PromptCounts, model: string, count: PromptCount): void {
+  addPrompts(day, day.has(model) || day.size < PROMPT_MODELS_MAX - 1 ? model : "other", count);
+}
+
+// The names with the most prompts first. Past the cap, the names with the fewest go into "other".
+export function topPrompts(counts: PromptCounts): (readonly [string, PromptCount])[] {
+  const ranked = (from: PromptCounts) => [...from].sort(([a, x], [b, y]) => y.prompts - x.prompts || compareText(a, b));
+  if (counts.size <= PROMPT_MODELS_MAX) return ranked(counts);
+  const named = ranked(counts).filter(([model]) => model !== "other");
+  const kept: PromptCounts = new Map(named.slice(0, PROMPT_MODELS_MAX - 1));
+  for (const [, count] of [...named.slice(PROMPT_MODELS_MAX - 1), ["other", counts.get("other") ?? { prompts: 0, withoutCount: 0 }] as const]) {
+    addPrompts(kept, "other", count);
+  }
+  return ranked(kept);
+}
+
+function checkedPrompts(value: unknown): PromptCount | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [prompts, withoutCount] = value as unknown[];
+  if (!Number.isSafeInteger(prompts) || !Number.isSafeInteger(withoutCount)) return null;
+  const count = { prompts: Number(prompts), withoutCount: Number(withoutCount) };
+  return count.prompts > 0 && count.withoutCount >= 0 && count.withoutCount <= count.prompts ? count : null;
+}
+
+// As for the times, each count stands alone: one that is not valid reads as absent.
+function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
+  const out = new Map<string, PromptCounts>();
+  const dates = mark !== undefined && Object.hasOwn(mark, "prompts") ? asRow(mark["prompts"]) : null;
+  for (const [date, value] of Object.entries(dates ?? {})) {
+    if (!isDateName(date)) continue;
+    const counts: PromptCounts = new Map();
+    for (const [model, saved] of Object.entries(asRow(value) ?? {})) {
+      const count = isSubswitchModel(model) ? checkedPrompts(saved) : null;
+      if (count !== null) addDayPrompts(counts, model, count);
+    }
+    if (counts.size > 0) out.set(date, counts);
+  }
+  return out;
+}
+
 export class DayRows {
   readonly #days = new Map<string, DayTotals>();
+  readonly #prompts: Map<string, PromptCounts>;
   readonly #fromFile = new WeakSet<DayTotals>();
   readonly #marks: Map<string, DayMark>;
   #dirty = false;
@@ -137,6 +252,7 @@ export class DayRows {
     if (marks === true) {
       for (const route of SUBSCRIPTIONS) this.#marks.set(route, { cutThrough });
     }
+    this.#prompts = promptsOfMark(this.#marks.get(PROMPT_ROUTE));
   }
 
   // The last date that any backfill may have left incomplete.
@@ -156,15 +272,69 @@ export class DayRows {
     return this.#marks.has(route);
   }
 
-  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null): void {
-    if (this.hasMark(route)) return;
-    this.#marks.set(route, { cutThrough });
+  // Not null if a rebuild made the mark without the logs of the route. Then a later
+  // backfill still has to read the records from before this time.
+  logsUnreadBefore(route: string, nowMs: number): number | null {
+    const mark = this.#marks.get(route);
+    return mark !== undefined && Object.hasOwn(mark, LOGS_UNREAD) ? checkedTime(mark[LOGS_UNREAD], nowMs) : null;
+  }
+
+  // A saved mark changes only when a backfill has read the logs that it waited for.
+  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null, logsUnreadBefore: number | null = null): void {
+    const saved = this.#marks.get(route);
+    if (saved === undefined) {
+      this.#marks.set(route, logsUnreadBefore === null ? { cutThrough } : { cutThrough, [LOGS_UNREAD]: logsUnreadBefore });
+    } else if (logsUnreadBefore === null && Object.hasOwn(saved, LOGS_UNREAD)) {
+      const { [LOGS_UNREAD]: _read, ...mark } = saved;
+      this.#marks.set(route, { ...mark, cutThrough: cutThrough ?? saved.cutThrough });
+    } else {
+      return;
+    }
     this.#dirty = true;
   }
 
-  // The dates with a row, the oldest first.
+  timesOf(route: string, nowMs: number): RouteTimes {
+    const mark = this.#marks.get(route);
+    if (mark === undefined) return NO_ROUTE_TIMES;
+    const own = (field: string): unknown => (Object.hasOwn(mark, field) ? mark[field] : undefined);
+    return checkedTimes({
+      uncountedAt: own("last_uncounted_at"), cacheUnknownAt: own("cache_unknown_at"),
+      limitAt: own("limit_at"), retryAt: own("limit_retry_at"),
+    }, nowMs);
+  }
+
+  // Adds new times to the mark of a route. False when the route has no mark to hold them.
+  addTimes(route: string, times: RouteTimes, nowMs: number): boolean {
+    const mark = this.#marks.get(route);
+    if (mark === undefined) return false;
+    const saved = this.timesOf(route, nowMs);
+    const added = checkedTimes({ ...times, limitAt: times.limit?.at, retryAt: times.limit?.retryAt }, nowMs);
+    const { uncountedAt, cacheUnknownAt, limit } = mergeTimes(saved, added);
+    if (uncountedAt === saved.uncountedAt && cacheUnknownAt === saved.cacheUnknownAt &&
+        limit?.at === saved.limit?.at && limit?.retryAt === saved.limit?.retryAt) return true;
+    this.#marks.set(route, {
+      ...mark, last_uncounted_at: uncountedAt, cache_unknown_at: cacheUnknownAt,
+      limit_at: limit?.at ?? null, limit_retry_at: limit?.retryAt ?? null,
+    });
+    this.#dirty = true;
+    return true;
+  }
+
+  // The Devin prompts of a day by model.
+  promptsOn(date: string): ReadonlyMap<string, PromptCount> {
+    return this.#prompts.get(date) ?? NO_PROMPTS;
+  }
+
+  addPrompt(date: string, model: string, counted: boolean): void {
+    const counts = this.#prompts.get(date) ?? new Map<string, PromptCount>();
+    addDayPrompts(counts, model, { prompts: 1, withoutCount: counted ? 0 : 1 });
+    this.#prompts.set(date, counts);
+    this.#dirty = true;
+  }
+
+  // The dates with a row or a prompt, the oldest first.
   dates(): string[] {
-    return [...this.#days.keys()].sort(compareText);
+    return [...new Set([...this.#days.keys(), ...this.#prompts.keys()])].sort(compareText);
   }
 
   get(date: string): DayTotals | undefined {
@@ -212,12 +382,22 @@ export class DayRows {
 
   // Drops the days before `cutoffDate`.
   prune(cutoffDate: string): void {
-    for (const date of [...this.#days.keys()]) {
+    for (const date of this.dates()) {
       if (date < cutoffDate) {
         this.#days.delete(date);
+        this.#prompts.delete(date);
         this.#dirty = true;
       }
     }
+  }
+
+  #marksJson(): Readonly<Record<string, DayMark>> {
+    const marks = Object.fromEntries(this.#marks);
+    const mark = this.#marks.get(PROMPT_ROUTE);
+    if (mark === undefined || (this.#prompts.size === 0 && !Object.hasOwn(mark, "prompts"))) return marks;
+    const prompts = Object.fromEntries([...this.#prompts].sort(([a], [b]) => compareText(a, b)).map(([date, counts]) =>
+      [date, Object.fromEntries([...counts].map(([model, count]) => [model, [count.prompts, count.withoutCount]]))]));
+    return { ...marks, [PROMPT_ROUTE]: { ...mark, prompts } };
   }
 
   // The file body. A day keeps at most DAYS_MAX_MODELS models. Dates and model
@@ -239,6 +419,6 @@ export class DayRows {
       const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));
       days[date] = { routes: Object.fromEntries(day.routes), models };
     }
-    return { version: STORE_VERSION, marks: Object.fromEntries(this.#marks), days };
+    return { version: STORE_VERSION, marks: this.#marksJson(), days };
   }
 }

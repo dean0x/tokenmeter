@@ -24,6 +24,7 @@ import {
   SYNC_MAX_OPEN_ITEMS,
   asRow,
   parseJson,
+  PROMPT_MODELS_MAX,
 } from "../src/core.ts";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION, type AccountFile, type AccountUsage } from "../src/account-usage.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
@@ -31,7 +32,7 @@ import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
-import { type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
+import { DEVIN_NOTE, type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
 import { GUIDE_SIZE } from "../src/estimator.ts";
 import type { ProviderEstimate } from "../src/provider-estimates.ts";
 import { STATUS_FILE, type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
@@ -274,6 +275,60 @@ test("TP-18: route sums include all routes and do not count the Codex account ov
       in: 33, out: 126,
     });
   }
+});
+
+test("TP-11: a period says that its Devin use is an estimate only if it holds one or can hold one", () => {
+  const rows = rowsOf([
+    ["2026-10-26", "devin", "swe", [1, 0, 0, 0, 2]],
+    ["2026-10-26", "proxy", "swe", [4, 0, 0, 0, 8]],
+    ["2026-11-02", "devin", "swe:estimate", [2, 0, 0, 0, 4]],
+    ["2026-11-10", "devin", "swe", [3, 0, 0, 0, 6]],
+  ]);
+  const { weeks, months } = periodsOf(inputOf(rows));
+  assert.deepEqual(weeks.map(({ start, subs }) => [start, subs.devin?.in, subs.devin?.estimated]), [
+    ["2026-10-25", 1, false], ["2026-11-01", 2, true], ["2026-11-08", 3, false],
+  ]);
+  assert.deepEqual(months.map(({ subs }) => subs.devin?.estimated), [false, true]);
+  assert.deepEqual(weeks[0]?.models["swe"]?.routes, { devin: [1, 2], proxy: [4, 8] });
+  assert.deepEqual(weeks[1]?.models["swe:estimate"]?.routes, { devin: [2, 4] });
+  assert.equal("estimated" in (weeks[0]?.subs["proxy"] ?? {}), false);
+
+  // The day row lost a name at its cap.
+  const lost = rowsOf([]);
+  lost.load("2026-11-10", { routes: new Map([["devin", [3, 0, 0, 0, 0]]]), models: new Map([["devin|swe", [2, 0, 0, 0, 0]]]) });
+  assert.equal(periodsOf(inputOf(lost)).days[0]?.subs.devin?.estimated, true);
+});
+
+test("a period names the Devin models with the most prompts, and the rest go into other", () => {
+  const rows = rowsOf([]);
+  for (let index = 0; index < PROMPT_MODELS_MAX; index += 1) rows.addPrompt("2026-11-02", `m${index}`, false);
+  for (let count = 0; count < 100; count += 1) rows.addPrompt("2026-11-04", "swe-heavy", false);
+  const devin = periodsOf(inputOf(rows)).months[0]?.subs.devin;
+  const names = Object.entries(devin?.prompts_by_model ?? {});
+  assert.equal(devin?.prompts, 100 + PROMPT_MODELS_MAX);
+  assert.equal(devin?.prompts_without_count, 100 + PROMPT_MODELS_MAX);
+  assert.equal(names.length, PROMPT_MODELS_MAX);
+  assert.deepEqual(names.slice(0, 2), [["swe-heavy", 100], ["other", 2]]);
+});
+
+test("a period counts the Devin prompts of its days by family, also on a day with no tokens", () => {
+  const rows = rowsOf([["2026-11-02", "devin", "swe", [1, 0, 0, 0, 2]]]);
+  rows.addPrompt("2026-11-01", "swe", false);
+  rows.addPrompt("2026-11-02", "swe", true);
+  rows.addPrompt("2026-11-10", "glm", false);
+  rows.addPrompt("2026-11-10", "glm", false);
+  const { days, weeks, months } = periodsOf(inputOf(rows));
+  const devinOf = (list: typeof days) => list.map(({ start, subs: { devin } }) =>
+    [start, devin === undefined ? null : [devin.in, devin.out, devin.prompts_by_model, devin.prompts_without_count, devin.note]] as const);
+  assert.deepEqual(devinOf(days).filter(([, devin]) => devin !== null), [
+    ["2026-11-01", [null, null, { swe: 1 }, 1, DEVIN_NOTE]],
+    ["2026-11-02", [1, 2, { swe: 1 }, 0, null]],
+    ["2026-11-10", [null, null, { glm: 2 }, 2, DEVIN_NOTE]],
+  ]);
+  assert.deepEqual(devinOf(weeks), [
+    ["2026-11-01", [1, 2, { swe: 2 }, 1, DEVIN_NOTE]], ["2026-11-08", [null, null, { glm: 2 }, 2, DEVIN_NOTE]],
+  ]);
+  assert.deepEqual(devinOf(months), [["2026-11-01", [1, 2, { swe: 2, glm: 2 }, 3, DEVIN_NOTE]]]);
 });
 
 test("TP-19: all routes start a new week at the configured local midnight", () => {

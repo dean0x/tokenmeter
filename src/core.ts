@@ -174,6 +174,8 @@ export const PERIODS_MAX_MONTHS = 15;
 // Long rows keep up to 16 families. If weeks do not fit the output cap,
 // periods.cut.weeks counts the omitted weeks.
 export const PERIODS_LONG_ROW_MODELS = 16;
+// Model names with a Devin prompt count, per day and per row of the output. The last one is "other" when there are more.
+export const PROMPT_MODELS_MAX = 16;
 // The whole output of `status` and `usage` stays under this many bytes: the reader
 // caps its input at 1 MiB. Allow 50 KiB for up to 500 three-cost guides.
 // Reserve room for the newest day if it fits. Use the rest for months, weeks
@@ -332,6 +334,12 @@ export const PROVIDERS_REGISTRY = {
     },
     estimateBasis: "tokens",
   },
+  devin: {
+    label: "Devin",
+    roles: { route: true, transcript: false, view: true, scan: true },
+    limits: null,
+    estimateBasis: "none",
+  },
   together: {
     label: "Together",
     roles: { route: false, transcript: false, view: true, scan: false },
@@ -410,18 +418,23 @@ export const routeRoot = {
   proxy: "claude",
   cursor: "cursor",
   kimi: "kimi",
+  devin: "devin",
 } as const satisfies Readonly<Record<StatusRouteId, ScanId>>;
+// Released builds refuse a snapshot whose route lists hold an ID that they do not know.
+// A route with "none" is in no list of the snapshot.
 export const snapshotRoute = {
   proxy: "legacy",
   cursor: "legacy",
   kimi: "extra",
-} as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra">>;
+  devin: "none",
+} as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
 export const scanFlag = {
   claude: "always",
   codex: "always",
   cursor: "readCursor",
   kimi: "always",
-} as const satisfies Readonly<Record<ScanId, "always" | "readCursor">>;
+  devin: "readDevin",
+} as const satisfies Readonly<Record<ScanId, "always" | "readCursor" | "readDevin">>;
 
 type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
 export type ScanFlags = Readonly<Partial<Record<ScanSwitch, boolean>>>;
@@ -450,6 +463,22 @@ export const RESERVED_KEY_TAGS = [CODEX_PROXY_KEY_TAG, "proxy"] as const;
 export const KIMI_MODEL_IDS = ["kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"] as const;
 
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
+export const DEVIN_ROUTE_ID_PREFIX = "msg_devin_";
+export const ESTIMATE_SUFFIX = ":estimate";
+
+// The last limit that a provider reported, in epoch milliseconds. `retryAt` is
+// normally in the future, so only `isLimitRetry` can check it.
+export interface ReportedLimit {
+  readonly at: number;
+  readonly retryAt: number | null;
+}
+
+const LIMIT_RETRY_MAX_SECONDS = 86_400;
+
+export function isLimitRetry(limitAt: number, retryAt: unknown): retryAt is number {
+  const seconds = typeof retryAt === "number" ? (retryAt - limitAt) / 1000 : Number.NaN;
+  return Number.isInteger(seconds) && seconds >= 1 && seconds <= LIMIT_RETRY_MAX_SECONDS;
+}
 
 export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {
   for (const tag of RESERVED_KEY_TAGS) {
@@ -480,12 +509,21 @@ export function sanitizeModel(value: unknown): string {
   return typeof value === "string" && MODEL_PATTERN.test(value) ? value : "other";
 }
 
+// The model names that Subswitch writes for its own providers. An email address or a path does not fit.
+const SUBSWITCH_MODEL_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${MODEL_NAME_MAX - 1}}$`);
+
+export function isSubswitchModel(value: unknown): value is string {
+  return typeof value === "string" && SUBSWITCH_MODEL_PATTERN.test(value);
+}
+
 const FAMILY_DATE_SUFFIX = /-\d{4}(?:\d{4})?$/;
 const CURSOR_EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max)$/;
 const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-k3.1-pro"]]);
 
 /** D3: Normalize the view name without a change to the stored model name. */
 export function familyOf(route: string, model: string): string {
+  // Older versions stored Cursor names with no check for an address or a path.
+  if (route === "cursor" && !isSubswitchModel(model)) return "other";
   const lower = model.toLowerCase();
   const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
   const name =

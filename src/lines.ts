@@ -68,7 +68,7 @@ export type ParseReason = "bad_json" | "not_object";
 
 export type Row = Readonly<Record<string, unknown>>;
 
-export const CURSOR_LINE_CAP_BYTES = 4 * 1024;
+export const SUBSWITCH_LINE_CAP_BYTES = 4 * 1024;
 
 type OnLine = (line: string, raw: Uint8Array, end: number) => void;
 
