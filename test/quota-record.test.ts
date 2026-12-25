@@ -1698,33 +1698,6 @@ await recordMain();
   assert.equal(sampleFiles(sb.dataDir).length, 1, "the data folder of the env still takes the quota");
 });
 
-test("record: the next command in a pipe sees the end of input before the store work is done", async (t) => {
-  const { sb } = makeWorld(t);
-  const script = sb.path("slow-store.mjs");
-  const [copy, seen, late] = [sb.path("copy"), sb.path("end-seen"), sb.path("late")];
-  // The store work reads the clock first. This clock waits for the reader, for 5 s at most.
-  writeFileSync(script, `
-import { existsSync, writeFileSync } from "node:fs";
-import { processIo, runRecord } from ${JSON.stringify(RECORD_URL)};
-const cell = new Int32Array(new SharedArrayBuffer(4));
-const io = processIo();
-await runRecord({ ...io, deps: { ...io.deps, nowMs: () => {
-  for (let i = 0; i < 100 && !existsSync(${JSON.stringify(seen)}); i += 1) Atomics.wait(cell, 0, 0, 50);
-  if (!existsSync(${JSON.stringify(seen)})) writeFileSync(${JSON.stringify(late)}, "");
-  return Date.now();
-} } });
-`);
-  // Node gives a child a socket. Only a shell gives it a pipe, as in a statusline command.
-  const line = sb.path("pipe.sh");
-  writeFileSync(line, '"$1" "$2" | { cat > "$3"; : > "$4"; }\n');
-  const text = realStatus();
-  const run = await runBin([line, process.execPath, script, copy, seen], text, sb.env, "/bin/sh");
-  assert.deepEqual([run.code, run.stderr], [0, ""]);
-  assert.equal(existsSync(late), false, "stdout ended only after the store work");
-  assert.equal(readText(copy), text);
-  assert.equal(sampleFiles(sb.dataDir).length, 1);
-});
-
 test("record: a broken output does not stop the read, throw or hang", { timeout: 10_000 }, async (t) => {
   const w = makeWorld(t);
   let writes = 0;

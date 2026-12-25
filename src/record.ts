@@ -2,9 +2,10 @@
 //
 // It copies stdin to stdout, chunk by chunk, as the chunks arrive. It keeps a
 // copy of the first 64 KiB. At the end of stdin it ends stdout, so the next
-// command in the pipe sees the end of input at once. Only then it parses the
-// copy and stores the rate limits (R7). The store work waits for the end of
-// stdout: sync work before that would hold back the end of the stream.
+// command in the pipe has all of the input. Only then it parses the copy and
+// stores the rate limits (R7). The store work waits for the end of stdout: sync
+// work before that would hold back the last bytes. The pipe itself closes when
+// the process exits.
 //
 // Record never fails the pipe. Every error is swallowed, nothing goes to stderr,
 // it prints nothing of its own and it does not call process.exit. An unsafe or
@@ -12,7 +13,6 @@
 // stored. The deadline stops the store work between its steps; it never stops
 // the copy. A file call that blocks is not interrupted by it.
 
-import { closeSync } from "node:fs";
 import { homedir } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { type FsDeps, attemptFs, defaultDeps, prepareDataDir, resolveDataDirPath } from "./fsafe.ts";
@@ -24,8 +24,6 @@ export const RECORD_DEADLINE_MS = 1500;
 export interface RecordIo {
   readonly stdin: Readable;
   readonly stdout: Writable;
-  // Closes the output for the next command. The end of a Node stdout leaves a pipe open.
-  readonly closeOutput?: () => void;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly platform: string;
   readonly homeDir: string;
@@ -113,13 +111,9 @@ export function runRecord(io: RecordIo): Promise<void> {
         store();
         return;
       }
-      const closeAndStore = (): void => {
-        if (!stored) attemptFs(() => io.closeOutput?.());
-        store();
-      };
       const ended = attemptFs(() => {
-        io.stdout.once("close", closeAndStore);
-        io.stdout.end(closeAndStore);
+        io.stdout.once("close", store);
+        io.stdout.end(store);
       });
       if (!ended.ok) store();
     };
@@ -143,7 +137,6 @@ export function processIo(): RecordIo | null {
     (): RecordIo => ({
       stdin: process.stdin,
       stdout: process.stdout,
-      closeOutput: () => closeSync(process.stdout.fd),
       env: process.env,
       platform: process.platform,
       homeDir: home.ok ? home.value : "",

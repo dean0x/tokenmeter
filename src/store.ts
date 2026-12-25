@@ -183,6 +183,12 @@ function horizonDayOf(nowMs: number): number {
   return Math.floor(horizonStartMs(nowMs) / DAY_MS);
 }
 
+// Dedupe days stay until the horizon of the month before has passed them too. If the
+// clock is wrong for one pass and shows the next month, the rows still count once.
+function dedupeFloorDayOf(nowMs: number): number {
+  return horizonDayOf(horizonStartMs(nowMs));
+}
+
 function dayFromName(name: string): number | null {
   const match = DAY_NAME.exec(name);
   if (match === null) return null;
@@ -601,7 +607,9 @@ interface DayFiles {
   readonly holdsDevin: boolean;
 }
 
-function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, StoreError> {
+function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreError> {
+  const horizonDay = horizonDayOf(nowMs);
+  const floorDay = dedupeFloorDayOf(nowMs);
   const listing = listDir(dataDir, MAX_DATA_DIR_NAMES);
   if (!listing.ok) return failure("internal_error", ".");
   if (listing.value.capped) return failure("store_corrupt", ".");
@@ -613,9 +621,9 @@ function listDayFiles(dataDir: string, horizonDay: number): Result<DayFiles, Sto
     const day = match === null ? null : dayFromName(match[2] ?? "");
     if (match === null || day === null) continue;
     if (match[1] === "devin") holdsDevin = true;
-    if (day < horizonDay) {
+    if (day < floorDay) {
       expired.push(name);
-    } else {
+    } else if (day >= horizonDay) {
       const provider = match[1] ?? "claude";
       if (isSubscriptionRoute(provider)) inHorizon.push({ provider, day });
     }
@@ -630,7 +638,7 @@ export function crossDayClaudeKeys(
   nowMs: number,
   deps: FsDeps = defaultDeps(),
 ): Result<number, StoreError> {
-  const files = listDayFiles(dataDir, horizonDayOf(nowMs));
+  const files = listDayFiles(dataDir, nowMs);
   if (!files.ok) return files;
   const seen = new Set<string>();
   const repeated = new Set<string>();
@@ -869,7 +877,7 @@ export class Store {
     if (!saved.ok) return saved;
     const ledger = saved.value === undefined ? ok(new Map<string, StoredLedgerEntry>()) : parseLedger(saved.value);
     if (!ledger.ok) return ledger;
-    const files = listDayFiles(dataDir, horizonDayOf(nowMs));
+    const files = listDayFiles(dataDir, nowMs);
     if (!files.ok) return files;
     const days = readDayRows(dataDir, deps);
     if (!days.ok) return days;

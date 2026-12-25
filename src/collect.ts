@@ -1365,7 +1365,7 @@ function runBackfill(
   };
   const readsDevin = backfill.includes("devin");
   const unreadDevin = new Set(found.candidates.filter((file) => file.provider === "devin" && file.size > 0));
-  let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source));
+  let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source) || found.roots[source] === "unsafe");
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
   let bytesLeft = byteLimit;
   let files = 0;
