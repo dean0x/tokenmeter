@@ -59,7 +59,7 @@ import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistor
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
-import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
+import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type PricesJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
@@ -1079,7 +1079,7 @@ test("status: the top level fields, the subscriptions and the token columns", as
   const data = run.env.data;
   assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates",
     "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "queue_by_source", "routes",
-    "rolling", "rolling_error", "limits", "periods", "periods_error"]);
+    "prices", "rolling", "rolling_error", "limits", "periods", "periods_error"]);
   const snapshot = readSnapshot(dataDir(w), DEPS);
   assert.ok(snapshot.ok && snapshot.value?.data);
   for (const key of ["rolling", "rolling_error", "limits"]) assert.equal(Object.hasOwn(snapshot.value.data, key), false, key);
@@ -1228,7 +1228,7 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   assert.equal((await cli(w, ["tasks", "sync"], { ...options, stdin })).code, 0);
   await collectOk(w, options);
 
-  const logs: StatusOutputData & { periods: PeriodsJson | null } = await dataOf(w, "status", options);
+  const logs: Omit<StatusOutputData, "prices"> & { prices: PricesJson; periods: PeriodsJson | null } = await dataOf(w, "status", options);
   const before = at(logs.subscriptions, 1);
   const read = readSnapshot(dataDir(w), DEPS);
   assert.ok(read.ok && read.value?.data);
@@ -1284,8 +1284,8 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
     assert.equal(month.subs.proxy?.raw?.output, 2);
     assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855 + proxyRaw);
   }
-  const tasks: { tasks: StatusData["tasks"] } = await dataOf(w, "tasks", options);
-  assert.deepEqual(tasks, { tasks: logs.tasks });
+  const { unlisted: _unlisted, ...prices } = logs.prices;
+  assert.deepEqual(await dataOf(w, "tasks", options), { tasks: logs.tasks, prices });
 });
 
 test("an optional Codex raw field does not change the version 1 snapshot check", async (t) => {
@@ -1580,10 +1580,21 @@ for (const command of ["status", "usage"] as const) {
     seedFixtures(w);
     await collectOk(w);
     plantWorstPeriods(w);
+    const path = join(dataDir(w), STATUS_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    const [model] = saved.data.models;
+    const count = 9_000_000_000_000_000;
+    const split = { today: count, week: count, month: count };
+    saved.data.models = Array.from({ length: 200 }, (_, i) => ({ ...model,
+      name: `claude-opus-5-7-gpt-${i}`.padEnd(64, "x"), subscription: "claude", route: "claude", routes: { claude: split, codex: split },
+    }));
+    writeFileSync(path, JSON.stringify(saved));
 
     const run = await cli(w, [command]);
 
     assert.equal(run.code, 0, run.text.slice(0, 200));
+    assert.equal(run.env.data.prices?.unlisted_count, 400);
+    assert.equal(run.env.data.prices.unlisted.length, 8);
     assert.ok(Buffer.byteLength(run.text) <= STATUS_OUTPUT_MAX_BYTES, `${Buffer.byteLength(run.text)} bytes`);
     assert.ok(STATUS_OUTPUT_MAX_BYTES < MIB);
     const { periods } = run.env.data;
@@ -1607,6 +1618,8 @@ function longKey(index: number): string {
 const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
 // The top-level route rows, model route splits, and task route periods share this budget.
 const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
+// Eight long model names and marks on eight finished tasks.
+const PRICES_OUTPUT_CEILING_BYTES = 2 * 1024;
 // Three windows with 16 long family names each, plus the limits.
 const USAGE_FIELDS_OUTPUT_CEILING_BYTES = 18 * 1024;
 // Up to three guide costs of the longest accepted form in each of 500 rows.
@@ -1659,7 +1672,11 @@ function checkFixedOutput(run: Run, command: string) {
   } })) + 1;
   const routeBytes = beforeUsage - earlier;
   assert.ok(routeBytes <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${routeBytes} bytes`);
-  return { fixed, earlier, usageBytes, routeBytes };
+  const { prices } = rest;
+  const priceBytes = Buffer.byteLength(JSON.stringify(prices)) + ',"prices":'.length + tasks.reduce((bytes, task) =>
+    bytes + (task.price_from === undefined ? 0 : Buffer.byteLength(JSON.stringify(task.price_from)) + ',"price_from":'.length), 0);
+  assert.ok(priceBytes <= PRICES_OUTPUT_CEILING_BYTES, `price fields: ${priceBytes} bytes`);
+  return { fixed, earlier, usageBytes, routeBytes, priceBytes };
 }
 
 test("TP-64/132: 500 long project estimates with full guides keep the snapshot and output within their byte budgets", async (t) => {
@@ -1694,14 +1711,14 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     const { periods, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const { fixed, earlier, usageBytes, routeBytes } = checkFixedOutput(run, command);
+    const { fixed, earlier, usageBytes, routeBytes, priceBytes } = checkFixedOutput(run, command);
     const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
     assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
     const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
     t.diagnostic(`${command}: fixed=${fixed}, fixed_with_guides=${earlier}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
-    const fixedWithoutGuides = earlier - guideBytes;
+    const fixedWithoutGuides = earlier - guideBytes - priceBytes;
     assert.ok(fixedWithoutGuides <= FIXED_OUTPUT_CEILING_BYTES, `fixed part without guides: ${fixedWithoutGuides} bytes`);
     assert.ok(guideBytes <= GUIDES_OUTPUT_CEILING_BYTES, `guide fields: ${guideBytes} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
@@ -2217,7 +2234,7 @@ test("synced task and estimate rows match the pre-session-task release", async (
     const { label, cost } = at(THREE_COSTS, i);
     const weighted = cost + 5;
     return {
-      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false,
+      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false, price_from: "list",
       shares: [{ subscription: "claude", weighted, raw: cost + 1, pct,
         today_weighted: weighted, week_weighted: weighted, month_weighted: weighted, week_pct: pct }],
       pool_pct: null, routes: { proxy: { today_weighted: 0, week_weighted: 0, month_weighted: 0 } },
@@ -2380,7 +2397,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  const added = new Set<string>(["queue", "queue_by_source", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
+  const added = new Set<string>(["queue", "queue_by_source", "routes", "prices", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
   assert.deepEqual(top.filter((key) => !added.has(key)), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
   assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
@@ -4482,8 +4499,87 @@ test("collect shows a note when a copy name does not permit conversion", async (
   symlinkSync(target, join(dataDir(w), "tasks-old-prices.jsonl"));
   const before = readFileSync(target, "utf8");
 
-  assert.match((await collectOk(w)).data.note, /private copy/);
+  const { data } = await collectOk(w);
+  assert.match(data.note, /private copy/);
+  assert.equal(data.counters.tasks_unpriced, 3);
+  const status = await dataOf(w, "status");
+  assert.equal(status.prices.converted_tasks, 0);
+  assert.deepEqual(status.tasks.map((task: { price_from: unknown }) => task.price_from), ["guess", "guess", "guess"]);
   assert.equal(readFileSync(target, "utf8"), before);
+});
+
+test("a partial scan saves the current price rule without a history conversion", async (t) => {
+  const { w } = await conversionWorld(t);
+  const dir = dataDir(w);
+  const path = join(dir, TASK_HISTORY_FILE);
+  const before = readFileSync(path, "utf8");
+  const { data } = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: 1 } } });
+  assert.equal(data.state, "counting");
+  assert.equal(data.counters.tasks_unpriced, 3);
+  const { prices, tasks } = await dataOf(w, "status");
+  assert.equal(prices.snapshot_rule, prices.rule);
+  assert.equal(prices.converted_tasks, 0);
+  assert.deepEqual(tasks.map(({ price_from }: StatusData["tasks"][number]) => price_from), ["guess", "guess", "guess"]);
+  assert.equal(existsSync(join(dir, "tasks-old-prices.jsonl")), false);
+  assert.ok(readFileSync(path, "utf8") === before, "the task file changed");
+});
+
+for (const rule of [undefined, 2]) {
+  test(`estimate waits for collect when the snapshot price rule is ${String(rule)}`, async (t) => {
+    const { w, items } = await conversionWorld(t);
+    await collectOk(w);
+    const before = await dataOf(w, "status");
+    assert.notEqual(before.estimates[0]?.basis, "none");
+    const path = join(dataDir(w), STATUS_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    saved.data.prices = rule === undefined ? undefined : { ...saved.data.prices, rule };
+    writeFileSync(path, JSON.stringify(saved));
+
+    const options = { stdin: JSON.stringify({ items }) };
+    const estimate = await dataOf(w, "estimate", options);
+    assert.equal(estimate.estimates[0]?.basis, "none");
+    const stale = await dataOf(w, "status");
+    assert.equal(stale.prices.snapshot_rule, rule ?? null);
+    assert.equal(stale.prices.rule, 1);
+    assert.deepEqual(stale.tasks, before.tasks);
+    assert.deepEqual(stale.estimates, before.estimates);
+    assert.deepEqual(stale.rolling, before.rolling);
+    assert.deepEqual(stale.periods, before.periods);
+
+    await collectOk(w);
+    const fresh = await dataOf(w, "status");
+    assert.equal(fresh.prices.snapshot_rule, fresh.prices.rule);
+    assert.deepEqual(fresh.estimates, (await dataOf(w, "estimate", options)).estimates);
+  });
+}
+
+test("a new collect prices history again after a legacy writer drops model rows", async (t) => {
+  const { w, items } = await conversionWorld(t);
+  await collectOk(w);
+  const before = await dataOf(w, "status");
+  const dir = dataDir(w);
+  const originalCopy = readFileSync(join(dir, "tasks-old-prices.jsonl"), "utf8");
+  for (const file of [TASK_HISTORY_FILE, TASK_ARCHIVE_FILE]) {
+    const path = join(dir, file);
+    const lines = readFileSync(path, "utf8").trimEnd().split("\n").map((line) => {
+      const { models: _models, models_from: _from, ...legacy } = JSON.parse(line);
+      return JSON.stringify(legacy);
+    });
+    writeFileSync(path, `${lines.join("\n")}\n`);
+  }
+  const path = join(dir, STATUS_FILE);
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  delete saved.data.prices;
+  writeFileSync(path, JSON.stringify(saved));
+
+  const options = { stdin: JSON.stringify({ items }) };
+  assert.equal((await dataOf(w, "estimate", options)).estimates[0]?.basis, "none");
+  assert.equal((await collectOk(w)).data.counters.tasks_unpriced, 0);
+  const after = await dataOf(w, "status");
+  assert.equal(after.prices.converted_tasks, 3);
+  assert.deepEqual(after.tasks, before.tasks);
+  assert.deepEqual(after.estimates, (await dataOf(w, "estimate", options)).estimates);
+  assert.equal(readFileSync(join(dir, "tasks-old-prices.jsonl"), "utf8"), originalCopy);
 });
 
 for (const fault of ["stage", "archive rename", "archive sync", "recent rename", "after recent rename"] as const) {
@@ -4532,8 +4628,8 @@ for (const fault of ["stage", "archive rename", "archive sync", "recent rename",
       ["recent", fault === "after recent rename" ? "days" : null],
     ]);
     const status = await dataOf(w, "status");
-    assert.deepEqual(status.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted),
-      [...disk].reverse().map(({ totals }) => totals.claude.weighted));
+    assert.deepEqual(status.tasks.map((task: StatusData["tasks"][number]) => [task.shares[0]?.weighted, task.price_from]),
+      [...disk].reverse().map(({ totals, models_from }) => [totals.claude.weighted, models_from ?? "guess"]));
     const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
     assert.notEqual(direct.estimates[0]?.basis, "none");
     assert.deepEqual(direct.estimates, status.estimates);

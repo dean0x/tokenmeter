@@ -351,6 +351,14 @@
         }
       }
     ],
+    "prices": {
+      "rule": 1,
+      "read_at": "2026-12-25",
+      "snapshot_rule": 1,
+      "unlisted": [],
+      "unlisted_count": 0,
+      "converted_tasks": 0
+    },
     "rolling": {
       "today": "2026-11-03",
       "d1": {

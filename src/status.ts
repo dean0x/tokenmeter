@@ -26,6 +26,7 @@ import {
   STATUS_TOP_MODELS,
   STORE_VERSION,
   SYNC_MAX_OPEN_ITEMS,
+  TOKEN_BUCKETS,
   asRow,
   compareText,
   isLabel,
@@ -63,6 +64,7 @@ import {
 } from "./analysis.ts";
 import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import type { CollectReport, RootState } from "./collect.ts";
+import { TASK_PRICE_ROUTES, needsDayMix } from "./convert-tasks.ts";
 import { isDateName, localDateOf, monthStartDate, nextMonthStartDate, shiftDate } from "./days.ts";
 import {
   type EstimateLogLine,
@@ -87,6 +89,7 @@ import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import { type PoolConfig, type PoolJson, type PoolProviderInput, poolJson } from "./pool.ts";
+import { PRICE_RULE, PRICE_SOURCES, priceOfFamily, type PriceRoute } from "./prices.ts";
 import type { ProviderLogLine } from "./estimate-log.ts";
 import {
   buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
@@ -95,7 +98,7 @@ import {
 } from "./provider-estimates.ts";
 import { DAY_MS, FILE_CAPS, type Provider, type StoreError, failure, isSubscriptionRoute, openVersioned, readJson } from "./store.ts";
 import {
-  type FreezeReport,
+  type FreezeResult,
   type OpenItem,
   type SubscriptionTotals,
   type Tags,
@@ -242,6 +245,8 @@ export interface ShareJson {
 
 type TaskRouteJson = Pick<ShareJson, "today_weighted" | "week_weighted" | "month_weighted">;
 
+type PriceFrom = "list" | "guess" | "days";
+
 export interface TaskJson {
   readonly label: string;
   readonly tags: Tags;
@@ -249,6 +254,7 @@ export interface TaskJson {
   readonly start: number;
   readonly end: number | null;
   readonly shared: boolean;
+  readonly price_from?: PriceFrom | null;
   readonly shares: readonly ShareJson[];
   // The pool part of the task: the weighted sum of its week percents. Null in the
   // separate mode, and when a week percent of the task is unknown.
@@ -366,6 +372,27 @@ interface CodexRawJson extends Readonly<Record<PeriodName, number>> {
   readonly utc_days: Readonly<Record<string, number>>;
 }
 
+interface SavedPrices {
+  readonly rule: number;
+  readonly converted_tasks: number;
+}
+
+interface UnlistedPrice {
+  readonly model: string;
+  readonly route: PriceRoute;
+  readonly priced_as: string | null;
+  readonly week_tokens: number;
+}
+
+export interface PricesJson {
+  readonly rule: number;
+  readonly read_at: string;
+  readonly snapshot_rule: number | null;
+  readonly unlisted: readonly UnlistedPrice[];
+  readonly unlisted_count: number;
+  readonly converted_tasks: number | null;
+}
+
 export interface StatusData {
   readonly version: number;
   readonly written_at: number;
@@ -386,6 +413,7 @@ export interface StatusData {
   readonly queue: QueueJson | null;
   readonly queue_by_source: readonly SourceQueueJson[];
   readonly routes: readonly RouteJson[];
+  readonly prices: SavedPrices | null;
   // The output overlay checks this optional field, not the snapshot reader.
   readonly codex_raw?: CodexRawJson;
 }
@@ -565,6 +593,22 @@ function calibrationsOfAnalysis(analysis: Analysis): Readonly<Record<Provider, C
   return { claude: find("claude"), codex: find("codex") };
 }
 
+function taskPriceFrom(entry: TaskEntry): PriceFrom {
+  if (entry.models_from === "days") return "days";
+  for (const route of TASK_PRICE_ROUTES) {
+    if (needsDayMix(entry, route)) return "guess";
+    const models = entry.models?.[route];
+    if (models === undefined) continue;
+    const rest = TOKEN_BUCKETS.map((column) => entry.totals[route][column]);
+    for (const [name, counts] of models) {
+      if (priceOfFamily(route, name).kind !== "listed") return "guess";
+      for (let i = 0; i < rest.length; i += 1) rest[i] = (rest[i] ?? 0) - (counts[i] ?? 0);
+    }
+    if (rest.some((count) => count !== 0)) return "guess";
+  }
+  return "list";
+}
+
 function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Calibration>>, estimates: ReturnType<typeof taskEstimateContext>): TaskJson[] {
   const open = input.usage
     .filter((usage) => usage.window.end === null)
@@ -606,6 +650,7 @@ function tasksJson(input: BuildInput, calibrations: Readonly<Record<Provider, Ca
         start: entry.start,
         end: entry.end,
         shared: entry.shared,
+        price_from: taskPriceFrom(entry),
         shares: sharesJson(entry.totals, calibrations, periods),
         pool_pct: null,
         ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
@@ -941,6 +986,10 @@ function periodTokens(value: number | null): number | null {
   return value === null ? null : finiteOrZero(value);
 }
 
+function priceMark(value: unknown): PriceFrom | null {
+  return value === "list" || value === "guess" || value === "days" ? value : null;
+}
+
 // Works the week percent of every share, the pool and the pool percent of every
 // task out again from the data, at the time `nowMs`: the seven day percents may be
 // newer than the snapshot, or over. A snapshot from an older build has no tokens
@@ -970,6 +1019,7 @@ export function refreshShares(data: StatusData, pool: PoolConfig, nowMs: number,
       start: task.start,
       end: task.end,
       shared: task.shared,
+      ...(task.open ? {} : { price_from: priceMark(task.price_from) }),
       shares,
       ...poolPctOf(shares, pool, deltas, task.open, availability),
       ...(deltas.length === 0 ? {} : { pool_deltas: deltas }),
@@ -1140,6 +1190,7 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
     routes: statusRouteIds.filter((id) => snapshotRoute[id] !== "none").map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
+    prices: { rule: PRICE_RULE, converted_tasks: input.history.reduce((n, entry) => n + Number(entry.models_from === "days"), 0) },
   };
   return {
     data: refreshShares(data, input.pool, input.nowMs, input.providers),
@@ -1313,6 +1364,31 @@ export function withTopModels(data: StatusData): StatusData {
   return { ...data, models: data.models.slice(0, STATUS_TOP_MODELS) };
 }
 
+export function pricesJson(data: StatusData): PricesJson {
+  const unlisted: UnlistedPrice[] = [];
+  for (const { name, routes } of data.models) {
+    if (sanitizeModel(name) !== name) continue;
+    for (const route of TASK_PRICE_ROUTES) {
+      const week = routes?.[route]?.week;
+      if (!isTokenSum(week) || week === 0) continue;
+      const price = priceOfFamily(route, name);
+      if (price.kind === "listed") continue;
+      unlisted.push({ model: name, route, priced_as: price.kind === "nearest" ? price.model : null, week_tokens: week });
+    }
+  }
+  unlisted.sort((a, b) => b.week_tokens - a.week_tokens || compareText(a.model, b.model) || compareText(a.route, b.route));
+  // Use the older date if the sources were read on different days.
+  const { claude, codex } = PRICE_SOURCES;
+  return {
+    rule: PRICE_RULE,
+    read_at: claude.readOn <= codex.readOn ? claude.readOn : codex.readOn,
+    snapshot_rule: data.prices?.rule ?? null,
+    unlisted: unlisted.slice(0, STATUS_TOP_MODELS),
+    unlisted_count: unlisted.length,
+    converted_tasks: data.prices?.converted_tasks ?? null,
+  };
+}
+
 // Keep the longest ranked prefix that fits. The frame already has the brackets.
 export function fitModelRows(models: readonly ModelJson[], room: number): { models: readonly ModelJson[]; bytes: number } {
   let bytes = 0;
@@ -1329,7 +1405,8 @@ export function fitModelRows(models: readonly ModelJson[], room: number): { mode
 // The calibrations of the snapshot, for the estimate command.
 export function calibrationsOf(data: StatusData): Readonly<Record<Provider, Calibration>> {
   const find = (provider: Provider): Calibration => {
-    const json = data.subscriptions.find((s) => s.id === provider)?.calibration ?? null;
+    const json = data.prices?.rule === PRICE_RULE
+      ? data.subscriptions.find((s) => s.id === provider)?.calibration ?? null : null;
     if (json === null) return { ready: false, label: NOT_READY_LABEL };
     return {
       ready: true,
@@ -1391,6 +1468,7 @@ const COUNTER_FIELDS = [
   "repo_refused",
   "repo_skipped",
   "tasks_archive_refused",
+  "tasks_unpriced",
 ] as const;
 
 type CounterField = (typeof COUNTER_FIELDS)[number];
@@ -1406,7 +1484,7 @@ export type Counters = { readonly [F in CounterField]: number } & {
 export interface CounterInput {
   readonly report: CollectReport;
   readonly quota: QuotaWriteReport;
-  readonly freeze: FreezeReport;
+  readonly freeze: Pick<FreezeResult, "frozen" | "total" | "history">;
   // The count of bad features in the stored windows, items and finished tasks.
   readonly featuresRefused: number;
   // What the read of the estimate log found: the month files that were not safe to
@@ -1473,6 +1551,7 @@ export function countersOf(input: CounterInput): Counters {
     repo_refused: repo?.refused ?? 0,
     repo_skipped: repo?.skipped ?? 0,
     tasks_archive_refused: archiveRefused ? 1 : 0,
+    tasks_unpriced: freeze.history.reduce((n, entry) => n + Number(TASK_PRICE_ROUTES.some((route) => needsDayMix(entry, route))), 0),
   };
 }
 
@@ -1536,7 +1615,7 @@ function isTask(value: unknown): boolean {
 }
 
 // A sum of valid buckets can exceed the safe integer limit of one bucket.
-function isTokenSum(value: unknown): boolean {
+function isTokenSum(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
@@ -1590,10 +1669,11 @@ function isRoutes(value: unknown, ids: readonly StatusRouteId[], extra = false):
     new Set(value.map(({ id }) => id)).size === value.length;
 }
 
-type SavedStatusData = Omit<StatusData, "routes" | "queue_by_source"> & {
+type SavedStatusData = Omit<StatusData, "routes" | "queue_by_source" | "prices"> & {
   readonly routes?: readonly RouteJson[];
   readonly routes_extra?: readonly RouteJson[];
   readonly queue_by_source?: unknown;
+  readonly prices?: unknown;
 };
 
 // The parts that the overlay and the reads depend on are checked; the rest is
@@ -1664,7 +1744,15 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "repo_refused",
   "repo_skipped",
   "tasks_archive_refused",
+  "tasks_unpriced",
 ];
+
+function readPrices(value: unknown): SavedPrices | null {
+  const row = asRow(value);
+  if (row === null) return null;
+  const { rule, converted_tasks } = row;
+  return isCountValue(rule) && rule > 0 && isCountValue(converted_tasks) ? { rule, converted_tasks } : null;
+}
 
 function readCounters(value: unknown): Counters | null {
   const row = asRow(value);
@@ -1692,11 +1780,11 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   }
   const counters = readCounters(report);
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
-  const { routes: legacy = [], routes_extra: extra = [], ...rest } = data;
+  const { routes: legacy = [], routes_extra: extra = [], prices, ...rest } = data;
   const byId = new Map([...legacy, ...extra].map((route) => [route.id, route]));
   const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []);
   const queue_by_source = readSourceQueues(rest.queue_by_source);
-  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, queue_by_source, routes }, report: counters });
+  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, queue_by_source, routes, prices: readPrices(prices) }, report: counters });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {

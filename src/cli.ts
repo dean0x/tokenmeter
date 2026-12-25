@@ -87,6 +87,7 @@ import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-sto
 import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
+import { PRICE_RULE } from "./prices.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
 import { type LatestQuotas, type QuotaWriteReport, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
@@ -97,6 +98,7 @@ import { statuslineMain } from "./statusline.ts";
 import {
   type BuiltStatus,
   type Counters,
+  type PricesJson,
   type Snapshot,
   type StatusData,
   type StatusOutputData,
@@ -108,6 +110,7 @@ import {
   fitModelRows,
   overlayCodexAccount,
   overlayLatestQuota,
+  pricesJson,
   progressPercent,
   readSnapshot,
   withTopModels,
@@ -410,7 +413,8 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     if (minAgeMs !== null) {
       const current = readSnapshot(dataDir, deps);
       if (!current.ok && current.error.code !== "store_corrupt") return fail(current.error.code);
-      const last = current.ok ? current.value?.data?.collect : undefined;
+      const data = current.ok ? current.value?.data : null;
+      const last = data?.prices?.rule === PRICE_RULE ? data.collect : undefined;
       const now = deps.nowMs();
       if (last !== undefined && (last.state === "ok" || last.state === "counting") &&
           Number.isSafeInteger(last.at) && last.at >= EARLIEST_TIME_MS && last.at <= now && now - last.at <= minAgeMs) {
@@ -681,7 +685,8 @@ function weekStartOf(ctx: Ctx): Result<Weekday, ErrorRecord> {
 // A days fault leaves the rest of the status and usage output available.
 type DaysFault = Exclude<StoreError["code"], "internal_error">;
 
-type StatusWithRolling = StatusData & {
+type StatusWithRolling = Omit<StatusData, "prices"> & {
+  readonly prices: PricesJson;
   readonly rolling: RollingJson | null;
   readonly rolling_error: DaysFault | null;
   readonly limits: readonly LimitJson[];
@@ -732,7 +737,8 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot, devinUnread }) : null;
   const devin = { root: devinRoot, times: rows.ok ? rows.value.timesOf("devin", nowMs) : NO_ROUTE_TIMES };
   const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devin });
-  const shaped = { ...shape(data), rolling, rolling_error, limits };
+  const prices = pricesJson(data);
+  const shaped = { ...shape(data), rolling, rolling_error, limits, prices };
   const room = statusRowsBudget(shaped);
   const frame = rows.ok ? PERIODS_FRAME_BYTES : NULL_PERIODS_BYTES;
   if (room < frame) return fail("internal_error");
@@ -751,7 +757,10 @@ function usageCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 // The tasks of the snapshot use the latest week percents, as in `status`.
 function tasksCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const current = currentStatus(ctx);
-  return current.ok ? ok({ tasks: current.value.data.tasks }) : current;
+  if (!current.ok) return current;
+  const { data } = current.value;
+  const { unlisted: _unlisted, ...prices } = pricesJson(data);
+  return ok({ tasks: data.tasks, prices });
 }
 
 async function tasksSyncCommand(ctx: Ctx, source?: string): Promise<Result<unknown, ErrorRecord>> {

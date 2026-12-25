@@ -244,6 +244,19 @@ test("status omits invalid and repeated source queues but keeps the other queues
   assert.deepEqual(data.queue_by_source, [{ ...queue, source: "valid" }]);
 });
 
+test("collect with a minimum age refreshes a one-second-old snapshot without a price rule", async (t) => {
+  const box = makeSandbox(t);
+  assert.equal((await cli(box, ["collect"])).code, 0);
+  const path = join(box.dataDir, "status.json");
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  delete saved.data.prices;
+  writeFileSync(path, JSON.stringify(saved));
+
+  const later = { ...DEPS, nowMs: () => NOW + 1_000 };
+  assert.equal((await cli(box, ["collect", ...AGE], undefined, later)).body.data.at, NOW + 1_000);
+  assert.deepEqual((await cli(box, ["collect", ...AGE], undefined, later)).body.data, { skipped: true });
+});
+
 test("collect with a minimum age runs only when due", async (t) => {
   const box = makeSandbox(t);
   const at = (nowMs: number) => ({ ...DEPS, nowMs: () => nowMs });

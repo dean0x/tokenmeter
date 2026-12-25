@@ -47,6 +47,7 @@ import {
   type TaskJson,
   type TokenColumnsJson,
   buildStatus,
+  calibrationsOf,
   countersOf,
   estimateJson,
   overlayCodexAccount,
@@ -130,6 +131,7 @@ function data(subscriptions: readonly SubscriptionJson[], tasks: readonly TaskJs
     queue: null,
     queue_by_source: [],
     routes: [],
+    prices: null,
   };
 }
 
@@ -205,6 +207,34 @@ function quotaStatusWorld(t: TestContext) {
     },
   };
 }
+
+test("status and usage rank unlisted raw week use across all saved model splits", async (t) => {
+  const w = quotaStatusWorld(t);
+  const report = readSnapshot(w.dataDir);
+  assert.ok(report.ok && report.value?.report);
+  const row = { model: "claude-opus-5-7", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([42]) };
+  const models = buildUsage([
+    { ...row, provider: "proxy", tokens: totalsOf([1_000]) }, { ...row, provider: "claude" },
+    { ...row, provider: "claude", model: "claude-opus-5-6" }, { ...row, provider: "codex", model: "claude-opus-5-6" },
+    { ...row, provider: "claude", model: "other", tokens: totalsOf([43]) }, { ...row, provider: "codex", model: "other" },
+    ...Array.from({ length: 8 }, (_, i) => ({ ...row, provider: "claude", model: `x${i}` })),
+    ...Array.from({ length: 8 }, (_, i) => ({ ...row, provider: "proxy", model: `proxy${i}`, tokens: totalsOf([500]) })),
+    { ...row, slot: slotOf(NOW - 8 * 24 * HOUR), provider: "codex", model: "older" },
+  ]).models;
+  const snapshot = { ...report.value, data: { ...legacyStatusFixture(), models } };
+  assert.ok(writeSnapshot(w.dataDir, snapshot).ok);
+  const expected = [
+    ["other", "claude", null], ["claude-opus-5-6", "codex", null],
+    ["claude-opus-5-7", "claude", "claude-opus-5-6"], ["other", "codex", null], ...Array.from({ length: 4 }, (_, i) => [`x${i}`, "claude", null]),
+  ].map(([model, route, priced_as], i) => ({ model, route, priced_as, week_tokens: i === 0 ? 43 : 42 }));
+  for (const command of ["status", "usage"] as const) {
+    const output = await w.run(command);
+    assert.partialDeepStrictEqual(output?.prices, { unlisted_count: 12, unlisted: expected });
+  }
+  const output = await w.run("tasks");
+  assert.partialDeepStrictEqual(output?.prices, { rule: 1, read_at: "2026-12-25", snapshot_rule: 1, unlisted_count: 12, converted_tasks: 0 });
+  assert.ok(!Object.hasOwn(asRow(output?.prices) ?? {}, "unlisted"));
+});
 
 test("TP-94: collect and the live overlay agree on a pool without a Codex weight or reading", async (t) => {
   const w = quotaStatusWorld(t);
@@ -1608,8 +1638,64 @@ function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
   assert.ok(collected.ok);
   return countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
-    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+    freeze: { frozen: 0, total: 0, history: [] }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
 }
+
+test("the saved price rule must match before either calibration is ready", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const calibration = { per_pct_weighted: 200, confidence: "low", intervals: 1, label: CALIBRATION_LABEL } as const;
+  const fixture = legacyStatusFixture();
+  const subscriptions = fixture.subscriptions.map((sub) => ({ ...sub, calibration }));
+  const save = (prices: unknown) => {
+    const saved = { ...fixture, prices, subscriptions };
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report, stopped: null, data: saved }), { mode: 0o600 });
+    const read = readSnapshot(dataDir);
+    assert.ok(read.ok && read.value?.data);
+    return read.value.data;
+  };
+  const prices = { rule: 1, converted_tasks: 0 };
+  assert.equal(calibrationsOf(save(prices)).claude.ready, true);
+  for (const bad of [undefined, "new", [], { ...prices, rule: 0 }, { ...prices, rule: "1" }, { ...prices, converted_tasks: -1 }]) {
+    const data = save(bad);
+    assert.equal(data.prices, null);
+    assert.ok(Object.values(calibrationsOf(data)).every(({ ready }) => !ready));
+  }
+  const newer = { ...prices, rule: 2 };
+  const data = save(newer);
+  assert.deepEqual(data.prices, newer);
+  assert.ok(Object.values(calibrationsOf(data)).every(({ ready }) => !ready));
+});
+
+test("finished tasks keep their price marks through a read and refresh", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const [entry] = history([10]);
+  assert.ok(entry);
+  const cases = [
+    { label: "exact", models: { claude: new Map([["claude-opus-5-6", [10]]]) } },
+    { label: "nearest", models: { claude: new Map([["claude-opus-5-7", [10]]]) } },
+    { label: "other", models: { claude: new Map([["other", [10]]]) } },
+    { label: "empty", models: { claude: new Map() } },
+    { label: "rest", models: { claude: new Map([["claude-opus-5-6", [9]]]) } },
+    { label: "missing" },
+    { label: "converted", models_from: "days" as const },
+  ];
+  const built = buildStatus(buildInput([], cases.map((row) => ({ ...entry, ...row })))).data;
+  assert.ok(writeSnapshot(dataDir, { stopped: null, data: built, report }).ok);
+  const path = join(dataDir, STATUS_FILE);
+  const text = readFileSync(path, "utf8");
+  assert.deepEqual(asRow(asRow(JSON.parse(text))?.data)?.prices, { rule: 1, converted_tasks: 1 });
+  const marks = () => {
+    const read = readSnapshot(dataDir);
+    assert.ok(read.ok && read.value?.data);
+    return refreshShares(read.value.data, SEPARATE, NOW).tasks.map((task) => task.price_from);
+  };
+  assert.deepEqual(marks(), ["list", "guess", "guess", "guess", "guess", "guess", "days"]);
+
+  writeFileSync(path, text.replace('"price_from":"list",', "").replace('"price_from":"days"', '"price_from":"broken"'));
+  assert.deepEqual(marks(), [null, "guess", "guess", "guess", "guess", "guess", null]);
+});
 
 const CURSOR_COUNTERS = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
 
@@ -1624,7 +1710,7 @@ test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters",
   assert.ok(collected.ok);
   const report = { ...collected.value, cursorPortsCapped: 4, rows: { ...collected.value.rows, cursorEstimates: 2, cursorDayFull: 3 } };
   const counters = countersOf({ report, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
-    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+    freeze: { frozen: 0, total: 0, history: [] }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
   assert.deepEqual(pickCursorCounters(counters), CURSOR_COUNTERS);
 });
 
@@ -2174,12 +2260,13 @@ test("TP-43: a snapshot from an older build has no queue key and reads queue nul
   delete older["queue"];
   delete older["queue_by_source"];
   delete older["routes"];
+  delete older["prices"];
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
   assert.equal(read.queue, null);
   assert.deepEqual(read.queue_by_source, []);
   assert.deepEqual(Object.keys(read).slice(-3), ["pool", "queue", "queue_by_source"], "the queues come after the pool");
   assert.equal(read.tasks.length, 1);
-  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-4), ["pool", "queue", "queue_by_source", "routes"]);
+  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-5), ["pool", "queue", "queue_by_source", "routes", "prices"]);
 });
 
 // Open items for a built status: the key only.
@@ -2189,7 +2276,7 @@ function openItems(count: number): BuildInput["openItems"] {
 
 test("TP-43: a built status has the queue right after the pool: count of the open items, and no sums while the week is not known", () => {
   const built = buildStatus({ ...buildInput([], history([100, 200, 300])), openItems: openItems(2) }).data;
-  assert.deepEqual(Object.keys(built).slice(-5), ["pool", "queue", "queue_by_source", "codex_raw", "routes"]);
+  assert.deepEqual(Object.keys(built).slice(-6), ["pool", "queue", "queue_by_source", "codex_raw", "routes", "prices"]);
   assert.deepEqual(built.queue, { count: 2, ...NO_SUMS });
   assert.deepEqual(Object.keys(built.queue ?? {}), QUEUE_KEYS);
 });
@@ -2243,6 +2330,7 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   delete older["queue_by_source"];
   delete older["codex_raw"];
   delete older["routes"];
+  delete older["prices"];
 
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
 
