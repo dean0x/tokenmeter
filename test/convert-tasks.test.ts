@@ -25,7 +25,7 @@ const ASTRA = "gpt-6.3-astra";
 const ZERO = [0, 0, 0, 0, 0];
 
 function must<T>(result: Result<T, unknown>): T {
-  assert.ok(result.ok, JSON.stringify(result));
+  if (!result.ok) assert.fail(JSON.stringify(result.error));
   return result.value;
 }
 
@@ -144,6 +144,35 @@ test("a private copy that appears at publication keeps its bytes", (t) => {
   assert.equal(f.read(RECENT_COPY), "first copy\n");
 });
 
+for (const fault of ["link", "folder sync"] as const) {
+  test(`a failed copy ${fault} leaves the unconverted file for a later pass`, (t) => {
+    const f = fixture(t);
+    const text = seed(f, TASK_HISTORY_FILE, row("recent"));
+    days(f);
+    if (fault === "link") {
+      t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("link refused"), { code: "ENOTSUP" }); });
+    } else {
+      const sync = fs.fsyncSync;
+      t.mock.method(fs, "fsyncSync", (fd: number) => {
+        if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("sync refused"), { code: "EIO" });
+        sync(fd);
+      });
+    }
+    syncBuiltinESMExports();
+    try {
+      assert.match(must(freeze(f)).conversionNote ?? "", /copy/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(f.read(TASK_HISTORY_FILE), text);
+    assert.equal(f.exists(RECENT_COPY), fault === "folder sync");
+    assert.equal(fs.readdirSync(f.dataDir).some((name) => name.endsWith(".tmp")), false);
+    assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+    assert.equal(f.read(RECENT_COPY), text);
+  });
+}
+
 test("a source change after the copy is staged stops the conversion and preserves the new source", (t) => {
   const f = fixture(t);
   seed(f, TASK_HISTORY_FILE, row("recent"));
@@ -188,6 +217,108 @@ test("a copy failure does not publish history that changed during the attempt", 
   assert.equal(JSON.parse(f.read(TASK_HISTORY_FILE)).label, "replacement");
 });
 
+for (const when of ["load", "copy"] as const) {
+  test(`a short history read at ${when} cannot replace the complete file with its first task`, (t) => {
+    const f = fixture(t);
+    const text = seed(f, TASK_HISTORY_FILE, row("first"), row("second"));
+    const firstBytes = text.indexOf("\n") + 1;
+    const ino = fs.lstatSync(f.path(TASK_HISTORY_FILE)).ino;
+    days(f);
+    const read = fs.readSync;
+    let pass = 0;
+    t.mock.method(fs, "readSync", (fd: number, buffer: Buffer, offset: number, length: number, position: number) => {
+      if (fs.fstatSync(fd).ino === ino) {
+        if (position === 0) pass += 1;
+        if (pass === (when === "load" ? 1 : 2)) return position === 0 ? read(fd, buffer, offset, firstBytes, position) : 0;
+      }
+      return read(fd, buffer, offset, length, position);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = freeze(f);
+      if (when === "load") assert.equal(result.ok ? "ok" : result.error.code, "store_corrupt");
+      else assert.match(must(result).conversionNote ?? "", /copy/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(f.read(TASK_HISTORY_FILE), text);
+    assert.equal(f.exists(RECENT_COPY), false);
+  });
+}
+
+for (const ordinary of [false, true]) {
+  test(`a copy that loses privacy before the first rename blocks only conversion, due task: ${ordinary}`, (t) => {
+    const f = fixture(t);
+    const recent = seed(f, TASK_HISTORY_FILE, row("recent"));
+    const archive = seed(f, TASK_ARCHIVE_FILE, row("archive"));
+    days(f);
+    if (ordinary) due(f);
+    const sync = fs.fsyncSync;
+    const temp = tempPathFor(f.path(TASK_HISTORY_FILE), "race");
+    t.mock.method(fs, "fsyncSync", (fd: number) => {
+      sync(fd);
+      if (fs.existsSync(temp)) fs.chmodSync(f.path(RECENT_COPY), 0o644);
+    });
+    syncBuiltinESMExports();
+    try {
+      const pass = must(freeze(f, true, { ...DEPS, suffix: () => "race" }));
+      assert.match(pass.conversionNote ?? "", /copy/);
+      assert.equal(pass.frozen, Number(ordinary));
+      assert.ok(pass.history.every((entry) => entry.models_from === undefined));
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(f.read(TASK_ARCHIVE_FILE), archive);
+    if (!ordinary) assert.equal(f.read(TASK_HISTORY_FILE), recent);
+    assert.equal(must(loadTaskHistory(f.dataDir)).entries.length, 2 + Number(ordinary));
+  });
+}
+
+test("a copy that loses privacy after the archive rename keeps the recent file and reloads the archive", (t) => {
+  const f = fixture(t);
+  const recent = seed(f, TASK_HISTORY_FILE, row("recent"));
+  seed(f, TASK_ARCHIVE_FILE, row("archive"));
+  days(f);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+    rename(...args);
+    if (args[1] === f.path(TASK_ARCHIVE_FILE)) fs.chmodSync(f.path(RECENT_COPY), 0o644);
+  });
+  syncBuiltinESMExports();
+  try {
+    const pass = must(freeze(f));
+    assert.match(pass.conversionNote ?? "", /on disk/);
+    assert.deepEqual(pass.history.map((entry) => entry.models_from), ["days", undefined]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.read(TASK_HISTORY_FILE), recent);
+});
+
+test("a lock refresh error stops a conversion-only write", (t) => {
+  const f = fixture(t);
+  const recent = seed(f, TASK_HISTORY_FILE, row("recent"));
+  days(f);
+  const temp = tempPathFor(f.path(TASK_HISTORY_FILE), "race");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+    if (args[1] === f.path("collect.lock") && fs.existsSync(temp)) throw Object.assign(new Error("lock write"), { code: "EIO" });
+    rename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = freeze(f, true, { ...DEPS, suffix: () => "race" });
+    assert.equal(result.ok ? "ok" : result.error.code, "internal_error");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.read(TASK_HISTORY_FILE), recent);
+});
+
 test("a pass that cannot freeze leaves the reference price and makes no copy", (t) => {
   const f = fixture(t);
   const text = seed(f, TASK_HISTORY_FILE, row("recent"));
@@ -222,6 +353,26 @@ test("unreadable days and days with no route leave the task for a later pass", (
   assert.equal(f.exists(RECENT_COPY), false);
   days(f);
   assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+});
+
+test("a day split never displaces saved rows of the other route", (t) => {
+  const f = fixture(t);
+  const exact = Object.fromEntries(Array.from({ length: 27 }, (_, i) => [
+    `${OPUS}-${i}`.padEnd(64, "x"), [1, 0, 0, 0, 0],
+  ]));
+  seed(f, TASK_HISTORY_FILE, { ...row("full"), models: { claude: exact } },
+    { ...row("room"), models: { claude: { [OPUS]: [100, 0, 0, 0, 0] } } });
+  const models = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [
+    `codex|${`${ASTRA}-${i}`.padEnd(64, "x")}`, [10, 0, 0, 0, 0],
+  ]));
+  days(f, { "2026-12-24": { routes: { codex: [100, 0, 0, 0, 0] }, models } });
+  must(freeze(f));
+  const [full, room] = must(loadTaskHistory(f.dataDir)).entries;
+  assert.equal(full?.models?.claude?.size, 27);
+  assert.ok(Object.keys(exact).every((name) => full?.models?.claude?.get(name)?.[0] === 1));
+  assert.equal(room?.models?.claude?.get(OPUS)?.[0], 100);
+  assert.equal(room?.models?.codex?.size, 10);
+  assert.equal(room?.models_from, "days");
 });
 
 test("an explicit empty route waits for no day split", (t) => {
