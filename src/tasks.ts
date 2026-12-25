@@ -3,7 +3,8 @@
 //   windows.json   { version, windows: [{label, start, end, folderKeys, tags, features, source?}],
 //                    open: [{key, tags, features, source?}] }
 //   tasks.jsonl    one line for each frozen task:
-//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5], features}
+//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5],
+//                   kimi?: [5], features, models?, models_from?}
 //   tasks-archive.jsonl    older frozen tasks, in the same line format
 //
 // The history is the newest tasks of tasks.jsonl and the archive together. A task
@@ -59,6 +60,7 @@ import {
   compareText,
   err,
   errorRecord,
+  familyOf,
   folderKey,
   isFeatureName,
   isLabel,
@@ -69,6 +71,7 @@ import {
   parseJson,
   rawTokens,
   sanitizeFeature,
+  sanitizeModel,
   sanitizeTime,
   transcriptIds,
   windowId,
@@ -90,6 +93,7 @@ import {
 import { pctOfWeek } from "./estimator.ts";
 import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
 import { type FsDeps, type Lock, defaultDeps, fsyncDir, lstatEntry, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
+import { costOf, costOfFamily, isPriceRoute, type PriceRoute, tokensFromColumns } from "./prices.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   DAY_MS,
@@ -190,6 +194,10 @@ export interface StoredTasks {
 
 export type SubscriptionTotals = Readonly<Record<Provider, TokenTotals>>;
 
+const TASK_PRICE_ROUTES = ["claude", "codex"] as const satisfies readonly PriceRoute[];
+type ModelColumns = ReadonlyMap<string, readonly number[]>;
+export type TaskModels = Readonly<Partial<Record<PriceRoute, ModelColumns>>>;
+
 // Weighted tokens inside today, the week and the month.
 export type PeriodWeighted = Readonly<Record<PeriodName, number>>;
 
@@ -203,6 +211,7 @@ interface RouteUsage {
 export interface WindowUsage {
   readonly window: TaskWindow;
   readonly totals: SubscriptionTotals;
+  readonly models?: TaskModels;
   // The weighted tokens of the window inside each period, split like `totals`.
   readonly periods: SubscriptionPeriods;
   /** Proxy use is measured apart from the quota and estimate inputs. */
@@ -221,6 +230,8 @@ export interface TaskEntry {
   readonly totals: SubscriptionTotals;
   readonly routes: { readonly proxy: TokenTotals; readonly kimi?: TokenTotals };
   readonly features: Features;
+  readonly models?: TaskModels;
+  readonly models_from?: "days";
 }
 
 // One history file with all its lines, in the order of the file.
@@ -615,8 +626,11 @@ function columnsOf(totals: TokenRecord): number[] {
   return TOKEN_BUCKETS.map((bucket) => totals[bucket]);
 }
 
-function entryLine(entry: TaskEntry): string {
-  return JSON.stringify({
+// Include the newline in the budget for each archive line.
+const TASK_LINE_MAX_BYTES = Math.floor(FILE_CAPS.tasksArchive / TASK_HISTORY_TOTAL_MAX);
+
+function entryBody(entry: TaskEntry) {
+  return {
     version: STORE_VERSION,
     label: entry.label,
     tags: entry.tags,
@@ -628,13 +642,86 @@ function entryLine(entry: TaskEntry): string {
     proxy: columnsOf(entry.routes.proxy),
     ...(entry.routes.kimi === undefined ? {} : { kimi: columnsOf(entry.routes.kimi) }),
     features: entry.features,
-  });
+  };
 }
 
-function parseColumns(value: unknown): TokenTotals | null {
-  const columns = Array.isArray(value) ? (value as unknown[]) : null;
-  const valid = columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount);
-  return valid ? totalsOf(columns as number[]) : null;
+function encodeEntry(entry: TaskEntry): string {
+  const { models, models_from } = entry;
+  const saved = models === undefined ? {} : {
+    models: Object.fromEntries(TASK_PRICE_ROUTES.flatMap((route) => {
+      const rows = models[route];
+      return rows === undefined ? [] : [[route, Object.fromEntries(rows)]];
+    })),
+  };
+  return JSON.stringify({ ...entryBody(entry), ...saved, ...(models_from === undefined ? {} : { models_from }) });
+}
+
+function pricedTotals(route: PriceRoute, columns: readonly number[], models?: ModelColumns): TokenTotals {
+  return { ...tokensFromColumns(columns), weighted: costOf(route, columns, models) };
+}
+
+// Fit the saved rows first. Both the freeze and the next read use that same mix.
+export function withTaskModels(entry: TaskEntry, models: TaskModels, modelsFrom = entry.models_from): TaskEntry {
+  const kept: Partial<Record<PriceRoute, Map<string, readonly number[]>>> = {};
+  const ranked = TASK_PRICE_ROUTES.flatMap((route) => {
+    const rows = models[route];
+    if (rows === undefined) return [];
+    const target = new Map<string, readonly number[]>();
+    kept[route] = target;
+    return [...rows].filter(([name]) => name !== "other").map(([name, columns]) =>
+      ({ target, name, columns, cost: costOfFamily(route, name, columns) }));
+  });
+  ranked.sort((a, b) => b.cost - a.cost || compareText(a.name, b.name));
+  const fitted = { ...entry, models: kept, ...(modelsFrom === undefined ? {} : { models_from: modelsFrom }) };
+  let room = TASK_LINE_MAX_BYTES - 1 - Buffer.byteLength(encodeEntry(fitted));
+  for (const { target, name, columns } of ranked) {
+    // The pair uses the same bytes as the field, plus two brackets.
+    const bytes = Buffer.byteLength(JSON.stringify([name, columns])) - 2 + (target.size === 0 ? 0 : 1);
+    if (bytes > room) break;
+    target.set(name, columns);
+    room -= bytes;
+  }
+  const claude = pricedTotals("claude", columnsOf(entry.totals.claude), kept.claude);
+  const codex = pricedTotals("codex", columnsOf(entry.totals.codex), kept.codex);
+  return { ...fitted, totals: { claude, codex } };
+}
+
+function entryLine(entry: TaskEntry): string {
+  const line = encodeEntry(entry);
+  // A hand-written line can grow when missing base fields are added.
+  return entry.models !== undefined && Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES
+    ? encodeEntry(withTaskModels(entry, entry.models)) : line;
+}
+
+function parseColumns(value: unknown): readonly number[] | null {
+  const columns: readonly unknown[] | null = Array.isArray(value) ? value : null;
+  return columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount) ? columns : null;
+}
+
+function parseModels(value: unknown, totals: Readonly<Record<PriceRoute, readonly number[]>>): TaskModels | undefined {
+  const body = asRow(value);
+  if (body === null) return undefined;
+  const models: Partial<Record<PriceRoute, ModelColumns>> = {};
+  for (const [route, rawRows] of Object.entries(body)) {
+    if (!isPriceRoute(route)) return undefined;
+    const rows = asRow(rawRows);
+    if (rows === null) return undefined;
+    const rest = [...totals[route]];
+    const parsed = new Map<string, readonly number[]>();
+    for (const [name, rawColumns] of Object.entries(rows)) {
+      if (name === "other" || name !== sanitizeModel(name) || name !== name.toLowerCase() || name.includes("/")) return undefined;
+      const columns = parseColumns(rawColumns);
+      if (columns === null || !columns.some((count) => count > 0)) return undefined;
+      for (const [index, count] of columns.entries()) {
+        const left = (rest[index] ?? 0) - count;
+        if (left < 0) return undefined;
+        rest[index] = left;
+      }
+      parsed.set(name, columns);
+    }
+    models[route] = parsed;
+  }
+  return models;
 }
 
 const ZERO_TOTALS = totalsOf([]);
@@ -651,7 +738,7 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
   const features = parseFeatures(body.value["features"]);
   const claude = parseColumns(body.value["claude"]);
   const codex = parseColumns(body.value["codex"]);
-  const proxy = body.value["proxy"] === undefined ? ZERO_TOTALS : parseColumns(body.value["proxy"]);
+  const proxy = body.value["proxy"] === undefined ? [] : parseColumns(body.value["proxy"]);
   const kimi = body.value["kimi"] === undefined ? undefined : parseColumns(body.value["kimi"]);
   const valid =
     isLabel(label) &&
@@ -664,8 +751,16 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
     codex !== null &&
     proxy !== null && kimi !== null;
   if (!valid) return failure("store_corrupt", file);
+  const models = Object.hasOwn(body.value, "models") && Buffer.byteLength(line) + 1 <= TASK_LINE_MAX_BYTES
+    ? parseModels(body.value["models"], { claude, codex }) : undefined;
+  const totals = { claude: pricedTotals("claude", claude, models?.claude), codex: pricedTotals("codex", codex, models?.codex) };
   return ok({
-    item: { label, tags, start, end, shared, totals: { claude, codex }, routes: { proxy, ...(kimi === undefined ? {} : { kimi }) }, features: features.item },
+    item: { label, tags, start, end, shared, totals, features: features.item,
+      routes: { proxy: totalsOf(proxy), ...(kimi === undefined ? {} : { kimi: totalsOf(kimi) }) },
+      ...(models === undefined ? {} : { models }),
+      // An unknown source cannot make the rows exact.
+      ...(Object.hasOwn(body.value, "models_from") ? { models_from: "days" } : {}),
+    },
     featuresRefused: features.featuresRefused,
   });
 }
@@ -729,7 +824,7 @@ function orderedFields<T>(fields: Readonly<Record<string, T>>): Record<string, T
 // How an archive entry matches its copy in tasks.jsonl, the best match first: the
 // same content, the same end, or only the same label and start.
 const COPY_KEYS: ReadonlyArray<(entry: TaskEntry) => string> = [
-  (entry) => entryLine({ ...entry, tags: orderedFields(entry.tags), features: orderedFields(entry.features) }),
+  (entry) => JSON.stringify(entryBody({ ...entry, tags: orderedFields(entry.tags), features: orderedFields(entry.features) })),
   (entry) => `${entryId(entry)}|${entry.end}`,
   entryId,
 ];
@@ -856,6 +951,10 @@ export function sync(
 interface RouteColumns {
   readonly total: number[];
   readonly periods: Readonly<Record<PeriodName, number[]>>;
+  readonly models?: {
+    readonly total: Map<string, number[]>;
+    readonly periods: Readonly<Record<PeriodName, Map<string, number[]>>>;
+  };
 }
 
 // Private accumulator of one attribute() call, changed in place.
@@ -868,19 +967,53 @@ interface Acc {
 
 const EMPTY_ROUTE_USAGE: RouteUsage = { total: ZERO_TOTALS, periods: { today: 0, week: 0, month: 0 } };
 
-function routeUsage(columns: RouteColumns | undefined): RouteUsage {
-  return columns === undefined ? EMPTY_ROUTE_USAGE : {
-    total: roundedTotals(columns.total),
-    periods: periodWeighted(columns.periods),
+// Share each whole column by its model weights. Round the running share, not
+// each row, so the split adds back to the original count. With no weight for a
+// column its tokens stay in the rest. The share of `other` also stays there.
+export function splitModelColumns(columns: readonly number[], weights: ModelColumns): ModelColumns {
+  const rows = new Map<string, number[]>();
+  if (!columns.some((count) => count > 0)) return rows;
+  const ordered = [...weights].sort(([a], [b]) => compareText(a, b));
+  const sums = columns.map((_, i) => ordered.reduce((sum, [, row]) => sum + (row[i] ?? 0), 0));
+  const running = newColumns();
+  const assigned = newColumns();
+  for (const [name, weight] of ordered) {
+    const row = columns.map((count, i) => {
+      const sum = sums[i] ?? 0;
+      if (sum === 0) return 0;
+      const prefix = (running[i] ?? 0) + (weight[i] ?? 0);
+      running[i] = prefix;
+      const next = sum === count ? Math.round(prefix) : Math.round(count * (prefix / sum));
+      const share = next - (assigned[i] ?? 0);
+      assigned[i] = next;
+      return share;
+    });
+    if (name !== "other" && row.some((count) => count > 0)) rows.set(name, row);
+  }
+  return rows;
+}
+
+function routeUsage(route: PriceRoute | "proxy", columns: RouteColumns | undefined): RouteUsage & { readonly models?: ModelColumns } {
+  if (columns === undefined) return EMPTY_ROUTE_USAGE;
+  const raw = columns.total.map(Math.round);
+  const models = columns.models === undefined || !raw.some((count) => count > 0)
+    ? undefined : splitModelColumns(raw, columns.models.total);
+  const periodCost = (period: PeriodName): number => {
+    const raw = columns.periods[period].map(Math.round);
+    const weights = columns.models?.periods[period];
+    return costOf(route, raw, weights === undefined ? undefined : splitModelColumns(raw, weights));
+  };
+  return {
+    total: { ...tokensFromColumns(raw), weighted: costOf(route, raw, models) },
+    periods: { today: periodCost("today"), week: periodCost("week"), month: periodCost("month") },
+    ...(models === undefined ? {} : { models }),
   };
 }
 
-function periodWeighted(columns: Readonly<Record<PeriodName, readonly number[]>>): PeriodWeighted {
-  return {
-    today: roundedTotals(columns.today).weighted,
-    week: roundedTotals(columns.week).weighted,
-    month: roundedTotals(columns.month).weighted,
-  };
+function addModelColumns(rows: Map<string, number[]>, name: string, tokens: TokenRecord): void {
+  const columns = rows.get(name) ?? newColumns();
+  addColumns(columns, tokens);
+  rows.set(name, columns);
 }
 
 interface FolderMatch {
@@ -1058,28 +1191,42 @@ export function attribute(
     }
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
     const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
+    const family = isPriceRoute(provider) ? familyOf(provider, row.model) : undefined;
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
     for (const { acc } of matched) {
       let columns = acc.routes.get(provider);
       if (columns === undefined) {
-        columns = { total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() } };
+        columns = {
+          total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() },
+          ...(family === undefined ? {} : { models: { total: new Map(), periods: { today: new Map(), week: new Map(), month: new Map() } } }),
+        };
         acc.routes.set(provider, columns);
       }
       addColumns(columns.total, tokens);
+      const models = columns.models;
+      if (family !== undefined && models !== undefined) addModelColumns(models.total, family, tokens);
       if (kimiRelay) addColumns(acc.kimi ??= newColumns(), tokens);
-      for (const period of inside) addColumns(columns.periods[period], tokens);
+      for (const period of inside) {
+        addColumns(columns.periods[period], tokens);
+        if (family !== undefined && models !== undefined) addModelColumns(models.periods[period], family, tokens);
+      }
       if (matched.length > 1) acc.shared = true;
     }
   }
   groups?.reserve(accs, madeHistory ?? new Map());
   return accs.map((acc) => {
-    const claude = routeUsage(acc.routes.get("claude"));
-    const codex = routeUsage(acc.routes.get("codex"));
+    const claude = routeUsage("claude", acc.routes.get("claude"));
+    const codex = routeUsage("codex", acc.routes.get("codex"));
+    const models = {
+      ...(claude.models === undefined ? {} : { claude: claude.models }),
+      ...(codex.models === undefined ? {} : { codex: codex.models }),
+    };
     return {
       window: acc.window,
       totals: { claude: claude.total, codex: codex.total },
       periods: { claude: claude.periods, codex: codex.periods },
-      routes: { proxy: routeUsage(acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedTotals(acc.kimi) }) },
+      ...(claude.models === undefined && codex.models === undefined ? {} : { models }),
+      routes: { proxy: routeUsage("proxy", acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedTotals(acc.kimi) }) },
       shared: acc.shared,
     };
   });
@@ -1102,7 +1249,7 @@ function dueWindows(input: Omit<FreezeInput, "rows">): readonly TaskWindow[] {
 function entryOf(usage: WindowUsage): TaskEntry | null {
   const { window } = usage;
   if (window.end === null) return null;
-  return {
+  const entry: TaskEntry = {
     label: window.label,
     tags: window.tags,
     start: window.start,
@@ -1112,6 +1259,7 @@ function entryOf(usage: WindowUsage): TaskEntry | null {
     routes: { proxy: usage.routes.proxy.total, ...(usage.routes.kimi === undefined ? {} : { kimi: usage.routes.kimi }) },
     features: window.features,
   };
+  return usage.models === undefined ? entry : withTaskModels(entry, usage.models);
 }
 
 // The new history entries, oldest end first. The split with other windows counts

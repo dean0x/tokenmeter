@@ -34,7 +34,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX, asRow, errorRecord, folderKey } from "../src/core.ts";
 import { loadBucketRows } from "../src/analysis.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
@@ -85,9 +85,9 @@ const CODEX_WEEK_RESET = Date.parse("2026-11-07T00:00:00Z");
 const CODEX_WEEK_AT = Date.parse("2026-11-03T08:05:00Z");
 const CODEX_WEEK_PCT = 42;
 
-// Weighted tokens of the two Claude fixture rows (see collect.test.ts).
-const SONNET_ALPHA_WEIGHTED = 655;
-const OPUS_BETA_WEIGHTED = 2012;
+// Weighted tokens at the Sonnet 5.5 and Opus 4.5 rates.
+const SONNET_ALPHA_WEIGHTED = 320;
+const OPUS_BETA_WEIGHTED = 2515;
 const CLAUDE_FIXTURE_WEIGHTED = SONNET_ALPHA_WEIGHTED + OPUS_BETA_WEIGHTED;
 // The same two tasks in raw tokens: the five columns added with no weight.
 // Alpha: 100 + 200 + 0 + 300 + 55. Beta: 12 + 520 + 600 + 50 + 29.
@@ -1245,16 +1245,16 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   assert.equal(claude.tokens.month.total, SONNET_ALPHA_RAW + OPUS_BETA_RAW);
   const model = logs.models.find(({ name }) => name === "gpt-9-test");
   assert.equal(model?.subscription, "codex");
-  assert.equal(model?.month.weighted, 658);
+  assert.equal(model?.month.weighted, 654);
   assert.ok(before.calibration !== null);
   assert.equal(before.calibration.confidence, "rough");
   // Only the previous day's proxy tokens precede the latest quota sample's slot.
-  near(before.calibration.per_pct_weighted, 329 / CODEX_WEEK_PCT, "Codex calibration includes proxy tokens");
+  near(before.calibration.per_pct_weighted, 327 / CODEX_WEEK_PCT, "Codex calibration includes proxy tokens");
   const task = logs.tasks.find(({ label }) => label === "T-PROXY");
   assert.ok(task !== undefined && task.pool_pct !== null);
   const share = task.shares.find(({ subscription }) => subscription === "codex");
   assert.equal(share?.raw, 65);
-  assert.equal(share?.weighted, 76);
+  assert.equal(share?.weighted, 75.5);
 
   const localMonth = logs.periods?.months.find(({ current }) => current);
   assert.ok(localMonth !== undefined);
@@ -2136,9 +2136,9 @@ test("tasks: a snapshot from an older build has no period tokens, and status sti
 
 interface CostTask {
   readonly label: string;
-  // The input tokens of its one Claude row. The row has one output token as
-  // well, so the weighted tokens of the task are cost + ROW_OUTPUT_WEIGHTED.
+  // The row has this input count and one output token.
   readonly cost: number;
+  readonly model?: string;
   readonly tags?: Readonly<Record<string, string>>;
   readonly features?: Readonly<Record<string, number>>;
   // A running task has an open window.
@@ -2161,7 +2161,7 @@ function weightedOf(task: CostTask): number {
 function seedCostTasks(w: World, tasks: readonly CostTask[]): object[] {
   const rows = tasks.map((task, index) => {
     const at = task.startAt === undefined ? "2026-11-03T08:00:00Z" : new Date(Date.parse(task.startAt) + MINUTE_MS).toISOString();
-    return claudeLine({ id: `cost${index}`, at, model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost });
+    return claudeLine({ id: `cost${index}`, at, model: task.model ?? "claude-opus-5-6", cwd: `/work/c${index}`, input: task.cost });
   });
   put(claudeFile(w, "sess-costs"), rows.join(""));
   return tasks.map((task, index) => ({
@@ -2187,11 +2187,27 @@ async function syncCostTasks(w: World, tasks: readonly CostTask[], open: readonl
 
 const THREE_COSTS: readonly CostTask[] = [1000, 2000, 4000].map((cost, index): CostTask => ({ label: `T${index + 1}`, cost }));
 
+test("status and estimate use the saved price of tasks with a double date suffix", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, THREE_COSTS.map((task) => ({ ...task, model: "claude-haiku-5-5-2025-2026" })), items);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  const path = join(dataDir(w), TASK_HISTORY_FILE);
+  const saved = readFileSync(path, "utf8");
+  const { tasks, estimates } = await dataOf(w, "status");
+  assert.deepEqual(tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [25.125, 50.125, 100.125]);
+  assert.ok(sessionHistory(w).every(({ models }) => models?.claude?.has("claude-haiku-5-5-2025")));
+  const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  assert.deepEqual(direct.estimates, estimates);
+  near(estimates[0]?.typical_pct * await perPctOf(w), 50.125, "typical cost");
+  assert.ok(readFileSync(path, "utf8") === saved, "status and estimate must not rewrite history");
+});
+
 test("synced task and estimate rows match the pre-session-task release", async (t) => {
   const w = makeWorld(t);
   const items = [{ key: "queued", tags: {} }];
   await syncCostTasks(w, THREE_COSTS, items);
-  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-sonnet-5-5", input: 100 }));
+  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-opus-5-6", input: 100 }));
   await collectOk(w);
 
   const { tasks, estimates } = await dataOf(w, "status");
@@ -2892,10 +2908,8 @@ test("TP-31: an invalid Codex cache write counts as 0 and stays one event; a rep
   assert.equal(counters.skipped.bad_token, undefined, "the bad cache write is not a skipped event");
 
   // The bad event counts with a cache write of 0. The good event moves 300 of its 700 uncached input.
-  const columns = { cacheWrite1h: 0 };
-  const expected =
-    weighted({ ...columns, input: 600, cacheWrite5m: 0, cacheRead: 400, output: 100 }) +
-    weighted({ ...columns, input: 400, cacheWrite5m: 300, cacheRead: 100, output: 50 });
+  // Codex reference rates: input and cache write 1, cache read 0.05, output 5.
+  const expected = 1300 + 500 * 0.05 + 150 * 5;
   const today = (await dataOf(w, "status")).subscriptions[1].tokens.today;
   assert.equal(today.weighted, expected);
   assert.equal(today.input, 1000);
@@ -3268,8 +3282,8 @@ test("an open item tagged with a stage stores a line with that stage, a later sy
 async function syncTwoWindowTasks(w: World): Promise<void> {
   const labels = ["X0", "X1", "X2"];
   const rows = labels.flatMap((_, i) => [
-    claudeLine({ id: `a${i}`, at: "2026-11-03T06:30:00Z", model: "claude-sonnet-5-5", cwd: `/work/a${i}`, input: 1000 }),
-    claudeLine({ id: `b${i}`, at: "2026-11-03T08:00:00Z", model: "claude-sonnet-5-5", cwd: `/work/b${i}`, input: 3000 }),
+    claudeLine({ id: `a${i}`, at: "2026-11-03T06:30:00Z", model: "claude-opus-5-6", cwd: `/work/a${i}`, input: 1000 }),
+    claudeLine({ id: `b${i}`, at: "2026-11-03T08:00:00Z", model: "claude-opus-5-6", cwd: `/work/b${i}`, input: 3000 }),
   ]);
   put(claudeFile(w, "sess-links"), rows.join(""));
   const windows = labels.flatMap((label, i) => [
@@ -3552,7 +3566,7 @@ test("doctor: a quota month file at its cap shows in codex_quota_full, apart fro
 const SESSION_CWD = "/work/session";
 
 function sessionLine(id: string, at: number, cwd = SESSION_CWD): string {
-  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-sonnet-5-5", input: 195 });
+  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-opus-5-6", input: 195 });
 }
 
 function sessionRepo(w: World, name: string): string {
@@ -3564,7 +3578,7 @@ function sessionRepo(w: World, name: string): string {
 function putCostSession(w: World, id: string, start: number, cost: number, root: string): void {
   const cwd = join(root, id);
   mkdirSync(cwd, { recursive: true });
-  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-sonnet-5-5", input: cost, output: 0 }));
+  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-opus-5-6", input: cost, output: 0 }));
 }
 
 function collectAt(w: World, nowMs: number): Promise<Envelope> {
@@ -3704,7 +3718,7 @@ test("an older session can add a folder without taking cost from its frozen task
   put(claudeFile(w, "shared"), sessionLine("shared", at, shared));
   assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
   appendFileSync(older, claudeLine({ id: "new-folder", at: new Date(at + 1).toISOString(), cwd: shared,
-    model: "claude-sonnet-5-5", input: 100, output: 0 }));
+    model: "claude-opus-5-6", input: 100, output: 0 }));
   assert.equal((await collectAt(w, at + 3 * HOUR_MS)).data.counters.tasks_frozen, 1);
   assert.deepEqual(sessionHistory(w).map(({ start, totals }) => [start, totals.claude.weighted]),
     [[at, 200], [at - MINUTE_MS, 700]]);
@@ -5233,7 +5247,7 @@ test("statusline: with a snapshot the line adds today's tokens and the age of th
   seedFixtures(w);
   await collectOk(w);
   const printed = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS), NOW + 3 * MINUTE_MS);
-  assert.equal(printed.text, "Claude wk 40% | 70% by reset | today 2.7k, 3m ago\n");
+  assert.equal(printed.text, "Claude wk 40% | 70% by reset | today 2.8k, 3m ago\n");
 });
 
 test("statusline: it reads the quota file when stdin carries no limits", async (t) => {

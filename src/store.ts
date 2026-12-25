@@ -115,7 +115,7 @@ export const FILE_CAPS = {
   dedupe: 64 * MIB,
   windows: 4 * MIB,
   tasks: 16 * MIB,
-  // 20,000 lines of at most 2,228 bytes are 42.5 MiB.
+  // 20,000 lines of at most 2,516 bytes fit within 48 MiB.
   tasksArchive: 48 * MIB,
   made: MADE_TASKS_MAX_BYTES,
   status: MIB,
