@@ -38,6 +38,7 @@ import {
   todayPeriod,
   weekPeriod,
 } from "./periods.ts";
+import { flatTotals, isPriceRoute, priceOfFamily, tokensFromColumns } from "./prices.ts";
 import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
@@ -198,18 +199,53 @@ export function addColumns(columns: number[], tokens: TokenRecord): void {
 }
 
 export function totalsOf(columns: readonly number[]): TokenTotals {
-  const record: TokenRecord = {
-    input: columns[0] ?? 0,
-    cacheWrite5m: columns[1] ?? 0,
-    cacheWrite1h: columns[2] ?? 0,
-    cacheRead: columns[3] ?? 0,
-    output: columns[4] ?? 0,
-  };
-  return { ...record, weighted: weighted(record) };
+  return flatTotals(columns);
 }
 
-function periodTotals(acc: PeriodAcc): PeriodTotals {
-  return { today: totalsOf(acc.today), week: totalsOf(acc.week), month: totalsOf(acc.month) };
+function periodTotals(make: (period: PeriodName) => TokenTotals): PeriodTotals {
+  return { today: make("today"), week: make("week"), month: make("month") };
+}
+
+interface PeriodSum {
+  readonly columns: PeriodAcc;
+  readonly weights: Record<PeriodName, number>;
+}
+
+function newSum(): PeriodSum {
+  return { columns: newAcc(), weights: { today: 0, week: 0, month: 0 } };
+}
+
+function addPeriods(sum: PeriodSum, periods: PeriodTotals): void {
+  for (const period of PERIOD_NAMES) {
+    addColumns(sum.columns[period], periods[period]);
+    sum.weights[period] += periods[period].weighted;
+  }
+}
+
+function summedPeriods(sum: PeriodSum): PeriodTotals {
+  return periodTotals((period) => ({ ...tokensFromColumns(sum.columns[period]), weighted: sum.weights[period] }));
+}
+
+interface RatedFamily {
+  readonly name: string;
+  readonly rates: TokenRecord | undefined;
+}
+
+function modelLookup(): (route: string, model: string) => RatedFamily {
+  const routes = new Map<string, Map<string, RatedFamily>>();
+  return (route, model) => {
+    let models = routes.get(route);
+    if (models === undefined) {
+      models = new Map();
+      routes.set(route, models);
+    }
+    const known = models.get(model);
+    if (known !== undefined) return known;
+    const name = familyOf(route, model);
+    const price = { name, rates: isPriceRoute(route) ? priceOfFamily(route, name).rates : undefined };
+    models.set(model, price);
+    return price;
+  };
 }
 
 export interface SlotRange {
@@ -250,21 +286,34 @@ function compareModels(a: ModelUsage, b: ModelUsage): number {
 
 const ROUTE_ORDER = new Map<string, number>(ROUTES.map((route, index) => [route, index]));
 
+interface RatedPeriods {
+  readonly columns: PeriodAcc;
+  readonly rates: TokenRecord | undefined;
+}
+
 interface FamilyAcc {
   readonly firstRoute: string;
-  readonly routes: Map<string, PeriodAcc>;
+  readonly routes: Map<string, RatedPeriods>;
 }
 
 // The snapshot ranks families and their routes by weighted week use.
-function modelUsage(name: string, family: FamilyAcc): ModelUsage {
-  const sum = newAcc();
+function modelUsage(name: string, family: FamilyAcc, subscriptions: Record<Provider, PeriodSum>): ModelUsage {
+  const sum = newSum();
   const routes = new Map<string, PeriodTotals>();
   let route = family.firstRoute;
   let bestWeight = -1;
-  for (const [id, acc] of family.routes) {
-    const totals = periodTotals(acc);
+  let priced = false;
+  for (const [id, { columns, rates }] of family.routes) {
+    const totals = periodTotals((period) => {
+      const tokens = tokensFromColumns(columns[period]);
+      return { ...tokens, weighted: weighted(tokens, rates) };
+    });
     routes.set(id, totals);
-    for (const period of PERIOD_NAMES) addColumns(sum[period], totals[period]);
+    addPeriods(sum, totals);
+    if (isSubscriptionRoute(id)) {
+      priced = true;
+      addPeriods(subscriptions[id], totals);
+    }
     const weight = totals.week.weighted;
     const order = (ROUTE_ORDER.get(id) ?? ROUTES.length) - (ROUTE_ORDER.get(route) ?? ROUTES.length);
     if (weight > bestWeight || (weight === bestWeight && (order || compareText(id, route)) < 0)) {
@@ -272,7 +321,9 @@ function modelUsage(name: string, family: FamilyAcc): ModelUsage {
       bestWeight = weight;
     }
   }
-  return { route, name, tokens: periodTotals(sum), routes };
+  // Keep the same arithmetic for families with no price on any of their routes.
+  const tokens = priced ? summedPeriods(sum) : periodTotals((period) => totalsOf(sum.columns[period]));
+  return { route, name, tokens, routes };
 }
 
 // ---------------------------------------------------------------------------
@@ -371,13 +422,16 @@ interface SlotSums {
   readonly prefix: readonly number[];
 }
 
-function slotSums(rows: readonly BucketRow[], provider: Provider, week: WeekPeriod): SlotSums {
+function slotSums(
+  rows: readonly BucketRow[], provider: Provider, week: WeekPeriod, modelOf: ReturnType<typeof modelLookup>,
+): SlotSums {
   const range = slotRange(week);
   const length = range.to - range.from + 1;
   const perSlot = new Array<number>(length).fill(0);
   for (const row of rows) {
     if (row.provider !== provider || row.slot < range.from || row.slot - range.from >= length) continue;
-    perSlot[row.slot - range.from] = (perSlot[row.slot - range.from] ?? 0) + weighted(row.tokens);
+    const index = row.slot - range.from;
+    perSlot[index] = (perSlot[index] ?? 0) + weighted(row.tokens, modelOf(provider, row.model).rates);
   }
   const prefix = [0];
   perSlot.forEach((value, index) => prefix.push((prefix[index] ?? 0) + value));
@@ -536,7 +590,8 @@ export function analyze(input: AnalysisInput): Analysis {
   const rollingWeek = currentWeek(null, nowMs);
   const rollingSlots = slotRange(rollingWeek);
 
-  const bySubscription = perProvider(newAcc);
+  const modelOf = modelLookup();
+  const bySubscription = perProvider(newSum);
   const byFamily = new Map<string, FamilyAcc>();
   for (const row of rows) {
     const route = row.provider;
@@ -545,7 +600,7 @@ export function analyze(input: AnalysisInput): Analysis {
     const inWeek = within(row.slot, subscription === null ? rollingSlots : weekSlots[subscription]);
     const inMonth = within(row.slot, monthSlots);
     if (!inToday && !inWeek && !inMonth) continue;
-    const name = familyOf(route, row.model);
+    const { name, rates } = modelOf(route, row.model);
     let family = byFamily.get(name);
     if (family === undefined) {
       family = { firstRoute: route, routes: new Map() };
@@ -553,16 +608,15 @@ export function analyze(input: AnalysisInput): Analysis {
     }
     let routeAcc = family.routes.get(route);
     if (routeAcc === undefined) {
-      routeAcc = newAcc();
+      routeAcc = { columns: newAcc(), rates };
       family.routes.set(route, routeAcc);
     }
-    for (const acc of subscription === null ? [routeAcc] : [routeAcc, bySubscription[subscription]]) {
-      if (inToday) addColumns(acc.today, row.tokens);
-      if (inWeek) addColumns(acc.week, row.tokens);
-      if (inMonth) addColumns(acc.month, row.tokens);
-    }
+    if (inToday) addColumns(routeAcc.columns.today, row.tokens);
+    if (inWeek) addColumns(routeAcc.columns.week, row.tokens);
+    if (inMonth) addColumns(routeAcc.columns.month, row.tokens);
   }
 
+  const models = [...byFamily].map(([name, family]) => modelUsage(name, family, bySubscription)).sort(compareModels);
   const subscriptions = transcriptIds.map((provider): SubscriptionUsage => {
     const week = weeks[provider];
     const inPeriod = samplesOfPeriod(samples, provider, week);
@@ -570,11 +624,11 @@ export function analyze(input: AnalysisInput): Analysis {
     const calibration =
       inPeriod.length === 0
         ? NOT_READY
-        : calibrate({ provider, week, inPeriod, latest, sums: slotSums(rows, provider, week), collectState });
+        : calibrate({ provider, week, inPeriod, latest, sums: slotSums(rows, provider, week, modelOf), collectState });
     return {
       provider,
       week,
-      tokens: periodTotals(bySubscription[provider]),
+      tokens: summedPeriods(bySubscription[provider]),
       latest: {
         five_hour: lastSeenOrNull(pickLatestSample(samples, provider, "five_hour", nowMs), observations),
         week: lastSeenOrNull(pickLatestSample(samples, provider, "week", nowMs), observations),
@@ -584,7 +638,6 @@ export function analyze(input: AnalysisInput): Analysis {
     };
   });
 
-  const models = [...byFamily].map(([name, family]) => modelUsage(name, family)).sort(compareModels);
   return { today, month, rollingWeek, subscriptions, models, codexUtcDays: codexRawByUtcDate(rows, nowMs) };
 }
 
