@@ -52,6 +52,7 @@ import {
   readQuotaSamples,
   recordStatuslineQuota,
 } from "../src/quota.ts";
+import { writeProviderLimits } from "../src/limits-store.ts";
 import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
 import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
@@ -3645,6 +3646,53 @@ test("collect and doctor show the number of rows beyond the span folder limit", 
   put(claudeFile(w, "many-folders"), rows.join(""));
   assert.partialDeepStrictEqual((await collectOk(w)).data.counters, { made_new: 1, made_folder_skipped: 1 });
   assert.equal((await dataOf(w, "doctor")).counters.made_folder_skipped, 1);
+});
+
+test("a row that a session writes during the scan keeps its task open", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 3 * HOUR_MS;
+  const path = claudeFile(w, "busy");
+  put(path, sessionLine("first", start));
+  // The scan starts before the quiet hour ends. The clock passes that time after the scan.
+  const saved = join(dataDir(w), "ledger.json");
+  const nowMs = () => start + HOUR_MS + (existsSync(saved) ? 2_000 : -2_000);
+  const first = await collectOk(w, { io: { deps: { ...DEPS, nowMs } } });
+  assert.partialDeepStrictEqual(first.data.counters, { made_new: 1, tasks_frozen: 0 });
+
+  appendFileSync(path, sessionLine("second", start + HOUR_MS - 1_000));
+  assert.equal((await collectAt(w, start + HOUR_MS + 3_000)).data.counters.tasks_frozen, 0);
+  assert.equal((await collectAt(w, NOW)).data.counters.tasks_frozen, 1);
+  assert.deepEqual(sessionHistory(w).map(({ start: from, end }) => [from, end]), [[start, start + HOUR_MS - 999]]);
+});
+
+test("a Gemini estimate leaves out a finished task that an open session overlaps", async (t) => {
+  const w = makeWorld(t);
+  assert.equal((await cli(w, ["config", "gemini_limits", "on"])).code, 0);
+  const starts = [450, 390, 330, 270, 150].map((minutes) => NOW - minutes * MINUTE_MS);
+  starts.forEach((start, i) => put(claudeFile(w, `done-${i}`),
+    sessionLine(`${i}-a`, start) + sessionLine(`${i}-b`, start + 15 * MINUTE_MS)));
+  const sample = (at: number, pct: number) => {
+    const week = { ...PROVIDER_WINDOW, pct, at, resets_at: NOW + 3 * 24 * HOUR_MS };
+    const wrote = writeProviderLimits(dataDir(w), { gemini: { good_at: at, windows: [week] } }, { ...DEPS, nowMs: () => at });
+    assert.ok(wrote.ok && wrote.value.gemini === "ok", JSON.stringify(wrote));
+  };
+  starts.forEach((start, i) => {
+    sample(start - MINUTE_MS, 10 + 6 * i);
+    sample(start + 16 * MINUTE_MS, 15 + 6 * i);
+  });
+  sample(NOW - MINUTE_MS, 40);
+  providerFile(w, PROVIDER_STATE_FILE, { attempt_at: NOW - MINUTE_MS, next_at: NOW + 4 * MINUTE_MS, outcome: "ok" });
+  const estimate = async () => {
+    const run = await cli(w, ["estimate"], { stdin: JSON.stringify({ subscription: "gemini", items: [{ key: "next", tags: {} }] }) });
+    assert.equal(run.code, 0, run.text);
+    return run.env.data.estimates[0];
+  };
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 5);
+  assert.partialDeepStrictEqual(await estimate(), { basis: "pct_delta", n: 5 }, "right after the pass that finished them");
+
+  put(claudeFile(w, "open"), [140, 85, 30].map((minutes) => sessionLine(`open-${minutes}`, NOW - minutes * MINUTE_MS)).join(""));
+  await collectOk(w);
+  assert.partialDeepStrictEqual(await estimate(), { basis: "none", reason: "few_tasks", n: 4 });
 });
 
 test("an older session can add a folder without taking cost from its frozen task", async (t) => {

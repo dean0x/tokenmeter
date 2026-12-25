@@ -33,6 +33,7 @@ import { join } from "node:path";
 import {
   EARLIEST_TIME_MS,
   FUTURE_SLACK_MS,
+  QUOTA_MAX_AHEAD_MS,
   type QuotaPoint,
   type Result,
   type TranscriptId,
@@ -562,6 +563,14 @@ function planWindow(input: StatuslineWindow, old: StoredValue | null, nowMs: num
   };
 }
 
+const PASSING_ERRORS: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EIO", "EMFILE", "ENFILE", "EAGAIN", "EINTR"]);
+
+// True for a short write, a full disk and the like. A file that is not safe or not
+// writable stays so until a person repairs it.
+function canPass({ code, sys }: FsError): boolean {
+  return code === "io_error" && (sys === null || PASSING_ERRORS.has(sys));
+}
+
 // The record side. `quota` is a parsed statusline; `nowMs` is the sample time.
 export function recordStatuslineQuota(
   dataDir: string,
@@ -582,7 +591,10 @@ export function recordStatuslineQuota(
       if (plan.write) write = true;
     }
 
+    // The latest file says which numbers are saved. After an append that can work later
+    // it stays, so that the next statusline tries again.
     const appended = appendSamples(dataDir, fresh, deps);
+    if (!appended.ok && canPass(appended.error)) return appended;
     const latest = write ? writeLatest(dataDir, next, valuesOf(stored.codex), deps) : ok(null);
     if (!appended.ok) return appended;
     if (!latest.ok) return latest;
@@ -647,6 +659,21 @@ function samePoint(a: StoredValue | null, b: StoredPoint): boolean {
     && (a.src ?? "rollouts") === b.src && (a.reached ?? false) === b.reached;
 }
 
+// The Codex section with the points that change, or null when no point changes.
+function planCodexLatest(
+  old: LatestSection, samples: readonly RolloutQuotaSample[], src: CodexSource, nowMs: number,
+): LatestSection | null {
+  const next: LatestSection = { five_hour: old.five_hour, week: old.week };
+  let write = false;
+  for (const window of QUOTA_WINDOWS) {
+    const point = latestCodexPoint(window, old[window], samples, src, nowMs);
+    if (point === null || samePoint(old[window], point)) continue;
+    next[window] = point;
+    write = true;
+  }
+  return write ? next : null;
+}
+
 // Rewrites the Codex section when a point changes. The Claude section stays.
 function refreshCodexLatest(
   dataDir: string,
@@ -656,20 +683,28 @@ function refreshCodexLatest(
 ): Result<boolean, FsError> {
   if (samples.length === 0) return ok(false);
   return withLatestLock(dataDir, deps, false, (stored) => {
-    const nowMs = deps.nowMs();
-    const old = valuesOf(stored.codex);
-    const next: LatestSection = { five_hour: old.five_hour, week: old.week };
-    let write = false;
-    for (const window of QUOTA_WINDOWS) {
-      const point = latestCodexPoint(window, old[window], samples, src, nowMs);
-      if (point === null || samePoint(old[window], point)) continue;
-      next[window] = point;
-      write = true;
-    }
-    if (!write) return ok(false);
+    const next = planCodexLatest(valuesOf(stored.codex), samples, src, deps.nowMs());
+    if (next === null) return ok(false);
     const written = writeLatest(dataDir, valuesOf(stored.claude), next, deps);
     return written.ok ? ok(true) : written;
   });
+}
+
+// The saved Codex samples that are later than their window in the latest file. A busy
+// lock or a stop kept them out of it, and no later pass reads their log rows again.
+// Looks without the lock and gives none when they would change nothing.
+function missedCodexSamples(dataDir: string, deps: FsDeps): readonly QuotaSample[] {
+  const stored = loadStored(dataDir, deps);
+  if (!stored.ok && stored.error !== "missing") return [];
+  const nowMs = deps.nowMs();
+  const old = valuesOf(stored.ok ? stored.value.codex : EMPTY_STORED);
+  // An older sample has no open window.
+  const months = [...new Set([nowMs - QUOTA_MAX_AHEAD_MS, nowMs].map((at) => new Date(at).toISOString().slice(0, 7)))];
+  const missed = readQuotaSamples(dataDir, months, nowMs, deps).filter(({ provider, window, at }) => {
+    const point = old[window];
+    return provider === "codex" && (point === null || isStoredReason(point) || at > point.at);
+  });
+  return planCodexLatest(old, missed, "rollouts", nowMs) === null ? [] : missed;
 }
 
 // Both sources share the monthly dedupe keys. Repeats can update the latest file
@@ -704,13 +739,17 @@ function storeCodexSamples(
   return ok({ appended: count, skipped: samples.length - count - full, full, latestWritten: latest.value });
 }
 
-// The rollout samples of one collect or refresh pass.
+// The rollout samples of one collect or refresh pass. The missed samples go first: a
+// later, lower copy in this pass would hide them. A failure there does not stop the pass.
 export function storeCodexQuota(
   dataDir: string,
   samples: readonly RolloutQuotaSample[],
   deps: FsDeps = defaultDeps(),
 ): Result<QuotaWriteReport, FsError> {
-  return storeCodexSamples(dataDir, samples, "rollouts", deps);
+  const missed = refreshCodexLatest(dataDir, missedCodexSamples(dataDir, deps), "rollouts", deps);
+  const stored = storeCodexSamples(dataDir, samples, "rollouts", deps);
+  if (!stored.ok) return stored;
+  return ok({ ...stored.value, latestWritten: stored.value.latestWritten || (missed.ok && missed.value) });
 }
 
 // The parsed windows from one app-server reply.

@@ -1014,7 +1014,7 @@ test("TP-15: an unread route keeps its bucket rows, ledger and dedupe through co
   const fileKey = "a".repeat(64);
   const entry = { provider: "cursor", dev: 1, ino: 2, size: 4, offset: 3, mtimeMs: NOW, codex: null };
   writeFileSync(ledger, JSON.stringify({ version: 2, files: { ...files, [fileKey]: entry } }));
-  const expired = join(w.data, "cursor-dedupe-2026-10-24.json");
+  const expired = join(w.data, "cursor-dedupe-2026-09-23.json");
   const current = join(w.data, "cursor-dedupe-2026-11-03.json");
   const dedupe = '{"version":2,"entries":{}}';
   writeFileSync(expired, dedupe);
@@ -1113,8 +1113,9 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     "quota-2026-11.jsonl": "",
   };
   for (const [name, body] of Object.entries(fixed)) writeFileSync(join(w.data, name), body);
-  const start = dayOfSlot(slotOf(Date.UTC(2026, 9, 25)));
-  for (let i = 0; i < 39; i += 1) {
+  // Two months of 31 days, the 7 days before them, and the next day.
+  const start = dayOfSlot(slotOf(Date.UTC(2026, 8, 24)));
+  for (let i = 0; i < 70; i += 1) {
     for (const route of ["claude", "codex", "cursor"]) {
       writeFileSync(join(w.data, dedupeFileName(route, start + i)), '{"version":2,"entries":{}}');
     }
@@ -1124,7 +1125,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 254);
+  assert.equal(readdirSync(w.data).length, 347);
   assert.ok(openTestStore(w).needsBackfill);
 });
 
@@ -1530,17 +1531,34 @@ test("damaged store: a day file that no new line touches is not read", (t) => {
   assert.equal(readFileSync(join(w.data, "dedupe-2026-10-28.json"), "utf8"), "{ not json");
 });
 
-test("pruning: dedupe days before the horizon are deleted and never read", (t) => {
+test("pruning: dedupe days before the horizon are never read, and deleted a month later", (t) => {
   const w = populated(t);
   addFreshLines(w);
-  writeFileSync(join(w.data, "dedupe-2026-10-24.json"), "{ not json");
-  writeFileSync(join(w.data, "codex-dedupe-2026-09-01.json"), "{ not json");
-  writeFileSync(join(w.data, "dedupe-2026-10-25.json"), '{"version":1,"entries":{}}');
+  const pruned = ["dedupe-2026-09-23.json", "codex-dedupe-2026-09-01.json"];
+  // The first day of the horizon of October, and the last day before the horizon of November.
+  const kept = ["dedupe-2026-09-24.json", "dedupe-2026-10-24.json"];
+  for (const name of [...pruned, ...kept]) writeFileSync(join(w.data, name), "{ not json");
   const report = passOk(w);
   assert.equal(report.prunedFiles, 2);
-  assert.ok(!existsSync(join(w.data, "dedupe-2026-10-24.json")));
-  assert.ok(!existsSync(join(w.data, "codex-dedupe-2026-09-01.json")));
-  assert.ok(existsSync(join(w.data, "dedupe-2026-10-25.json")), "the first day of the horizon stays");
+  assert.deepEqual([...pruned, ...kept].filter((name) => existsSync(join(w.data, name))), kept);
+});
+
+test("one pass with the clock in the next month does not make a row or a session task count again", (t) => {
+  const w = makeWorld(t);
+  const made = { ...MADE, repo: null };
+  put(claudeFile(w, "main"), claudeLines({ id: "J1", at: "2026-11-01T08:01:00Z", output: 7 }, { id: "J2", at: "2026-11-03T08:01:00Z", output: 9 }));
+  put(codexFile(w, "main"), codexMeta("2026-11-03T08:00:00.000Z", "s", "/w") + codexTurn("2026-11-03T08:00:01.000Z", "gpt-5-codex")
+    + codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 1 }));
+  assert.equal(passOk(w, { made }).made?.added, 3);
+  const before = totals(w);
+  const days = readJson(join(w.data, DAYS_FILE));
+
+  passOk(w, { made }, { ...DEPS, nowMs: () => Date.parse("2026-12-02T12:00:00Z") });
+  const back = passOk(w, { made });
+  assert.deepEqual([back.rows.counted, back.rows.repeats], [0, 3]);
+  assert.equal(back.made?.added, 0);
+  assert.deepEqual(totals(w), before);
+  assert.deepEqual(readJson(join(w.data, DAYS_FILE)), days);
 });
 
 test("pruning: a proxy row on the first day of the horizon does not read the day before it", (t) => {
@@ -1551,7 +1569,6 @@ test("pruning: a proxy row on the first day of the horizon does not read the day
   const report = passOk(w);
 
   assert.equal(report.rows.counted, 1);
-  assert.equal(report.prunedFiles, 1);
 });
 
 test("a held lock gives lock_held with no write, and the other holder's file stays", (t) => {
@@ -1804,12 +1821,60 @@ test("discovery: subagent files, name filters, old files and old day folders", (
   put(join(w.claude, PROJECT, "notes.txt"), line("D5"));
   put(claudeFile(w, "old"), line("D6"), Date.parse("2026-10-20T00:00:00Z"));
   put(codexFile(w, "today"), codexMeta("2026-11-03T08:00:00.000Z", "s", "/w") + codexTurn("2026-11-03T08:00:01.000Z", "gpt-5-codex") + codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 1 }));
-  put(codexFile(w, "stale", "2026/10/01"), codexMeta("2026-10-01T08:00:00.000Z", "s", "/w") + codexEvent({ at: "2026-10-01T08:01:00.000Z", n: 2 }));
+  put(codexFile(w, "stale", "2026/10/01"), codexMeta("2026-10-01T08:00:00.000Z", "s", "/w") + codexEvent({ at: "2026-10-01T08:01:00.000Z", n: 2 }), Date.parse("2026-10-01T08:01:00Z"));
   put(join(w.codex, "2026", "11", "03", "other-name.jsonl"), codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 3 }));
   const report = passOk(w);
   // main, agent-1, today.
   assert.equal(report.files, 3);
   assert.equal(Object.keys(totals(w)).length, 2);
+});
+
+test("a Codex session that goes on into a new month still counts, from its old day folder", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "long", "2026/10/10");
+  const at = (iso: string): FsDeps => ({ ...DEPS, nowMs: () => Date.parse(iso) });
+  put(path, codexMeta("2026-10-10T08:00:00.000Z", "s", "/w") + codexTurn("2026-10-10T08:00:01.000Z", "gpt-5-codex")
+    + codexEvent({ at: "2026-10-10T08:01:00.000Z", n: 1 }), Date.parse("2026-10-10T08:01:00Z"));
+  assert.equal(passOk(w, {}, at("2026-10-11T00:00:00Z")).rows.counted, 1);
+
+  // No pass reads the October row before the month changes.
+  append(path, codexEvent({ at: "2026-10-30T09:00:00.000Z", n: 2 }), Date.parse("2026-10-30T09:00:00Z"));
+  append(path, codexEvent({ at: "2026-11-02T09:00:00.000Z", n: 3 }), Date.parse("2026-11-02T09:00:00Z"));
+  const report = passOk(w);
+  assert.equal(report.rows.counted, 2);
+  assert.equal(report.backlogBytes, 0);
+  const rows = totals(w);
+  assert.deepEqual(rows[rowKey("2026-10-30T09:00:00Z", "codex", "gpt-5-codex", "-w")], [92, 0, 0, 10, 5]);
+  assert.deepEqual(rows[rowKey("2026-11-02T09:00:00Z", "codex", "gpt-5-codex", "-w")], [93, 0, 0, 10, 5]);
+
+  assert.equal(passOk(w).rows.counted, 0, "a second pass adds nothing");
+  assert.equal(ledgerOffset(w, path), statSync(path).size, "the saved position stays");
+});
+
+test("a Codex day folder from before the horizon that cannot be read does not make the scan incomplete", (t) => {
+  const w = makeWorld(t);
+  put(codexFile(w, "today"), codexMeta("2026-11-03T08:00:00.000Z", "s", "/w") + codexTurn("2026-11-03T08:00:01.000Z", "gpt-5-codex")
+    + codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 1 }));
+  const old = dirname(codexFile(w, "old", "2024/01/05"));
+  mkdirSync(old, { recursive: true });
+  chmodSync(old, 0o000);
+  try {
+    const report = passOk(w, { made: { ...MADE, repo: null } });
+    assert.deepEqual([report.made?.complete, report.backfill.cut, report.rows.counted], [true, false, 1]);
+  } finally {
+    chmodSync(old, 0o700);
+  }
+});
+
+test("a deadline cuts the oldest Codex day folders, not the newest", (t) => {
+  const w = makeWorld(t);
+  for (const day of ["2025/12/31", "2026/09/30", "2026/11/02"]) {
+    put(codexFile(w, `r-${day.slice(0, 4)}-${day.slice(-2)}`, day), codexMeta("2026-11-02T20:00:00.000Z", `sess-${day}`, "/work/x"));
+  }
+  const late = steppingClock(10 * MINUTE_MS, () => undefined);
+  const report = passOk(w, { budget: { bytes: SCAN_BUDGET_BYTES, ms: 0 } }, late.deps);
+  assert.equal(report.files, 1);
+  assert.notEqual(ledgerOffset(w, codexFile(w, "r-2026-02", "2026/11/02")), undefined);
 });
 
 test("rows before the horizon are skipped, rows after it are counted", (t) => {
@@ -1922,6 +1987,22 @@ test("a root that is a file is unsafe, not scanned", (t) => {
   const report = passOk(w, { roots: { claude: notFolder, codex: null } });
   assert.equal(report.roots.claude, "unsafe");
 });
+
+for (const source of ["claude", "codex", "kimi"] as const) {
+  test(`backfill: a ${source} folder that is refused on the first pass cuts the backfill`, (t) => {
+    const w = makeWorld(t);
+    const kimi = w.sb.path("kimi", "sessions");
+    mkdirSync(kimi, { recursive: true, mode: 0o700 });
+    const notFolder = w.sb.path("not-a-folder");
+    writeFileSync(notFolder, "");
+    const roots = { claude: w.claude, codex: w.codex, kimi, [source]: notFolder };
+    const first = passOk(w, { roots });
+    assert.equal(first.roots[source], "unsafe");
+    assert.deepEqual([first.backfill.ran, first.backfill.cut], [true, true]);
+    const { value } = loadDayRows(w.data, DEPS) as { value: { cutThrough: string | null } };
+    assert.equal(value.cutThrough, "2026-10-25");
+  });
+}
 
 test("a failed first backfill read still enforces the deadline before the next file", (t) => {
   const w = makeWorld(t);

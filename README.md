@@ -252,7 +252,9 @@ If a bucket file in the store horizon exceeds this cap, `collect` stops with `st
 The normal scan can resume when that month leaves the horizon. It cannot recover rows from logs that no longer exist.
 
 The store checks at most 1,000 names in the data folder.
-The ten-year size test uses 3 × 39 dedupe files, 12 × 10 bucket files and 17 other names, for 254 names.
+`collect` keeps the dedupe files of the store horizon and of the month before it. Then rows do not count twice if the clock shows the next month for one pass.
+A Codex row without a running total is an exception.
+The ten-year size test uses 3 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 347 names.
 
 ## Error and empty states
 
@@ -354,7 +356,7 @@ These folders must not be links or allow group or other writes.
 
 Before the first `collect` after the upgrade, run `tokenmeter doctor`.
 Make sure that `roots.cursor` is `scanned`.
-If the root is unsafe on that first run, the backfill sets the Cursor mark but reads no Cursor lines.
+If the root is unsafe on that first run, the backfill sets the Cursor mark but reads no Cursor lines. Then the backfill counts as cut.
 Later runs do not count lines from before the store horizon, even after you fix the folder.
 
 Each port folder can hold `cursor-usage.jsonl` and seven rotated files, `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`.
@@ -510,6 +512,7 @@ This field has up to 3 past costs of the same project, without task labels.
 `collect` makes tasks from Claude and Codex sessions only.
 A Claude session and its subagents share one task. Each Codex session file is separate.
 A task needs a row with a folder. A quiet hour ends the task. Later rows start a new task.
+If a pass finds rows from more than one hour before a saved span, they make their own task.
 A session that changes its folder stays one task. The task keeps each folder that the session used, up to 16.
 If two sessions use the same folder in the same 15-minute slot, they split the rows of that folder evenly.
 A task shares a folder only from its first row to its last row in that folder.
@@ -567,7 +570,7 @@ Run `collect` again to rebuild the snapshot. Token counts stay in the data folde
 `collect` reports these counts. `doctor` shows the counts from the last snapshot:
 
 - `made_new`: new saved spans.
-- `made_skipped`: spans that did not fit the capture or label limits, or that expired before they finished.
+- `made_skipped`: spans that did not fit the capture or label limits, that expired before they finished, or that began one hour or less before a saved span.
 - `made_folder_skipped`: rows whose folder did not fit in the folder list of the span. The span still includes the time of the row.
 - `made_incomplete`: tasks that finished after the 24-hour wait while a Claude or Codex scan was not complete.
 - `made_store_refused`: the session store was damaged, newer or over a size limit.
@@ -1257,6 +1260,7 @@ The default time budget is 30 seconds. The time check between files lets one fil
 To set the budget for one run, use `tokenmeter collect --backfill-ms <n>` with a decimal integer from 1000 to 600000.
 This flag does not change the normal scan budget.
 
+If tokenmeter refuses a log folder (`unsafe`), the backfill is cut too.
 A cut backfill still sets a route mark and does not resume. Days it did not reach stay as they are.
 Each mark has `cutThrough`: `null` after a complete backfill, or the last date that can have incomplete data.
 Periods use the latest non-null date from any route. A period that starts on or before that date has `full: false`.
@@ -1382,7 +1386,7 @@ Set the command to this, with your own command in place of the placeholder:
 ```
 
 `record` copies stdin to stdout at once, byte for byte, and ends stdout at the end of stdin.
-Your command sees the same input as before.
+Your command sees the same input as before. The pipe closes when `record` exits.
 Then `record` stores the rate limits. It prints nothing of its own and always exits 0.
 The `|| cat` part runs only when the shell cannot start `record`. Then `cat` passes the input on.
 Use the full path of the script if `tokenmeter` is not on the PATH of Claude Code.

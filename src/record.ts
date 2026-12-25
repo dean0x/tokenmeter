@@ -2,9 +2,10 @@
 //
 // It copies stdin to stdout, chunk by chunk, as the chunks arrive. It keeps a
 // copy of the first 64 KiB. At the end of stdin it ends stdout, so the next
-// command in the pipe sees the end of input at once. Only then it parses the
-// copy and stores the rate limits (R7). The store work waits for the end of
-// stdout: sync work before that would hold back the end of the stream.
+// command in the pipe has all of the input. Only then it parses the copy and
+// stores the rate limits (R7). The store work waits for the end of stdout: sync
+// work before that would hold back the last bytes. The pipe itself closes when
+// the process exits.
 //
 // Record never fails the pipe. Every error is swallowed, nothing goes to stderr,
 // it prints nothing of its own and it does not call process.exit. An unsafe or
@@ -128,15 +129,17 @@ export function runRecord(io: RecordIo): Promise<void> {
   });
 }
 
-// Real streams, env and clock. Null when the process streams are not usable.
+// Real streams, env and clock. Null when the process streams are not usable. With no
+// home folder for the user, only a data folder that the env names can take the quota.
 export function processIo(): RecordIo | null {
+  const home = attemptFs(() => homedir());
   const io = attemptFs(
     (): RecordIo => ({
       stdin: process.stdin,
       stdout: process.stdout,
       env: process.env,
       platform: process.platform,
-      homeDir: homedir(),
+      homeDir: home.ok ? home.value : "",
       deps: defaultDeps(),
       deadlineMs: RECORD_DEADLINE_MS,
     }),

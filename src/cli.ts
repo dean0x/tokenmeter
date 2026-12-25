@@ -84,7 +84,7 @@ import {
   resolveDataDirPath,
 } from "./fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
-import { loadMadeRecords, madeWindows } from "./made-tasks.ts";
+import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
@@ -129,6 +129,7 @@ import {
   type StoredTasks,
   type TaskEntry,
   type TaskHistory,
+  type TaskWindow,
   attribute,
   collisionWarning,
   freezeTasks,
@@ -454,7 +455,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   if (!history.ok) return err(stopOn(dataDir, history.error, deps));
   const madeIds = mode.mode === "make" ? mode.frozen : null;
   const update = buildPublication(ctx, dataDir, scanned.value, {
-    tasks: tasks.value, history: history.value, quota: quota.value, madeIds, lock, nowMs,
+    tasks: tasks.value, history: history.value, quota: quota.value, madeIds, lock, scanMs: startMs, nowMs,
   });
   if (!update.ok) return update;
   // A long estimate pass can outlast the lock. Do not overwrite a later snapshot.
@@ -477,6 +478,9 @@ interface PublicationInput {
   readonly quota: QuotaWriteReport;
   readonly madeIds: ReadonlySet<string> | null;
   readonly lock: Lock;
+  // The start of the pass. The scan can miss a row that a session writes after it, so
+  // the quiet hour of a task counts up to this time.
+  readonly scanMs: number;
   readonly nowMs: number;
 }
 
@@ -487,7 +491,7 @@ function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> 
 }
 
 function buildPublication(
-  ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, nowMs }: PublicationInput,
+  ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, scanMs, nowMs }: PublicationInput,
 ): Result<Publication, ErrorRecord> {
   const { deps, zone } = ctx.io;
   // Read the bucket rows once for the freeze, analysis and period shares.
@@ -495,14 +499,14 @@ function buildPublication(
   if (!rows.ok) return err(stopOn(dataDir, rows.error, deps));
   const saved = madeIds !== null && report.made?.refused === 0 ? loadMadeRecords(dataDir, deps) : null;
   const made = madeIds !== null && saved?.state === "ready" && saved.records.length > 0
-    ? madeWindows(saved.records, folderDigests(rows.value), nowMs, madeIds) : { entries: [], skipped: 0 };
+    ? madeWindows(saved.records, folderDigests(rows.value), scanMs, madeIds) : { entries: [], skipped: 0 };
   const extraWindows = made.entries.map(({ window }) => window);
   const attributionOnly = new Set(made.entries.filter(({ record }) => record.frozen).map(({ window }) => window));
   const complete = report.backlogBytes === 0;
   const madeCanFreeze = saved?.state === "ready" && report.made?.backlogBytes === 0;
   const madeIncomplete = madeCanFreeze && report.made?.complete === false;
   const canFreeze = madeIds === null ? complete : madeCanFreeze;
-  const frozen = freezeTasks(dataDir, nowMs, canFreeze, deps, {
+  const frozen = freezeTasks(dataDir, scanMs, canFreeze, deps, {
     lock, extraWindows, attributionOnly, madeIncomplete, preloaded: { windows: tasks, history, rows: rows.value },
   });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
@@ -755,6 +759,16 @@ async function tasksSyncCommand(ctx: Ctx, source?: string): Promise<Result<unkno
   return ok(synced.value);
 }
 
+// The windows that `collect` knows: the synced ones, or the session tasks.
+function knownWindows(
+  dataDir: string, tasks: StoredTasks, history: TaskHistory, nowMs: number, deps: FsDeps,
+): readonly TaskWindow[] {
+  const mode = madeModeOf(tasks, history);
+  if (mode.mode === "clear") return tasks.windows;
+  const saved = loadMadeRecords(dataDir, deps);
+  return saved.state === "ready" ? sessionWindows(saved.records, nowMs, mode.frozen ?? new Set()) : [];
+}
+
 async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {
   const text = await readBounded(ctx.io.stdin, SYNC_MAX_BYTES);
   if (!text.ok) return text;
@@ -775,8 +789,9 @@ async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> 
   const nowMs = deps.nowMs();
   const tasks = loadTaskWindows(dataDir, deps);
   if (!tasks.ok) return err(errorRecord(tasks.error.code));
+  const windows = knownWindows(dataDir, tasks.value, history.value, nowMs, deps);
   const providers = providerLimitInputs(dataDir, deps);
-  const context = taskEstimateContext({ nowMs, history: history.value.entries, usage: attribute(tasks.value.windows, []),
+  const context = taskEstimateContext({ nowMs, history: history.value.entries, usage: attribute(windows, []),
     providers, providerSamples: readTaskSamples(dataDir, providers, nowMs, deps) });
   return ok({ ...head, estimates: otherEstimates(subscription, items, context).map((row) => ({ ...row, main: true })) });
 }

@@ -25,11 +25,14 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { errorRecord, SCHEMA_ID, type Result } from "../src/core.ts";
 import { collect } from "../src/collect.ts";
-import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
+import { type FsDeps, acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import {
   QUOTA_LATEST_FILE,
   QUOTA_LATEST_REFRESH_MS,
@@ -65,6 +68,7 @@ const MIB = 1024 * KIB;
 const FIXTURES = join(import.meta.dirname, "fixtures");
 const BIN = join(import.meta.dirname, "..", "bin", "tokenmeter.js");
 const CANARY = "CANARY-7f3a9c41";
+const RECORD_URL = pathToFileURL(join(import.meta.dirname, "..", "src", "record.ts")).href;
 const BASE_DEPS: FsDeps = defaultDeps();
 
 const FIVE_RESET_MS = NOW + 2 * HOUR_MS;
@@ -543,6 +547,49 @@ test("writer: a month file below the cap still takes a sample", (t) => {
   assert.equal(report.appended, 1);
   assert.ok(statSync(month).size <= QUOTA_MONTH_CAP_BYTES);
 });
+
+test("writer: a cut last line in the month file does not take the next sample with it", (t) => {
+  const w = makeWorld(t);
+  const path = join(w.dir, quotaMonthFile(NOW));
+  writeFileSync(path, '{"p":"claude","w":"we', { mode: 0o600 });
+  const report = must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
+  assert.equal(report.appended, 1);
+  assert.deepEqual(readQuotaSamples(w.dir, ["2026-11"], NOW).map(({ usedPercent }) => usedPercent), [40]);
+});
+
+test("writer: a sample that could not be saved is saved by the next statusline", (t) => {
+  const w = makeWorld(t);
+  const write = (pct: number, at: number) => recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at, BASE_DEPS);
+  must(write(40, NOW));
+  const real = fs.writeSync;
+  const full = t.mock.method(fs, "writeSync", (...args: Parameters<typeof real>) => {
+    if (String(args[1]).includes('"pct":50')) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    return real(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    mustFail(write(50, NOW + MINUTE_MS));
+  } finally {
+    full.mock.restore();
+    syncBuiltinESMExports();
+  }
+  must(write(50, NOW + 2 * MINUTE_MS));
+  assert.deepEqual(readQuotaSamples(w.dir, ["2026-11"], NOW + HOUR_MS).map(({ usedPercent }) => usedPercent), [40, 50]);
+});
+
+for (const [kind, plant] of [
+  ["a link", (path: string) => symlinkSync(`${path}.elsewhere`, path)],
+  ["read only", (path: string) => writeFileSync(path, "", { mode: 0o400 })],
+  ["a folder", (path: string) => mkdirSync(path)],
+] as const) {
+  test(`writer: a month file that is ${kind} does not hold back the latest file`, (t) => {
+    const w = makeWorld(t);
+    plant(join(w.dir, quotaMonthFile(NOW)));
+    mustFail(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
+    const { week } = readLatestQuota(w.dir, NOW);
+    assert.equal(week.known && week.usedPercent, 40);
+  });
+}
 
 test("writer: a damaged or foreign latest file is replaced, not trusted", (t) => {
   const w = makeWorld(t);
@@ -1245,6 +1292,50 @@ test("codex latest: a record-only folder keeps the file it had: no Codex section
   assert.deepEqual(Object.keys(latestJson(w)).sort(), ["claude", "version"]);
 });
 
+test("codex latest: a sample that a busy lock kept out of the latest file gets in with the next pass", (t) => {
+  const w = makeWorld(t);
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW - HOUR_MS, 20, WEEK_RESET_MS)], { ...BASE_DEPS, nowMs: () => NOW }));
+  const lock = must(acquireLock(join(w.dir, "quota-latest.lock"), BASE_DEPS));
+  const busy = must(storeCodexQuota(w.dir, [mk("codex", "week", NOW, 85, WEEK_RESET_MS)], { ...BASE_DEPS, nowMs: () => NOW }));
+  assert.deepEqual([busy.appended, busy.latestWritten], [1, false]);
+  releaseLock(lock, BASE_DEPS);
+  assert.equal(observed(w, "week")?.usedPercent, 20);
+
+  // The position in the log is past the row, so the next pass brings no sample.
+  const later = { ...BASE_DEPS, nowMs: () => NOW + MINUTE_MS };
+  assert.equal(must(storeCodexQuota(w.dir, [], later)).latestWritten, true);
+  assert.equal(observed(w, "week")?.usedPercent, 85);
+  assert.equal(must(storeCodexQuota(w.dir, [], later)).latestWritten, false, "only once");
+});
+
+test("codex latest: a missed sample still wins over a lower copy that the next pass brings", (t) => {
+  const w = makeWorld(t);
+  const at = (nowMs: number): FsDeps => ({ ...BASE_DEPS, nowMs: () => nowMs });
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW - HOUR_MS, 20, WEEK_RESET_MS)], at(NOW)));
+  const lock = must(acquireLock(join(w.dir, "quota-latest.lock"), BASE_DEPS));
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW, 85, WEEK_RESET_MS)], at(NOW)));
+  releaseLock(lock, BASE_DEPS);
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW + 5 * MINUTE_MS, 20, WEEK_RESET_MS)], at(NOW + 6 * MINUTE_MS)));
+  assert.equal(observed(w, "week")?.usedPercent, 85);
+});
+
+test("codex latest: a pass with no sample succeeds when a missed sample cannot be recovered", (t) => {
+  const w = makeWorld(t);
+  writeFileSync(join(w.dir, quotaMonthFile(NOW)), `${sampleLine(mk("codex", "week", NOW, 85, WEEK_RESET_MS))}\n`, { mode: 0o600 });
+  mkdirSync(join(w.dir, "quota-latest.lock"));
+  assert.equal(must(storeCodexQuota(w.dir, [], { ...BASE_DEPS, nowMs: () => NOW })).latestWritten, false);
+});
+
+test("codex latest: an older sample of the month file does not replace a later reading", (t) => {
+  const w = makeWorld(t);
+  const deps = { ...BASE_DEPS, nowMs: () => NOW };
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW - 2 * HOUR_MS, 80, WEEK_RESET_MS)], deps));
+  must(storeAppServerReading(w.dir, [{ ...mk("codex", "week", NOW - HOUR_MS, 70, WEEK_RESET_MS), reached: false }], deps));
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW, 72, WEEK_RESET_MS)], deps));
+  assert.equal(must(storeCodexQuota(w.dir, [], deps)).latestWritten, false);
+  assert.equal(observed(w, "week")?.usedPercent, 72);
+});
+
 test("codex latest: a damaged latest file is replaced, not trusted", (t) => {
   const w = makeWorld(t);
   writeLatest(w, "{not json");
@@ -1621,6 +1712,24 @@ test("record: a slow reader gets every byte in order (backpressure)", async (t) 
   await done;
   assert.ok(Buffer.concat(out).equals(total), "output differs from input");
   assert.ok(paused > 0, "stdin was never paused for the slow reader");
+});
+
+test("record: with no home folder for the user, the input still passes through", async (t) => {
+  const { sb } = makeWorld(t);
+  const script = sb.path("no-home.mjs");
+  writeFileSync(script, `
+import os from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+os.homedir = () => { throw new Error("no home"); };
+syncBuiltinESMExports();
+const { recordMain } = await import(${JSON.stringify(RECORD_URL)});
+await recordMain();
+`);
+  const text = realStatus();
+  const run = await runBin([script], text, sb.env, process.execPath);
+  assert.equal(run.stdout.toString("utf8"), text);
+  assert.deepEqual([run.code, run.stderr], [0, ""]);
+  assert.equal(sampleFiles(sb.dataDir).length, 1, "the data folder of the env still takes the quota");
 });
 
 test("record: a broken output does not stop the read, throw or hang", { timeout: 10_000 }, async (t) => {
