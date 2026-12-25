@@ -1804,12 +1804,45 @@ test("discovery: subagent files, name filters, old files and old day folders", (
   put(join(w.claude, PROJECT, "notes.txt"), line("D5"));
   put(claudeFile(w, "old"), line("D6"), Date.parse("2026-10-20T00:00:00Z"));
   put(codexFile(w, "today"), codexMeta("2026-11-03T08:00:00.000Z", "s", "/w") + codexTurn("2026-11-03T08:00:01.000Z", "gpt-5-codex") + codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 1 }));
-  put(codexFile(w, "stale", "2026/10/01"), codexMeta("2026-10-01T08:00:00.000Z", "s", "/w") + codexEvent({ at: "2026-10-01T08:01:00.000Z", n: 2 }));
+  put(codexFile(w, "stale", "2026/10/01"), codexMeta("2026-10-01T08:00:00.000Z", "s", "/w") + codexEvent({ at: "2026-10-01T08:01:00.000Z", n: 2 }), Date.parse("2026-10-01T08:01:00Z"));
   put(join(w.codex, "2026", "11", "03", "other-name.jsonl"), codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 3 }));
   const report = passOk(w);
   // main, agent-1, today.
   assert.equal(report.files, 3);
   assert.equal(Object.keys(totals(w)).length, 2);
+});
+
+test("a Codex session that goes on into a new month still counts, from its old day folder", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "long", "2026/10/10");
+  const at = (iso: string): FsDeps => ({ ...DEPS, nowMs: () => Date.parse(iso) });
+  put(path, codexMeta("2026-10-10T08:00:00.000Z", "s", "/w") + codexTurn("2026-10-10T08:00:01.000Z", "gpt-5-codex")
+    + codexEvent({ at: "2026-10-10T08:01:00.000Z", n: 1 }), Date.parse("2026-10-10T08:01:00Z"));
+  assert.equal(passOk(w, {}, at("2026-10-11T00:00:00Z")).rows.counted, 1);
+
+  // No pass reads the October row before the month changes.
+  append(path, codexEvent({ at: "2026-10-30T09:00:00.000Z", n: 2 }), Date.parse("2026-10-30T09:00:00Z"));
+  append(path, codexEvent({ at: "2026-11-02T09:00:00.000Z", n: 3 }), Date.parse("2026-11-02T09:00:00Z"));
+  const report = passOk(w);
+  assert.equal(report.rows.counted, 2);
+  assert.equal(report.backlogBytes, 0);
+  const rows = totals(w);
+  assert.deepEqual(rows[rowKey("2026-10-30T09:00:00Z", "codex", "gpt-5-codex", "-w")], [92, 0, 0, 10, 5]);
+  assert.deepEqual(rows[rowKey("2026-11-02T09:00:00Z", "codex", "gpt-5-codex", "-w")], [93, 0, 0, 10, 5]);
+
+  assert.equal(passOk(w).rows.counted, 0, "a second pass adds nothing");
+  assert.equal(ledgerOffset(w, path), statSync(path).size, "the saved position stays");
+});
+
+test("a deadline cuts the oldest Codex day folders, not the newest", (t) => {
+  const w = makeWorld(t);
+  for (const day of ["2025/12/31", "2026/09/30", "2026/11/02"]) {
+    put(codexFile(w, `r-${day.slice(0, 4)}-${day.slice(-2)}`, day), codexMeta("2026-11-02T20:00:00.000Z", `sess-${day}`, "/work/x"));
+  }
+  const late = steppingClock(10 * MINUTE_MS, () => undefined);
+  const report = passOk(w, { budget: { bytes: SCAN_BUDGET_BYTES, ms: 0 } }, late.deps);
+  assert.equal(report.files, 1);
+  assert.notEqual(ledgerOffset(w, codexFile(w, "r-2026-02", "2026/11/02")), undefined);
 });
 
 test("rows before the horizon are skipped, rows after it are counted", (t) => {

@@ -474,12 +474,12 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
 
 function addFolderFiles(
   finder: Finder, source: Source & { readonly provider: Provider },
-  folder: string, wanted: (name: string) => boolean,
+  folder: string, wanted: (name: string) => boolean, checkAge: boolean,
 ): void {
   const { provider } = source;
   for (const name of listFolder(finder, provider, folder)) {
     if (finder.halted.has(provider)) return;
-    if (wanted(name)) addFile(finder, source, join(folder, name), provider === "claude");
+    if (wanted(name)) addFile(finder, source, join(folder, name), checkAge);
   }
 }
 
@@ -504,7 +504,7 @@ function findClaude(finder: Finder, realRoot: string): void {
       if (!enterFolder(finder, "claude", realRoot, path)) continue;
       const subagents = join(path, SUBAGENTS_FOLDER);
       if (enterFolder(finder, "claude", realRoot, subagents)) {
-        addFolderFiles(finder, { provider: "claude", parent: `${path}${JSONL_SUFFIX}` }, subagents, isClaudeFile);
+        addFolderFiles(finder, { provider: "claude", parent: `${path}${JSONL_SUFFIX}` }, subagents, isClaudeFile, true);
       }
     }
   }
@@ -523,31 +523,26 @@ function findClaudeTop(finder: Finder, realRoot: string): void {
   }
 }
 
-function numbered(names: readonly string[], pattern: RegExp): readonly (readonly [string, number])[] {
-  return names.filter((name) => pattern.test(name)).map((name): [string, number] => [name, Number(name)]);
-}
-
-// Folders are YYYY/MM/DD in local time, so the first day of the horizon is
-// read with one day of slack.
+// Folders are YYYY/MM/DD in local time and give the day a session began. A session
+// that goes on later still writes to its first file, so a file in a folder from
+// before the horizon is taken by its file time. The first day of the horizon has one
+// day of slack. The newest folders come first: a cut walk misses only the oldest.
 function findCodex(finder: Finder, realRoot: string): void {
-  const floor = new Date(finder.horizonMs - DAY_MS);
-  const floorStamp = floor.getUTCFullYear() * 10_000 + (floor.getUTCMonth() + 1) * 100 + floor.getUTCDate();
-  for (const [year, y] of numbered(listFolder(finder, "codex", realRoot), FOUR_DIGITS)) {
+  const floorStamp = dayStampOf(finder.horizonMs - DAY_MS);
+  for (const year of descendingNames(finder, realRoot, FOUR_DIGITS)) {
     if (finder.halted.has("codex")) return;
-    if (y * 10_000 + 1231 < floorStamp) continue;
     const yearPath = join(realRoot, year);
     if (!enterFolder(finder, "codex", realRoot, yearPath)) continue;
-    for (const [month, m] of numbered(listFolder(finder, "codex", yearPath), TWO_DIGITS)) {
+    for (const month of descendingNames(finder, yearPath, TWO_DIGITS)) {
       if (finder.halted.has("codex")) return;
-      if (y * 10_000 + m * 100 + 31 < floorStamp) continue;
       const monthPath = join(yearPath, month);
       if (!enterFolder(finder, "codex", realRoot, monthPath)) continue;
-      for (const [day, d] of numbered(listFolder(finder, "codex", monthPath), TWO_DIGITS)) {
+      for (const day of descendingNames(finder, monthPath, TWO_DIGITS)) {
         if (finder.halted.has("codex")) return;
-        if (y * 10_000 + m * 100 + d < floorStamp) continue;
         const dayPath = join(monthPath, day);
         if (!enterFolder(finder, "codex", realRoot, dayPath)) continue;
-        addFolderFiles(finder, { provider: "codex" }, dayPath, (name) => CODEX_FILE.test(name));
+        const checkAge = Number(`${year}${month}${day}`) < floorStamp;
+        addFolderFiles(finder, { provider: "codex" }, dayPath, (name) => CODEX_FILE.test(name), checkAge);
       }
     }
   }
