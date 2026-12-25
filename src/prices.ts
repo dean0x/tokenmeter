@@ -1,0 +1,184 @@
+import { MODEL_NAME_MAX, TOKEN_BUCKETS, type TokenRecord, compareText, familyOf, weighted } from "./core.ts";
+
+export const PRICE_RULE = 1;
+// USD per million tokens for Claude, credits per million tokens for Codex.
+export const PRICE_UNITS = { claude: 4, codex: 50 } as const;
+export type PriceRoute = keyof typeof PRICE_UNITS;
+
+export const PRICE_SOURCES = {
+  claude: { url: "https://platform.claude.com/docs/en/about-claude/pricing", readOn: "2026-12-25" },
+  codex: { url: "https://learn.chatgpt.com/docs/pricing", readOn: "2026-12-25" },
+} as const;
+
+type PriceRow = readonly [model: string, input: number, cacheRead: number, output: number];
+const CLAUDE_REFERENCE = ["claude-opus-5-6", 4, 0.20, 20] as const;
+const CODEX_REFERENCE = ["gpt-6.2-sol", 50, 2.5, 250] as const;
+
+// Standard rates for the Claude models and the four Codex lines.
+export const PRICE_ROWS: Readonly<Record<PriceRoute, readonly PriceRow[]>> = {
+  claude: [
+    ["claude-fable-5-2", 8, 0.20, 40],
+    ["claude-fable-5-1", 10, 0.25, 50],
+    ["claude-fable-5", 10, 1, 50],
+    ["claude-mythos-5-2", 8, 0.20, 40],
+    ["claude-mythos-5-1", 10, 0.25, 50],
+    ["claude-mythos-5", 10, 1, 50],
+    CLAUDE_REFERENCE,
+    ["claude-opus-5-5", 4, 0.20, 20],
+    ["claude-opus-5", 5, 0.50, 25],
+    ["claude-opus-4-8", 5, 0.50, 25],
+    ["claude-opus-4-7", 5, 0.50, 25],
+    ["claude-opus-4-6", 5, 0.50, 25],
+    ["claude-opus-4-5", 5, 0.50, 25],
+    ["claude-opus-4-1", 15, 1.50, 75],
+    ["claude-opus-4", 15, 1.50, 75],
+    ["claude-sonnet-5-6", 2, 0.10, 10],
+    ["claude-sonnet-5-5", 2, 0.10, 10],
+    ["claude-sonnet-5", 2, 0.20, 10],
+    ["claude-sonnet-4-6", 3, 0.30, 15],
+    ["claude-sonnet-4-5", 3, 0.30, 15],
+    ["claude-sonnet-4", 3, 0.30, 15],
+    ["claude-haiku-5-5", 0.10, 0.01, 0.50], // Prompts up to 100,000 tokens.
+    ["claude-haiku-4-5", 1, 0.10, 5],
+  ],
+  codex: [
+    ["gpt-6.3-astra", 200, 10, 1000],
+    ["gpt-6.2-astra", 200, 10, 1000],
+    ["gpt-6-astra", 250, 25, 1250],
+    CODEX_REFERENCE,
+    ["gpt-6.1-sol", 50, 2.5, 250],
+    ["gpt-6-sol", 50, 5, 250],
+    ["gpt-5.6-sol", 125, 12.5, 750],
+    ["gpt-6.1-terra", 25, 1.25, 125],
+    ["gpt-5.6-terra", 50, 5, 300],
+    ["gpt-6-luna", 2.5, 0.25, 12.5],
+    ["gpt-5.6-luna", 5, 0.5, 30],
+  ],
+};
+
+const VENDORS = { claude: "claude", codex: "gpt" } as const;
+const LINE_WORDS = new Set(["fable", "mythos", "opus", "sonnet", "haiku", "astra", "sol", "terra", "luna"]);
+
+export interface ModelPrice {
+  readonly kind: "listed" | "nearest" | "reference";
+  readonly model: string;
+  readonly rates: TokenRecord;
+}
+
+interface VersionPrice {
+  readonly version: number;
+  readonly price: ModelPrice;
+}
+
+interface PriceCard {
+  readonly listed: ReadonlyMap<string, ModelPrice>;
+  readonly lines: ReadonlyMap<string, readonly VersionPrice[]>;
+  readonly reference: ModelPrice;
+}
+
+function rowPrice(route: PriceRoute, [model, input, cacheRead, output]: PriceRow, kind: ModelPrice["kind"]): ModelPrice {
+  const unit = PRICE_UNITS[route];
+  const base = input / unit;
+  return { kind, model, rates: {
+    input: base,
+    cacheWrite5m: route === "claude" ? base * 1.25 : base,
+    cacheWrite1h: route === "claude" ? base * 2 : base,
+    cacheRead: cacheRead / unit,
+    output: output / unit,
+  } };
+}
+
+function wordsOf(family: string): string[] {
+  return family.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function versionWord(word: string | undefined): number | undefined {
+  return word !== undefined && /^\d{1,2}$/.test(word) ? Number(word) : undefined;
+}
+
+function versionOf(words: readonly string[], line: number): number | undefined {
+  const after = versionWord(words[line + 1]);
+  if (after !== undefined) return after * 100 + (versionWord(words[line + 2]) ?? 0);
+  const before = versionWord(words[line - 1]);
+  if (before === undefined) return undefined;
+  const major = versionWord(words[line - 2]);
+  return major === undefined ? before * 100 : major * 100 + before;
+}
+
+function priceCard(route: PriceRoute, reference: PriceRow): PriceCard {
+  const listed = new Map<string, ModelPrice>();
+  const lines = new Map<string, VersionPrice[]>();
+  for (const row of PRICE_ROWS[route]) {
+    const price = rowPrice(route, row, "listed");
+    listed.set(price.model, price);
+    const words = wordsOf(price.model);
+    const at = words.findIndex((word) => LINE_WORDS.has(word));
+    const line = words[at];
+    const version = versionOf(words, at);
+    if (line === undefined || version === undefined) continue;
+    const entries = lines.get(line) ?? [];
+    entries.push({ version, price: { ...price, kind: "nearest" } });
+    lines.set(line, entries);
+  }
+  for (const entries of lines.values()) entries.sort((a, b) => b.version - a.version);
+  return { listed, lines, reference: rowPrice(route, reference, "reference") };
+}
+
+const CARDS = { claude: priceCard("claude", CLAUDE_REFERENCE), codex: priceCard("codex", CODEX_REFERENCE) } as const;
+
+export function isPriceRoute(route: string): route is PriceRoute {
+  return route === "claude" || route === "codex";
+}
+
+export function priceOf(route: string, model: string): ModelPrice | null {
+  return isPriceRoute(route) ? priceOfFamily(route, familyOf(route, model)) : null;
+}
+
+// Use this when a caller already has the family name from familyOf.
+export function priceOfFamily(route: PriceRoute, family: string): ModelPrice {
+  const card = CARDS[route];
+  if (family.length > MODEL_NAME_MAX) return card.reference;
+  const listed = card.listed.get(family);
+  if (listed !== undefined) return listed;
+  const words = wordsOf(family);
+  if (!words.includes(VENDORS[route])) return card.reference;
+  const lineWords = words.filter((word) => LINE_WORDS.has(word));
+  const line = lineWords[0];
+  if (lineWords.length !== 1 || line === undefined) return card.reference;
+  const candidates = card.lines.get(line);
+  if (candidates === undefined) return card.reference;
+  const version = versionOf(words, words.indexOf(line));
+  const chosen = version === undefined ? candidates[0] : candidates.find((entry) => entry.version <= version) ?? candidates.at(-1);
+  return chosen?.price ?? card.reference;
+}
+
+export function tokensFromColumns(columns: readonly number[]): TokenRecord {
+  return {
+    input: columns[0] ?? 0,
+    cacheWrite5m: columns[1] ?? 0,
+    cacheWrite1h: columns[2] ?? 0,
+    cacheRead: columns[3] ?? 0,
+    output: columns[4] ?? 0,
+  };
+}
+
+export function flatTotals(columns: readonly number[]): TokenRecord & { readonly weighted: number } {
+  const tokens = tokensFromColumns(columns);
+  return { ...tokens, weighted: weighted(tokens) };
+}
+
+export function costOf(route: string, columns: readonly number[], modelRows?: ReadonlyMap<string, readonly number[]>): number {
+  if (!isPriceRoute(route)) return weighted(tokensFromColumns(columns));
+  const reference = CARDS[route].reference.rates;
+  if (modelRows === undefined || modelRows.size === 0) return weighted(tokensFromColumns(columns), reference);
+  const rest = TOKEN_BUCKETS.map((_, index) => columns[index] ?? 0);
+  let cost = 0;
+  // A saved line and the live rows must give the same sum.
+  for (const [name, row] of [...modelRows].sort(([a], [b]) => compareText(a, b))) {
+    cost += weighted(tokensFromColumns(row), priceOfFamily(route, familyOf(route, name)).rates);
+    TOKEN_BUCKETS.forEach((_, index) => {
+      rest[index] = Math.max(0, (rest[index] ?? 0) - (row[index] ?? 0));
+    });
+  }
+  return cost + weighted(tokensFromColumns(rest), reference);
+}

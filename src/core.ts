@@ -88,17 +88,17 @@ export const WEIGHTS: TokenRecord = {
   output: 5,
 };
 
-// Every model has factor 1. This is the one place to change that.
+// Keep the factor for the original flat weights.
 export const MODEL_FACTOR = 1;
 
-export function weighted(tokens: TokenRecord): number {
+export function weighted(tokens: TokenRecord, rates: TokenRecord = WEIGHTS): number {
   return (
     MODEL_FACTOR *
-    (tokens.input * WEIGHTS.input +
-      tokens.cacheWrite5m * WEIGHTS.cacheWrite5m +
-      tokens.cacheWrite1h * WEIGHTS.cacheWrite1h +
-      tokens.cacheRead * WEIGHTS.cacheRead +
-      tokens.output * WEIGHTS.output)
+    (tokens.input * rates.input +
+      tokens.cacheWrite5m * rates.cacheWrite5m +
+      tokens.cacheWrite1h * rates.cacheWrite1h +
+      tokens.cacheRead * rates.cacheRead +
+      tokens.output * rates.output)
   );
 }
 
