@@ -309,6 +309,8 @@ export interface DevinEntry {
   readonly model: string;
   // The name that a relay reply of the same prompt has.
   readonly requestedModel: string;
+  // False when a limit stopped the start, so that Devin got no prompt.
+  readonly sent: boolean;
   // Null when the record adds no sum.
   readonly tokens: TokenRecord | null;
   // Why a record with use adds no sum.
@@ -391,15 +393,19 @@ export function parseDevinRow(row: Row, nowMs: number): Result<DevinEntry, SkipR
     limit: known ? devinLimit(row, at) : null,
   };
   const refuse = (skip: DevinEntry["skip"]): Result<DevinEntry, never> =>
-    ok({ ...entry, tokens: null, skip, uncounted: true, cacheUnknown: false });
+    ok({ ...entry, sent: true, tokens: null, skip, uncounted: true, cacheUnknown: false });
   if (!known) return refuse("bad_field");
   if (source === "acp" && ownField(row, "countScope") !== "prompt") return refuse("devin_no_scope");
   const counts = readDevinCounts(row);
   if (!counts.ok) return refuse(counts.error);
   const { tokens, complete, cacheUnknown } = counts.value;
-  if (rawTokens(tokens) === 0) return ok({ ...entry, tokens: null, skip: null, uncounted: !complete, cacheUnknown: false });
+  if (rawTokens(tokens) === 0) {
+    // A sent prompt has text, so its estimate is above zero.
+    const sent = source !== "estimate" || outcome !== "quota" || !complete;
+    return ok({ ...entry, sent, tokens: null, skip: null, uncounted: !complete, cacheUnknown: false });
+  }
   if (source === "estimate" && (outcome === "error" || outcome === "quota")) return refuse("devin_error");
-  return ok({ ...entry, tokens, skip: null, uncounted: !complete, cacheUnknown });
+  return ok({ ...entry, sent: true, tokens, skip: null, uncounted: !complete, cacheUnknown });
 }
 
 // ---------------------------------------------------------------------------

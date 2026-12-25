@@ -5508,11 +5508,12 @@ test("Devin prompts with no full token count show as prompts by model in each pe
   const w = makeWorld(t);
   putDevin(w, [
     { countScope: undefined, inputTokens: 19_685, outputTokens: 16 }, { countScope: undefined, model: "glm" }, { countScope: undefined },
+    // This limit stopped the start. It sets the limit, but it is no prompt.
     { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60, source: "estimate", inputTokens: 0, outputTokens: 0 },
   ]);
   await collectOk(w);
   const use = {
-    in: null, out: null, estimated: false, prompts: 4, prompts_without_count: 4, prompts_by_model: { "swe-test": 3, glm: 1 }, note: DEVIN_NOTE,
+    in: null, out: null, estimated: false, prompts: 3, prompts_without_count: 3, prompts_by_model: { "swe-test": 2, glm: 1 }, note: DEVIN_NOTE,
   };
   for (const command of ["status", "usage"]) {
     const { periods, rolling, limits } = await dataOf(w, command);

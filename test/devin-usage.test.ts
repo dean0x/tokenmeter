@@ -828,6 +828,29 @@ test("each prompt counts one time by model and local day, also when its record a
   assert.deepEqual(promptsOf(w), { "swe-test": [6, 4], glm: [1, 1] });
 });
 
+test("a limit that stops the start is no prompt, and it still sets the limit", (t) => {
+  const start = { ...REPORTED, source: "estimate", countScope: undefined, inputTokens: 0, outputTokens: 0 };
+  const w = devinRun(t);
+  w.log("1234", [line(1, start), line(2, { ...start, limitBasis: "empty_reply" }), line(3, start, OLD_AT)]);
+  w.pass();
+  assert.deepEqual(promptsOf(w), {});
+  assert.deepEqual(promptsOf(w, "2026-09-10"), {});
+  assert.deepEqual(w.signs(), { uncountedAt: null, limit: REPORTED_LIMIT });
+  // The live scan reads this record from before the horizon. It hides no prompt.
+  w.log("4321", [line(4, start, OLD_AT + 1000)]);
+  w.pass();
+  assert.deepEqual(w.signs(), { uncountedAt: null, limit: REPORTED_LIMIT });
+
+  // These prompts were sent: a limit after the text, a count from Devin, and an end with no limit.
+  const sent = devinRun(t);
+  sent.log("1234", [
+    line(1, { ...start, inputTokens: 1 }), line(2, { ...start, source: "acp", countScope: "prompt" }),
+    line(3, { ...start, outcome: "error", limitBasis: undefined }), line(4, { ...start, totalTokens: 5 }),
+  ]);
+  sent.pass();
+  assert.deepEqual(promptsOf(sent), { "swe-test": [4, 4] });
+});
+
 test("a prompt before the horizon counts from its log after the days file is lost, and its bucket use stays the same", (t) => {
   const w = devinRun(t);
   w.log("1234", [line(1), line(2, { countScope: undefined })]);
