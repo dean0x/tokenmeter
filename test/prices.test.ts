@@ -88,6 +88,13 @@ test("cost adds priced rows and charges the reference rate only for the rest", (
   assert.equal(costOf("codex", [10, 1, 1, 20, 1]), 18);
 });
 
+test("cost uses the family name as given, even if it ends in a date", () => {
+  const columns = [40, 0, 0, 0, 0];
+  const longFamily = `claude-haiku-5-5-${"a".repeat(44)}-2025`;
+  assert.equal(costOf("claude", columns, new Map([[longFamily, columns]])), 40);
+  assert.equal(costOf("claude", columns, new Map([["claude-haiku-5-5-2025", columns]])), 1);
+});
+
 test("cost does not change when a writer and reader give rows in different orders", () => {
   const rows = new Map([["claude-fable-5-2", [0, 0, 0, 0, 2 ** 51]],
     ["claude-opus-5-6", [2, 0, 0, 0, 0]], ["claude-haiku-5-5", [80, 0, 0, 0, 0]]]);

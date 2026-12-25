@@ -175,7 +175,7 @@ export function costOf(route: string, columns: readonly number[], modelRows?: Re
   let cost = 0;
   // A saved line and the live rows must give the same sum.
   for (const [name, row] of [...modelRows].sort(([a], [b]) => compareText(a, b))) {
-    cost += weighted(tokensFromColumns(row), priceOfFamily(route, familyOf(route, name)).rates);
+    cost += weighted(tokensFromColumns(row), priceOfFamily(route, name).rates);
     TOKEN_BUCKETS.forEach((_, index) => {
       rest[index] = Math.max(0, (rest[index] ?? 0) - (row[index] ?? 0));
     });
