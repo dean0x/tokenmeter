@@ -1105,6 +1105,8 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     "status.json": "{}",
     "tasks.jsonl": "",
     "tasks-archive.jsonl": "",
+    "tasks-old-prices.jsonl": "",
+    "tasks-archive-old-prices.jsonl": "",
     "windows.json": "{}",
     "collect.lock": "",
     "quota-latest.lock": "",
@@ -1125,7 +1127,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 347);
+  assert.equal(readdirSync(w.data).length, 349);
   assert.ok(openTestStore(w).needsBackfill);
 });
 

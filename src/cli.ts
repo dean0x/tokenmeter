@@ -465,7 +465,8 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   if (!published.ok) return published;
   return ok({
     ...update.value.built.data.collect,
-    ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null, archiveNote(history.value)),
+    ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null,
+      archiveNote(history.value), update.value.conversionNote ?? null),
     counters: update.value.counters,
     ...published.value,
     days_backfill: scanned.value.backfill,
@@ -506,8 +507,11 @@ function buildPublication(
   const madeCanFreeze = saved?.state === "ready" && report.made?.backlogBytes === 0;
   const madeIncomplete = madeCanFreeze && report.made?.complete === false;
   const canFreeze = madeIds === null ? complete : madeCanFreeze;
+  // A made task can freeze with partial logs. That does not permit a day split.
+  const convert = complete && !madeIncomplete && report.made?.logsUnavailable !== true;
   const frozen = freezeTasks(dataDir, scanMs, canFreeze, deps, {
-    lock, extraWindows, attributionOnly, madeIncomplete, preloaded: { windows: tasks, history, rows: rows.value },
+    lock, ...(convert ? { conversionZone: zone } : {}), extraWindows, attributionOnly, madeIncomplete,
+    preloaded: { windows: tasks, history, rows: rows.value },
   });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
 
@@ -541,7 +545,9 @@ function buildPublication(
   const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
     madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused",
     madeIncomplete: madeIncomplete ? frozen.value.frozen : 0, archiveRefused: history.archiveError !== null });
-  return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
+  const { conversionNote } = frozen.value;
+  return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks,
+    ...(conversionNote === undefined ? {} : { conversionNote }) });
 }
 
 // What the estimate log did in a collect: lines written, lines refused at the
@@ -581,6 +587,7 @@ function updateEstimateLog(dataDir: string, { lines, read, keepAtMs }: EstimateL
 interface Publication {
   readonly built: BuiltStatus;
   readonly counters: Counters;
+  readonly conversionNote?: string;
   // The read of the estimate log that the status was built with.
   readonly log: EstimateLogRead;
   readonly providerLog: EstimateLogRead<ProviderLogLine>;

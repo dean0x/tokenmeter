@@ -1,0 +1,318 @@
+import "./isolate.ts";
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { withCollectLock } from "../src/collect.ts";
+import { type Result, TASK_HISTORY_MAX } from "../src/core.ts";
+import { DAYS_FILE } from "../src/days.ts";
+import { defaultDeps, tempPathFor } from "../src/fsafe.ts";
+import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, freezeTasks, loadTaskHistory } from "../src/tasks.ts";
+import { makeSandbox } from "./sandbox.ts";
+
+const NOW = Date.UTC(2026, 11, 25, 12);
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const ZONE = { offsetMs: () => -5 * HOUR };
+const DEPS = { ...defaultDeps(), nowMs: () => NOW };
+const RECENT_COPY = "tasks-old-prices.jsonl";
+const ARCHIVE_COPY = "tasks-archive-old-prices.jsonl";
+const HAIKU = "claude-haiku-4-5";
+const OPUS = "claude-opus-5-6";
+const ASTRA = "gpt-6.3-astra";
+const ZERO = [0, 0, 0, 0, 0];
+
+function must<T>(result: Result<T, unknown>): T {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
+
+function fixture(t: TestContext) {
+  const { dataDir } = makeSandbox(t);
+  fs.mkdirSync(dataDir, { mode: 0o700 });
+  const path = (name: string) => join(dataDir, name);
+  return { dataDir, path, put: (name: string, text: string | Buffer) => fs.writeFileSync(path(name), text, { mode: 0o600 }),
+    read: (name: string) => fs.readFileSync(path(name), "utf8"), exists: (name: string) => fs.existsSync(path(name)) };
+}
+
+type Fixture = ReturnType<typeof fixture>;
+
+function row(label: string, start = NOW - DAY, end = start + HOUR) {
+  return { version: 2, label, start, end, tags: { project: "test" }, shared: false, claude: [100, 10, 0, 20, 30],
+    codex: [100, 0, 0, 0, 0], proxy: [9, 0, 0, 0, 0], features: { size: 2 } };
+}
+
+function seed(f: Fixture, file: string, ...rows: object[]): string {
+  const text = `${rows.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  f.put(file, text);
+  return text;
+}
+
+function days(f: Fixture, rows: Readonly<Record<string, object>> = {
+  "2026-12-24": { routes: { claude: [4, 10, 0, 4, 0], codex: [8, 0, 0, 0, 0] },
+    models: { [`claude|${HAIKU}`]: [3, 0, 0, 1, 0], [`claude|${OPUS}`]: [0, 10, 0, 1, 0], [`codex|${ASTRA}`]: [4, 0, 0, 0, 0] } },
+}) {
+  f.put(DAYS_FILE, JSON.stringify({ version: 2, days: rows, marks: {} }));
+}
+
+function freeze(f: Fixture, canFreeze = true, deps = DEPS) {
+  return withCollectLock(f.dataDir, deps, (lock) => {
+    const options = { lock, conversionZone: ZONE };
+    return freezeTasks(f.dataDir, NOW, canFreeze, deps, options);
+  });
+}
+
+function due(f: Fixture) {
+  f.put("windows.json", JSON.stringify({ version: 2, windows: [{ label: "due", start: NOW - 4 * HOUR,
+    end: NOW - 3 * HOUR, folderKeys: ["test"], tags: {}, features: {} }], open: [] }));
+}
+
+test("copies both files before conversion and keeps the base fields and unnamed share", (t) => {
+  const f = fixture(t);
+  const old = row("recent");
+  // Head bytes that the task reader decodes must stay in the private copy.
+  const recent = `\ufeff${seed(f, TASK_HISTORY_FILE, old)}`;
+  f.put(TASK_HISTORY_FILE, recent);
+  const archive = seed(f, TASK_ARCHIVE_FILE, row("archive"));
+  days(f);
+
+  const pass = must(freeze(f));
+
+  assert.equal(f.read(RECENT_COPY), recent);
+  assert.equal(f.read(ARCHIVE_COPY), archive);
+  for (const name of [RECENT_COPY, ARCHIVE_COPY]) assert.equal(fs.lstatSync(f.path(name)).mode & 0o777, 0o600);
+  const { models, models_from, ...base } = JSON.parse(f.read(TASK_HISTORY_FILE));
+  assert.deepEqual(base, old);
+  assert.equal(models_from, "days");
+  assert.deepEqual(models, { claude: { [HAIKU]: [75, 0, 0, 5, 0], [OPUS]: [0, 10, 0, 5, 0] },
+    codex: { [ASTRA]: [50, 0, 0, 0, 0] } });
+  assert.deepEqual(pass.history, must(loadTaskHistory(f.dataDir)).entries);
+});
+
+test("a second pass changes no inode, and a later conversion keeps the first copies", (t) => {
+  const f = fixture(t);
+  const old = seed(f, TASK_HISTORY_FILE, row("old"));
+  days(f);
+  must(freeze(f));
+  const ino = fs.lstatSync(f.path(TASK_HISTORY_FILE)).ino;
+  must(freeze(f));
+  assert.equal(fs.lstatSync(f.path(TASK_HISTORY_FILE)).ino, ino);
+
+  seed(f, TASK_HISTORY_FILE, row("downgrade"));
+  assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+  assert.equal(f.read(RECENT_COPY), old);
+  assert.equal(f.exists(ARCHIVE_COPY), false);
+});
+
+for (const kind of ["symlink", "history alias", "archive alias", "directory", "open mode"] as const) {
+  test(`a copy name with ${kind} leaves both history files as they are and gives a note`, (t) => {
+    const f = fixture(t);
+    const recent = seed(f, TASK_HISTORY_FILE, row("recent"));
+    const archive = seed(f, TASK_ARCHIVE_FILE, row("archive"));
+    days(f);
+    const target = f.path(RECENT_COPY);
+    if (kind === "symlink") fs.symlinkSync(f.path(TASK_HISTORY_FILE), target);
+    if (kind === "history alias") fs.linkSync(f.path(TASK_HISTORY_FILE), target);
+    if (kind === "archive alias") fs.linkSync(f.path(TASK_ARCHIVE_FILE), target);
+    if (kind === "directory") fs.mkdirSync(target, { mode: 0o700 });
+    if (kind === "open mode") fs.writeFileSync(target, "open", { mode: 0o644 });
+
+    assert.match(must(freeze(f)).conversionNote ?? "", /copy/i);
+    assert.equal(f.read(TASK_HISTORY_FILE), recent);
+    assert.equal(f.read(TASK_ARCHIVE_FILE), archive);
+  });
+}
+
+test("a private copy that appears at publication keeps its bytes", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("recent"));
+  days(f);
+  const link = fs.linkSync;
+  t.mock.method(fs, "linkSync", (from: string, to: string) => {
+    if (to === f.path(RECENT_COPY)) f.put(RECENT_COPY, "first copy\n");
+    link(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.read(RECENT_COPY), "first copy\n");
+});
+
+test("a source change after the copy is staged stops the conversion and preserves the new source", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("recent"));
+  days(f);
+  const fdSync = fs.fsyncSync;
+  const copyTemp = tempPathFor(f.path(RECENT_COPY), "race");
+  let changed = "";
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    fdSync(fd);
+    if (fs.existsSync(copyTemp) && changed === "") changed = seed(f, TASK_HISTORY_FILE, row("replacement"));
+  });
+
+  syncBuiltinESMExports();
+  try {
+    const result = freeze(f, true, { ...DEPS, suffix: () => "race" });
+    assert.equal(result.ok ? "ok" : result.error.code, "history_changed");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.exists(RECENT_COPY), false);
+  assert.equal(f.read(TASK_HISTORY_FILE), changed);
+});
+
+test("a copy failure does not publish history that changed during the attempt", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("recent"));
+  days(f);
+  t.mock.method(fs, "linkSync", () => {
+    seed(f, TASK_HISTORY_FILE, row("replacement"));
+    throw Object.assign(new Error("link refused"), { code: "ENOTSUP" });
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = freeze(f);
+    assert.equal(result.ok ? "ok" : result.error.code, "history_changed");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.exists(RECENT_COPY), false);
+  assert.equal(JSON.parse(f.read(TASK_HISTORY_FILE)).label, "replacement");
+});
+
+test("a pass that cannot freeze leaves the reference price and makes no copy", (t) => {
+  const f = fixture(t);
+  const text = seed(f, TASK_HISTORY_FILE, row("recent"));
+  const before = must(loadTaskHistory(f.dataDir)).entries[0]?.totals;
+  days(f);
+
+  assert.deepEqual(must(freeze(f, false)).history[0]?.totals, before);
+  assert.equal(f.read(TASK_HISTORY_FILE), text);
+  assert.equal(f.exists(RECENT_COPY), false);
+});
+
+test("an unreadable archive is left alone and converts after the repair", (t) => {
+  const f = fixture(t);
+  f.put(TASK_ARCHIVE_FILE, "damaged\n");
+  days(f);
+  must(freeze(f));
+  assert.equal(f.read(TASK_ARCHIVE_FILE), "damaged\n");
+  assert.equal(f.exists(ARCHIVE_COPY), false);
+  const text = seed(f, TASK_ARCHIVE_FILE, row("repaired"));
+  assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+  assert.equal(f.read(ARCHIVE_COPY), text);
+});
+
+test("unreadable days and days with no route leave the task for a later pass", (t) => {
+  const f = fixture(t);
+  const text = seed(f, TASK_HISTORY_FILE, row("recent"));
+  f.put(DAYS_FILE, "damaged\n");
+  must(freeze(f));
+  days(f, {});
+  must(freeze(f));
+  assert.equal(f.read(TASK_HISTORY_FILE), text);
+  assert.equal(f.exists(RECENT_COPY), false);
+  days(f);
+  assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+});
+
+test("an explicit empty route waits for no day split", (t) => {
+  const f = fixture(t);
+  const empty = { ...row("empty"), codex: ZERO, models: { claude: {} } };
+  const text = seed(f, TASK_HISTORY_FILE, empty);
+  days(f);
+  assert.equal(must(freeze(f)).history[0]?.models?.claude?.size, 0);
+  assert.equal(f.read(TASK_HISTORY_FILE), text);
+  assert.equal(f.exists(RECENT_COPY), false);
+});
+
+test("the local start and end days set the mix, with the invalid day column left unnamed", (t) => {
+  const f = fixture(t);
+  const midnightUtc = Date.UTC(2026, 11, 25);
+  seed(f, TASK_HISTORY_FILE, row("across-midnight", midnightUtc + 4 * HOUR, midnightUtc + 6 * HOUR));
+  days(f, {
+    "2026-12-23": { routes: { claude: [100, 10, 0, 0, 0] }, models: { [`claude|${OPUS}`]: [100, 10, 0, 0, 0] } },
+    "2026-12-24": { routes: { claude: [5, 5, 0, 0, 0] }, models: { [`claude|${HAIKU}`]: [5, 7, 0, 0, 0] } },
+    "2026-12-25": { routes: { claude: [5, 5, 0, 0, 0] }, models: { [`claude|${OPUS}`]: [5, 3, 0, 0, 0] } },
+  });
+
+  const [entry] = must(freeze(f)).history;
+  assert.deepEqual(Object.fromEntries(entry?.models?.claude ?? []),
+    { [HAIKU]: [50, 0, 0, 0, 0], [OPUS]: [50, 3, 0, 0, 0] });
+});
+
+test("a route whose rows exceed a day total gets no split for that column", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("recent"));
+  days(f, {
+    "2026-12-24": { routes: { claude: [1, 10, 0, 0, 0] },
+      models: { [`claude|${HAIKU}`]: [2, 10, 0, 0, 0], [`codex|${ASTRA}`]: [1, 0, 0, 0, 0] } },
+  });
+  const [entry] = must(freeze(f)).history;
+  assert.deepEqual(entry?.models?.claude?.get(HAIKU), [0, 10, 0, 0, 0]);
+  assert.equal(entry?.models?.codex, undefined);
+});
+
+test("a long task stops at today, and a future start does not convert", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("long", Date.UTC(2020, 0, 1), Number.MAX_SAFE_INTEGER),
+    row("future", NOW + HOUR), row("out-of-range", NOW - 401 * DAY));
+  days(f);
+  const history = must(freeze(f)).history;
+  assert.deepEqual(history.map(({ models_from }) => models_from ?? null), ["days", null, null]);
+});
+
+for (const rotate of [false, true]) {
+  test(`a refused copy still permits an ordinary freeze ${rotate ? "with" : "without"} rotation`, (t) => {
+    const f = fixture(t);
+    const old = Array.from({ length: rotate ? TASK_HISTORY_MAX : 1 }, (_, index) => row(`old-${index}`));
+    seed(f, TASK_HISTORY_FILE, ...old);
+    f.put(RECENT_COPY, "open");
+    fs.chmodSync(f.path(RECENT_COPY), 0o644);
+    days(f);
+    due(f);
+
+    const pass = must(freeze(f));
+    assert.equal(pass.frozen, 1);
+    assert.equal(pass.history.filter(({ models_from }) => models_from === "days").length, 0);
+    assert.equal(pass.history.length, old.length + 1);
+    assert.equal(f.exists(TASK_ARCHIVE_FILE), rotate);
+  });
+}
+
+test("an archive-only conversion copies both files and retains a physical copy", (t) => {
+  const f = fixture(t);
+  const same = { ...row("duplicate"), codex: ZERO, models: { claude: {} } };
+  const recent = seed(f, TASK_HISTORY_FILE, same);
+  const archive = seed(f, TASK_ARCHIVE_FILE, same, row("archive"));
+  days(f);
+  const pass = must(freeze(f));
+  assert.equal(f.read(RECENT_COPY), recent);
+  assert.equal(f.read(ARCHIVE_COPY), archive);
+  assert.equal(pass.history.length, 2);
+  assert.equal(must(loadTaskHistory(f.dataDir)).archive.entries.length, 2);
+});
+
+for (const archiveExists of [false, true]) {
+  test(`a conversion and rotation copy only the existing files with ${archiveExists ? "an existing" : "a first"} archive`, (t) => {
+    const f = fixture(t);
+    const old = seed(f, TASK_HISTORY_FILE, ...Array.from({ length: TASK_HISTORY_MAX }, (_, index) => row(`old-${index}`)));
+    const archive = archiveExists ? seed(f, TASK_ARCHIVE_FILE, row("archive")) : null;
+    days(f);
+    due(f);
+    const pass = must(freeze(f));
+    assert.equal(pass.frozen, 1);
+    assert.equal(pass.history.filter(({ models_from }) => models_from === "days").length, TASK_HISTORY_MAX + Number(archiveExists));
+    assert.ok(f.read(RECENT_COPY) === old, "the copy differs");
+    assert.equal(f.exists(TASK_ARCHIVE_FILE), true);
+    assert.equal(f.exists(ARCHIVE_COPY) ? f.read(ARCHIVE_COPY) : null, archive);
+  });
+}

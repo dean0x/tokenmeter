@@ -4206,10 +4206,15 @@ test("a span too old for a full history does not count as frozen", async (t) => 
   const w = makeWorld(t);
   const start = NOW - 3 * HOUR_MS;
   put(claudeFile(w, "session"), sessionLine("too-old", start));
+  // Use tasks that need no day split. This test checks the admission of a new span.
+  const priced = (label: string, at: number) => JSON.stringify({
+    ...JSON.parse(savedMadeTask(label, at, 200, { made: "1" })),
+    models: { claude: { "claude-opus-5-6": [200, 0, 0, 0, 0] } },
+  });
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_MAX }, (_, i) =>
-    savedMadeTask(`made:archive${i}`, NOW - HOUR_MS + i, 200, { made: "1" })), TASK_ARCHIVE_FILE);
+    priced(`made:archive${i}`, NOW - HOUR_MS + i)), TASK_ARCHIVE_FILE);
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
-    savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
+    priced(`made:kept${i}`, start + HOUR_MS + i)));
   const inodes = () => [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE].map((name) => statSync(join(dataDir(w), name)).ino);
   const before = inodes();
 
@@ -4455,6 +4460,88 @@ for (const [text, error] of [["{bad", "store_corrupt"], ['{"version":100}', "sto
     assert.equal(failureOf(await cli(w, ["estimate"], { stdin: '{"items":[]}' })), error);
     assert.equal(failureOf(await cli(w, collectArgs(w))), error);
     assert.deepEqual(taskFiles(), before);
+  });
+}
+
+async function conversionWorld(t: TestContext) {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, [], items);
+  put(claudeFile(w, "conversion"), claudeLine({ id: "conversion", at: new Date(NOW - HOUR_MS).toISOString(),
+    model: "claude-haiku-4-5", input: 400_000, output: 0 }));
+  seedMadeHistory(w, [savedMadeTask("recent", NOW - HOUR_MS, 600_000, {})]);
+  seedMadeHistory(w, [savedMadeTask("archive-a", NOW - 3 * HOUR_MS, 200_000, {}),
+    savedMadeTask("archive-b", NOW - 2 * HOUR_MS, 400_000, {})], TASK_ARCHIVE_FILE);
+  return { w, items };
+}
+
+test("collect shows a note when a copy name does not permit conversion", async (t) => {
+  const { w } = await conversionWorld(t);
+  const target = join(dataDir(w), TASK_HISTORY_FILE);
+  symlinkSync(target, join(dataDir(w), "tasks-old-prices.jsonl"));
+  const before = readFileSync(target, "utf8");
+
+  assert.match((await collectOk(w)).data.note, /private copy/);
+  assert.equal(readFileSync(target, "utf8"), before);
+});
+
+for (const fault of ["stage", "archive rename", "archive sync", "recent rename", "after recent rename"] as const) {
+  test(`a conversion-only ${fault} failure publishes the history on disk and retries the rest`, async (t) => {
+    const { w, items } = await conversionWorld(t);
+    const dir = dataDir(w);
+    const open = fs.openSync;
+    const rename = fs.renameSync;
+    const sync = fs.fsyncSync;
+    let archiveRenamed = false;
+    let failed = false;
+    const refuse = () => {
+      failed = true;
+      throw Object.assign(new Error("write refused"), { code: "EIO" });
+    };
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (fault === "stage" && dirname(String(args[0])) === dir && basename(String(args[0])).startsWith(`.${TASK_HISTORY_FILE}.`)) refuse();
+      return open(...args);
+    });
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (String(args[1]) === join(dir, TASK_ARCHIVE_FILE)) {
+        if (fault === "archive rename") refuse();
+        archiveRenamed = true;
+      }
+      const recent = String(args[1]) === join(dir, TASK_HISTORY_FILE);
+      if (fault === "recent rename" && recent) refuse();
+      rename(...args);
+      if (fault === "after recent rename" && recent) refuse();
+    });
+    t.mock.method(fs, "fsyncSync", (fd: number) => {
+      if (fault === "archive sync" && archiveRenamed && !failed && fs.fstatSync(fd).isDirectory()) refuse();
+      sync(fd);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.match((await collectOk(w)).data.note, /task history on disk/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(failed, true);
+    const disk = sessionHistory(w);
+    assert.deepEqual(disk.map(({ label, models_from }) => [label, models_from ?? null]), [
+      ["archive-a", archiveRenamed ? "days" : null], ["archive-b", archiveRenamed ? "days" : null],
+      ["recent", fault === "after recent rename" ? "days" : null],
+    ]);
+    const status = await dataOf(w, "status");
+    assert.deepEqual(status.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted),
+      [...disk].reverse().map(({ totals }) => totals.claude.weighted));
+    const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+    assert.notEqual(direct.estimates[0]?.basis, "none");
+    assert.deepEqual(direct.estimates, status.estimates);
+
+    const inodes = () => [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE].map((name) => statSync(join(dir, name)).ino);
+    const before = inodes();
+    assert.equal(Object.hasOwn((await collectOk(w)).data, "note"), false);
+    assert.deepEqual(sessionHistory(w).map(({ models_from }) => models_from), ["days", "days", "days"]);
+    if (fault === "after recent rename") assert.deepEqual(inodes(), before);
   });
 }
 

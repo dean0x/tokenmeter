@@ -92,7 +92,12 @@ import {
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
-import { type FsDeps, type Lock, defaultDeps, fsyncDir, lstatEntry, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
+import { TASK_PRICE_ROUTES, needsDayMix, taskDayBounds, taskDayMix } from "./convert-tasks.ts";
+import {
+  type FsDeps, type Lock, defaultDeps, fsyncDir, isOwnPrivateFile, linkFileExclusive, lstatEntry,
+  removeFile, renameFile, safeRead, safeReadBytes, stageAtomic, writeAtomic,
+} from "./fsafe.ts";
+import type { Zone } from "./periods.ts";
 import { costOf, costOfFamily, isPriceRoute, type PriceRoute, tokensFromColumns } from "./prices.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
@@ -104,6 +109,7 @@ import {
   horizonStartMs,
   isCount,
   isSubscriptionRoute,
+  loadDayRows,
   openVersioned,
   readJson,
 } from "./store.ts";
@@ -194,7 +200,6 @@ export interface StoredTasks {
 
 export type SubscriptionTotals = Readonly<Record<Provider, TokenTotals>>;
 
-const TASK_PRICE_ROUTES = ["claude", "codex"] as const satisfies readonly PriceRoute[];
 type ModelColumns = ReadonlyMap<string, readonly number[]>;
 export type TaskModels = Readonly<Partial<Record<PriceRoute, ModelColumns>>>;
 
@@ -273,6 +278,7 @@ export interface FreezeReport {
 
 export interface FreezeOptions {
   readonly lock?: Lock;
+  readonly conversionZone?: Zone;
   readonly extraWindows?: readonly TaskWindow[];
   // These windows still split rows but cannot freeze again.
   readonly attributionOnly?: ReadonlySet<TaskWindow>;
@@ -287,6 +293,7 @@ export interface FreezeOptions {
 
 export interface FreezeResult extends FreezeReport {
   readonly history: readonly TaskEntry[];
+  readonly conversionNote?: string;
   // Refusals in the files that the pass did not write.
   readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
@@ -698,6 +705,23 @@ function parseColumns(value: unknown): readonly number[] | null {
   return columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount) ? columns : null;
 }
 
+function checkedModelRows(rows: Iterable<readonly [string, unknown]>, total: readonly number[]): ModelColumns | undefined {
+  const rest = [...total];
+  const parsed = new Map<string, readonly number[]>();
+  for (const [name, rawColumns] of rows) {
+    if (name === "other" || name !== sanitizeModel(name) || name !== name.toLowerCase() || name.includes("/")) return undefined;
+    const columns = parseColumns(rawColumns);
+    if (columns === null || !columns.some((count) => count > 0)) return undefined;
+    for (const [index, count] of columns.entries()) {
+      const left = (rest[index] ?? 0) - count;
+      if (left < 0) return undefined;
+      rest[index] = left;
+    }
+    parsed.set(name, columns);
+  }
+  return parsed;
+}
+
 function parseModels(value: unknown, totals: Readonly<Record<PriceRoute, readonly number[]>>): TaskModels | undefined {
   const body = asRow(value);
   if (body === null) return undefined;
@@ -706,19 +730,8 @@ function parseModels(value: unknown, totals: Readonly<Record<PriceRoute, readonl
     if (!isPriceRoute(route)) return undefined;
     const rows = asRow(rawRows);
     if (rows === null) return undefined;
-    const rest = [...totals[route]];
-    const parsed = new Map<string, readonly number[]>();
-    for (const [name, rawColumns] of Object.entries(rows)) {
-      if (name === "other" || name !== sanitizeModel(name) || name !== name.toLowerCase() || name.includes("/")) return undefined;
-      const columns = parseColumns(rawColumns);
-      if (columns === null || !columns.some((count) => count > 0)) return undefined;
-      for (const [index, count] of columns.entries()) {
-        const left = (rest[index] ?? 0) - count;
-        if (left < 0) return undefined;
-        rest[index] = left;
-      }
-      parsed.set(name, columns);
-    }
+    const parsed = checkedModelRows(Object.entries(rows), totals[route]);
+    if (parsed === undefined) return undefined;
     models[route] = parsed;
   }
   return models;
@@ -766,7 +779,7 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
 }
 
 interface HistorySource {
-  readonly name: string;
+  readonly name: keyof HistoryIdentities;
   readonly maxBytes: number;
   readonly maxLines: number;
 }
@@ -782,12 +795,15 @@ function historyIdentity(path: string): HistoryIdentity {
   return { dev, ino, size, mtimeMs };
 }
 
-function sameHistoryIdentity(path: string, expected: HistoryIdentity): boolean {
-  const current = historyIdentity(path);
+function sameIdentity(current: HistoryIdentity, expected: HistoryIdentity): boolean {
   if (expected === "missing") return current === "missing";
   return typeof expected === "object" && typeof current === "object" &&
     current.dev === expected.dev && current.ino === expected.ino &&
     current.size === expected.size && current.mtimeMs === expected.mtimeMs;
+}
+
+function sameHistoryIdentity(path: string, expected: HistoryIdentity): boolean {
+  return sameIdentity(historyIdentity(path), expected);
 }
 
 function readHistoryFile(
@@ -1334,10 +1350,90 @@ export function planHistory({ recent, archive, fresh, nowMs, archiveReadable }: 
     writeRecent: true, writeArchive: true, frozen };
 }
 
+const COPY_NAMES = {
+  [TASK_HISTORY_FILE]: "tasks-old-prices.jsonl",
+  [TASK_ARCHIVE_FILE]: "tasks-archive-old-prices.jsonl",
+} as const;
+const COPY_NOTE = "Tokenmeter could not make a private copy of task history. It did not update prices in old task lines.";
+const CONVERSION_WRITE_NOTE = "Tokenmeter could not complete the update of prices in old task lines. It used the task history on disk.";
+
+function recheckHistory(dataDir: string, identities: HistoryIdentities): Result<null, CollectError> {
+  for (const { name } of [RECENT_SOURCE, ARCHIVE_SOURCE]) {
+    if (!sameHistoryIdentity(join(dataDir, name), identities[name])) return err({ code: "history_changed", file: name });
+  }
+  return ok(null);
+}
+
+function privateCopy(path: string, identities: HistoryIdentities, deps: FsDeps): boolean {
+  const stat = lstatEntry(path);
+  if (!stat.ok || !isOwnPrivateFile(stat.value, deps.uid)) return false;
+  return !Object.values(identities).some((source) =>
+    typeof source === "object" && source.dev === stat.value.dev && source.ino === stat.value.ino);
+}
+
+// Only a verified original or an existing private copy permits the rewrite.
+function copyHistoryFile(
+  dataDir: string, { name, maxBytes }: HistorySource, identities: HistoryIdentities, deps: FsDeps, lock: Lock,
+): Result<boolean, CollectError> {
+  const expected = identities[name];
+  if (expected === "missing") return ok(true);
+  const copy = join(dataDir, COPY_NAMES[name]);
+  const existing = lstatEntry(copy);
+  let staged: string | undefined;
+  try {
+    if (!existing.ok && existing.error.sys === "ENOENT") {
+      const original = safeReadBytes(join(dataDir, name), maxBytes, deps);
+      if (!original.ok || original.value.bytes.length !== original.value.size) {
+        const checked = recheckHistory(dataDir, identities);
+        return checked.ok ? ok(false) : checked;
+      }
+      if (!sameIdentity(original.value, expected)) return err({ code: "history_changed", file: name });
+      const temp = stageAtomic(copy, original.value.bytes, deps);
+      if (!temp.ok) return ok(false);
+      staged = temp.value;
+    }
+    const held = refreshCollectLock(lock, deps);
+    if (!held.ok) return held;
+    const checked = recheckHistory(dataDir, identities);
+    if (!checked.ok) return checked;
+    if (staged !== undefined) {
+      const linked = linkFileExclusive(staged, copy);
+      if (!linked.ok && linked.error.sys !== "EEXIST") return ok(false);
+      if (!removeFile(staged).ok) return ok(false);
+      staged = undefined;
+    }
+    return ok(privateCopy(copy, identities, deps));
+  } finally {
+    if (staged !== undefined) removeFile(staged);
+  }
+}
+
+function copyHistory(
+  dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock,
+): Result<boolean, CollectError> {
+  const files = historySources(plan);
+  let ready = true;
+  for (const file of files) {
+    const copy = copyHistoryFile(dataDir, file, identities, deps, lock);
+    if (!copy.ok) return copy;
+    ready = copy.value;
+    if (!ready) break;
+  }
+  const synced = ready && fsyncDir(dataDir).ok;
+  const checked = recheckHistory(dataDir, identities);
+  if (!checked.ok) return checked;
+  return ok(synced && files.every(({ name }) =>
+    identities[name] === "missing" || privateCopy(join(dataDir, COPY_NAMES[name]), identities, deps)));
+}
+
+function historySources(plan: HistoryPlan): readonly HistorySource[] {
+  return plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
+}
+
 function writeHistory(
   dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock | undefined,
 ): Result<null, CollectError> {
-  const files = plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
+  const files = historySources(plan);
   const texts = files.map((file) => {
     const entries = file === ARCHIVE_SOURCE ? plan.archive : plan.recent;
     return entries.length === 0 ? "" : `${entries.map(entryLine).join("\n")}\n`;
@@ -1379,6 +1475,69 @@ function writeHistory(
   }
 }
 
+function fitConversion(entry: TaskEntry, mix: TaskModels): TaskEntry {
+  let fitted = withTaskModels(entry, { ...entry.models, ...mix }, "days");
+  // Never replace a route already on disk or mark a new route with no rows.
+  const kept: Partial<Record<PriceRoute, ModelColumns>> = {};
+  let omitted = false;
+  for (const route of TASK_PRICE_ROUTES) {
+    if (mix[route] === undefined) continue;
+    const rows = fitted.models?.[route];
+    if (rows !== undefined && rows.size > 0) kept[route] = mix[route];
+    else omitted = true;
+  }
+  if (Object.keys(kept).length === 0) return entry;
+  if (omitted) fitted = withTaskModels(entry, { ...entry.models, ...kept }, "days");
+  for (const route of TASK_PRICE_ROUTES) {
+    const original = entry.models?.[route];
+    const rows = fitted.models?.[route];
+    if (kept[route] !== undefined && (rows?.size ?? 0) === 0) return entry;
+    if (original !== undefined && (rows?.size !== original.size ||
+        [...original].some(([name, columns]) => rows.get(name) !== columns))) return entry;
+    // The base fields came from the reader. Recheck the new columns with its bounds.
+    if (rows !== undefined && checkedModelRows(rows, columnsOf(entry.totals[route])) === undefined) return entry;
+  }
+  return Buffer.byteLength(encodeEntry(fitted)) + 1 <= TASK_LINE_MAX_BYTES ? fitted : entry;
+}
+
+interface HistoryConversion {
+  readonly recent: readonly TaskEntry[];
+  readonly archive: readonly TaskEntry[];
+  readonly changed: ReadonlySet<TaskEntry>;
+}
+
+function convertHistory(dataDir: string, history: TaskHistory, nowMs: number, deps: FsDeps, zone: Zone): HistoryConversion | null {
+  const bounds = taskDayBounds(zone, nowMs);
+  if (bounds === null) return null;
+  const ranges = new Map<TaskEntry, NonNullable<ReturnType<typeof bounds.rangeOf>>>();
+  for (const entry of [...history.recent.entries, ...history.archive.entries]) {
+    const range = bounds.rangeOf(entry);
+    if (range !== null) ranges.set(entry, range);
+  }
+  if (ranges.size === 0) return null;
+  const days = loadDayRows(dataDir, deps);
+  if (!days.ok) return null;
+  const mix = taskDayMix(days.value, bounds);
+  const changed = new Set<TaskEntry>();
+  const convert = (entry: TaskEntry): TaskEntry => {
+    const range = ranges.get(entry);
+    if (range === undefined) return entry;
+    const models: Partial<Record<PriceRoute, ModelColumns>> = {};
+    for (const route of TASK_PRICE_ROUTES) {
+      if (!needsDayMix(entry, route)) continue;
+      const split = splitModelColumns(columnsOf(entry.totals[route]), mix[route](range));
+      if (split.size > 0) models[route] = split;
+    }
+    if (Object.keys(models).length === 0) return entry;
+    const fitted = fitConversion(entry, models);
+    if (fitted !== entry) changed.add(fitted);
+    return fitted;
+  };
+  const recent = history.recent.entries.map(convert);
+  const archive = history.archive.entries.map(convert);
+  return changed.size === 0 ? null : { recent, archive, changed };
+}
+
 // Write due windows and apply retention when the scan permits a freeze.
 export function freezeTasks(
   dataDir: string,
@@ -1387,20 +1546,24 @@ export function freezeTasks(
   deps: FsDeps = defaultDeps(),
   options: FreezeOptions = {},
 ): Result<FreezeResult, CollectError> {
-  const { lock, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
+  const { lock, conversionZone, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
   const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
-  const { entries, recent, archive, archiveError } = history.value;
+  const { entries, recent, archive, archiveError, identities } = history.value;
+  let conversionNote: string | undefined;
   const report = (frozen: number, saved: readonly TaskEntry[], refused: number): Result<FreezeResult, CollectError> =>
-    ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: stored.value.featuresRefused, history: refused } });
+    ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: stored.value.featuresRefused, history: refused },
+      ...(conversionNote === undefined ? {} : { conversionNote }) });
   if (!canFreeze) return report(0, entries, history.value.featuresRefused);
 
+  const conversion = lock === undefined || conversionZone === undefined ? null
+    : convertHistory(dataDir, history.value, nowMs, deps, conversionZone);
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
   const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
   // A task in a line of either file is not due, also if it is too old to count.
-  const saved = [...archive.entries, ...recent.entries];
+  const saved = [...(conversion?.archive ?? archive.entries), ...(conversion?.recent ?? recent.entries)];
   const input = { windows, history: saved, nowMs, ...(made ? { attributionOnly, madeIncomplete: madeIncomplete === true } : {}) };
   let fresh: readonly TaskEntry[] = [];
   if (dueWindows(input).length > 0) {
@@ -1408,11 +1571,36 @@ export function freezeTasks(
     if (!rows.ok) return rows;
     fresh = freezeDue({ ...input, rows: rows.value });
   }
-  const plan = planHistory({ recent: recent.entries, archive: withoutCopies(archive.entries, recent.entries),
-    fresh, nowMs, archiveReadable: archiveError === null });
+  const planFor = (recent: readonly TaskEntry[], archive: readonly TaskEntry[]) =>
+    planHistory({ recent, archive: withoutCopies(archive, recent), fresh, nowMs, archiveReadable: archiveError === null });
+  let plan = planFor(conversion?.recent ?? recent.entries, conversion?.archive ?? archive.entries);
+  const ordinaryWrite = plan.writeRecent;
+  if (conversion !== null && lock !== undefined) {
+    const changedArchive = plan.archive.some((entry) => conversion.changed.has(entry));
+    const changedRecent = plan.recent.some((entry) => conversion.changed.has(entry));
+    if (changedArchive || changedRecent) {
+      const writeArchive = plan.writeArchive || changedArchive;
+      // If conversion alone adds an archive write, keep the physical copies too.
+      const converted = { ...plan, writeArchive, writeRecent: true,
+        archive: plan.writeArchive ? plan.archive : conversion.archive };
+      const copied = copyHistory(dataDir, converted, identities, deps, lock);
+      if (!copied.ok) return copied;
+      if (copied.value) plan = converted;
+      else {
+        plan = planFor(recent.entries, archive.entries);
+        conversionNote = COPY_NOTE;
+      }
+    }
+  }
   if (!plan.writeRecent) return report(0, entries, history.value.featuresRefused);
-  const wrote = writeHistory(dataDir, plan, history.value.identities, deps, lock);
-  if (!wrote.ok) return wrote;
+  const wrote = writeHistory(dataDir, plan, identities, deps, lock);
+  if (!wrote.ok) {
+    if (ordinaryWrite || wrote.error.code !== "internal_error") return wrote;
+    const reloaded = loadTaskHistory(dataDir, deps);
+    if (!reloaded.ok) return reloaded;
+    conversionNote = CONVERSION_WRITE_NOTE;
+    return report(0, reloaded.value.entries, reloaded.value.featuresRefused);
+  }
   const merged = mergeHistory(plan.writeArchive ? plan.archive : archive.entries, plan.recent);
   return report(plan.frozen, merged, plan.writeArchive ? 0 : archive.featuresRefused);
 }
