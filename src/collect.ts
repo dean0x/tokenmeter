@@ -1104,13 +1104,13 @@ function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array
     return;
   }
   const { port } = file;
-  const { at, cacheUnknown, limit, model, requestedModel, runId, skip, tokens, uncounted } = parsed.value;
+  const { at, cacheUnknown, limit, model, requestedModel, runId, sent, skip, tokens, uncounted } = parsed.value;
   const noteUncounted = (): void => pass.store.noteTimes("devin", { uncountedAt: at });
   if (limit !== null) pass.store.noteTimes("devin", { limit });
   if (uncounted) noteUncounted();
   if (cacheUnknown) pass.store.noteTimes("devin", { cacheUnknownAt: at });
   if (skip !== null) noteSkip(pass.tally, skip);
-  if (skip === "bad_field") return;
+  if (skip === "bad_field" || !sent) return;
 
   // A prompt counts, also when its record adds no tokens.
   const use = { at, model, runId, tokens: tokens ?? NO_TOKENS };

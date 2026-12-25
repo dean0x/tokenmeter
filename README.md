@@ -381,6 +381,7 @@ The folder, file, port and line rules are the same as for Cursor. The files are 
 The first `collect` with a usable folder also runs the backfill for Devin.
 
 Each prompt counts once per UTC date, also if it ended with an error or a limit. A record with an unknown source or outcome does not count.
+If a limit stops Devin before Subswitch sends the prompt, no prompt counts. The limit still shows in `last_limit`.
 The Devin entry in `periods` and `rolling`, and `use_d30` in `limits`, have these fields:
 
 - `prompts` is the number of prompts. `prompts_by_model` splits it by model family.
