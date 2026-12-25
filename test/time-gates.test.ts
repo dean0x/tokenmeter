@@ -140,7 +140,7 @@ for (const count of TASK_COUNTS) {
   });
 }
 
-test("the 25000-line task conversion over 400 days finishes in five seconds", (t) => {
+test("the 25000-line task conversion over 400 days and the history read each finish in five seconds", (t) => {
   const { dataDir } = makeSandbox(t);
   mkdirSync(dataDir, { mode: 0o700 });
   const zone = { offsetMs: () => 0 };
@@ -167,9 +167,13 @@ test("the 25000-line task conversion over 400 days finishes in five seconds", (t
   t.diagnostic(`25000 converted tasks: ${elapsed.toFixed(0)} ms`);
   assert.ok(frozen.ok);
   assert.equal(frozen.value.conversionNote, undefined);
+  const readStart = performance.now();
   const history = loadTaskHistory(dataDir, deps);
+  const readElapsed = performance.now() - readStart;
+  t.diagnostic(`25000 converted tasks read: ${readElapsed.toFixed(0)} ms`);
   assert.ok(history.ok);
   assert.equal(history.value.recent.entries.filter(({ models_from }) => models_from === "days").length, TASK_HISTORY_MAX);
   assert.equal(history.value.archive.entries.filter(({ models_from }) => models_from === "days").length, TASK_HISTORY_TOTAL_MAX);
   assert.ok(elapsed < 5_000, `${elapsed} ms`);
+  assert.ok(readElapsed < 5_000, `history read: ${readElapsed} ms`);
 });
