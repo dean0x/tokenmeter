@@ -27,9 +27,10 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { errorRecord, SCHEMA_ID, type Result } from "../src/core.ts";
 import { collect } from "../src/collect.ts";
-import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
+import { type FsDeps, acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import {
   QUOTA_LATEST_FILE,
   QUOTA_LATEST_REFRESH_MS,
@@ -65,6 +66,7 @@ const MIB = 1024 * KIB;
 const FIXTURES = join(import.meta.dirname, "fixtures");
 const BIN = join(import.meta.dirname, "..", "bin", "tokenmeter.js");
 const CANARY = "CANARY-7f3a9c41";
+const RECORD_URL = pathToFileURL(join(import.meta.dirname, "..", "src", "record.ts")).href;
 const BASE_DEPS: FsDeps = defaultDeps();
 
 const FIVE_RESET_MS = NOW + 2 * HOUR_MS;
@@ -542,6 +544,35 @@ test("writer: a month file below the cap still takes a sample", (t) => {
   const report = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(12.5, FIVE_RESET_MS), null), NOW, BASE_DEPS));
   assert.equal(report.appended, 1);
   assert.ok(statSync(month).size <= QUOTA_MONTH_CAP_BYTES);
+});
+
+test("writer: a cut last line in the month file does not take the next sample with it", (t) => {
+  const w = makeWorld(t);
+  const path = join(w.dir, quotaMonthFile(NOW));
+  writeFileSync(path, '{"p":"claude","w":"we', { mode: 0o600 });
+  const report = must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
+  assert.equal(report.appended, 1);
+  assert.deepEqual(readQuotaSamples(w.dir, ["2026-11"], NOW).map(({ usedPercent }) => usedPercent), [40]);
+});
+
+test("writer: a sample that could not be saved is saved by the next statusline", (t) => {
+  const w = makeWorld(t);
+  const write = (pct: number, at: number) => recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at, BASE_DEPS);
+  must(write(40, NOW));
+  const path = join(w.dir, quotaMonthFile(NOW));
+  chmodSync(path, 0o400);
+  mustFail(write(50, NOW + MINUTE_MS));
+  chmodSync(path, 0o600);
+  must(write(50, NOW + 2 * MINUTE_MS));
+  assert.deepEqual(readQuotaSamples(w.dir, ["2026-11"], NOW + HOUR_MS).map(({ usedPercent }) => usedPercent), [40, 50]);
+});
+
+test("writer: a month file that is not safe to write does not hold back the latest file", (t) => {
+  const w = makeWorld(t);
+  symlinkSync(join(w.sb.root, "elsewhere"), join(w.dir, quotaMonthFile(NOW)));
+  mustFail(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
+  const { week } = readLatestQuota(w.dir, NOW);
+  assert.equal(week.known && week.usedPercent, 40);
 });
 
 test("writer: a damaged or foreign latest file is replaced, not trusted", (t) => {
@@ -1245,6 +1276,32 @@ test("codex latest: a record-only folder keeps the file it had: no Codex section
   assert.deepEqual(Object.keys(latestJson(w)).sort(), ["claude", "version"]);
 });
 
+test("codex latest: a sample that a busy lock kept out of the latest file gets in with the next pass", (t) => {
+  const w = makeWorld(t);
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW - HOUR_MS, 20, WEEK_RESET_MS)], { ...BASE_DEPS, nowMs: () => NOW }));
+  const lock = must(acquireLock(join(w.dir, "quota-latest.lock"), BASE_DEPS));
+  const busy = must(storeCodexQuota(w.dir, [mk("codex", "week", NOW, 85, WEEK_RESET_MS)], { ...BASE_DEPS, nowMs: () => NOW }));
+  assert.deepEqual([busy.appended, busy.latestWritten], [1, false]);
+  releaseLock(lock, BASE_DEPS);
+  assert.equal(observed(w, "week")?.usedPercent, 20);
+
+  // The position in the log is past the row, so the next pass brings no sample.
+  const later = { ...BASE_DEPS, nowMs: () => NOW + MINUTE_MS };
+  assert.equal(must(storeCodexQuota(w.dir, [], later)).latestWritten, true);
+  assert.equal(observed(w, "week")?.usedPercent, 85);
+  assert.equal(must(storeCodexQuota(w.dir, [], later)).latestWritten, false, "only once");
+});
+
+test("codex latest: an older sample of the month file does not replace a later reading", (t) => {
+  const w = makeWorld(t);
+  const deps = { ...BASE_DEPS, nowMs: () => NOW };
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW - 2 * HOUR_MS, 80, WEEK_RESET_MS)], deps));
+  must(storeAppServerReading(w.dir, [{ ...mk("codex", "week", NOW - HOUR_MS, 70, WEEK_RESET_MS), reached: false }], deps));
+  must(storeCodexQuota(w.dir, [mk("codex", "week", NOW, 72, WEEK_RESET_MS)], deps));
+  assert.equal(must(storeCodexQuota(w.dir, [], deps)).latestWritten, false);
+  assert.equal(observed(w, "week")?.usedPercent, 72);
+});
+
 test("codex latest: a damaged latest file is replaced, not trusted", (t) => {
   const w = makeWorld(t);
   writeLatest(w, "{not json");
@@ -1621,6 +1678,51 @@ test("record: a slow reader gets every byte in order (backpressure)", async (t) 
   await done;
   assert.ok(Buffer.concat(out).equals(total), "output differs from input");
   assert.ok(paused > 0, "stdin was never paused for the slow reader");
+});
+
+test("record: with no home folder for the user, the input still passes through", async (t) => {
+  const { sb } = makeWorld(t);
+  const script = sb.path("no-home.mjs");
+  writeFileSync(script, `
+import os from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+os.homedir = () => { throw new Error("no home"); };
+syncBuiltinESMExports();
+const { recordMain } = await import(${JSON.stringify(RECORD_URL)});
+await recordMain();
+`);
+  const text = realStatus();
+  const run = await runBin([script], text, sb.env, process.execPath);
+  assert.equal(run.stdout.toString("utf8"), text);
+  assert.deepEqual([run.code, run.stderr], [0, ""]);
+  assert.equal(sampleFiles(sb.dataDir).length, 1, "the data folder of the env still takes the quota");
+});
+
+test("record: the next command in a pipe sees the end of input before the store work is done", async (t) => {
+  const { sb } = makeWorld(t);
+  const script = sb.path("slow-store.mjs");
+  const [copy, seen, late] = [sb.path("copy"), sb.path("end-seen"), sb.path("late")];
+  // The store work reads the clock first. This clock waits for the reader, for 5 s at most.
+  writeFileSync(script, `
+import { existsSync, writeFileSync } from "node:fs";
+import { processIo, runRecord } from ${JSON.stringify(RECORD_URL)};
+const cell = new Int32Array(new SharedArrayBuffer(4));
+const io = processIo();
+await runRecord({ ...io, deps: { ...io.deps, nowMs: () => {
+  for (let i = 0; i < 100 && !existsSync(${JSON.stringify(seen)}); i += 1) Atomics.wait(cell, 0, 0, 50);
+  if (!existsSync(${JSON.stringify(seen)})) writeFileSync(${JSON.stringify(late)}, "");
+  return Date.now();
+} } });
+`);
+  // Node gives a child a socket. Only a shell gives it a pipe, as in a statusline command.
+  const line = sb.path("pipe.sh");
+  writeFileSync(line, '"$1" "$2" | { cat > "$3"; : > "$4"; }\n');
+  const text = realStatus();
+  const run = await runBin([line, process.execPath, script, copy, seen], text, sb.env, "/bin/sh");
+  assert.deepEqual([run.code, run.stderr], [0, ""]);
+  assert.equal(existsSync(late), false, "stdout ended only after the store work");
+  assert.equal(readText(copy), text);
+  assert.equal(sampleFiles(sb.dataDir).length, 1);
 });
 
 test("record: a broken output does not stop the read, throw or hang", { timeout: 10_000 }, async (t) => {

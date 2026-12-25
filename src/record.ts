@@ -12,6 +12,7 @@
 // stored. The deadline stops the store work between its steps; it never stops
 // the copy. A file call that blocks is not interrupted by it.
 
+import { closeSync } from "node:fs";
 import { homedir } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { type FsDeps, attemptFs, defaultDeps, prepareDataDir, resolveDataDirPath } from "./fsafe.ts";
@@ -23,6 +24,8 @@ export const RECORD_DEADLINE_MS = 1500;
 export interface RecordIo {
   readonly stdin: Readable;
   readonly stdout: Writable;
+  // Closes the output for the next command. The end of a Node stdout leaves a pipe open.
+  readonly closeOutput?: () => void;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly platform: string;
   readonly homeDir: string;
@@ -110,9 +113,13 @@ export function runRecord(io: RecordIo): Promise<void> {
         store();
         return;
       }
+      const closeAndStore = (): void => {
+        if (!stored) attemptFs(() => io.closeOutput?.());
+        store();
+      };
       const ended = attemptFs(() => {
-        io.stdout.once("close", store);
-        io.stdout.end(store);
+        io.stdout.once("close", closeAndStore);
+        io.stdout.end(closeAndStore);
       });
       if (!ended.ok) store();
     };
@@ -128,15 +135,18 @@ export function runRecord(io: RecordIo): Promise<void> {
   });
 }
 
-// Real streams, env and clock. Null when the process streams are not usable.
+// Real streams, env and clock. Null when the process streams are not usable. With no
+// home folder for the user, only a data folder that the env names can take the quota.
 export function processIo(): RecordIo | null {
+  const home = attemptFs(() => homedir());
   const io = attemptFs(
     (): RecordIo => ({
       stdin: process.stdin,
       stdout: process.stdout,
+      closeOutput: () => closeSync(process.stdout.fd),
       env: process.env,
       platform: process.platform,
-      homeDir: homedir(),
+      homeDir: home.ok ? home.value : "",
       deps: defaultDeps(),
       deadlineMs: RECORD_DEADLINE_MS,
     }),
