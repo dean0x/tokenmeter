@@ -3668,9 +3668,9 @@ test("a row that a session writes during the scan keeps its task open", async (t
 test("a Gemini estimate leaves out a finished task that an open session overlaps", async (t) => {
   const w = makeWorld(t);
   assert.equal((await cli(w, ["config", "gemini_limits", "on"])).code, 0);
-  const starts = [300, 240, 180, 120, 45].map((minutes) => NOW - minutes * MINUTE_MS);
-  seedMadeHistory(w, starts.map((start) => JSON.stringify({ version: 2, label: `made:${start.toString(36)}`, start,
-    end: start + 15 * MINUTE_MS, tags: { made: "1" }, shared: false, claude: [100, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0], features: {} })));
+  const starts = [450, 390, 330, 270, 150].map((minutes) => NOW - minutes * MINUTE_MS);
+  starts.forEach((start, i) => put(claudeFile(w, `done-${i}`),
+    sessionLine(`${i}-a`, start) + sessionLine(`${i}-b`, start + 15 * MINUTE_MS)));
   const sample = (at: number, pct: number) => {
     const week = { ...PROVIDER_WINDOW, pct, at, resets_at: NOW + 3 * 24 * HOUR_MS };
     const wrote = writeProviderLimits(dataDir(w), { gemini: { good_at: at, windows: [week] } }, { ...DEPS, nowMs: () => at });
@@ -3687,10 +3687,10 @@ test("a Gemini estimate leaves out a finished task that an open session overlaps
     assert.equal(run.code, 0, run.text);
     return run.env.data.estimates[0];
   };
-  await collectOk(w);
-  assert.partialDeepStrictEqual(await estimate(), { basis: "pct_delta", n: 5 });
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 5);
+  assert.partialDeepStrictEqual(await estimate(), { basis: "pct_delta", n: 5 }, "right after the pass that finished them");
 
-  put(claudeFile(w, "open"), sessionLine("a", NOW - 50 * MINUTE_MS) + sessionLine("b", NOW - 10 * MINUTE_MS));
+  put(claudeFile(w, "open"), [140, 85, 30].map((minutes) => sessionLine(`open-${minutes}`, NOW - minutes * MINUTE_MS)).join(""));
   await collectOk(w);
   assert.partialDeepStrictEqual(await estimate(), { basis: "none", reason: "few_tasks", n: 4 });
 });

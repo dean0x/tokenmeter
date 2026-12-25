@@ -292,6 +292,9 @@ interface Finder {
   readonly refused: Set<SubswitchRoute>;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
   readonly incomplete: Set<ScanSource>;
+  // True inside the Codex folders from before the horizon. Few of them hold new rows, so
+  // one that cannot be read does not make the listing incomplete.
+  inOldFolder: boolean;
   // Logs the walk could not inspect, apart from the normal scan deadline.
   readonly unavailable: Set<ScanSource>;
   // True when the walk of a provider ended early, at the file cap or at the deadline.
@@ -373,6 +376,7 @@ function isInside(realRoot: string, path: string): boolean {
 }
 
 function markUnavailable(finder: Finder, provider: ScanSource): void {
+  if (finder.inOldFolder) return;
   finder.incomplete.add(provider);
   finder.unavailable.add(provider);
 }
@@ -528,21 +532,28 @@ function findClaudeTop(finder: Finder, realRoot: string): void {
 // before the horizon is taken by its file time. The first day of the horizon has one
 // day of slack. The newest folders come first: a cut walk misses only the oldest.
 function findCodex(finder: Finder, realRoot: string): void {
+  walkCodexDays(finder, realRoot);
+  finder.inOldFolder = false;
+}
+
+function walkCodexDays(finder: Finder, realRoot: string): void {
   const floorStamp = dayStampOf(finder.horizonMs - DAY_MS);
   for (const year of descendingNames(finder, realRoot, FOUR_DIGITS)) {
     if (finder.halted.has("codex")) return;
+    finder.inOldFolder = Number(`${year}1231`) < floorStamp;
     const yearPath = join(realRoot, year);
     if (!enterFolder(finder, "codex", realRoot, yearPath)) continue;
     for (const month of descendingNames(finder, yearPath, TWO_DIGITS)) {
       if (finder.halted.has("codex")) return;
+      finder.inOldFolder = Number(`${year}${month}31`) < floorStamp;
       const monthPath = join(yearPath, month);
       if (!enterFolder(finder, "codex", realRoot, monthPath)) continue;
       for (const day of descendingNames(finder, monthPath, TWO_DIGITS)) {
         if (finder.halted.has("codex")) return;
+        finder.inOldFolder = Number(`${year}${month}${day}`) < floorStamp;
         const dayPath = join(monthPath, day);
         if (!enterFolder(finder, "codex", realRoot, dayPath)) continue;
-        const checkAge = Number(`${year}${month}${day}`) < floorStamp;
-        addFolderFiles(finder, { provider: "codex" }, dayPath, (name) => CODEX_FILE.test(name), checkAge);
+        addFolderFiles(finder, { provider: "codex" }, dayPath, (name) => CODEX_FILE.test(name), finder.inOldFolder);
       }
     }
   }
@@ -710,6 +721,7 @@ function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clo
     routeUnreadable: 0,
     refused: new Set(),
     incomplete: new Set(),
+    inOldFolder: false,
     unavailable: new Set(),
     halted: new Set(),
   };

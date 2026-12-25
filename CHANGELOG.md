@@ -5,6 +5,7 @@
 - A Codex session that you continue in a later month counts again. Before, `collect` skipped its new tokens if the session began before the store horizon.
   The next `collect` adds the missed tokens from 7 days before the start of the current month. Older missed tokens do not come back.
 - If the clock is wrong for one `collect` and shows the next month, tokens and session tasks do not count twice.
+  A Codex row without a running total is an exception.
   For this, the data folder keeps the dedupe files for one more month.
 - If two `collect` passes read the files of one session, the early work of the session is no longer missing from the tasks.
 - A session task no longer finishes too early when the session writes during a `collect`.

@@ -1851,6 +1851,21 @@ test("a Codex session that goes on into a new month still counts, from its old d
   assert.equal(ledgerOffset(w, path), statSync(path).size, "the saved position stays");
 });
 
+test("a Codex day folder from before the horizon that cannot be read does not make the scan incomplete", (t) => {
+  const w = makeWorld(t);
+  put(codexFile(w, "today"), codexMeta("2026-11-03T08:00:00.000Z", "s", "/w") + codexTurn("2026-11-03T08:00:01.000Z", "gpt-5-codex")
+    + codexEvent({ at: "2026-11-03T08:01:00.000Z", n: 1 }));
+  const old = dirname(codexFile(w, "old", "2024/01/05"));
+  mkdirSync(old, { recursive: true });
+  chmodSync(old, 0o000);
+  try {
+    const report = passOk(w, { made: { ...MADE, repo: null } });
+    assert.deepEqual([report.made?.complete, report.backfill.cut, report.rows.counted], [true, false, 1]);
+  } finally {
+    chmodSync(old, 0o700);
+  }
+});
+
 test("a deadline cuts the oldest Codex day folders, not the newest", (t) => {
   const w = makeWorld(t);
   for (const day of ["2025/12/31", "2026/09/30", "2026/11/02"]) {

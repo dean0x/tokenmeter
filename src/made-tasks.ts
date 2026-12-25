@@ -473,6 +473,16 @@ function labelOf(record: MadeRecord, used: ReadonlySet<string>, history: Readonl
   return null;
 }
 
+// The windows of the saved spans for a reader that needs only their names and times:
+// each folder digest stands for its folder key. The pass that finishes a task saves it
+// to the history only, so the frozen marks come from the history first.
+export function sessionWindows(
+  records: readonly MadeRecord[], nowMs: number, history: ReadonlySet<string>,
+): readonly TaskWindow[] {
+  const digests = new Map(records.flatMap(({ folders }) => folders.map(({ key }): [string, string] => [key, key])));
+  return madeWindows(reconcileFrozen(records, history), digests, nowMs, history).entries.map(({ window }) => window);
+}
+
 // Frozen entries still split bucket costs. Only unfrozen entries can freeze.
 export function madeWindows(
   records: readonly MadeRecord[], folders: ReadonlyMap<string, string>, nowMs: number,

@@ -252,7 +252,8 @@ If a bucket file in the store horizon exceeds this cap, `collect` stops with `st
 The normal scan can resume when that month leaves the horizon. It cannot recover rows from logs that no longer exist.
 
 The store checks at most 1,000 names in the data folder.
-`collect` keeps the dedupe files of the store horizon and of the month before it. Then a wrong clock for one pass does not make rows count twice.
+`collect` keeps the dedupe files of the store horizon and of the month before it. Then rows do not count twice if the clock shows the next month for one pass.
+A Codex row without a running total is an exception.
 The ten-year size test uses 3 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 347 names.
 
 ## Error and empty states
@@ -1385,7 +1386,7 @@ Set the command to this, with your own command in place of the placeholder:
 ```
 
 `record` copies stdin to stdout at once, byte for byte, and ends stdout at the end of stdin.
-Your command sees the same input as before.
+Your command sees the same input as before. The pipe closes when `record` exits.
 Then `record` stores the rate limits. It prints nothing of its own and always exits 0.
 The `|| cat` part runs only when the shell cannot start `record`. Then `cat` passes the input on.
 Use the full path of the script if `tokenmeter` is not on the PATH of Claude Code.

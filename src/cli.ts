@@ -84,7 +84,7 @@ import {
   resolveDataDirPath,
 } from "./fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
-import { type MadeRead, type MadeWindows, loadMadeRecords, madeWindows } from "./made-tasks.ts";
+import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
@@ -490,13 +490,6 @@ function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> 
   return folders;
 }
 
-function sessionWindows(
-  saved: MadeRead | null, rows: readonly BucketRow[], nowMs: number, madeIds: ReadonlySet<string>,
-): MadeWindows {
-  return saved?.state === "ready" && saved.records.length > 0
-    ? madeWindows(saved.records, folderDigests(rows), nowMs, madeIds) : { entries: [], skipped: 0 };
-}
-
 function buildPublication(
   ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, scanMs, nowMs }: PublicationInput,
 ): Result<Publication, ErrorRecord> {
@@ -505,7 +498,8 @@ function buildPublication(
   const rows = loadBucketRows(dataDir, nowMs, deps);
   if (!rows.ok) return err(stopOn(dataDir, rows.error, deps));
   const saved = madeIds !== null && report.made?.refused === 0 ? loadMadeRecords(dataDir, deps) : null;
-  const made = sessionWindows(saved, rows.value, scanMs, madeIds ?? new Set());
+  const made = madeIds !== null && saved?.state === "ready" && saved.records.length > 0
+    ? madeWindows(saved.records, folderDigests(rows.value), scanMs, madeIds) : { entries: [], skipped: 0 };
   const extraWindows = made.entries.map(({ window }) => window);
   const attributionOnly = new Set(made.entries.filter(({ record }) => record.frozen).map(({ window }) => window));
   const complete = report.backlogBytes === 0;
@@ -768,13 +762,11 @@ async function tasksSyncCommand(ctx: Ctx, source?: string): Promise<Result<unkno
 // The windows that `collect` knows: the synced ones, or the session tasks.
 function knownWindows(
   dataDir: string, tasks: StoredTasks, history: TaskHistory, nowMs: number, deps: FsDeps,
-): Result<readonly TaskWindow[], ErrorRecord> {
+): readonly TaskWindow[] {
   const mode = madeModeOf(tasks, history);
-  if (mode.mode === "clear") return ok(tasks.windows);
-  const rows = loadBucketRows(dataDir, nowMs, deps);
-  if (!rows.ok) return err(errorRecord(rows.error.code));
-  const made = sessionWindows(loadMadeRecords(dataDir, deps), rows.value, nowMs, mode.frozen ?? new Set());
-  return ok(made.entries.map(({ window }) => window));
+  if (mode.mode === "clear") return tasks.windows;
+  const saved = loadMadeRecords(dataDir, deps);
+  return saved.state === "ready" ? sessionWindows(saved.records, nowMs, mode.frozen ?? new Set()) : [];
 }
 
 async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {
@@ -798,9 +790,8 @@ async function estimateCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> 
   const tasks = loadTaskWindows(dataDir, deps);
   if (!tasks.ok) return err(errorRecord(tasks.error.code));
   const windows = knownWindows(dataDir, tasks.value, history.value, nowMs, deps);
-  if (!windows.ok) return windows;
   const providers = providerLimitInputs(dataDir, deps);
-  const context = taskEstimateContext({ nowMs, history: history.value.entries, usage: attribute(windows.value, []),
+  const context = taskEstimateContext({ nowMs, history: history.value.entries, usage: attribute(windows, []),
     providers, providerSamples: readTaskSamples(dataDir, providers, nowMs, deps) });
   return ok({ ...head, estimates: otherEstimates(subscription, items, context).map((row) => ({ ...row, main: true })) });
 }

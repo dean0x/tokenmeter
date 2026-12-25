@@ -563,6 +563,14 @@ function planWindow(input: StatuslineWindow, old: StoredValue | null, nowMs: num
   };
 }
 
+const PASSING_ERRORS: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EIO", "EMFILE", "ENFILE", "EAGAIN", "EINTR"]);
+
+// True for a short write, a full disk and the like. A file that is not safe or not
+// writable stays so until a person repairs it.
+function canPass({ code, sys }: FsError): boolean {
+  return code === "io_error" && (sys === null || PASSING_ERRORS.has(sys));
+}
+
 // The record side. `quota` is a parsed statusline; `nowMs` is the sample time.
 export function recordStatuslineQuota(
   dataDir: string,
@@ -583,10 +591,10 @@ export function recordStatuslineQuota(
       if (plan.write) write = true;
     }
 
-    // The latest file says which numbers are saved. After a failed append it stays, so
-    // that the next statusline tries again. A file that is not safe gets no better.
+    // The latest file says which numbers are saved. After an append that can work later
+    // it stays, so that the next statusline tries again.
     const appended = appendSamples(dataDir, fresh, deps);
-    if (!appended.ok && appended.error.code !== "unsafe_file") return appended;
+    if (!appended.ok && canPass(appended.error)) return appended;
     const latest = write ? writeLatest(dataDir, next, valuesOf(stored.codex), deps) : ok(null);
     if (!appended.ok) return appended;
     if (!latest.ok) return latest;
@@ -731,16 +739,17 @@ function storeCodexSamples(
   return ok({ appended: count, skipped: samples.length - count - full, full, latestWritten: latest.value });
 }
 
-// The rollout samples of one collect or refresh pass.
+// The rollout samples of one collect or refresh pass. The missed samples go first: a
+// later, lower copy in this pass would hide them. A failure there does not stop the pass.
 export function storeCodexQuota(
   dataDir: string,
   samples: readonly RolloutQuotaSample[],
   deps: FsDeps = defaultDeps(),
 ): Result<QuotaWriteReport, FsError> {
+  const missed = refreshCodexLatest(dataDir, missedCodexSamples(dataDir, deps), "rollouts", deps);
   const stored = storeCodexSamples(dataDir, samples, "rollouts", deps);
   if (!stored.ok) return stored;
-  const missed = refreshCodexLatest(dataDir, missedCodexSamples(dataDir, deps), "rollouts", deps);
-  return missed.ok ? ok({ ...stored.value, latestWritten: stored.value.latestWritten || missed.value }) : missed;
+  return ok({ ...stored.value, latestWritten: stored.value.latestWritten || (missed.ok && missed.value) });
 }
 
 // The parsed windows from one app-server reply.
