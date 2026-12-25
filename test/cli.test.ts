@@ -5312,6 +5312,25 @@ test("statusline line: token counts are short, and the age uses minutes, hours o
   }
 });
 
+for (const [weighted, text] of [
+  [999.49, "999"],
+  [999.5, "1k"],
+  [999_499, "999k"],
+  [999_500, "1M"],
+  [999_999, "1M"],
+  [999_499_999, "999M"],
+  [999_500_000, "1B"],
+  [999_000_000_000, "999B"],
+  [999_000_000_001, ">999B"],
+] as const) {
+  test(`statusline line: shows ${weighted} tokens as ${text}`, () => {
+    const line = renderStatusline({
+      nowMs: NOW, week: { known: false, reason: "missing" }, today: { weighted, writtenAt: NOW },
+    });
+    assert.equal(line, `Claude wk ? | today ${text}, <1m ago`);
+  });
+}
+
 test("statusline line: the worst case is plain ASCII and at most 80 characters", () => {
   const extreme = renderStatusline({
     nowMs: NOW,
