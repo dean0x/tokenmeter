@@ -33,6 +33,7 @@ import { join } from "node:path";
 import {
   EARLIEST_TIME_MS,
   FUTURE_SLACK_MS,
+  QUOTA_MAX_AHEAD_MS,
   type QuotaPoint,
   type Result,
   type TranscriptId,

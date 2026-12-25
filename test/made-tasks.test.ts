@@ -162,6 +162,36 @@ test("a saved start stays fixed and its last time does not move back", () => {
   assert.equal(initial[0]?.last, START + 10);
 });
 
+test("rows long before a saved span open their own span, and nearer rows count as one skipped span", () => {
+  const saved = [record({ start: START + 6 * G, last: START + 7 * G })];
+  const late = START + 9 * G;
+  const run = (minutes: readonly number[]) => {
+    const cap = captureMadeTasks(saved, late);
+    for (const minute of minutes) cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: START + minute * MINUTE });
+    return cap.finish();
+  };
+  const far = run([0, 60, 120, 180]);
+  assert.deepEqual(far.records.map(({ start, last }) => [start, last]), [[START, START + 3 * G], [START + 6 * G, START + 7 * G]]);
+  assert.deepEqual([far.added, far.skipped], [1, 0]);
+
+  const near = run([330, 340, 350]);
+  assert.deepEqual(near.records, saved);
+  assert.deepEqual([near.added, near.skipped], [0, 1]);
+});
+
+test("a span over the limit of its session counts once, not once for each row", () => {
+  const cap = captureMadeTasks([], NOW);
+  const first = horizonStartMs(NOW);
+  // 64 spans fit. Two more do not, and each has several rows.
+  for (let i = 0; i < 66; i += 1) {
+    for (let row = 0; row < (i < 64 ? 1 : 50); row += 1) {
+      cap.capture({ key: KEY, folderKey: FOLDER_KEY, at: first + i * 2 * G + row * MINUTE });
+    }
+  }
+  const { records, skipped } = cap.finish();
+  assert.deepEqual([records.length, skipped], [64, 2]);
+});
+
 test("with no repo lookup a new span does not reuse the saved repo when the cwd is absent", () => {
   const saved = record({ repo: "fixture-repo" });
   const second = START + 2 * G;

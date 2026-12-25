@@ -175,11 +175,25 @@ interface Session {
   readonly active: Span[];
   // Spans that take no row: the frozen ones, and those that an unreadable history may hold.
   readonly settled: MadeRecord[];
+  // The times of the spans that this pass did not take.
+  readonly refused: { first: number; last: number }[];
   readonly knownRepos: Map<string, string>;
 }
 
 function sessionOf(): Session {
-  return { active: [], settled: [], knownRepos: new Map() };
+  return { active: [], settled: [], refused: [], knownRepos: new Map() };
+}
+
+// True when the row starts a refused span. Its other rows only widen the span.
+function opensRefused({ refused }: Session, at: number): boolean {
+  const span = refused.findLast(({ first, last }) => at >= first - GAP && at <= last + GAP);
+  if (span === undefined) {
+    refused.push({ first: at, last: at });
+    return true;
+  }
+  span.first = Math.min(span.first, at);
+  span.last = Math.max(span.last, at);
+  return false;
 }
 
 class FolderBudget {
@@ -369,6 +383,10 @@ export function captureMadeTasks(
   const { sessions, expired } = savedSessions(records, nowMs, history, budget, heldFrom);
   let opened = 0;
   let skipped = expired;
+  const refuse = (key: string, session: Session, at: number): void => {
+    sessions.set(key, session);
+    if (opensRefused(session, at)) skipped += 1;
+  };
   return {
     capture({ key, folderKey, at, cwd }, readCwd) {
       if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok ||
@@ -390,14 +408,18 @@ export function captureMadeTasks(
       const index = prevIndex + 1;
       const next = active[index];
       const nearHeld = settled.some((span) => !span.frozen && span.start <= at && at - span.last <= GAP);
-      if (next?.saved && !nearHeld) return;
+      // A saved start cannot move back, so a row close before it has no span to go to.
+      if (next?.saved && !nearHeld && next.record.start - at <= GAP) {
+        refuse(key, session, at);
+        return;
+      }
       if (settled.some(({ start }) => start === at)) return;
       if (next !== undefined && !next.saved && next.record.start - at <= GAP) {
         active[index] = budget.add({ ...next, record: { ...next.record, start: at } }, folder, at, findRepo);
         return;
       }
       if (opened >= MADE_RECORDS_MAX || active.length + settled.length >= RECORDS_PER_KEY) {
-        skipped += 1;
+        refuse(key, session, at);
         return;
       }
       const repo = findRepo();
