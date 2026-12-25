@@ -128,7 +128,7 @@ A task sync can also write one warning line to stderr for a folder collision. Se
 
 Use `collect --min-age <seconds>` to skip a recent collect. Specify a nonnegative whole number of seconds.
 `collect` checks the last collect time after it takes the store lock.
-It runs if the last collect is older than that age, the time is missing or invalid, or the snapshot is stopped.
+It runs if the last collect is too old, its time is missing or invalid, the snapshot is stopped, or its price rule differs.
 Otherwise it exits 0 with `data.skipped: true` and does not change the stored data.
 If another process holds the store lock, `collect` reports `lock_held` instead.
 
@@ -198,9 +198,12 @@ It also has the repo folder name or `null`, and a `frozen` mark that is `true` a
 Each span has 1 to 16 folder entries. Each entry has a folder key digest and the first and last row times for that folder.
 The file can also hold one time, `heldFrom`, from the first `collect` that could not read the history.
 `tasks.jsonl` holds up to 5,000 finished tasks. `tasks-archive.jsonl` holds older finished tasks in the same format.
-Both files hold synced tasks and tasks from sessions. Each task has a label, tags, times, token counts and features.
+Both files hold synced tasks and tasks from sessions. Each task has a label, tags, times, raw token counts and features.
+An optional `models` field holds the raw counts by Claude or Codex model family.
 Tags can include the saved repo name. For tasks from sessions, neither file stores the log path or session ID.
 Only the newest 20,000 tasks count across both files. See [Task history limits](#task-history-limits).
+`tasks-old-prices.jsonl` and `tasks-archive-old-prices.jsonl` are private copies from before a price conversion.
+See [How to use an older tokenmeter](#how-to-use-an-older-tokenmeter) for restore steps.
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
 `status.json` stores Codex raw log totals for today, the week, the month and each UTC date in `codex_raw`.
@@ -223,6 +226,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](#tasks-fr
 | `made-tasks.json` | 2 MiB | JSON wrapper plus up to 4,096 session spans, and up to 7,168 folder entries beyond the first of each span. |
 | `tasks.jsonl` | 16 MiB | Up to 5,000 history lines, with one newline per entry. |
 | `tasks-archive.jsonl` | 48 MiB | Up to 20,000 history lines, with one newline per entry. |
+| `tasks-old-prices.jsonl` and `tasks-archive-old-prices.jsonl` | 64 MiB together | One copy of each history file, with the same limits as the original. |
 | `status.json` | 1 MiB | Snapshot fields and report, with up to 200 model families. It has no period lists, rolling windows or limits list. |
 | `days.json` | 8 MiB | JSON wrapper, route marks and up to 800 day rows. The size test fits 40 models, all route totals and 16 Devin prompt counts per day. |
 | `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](#the-periods-of-status-and-usage). |
@@ -255,6 +259,7 @@ The store checks at most 1,000 names in the data folder.
 `collect` keeps the dedupe files of the store horizon and of the month before it. Then rows do not count twice if the clock shows the next month for one pass.
 A Codex row without a running total is an exception.
 The ten-year size test uses 3 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 347 names.
+The two price copies can add two names.
 
 ## Error and empty states
 
@@ -316,8 +321,29 @@ If the sample is in the first 3 percent of the window, the forecast is `null`.
 `runs_out_at` is `null` if the forecast does not reach the limit by the reset.
 
 A token count has five columns: input, cache write (5 minutes), cache write (1 hour), cache read and output.
-A weighted count adds them with the weights 1, 1.25, 2, 0.1 and 5.
-A message that appears twice in the logs counts once.
+A raw total adds these columns without weights. A message that appears twice in the logs counts once.
+
+### Model prices
+
+For Claude and Codex, `weighted` applies the listed price of each model to each token column.
+One million weighted tokens represent 4 USD on Claude or 50 credits on Codex. These units do not change with the price table.
+Claude cache writes cost 1.25 times the model input price for 5 minutes and 2 times that price for 1 hour.
+Codex cache writes use the model input price. Other routes keep the five weights 1, 1.25, 2, 0.1 and 5.
+
+In our data, Claude weighted counts fall by about a third. The latest Opus cache reads get half the previous weight.
+Sonnet and Haiku also cost less than Opus. The change depends on which models you use.
+Raw counts do not change, but finished tasks can show a different percent of the week.
+
+The price table ships with tokenmeter. It does not fetch prices. Fast mode and long Haiku prompts use the standard rates.
+If a model is not listed, tokenmeter uses the latest listed version in its line that is not newer than the model.
+If it finds none, it uses the oldest in that line. If the model gives no version, it uses the latest.
+If the line or model is unknown, it uses the route reference price: Opus 5.6 for Claude, or GPT-6.2 Sol for Codex.
+The same reference applies to tokens without a saved model.
+
+The Codex rate card is not proven to match the week limit. Sums of weighted Claude and Codex tokens only set an order.
+USD and credits do not have a common unit. A price table change also changes weighted totals for past periods.
+
+### Proxy and Codex cache counts
 
 A local proxy can record replies from other models, such as Kimi, Together or Gemini, in a Claude log.
 An assistant row with a valid `requestId` counts as Claude, even if its model starts with `gpt-`.
@@ -331,7 +357,7 @@ It skips IDs that start with `msg_devin_` as `devin_route`. The Devin usage log 
 
 Within the store horizon, a proxy reply counts once across adjacent UTC dates. The earliest slot and the largest output apply.
 A copy two or more UTC dates after the earliest row can count again.
-All routes use the same token weights. If a proxy reports cache reads as input, those tokens get weight 1 instead of 0.1.
+If a proxy reports cache reads as input, tokenmeter prices those tokens as input.
 For proxy replies that count as Codex, this can affect task shares and Codex calibration.
 
 A Codex event can state a cache write in `cache_write_input_tokens`.
@@ -341,8 +367,8 @@ A missing value counts as 0.
 A value that is not a valid token count also counts as 0.
 Then `collect` counts the event in `codex_cache_invalid`, and the event stays.
 Codex rollout events have no 1-hour cache write. That column is 0 for these events.
-A Claude-format Codex reply can report a 1-hour cache write. These tokens count with weight 2.
-A Codex row that `collect` stored before this rule keeps its old split. tokenmeter does not count it again.
+A Claude-format Codex reply can report a 1-hour cache write. These tokens use the Codex model input price.
+A Codex row that predates the cache write split keeps its raw columns. tokenmeter does not count it again.
 
 ### Cursor through subswitch
 
@@ -553,7 +579,7 @@ It saves no path, branch, remote address or session ID for this lookup.
 - On macOS, a scheduled `collect` can cause a permission prompt. If macOS blocks the lookup, the task gets no repo name.
 
 `made-tasks.json` keeps the name in `repo`.
-`tasks.jsonl`, `tasks-archive.jsonl` and `status.json` keep it in `tags.repo`.
+`tasks.jsonl`, `tasks-archive.jsonl` and `status.json` keep it in `tags.repo`. The two price copies can also hold it.
 A made label can also hold the first 40 characters of the name.
 If a project range wins, `status.json` and `estimates-YYYY-MM.jsonl` can keep it in `basis_project`.
 `status`, `usage` and `tasks` print the task tag and label.
@@ -563,7 +589,7 @@ The name stays on this machine. No tokenmeter command sends it out. A tool that 
 Run `tokenmeter config repo_tags off` to stop repo tags on new session spans.
 `off` does not remove names that tokenmeter saved before.
 To remove them, stop any scheduled `collect`. Let any current pass finish.
-Move `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `status.json` and all `estimates-YYYY-MM.jsonl` files out of the data folder.
+Move `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `tasks-old-prices.jsonl`, `tasks-archive-old-prices.jsonl`, `status.json` and all `estimates-YYYY-MM.jsonl` files out of the data folder.
 You lose saved session spans, all finished task history and the past ranges for the self-check.
 Run `collect` again to rebuild the snapshot. Token counts stay in the data folder.
 
@@ -575,6 +601,8 @@ Run `collect` again to rebuild the snapshot. Token counts stay in the data folde
 - `made_incomplete`: tasks that finished after the 24-hour wait while a Claude or Codex scan was not complete.
 - `made_store_refused`: the session store was damaged, newer or over a size limit.
 - `tasks_archive_refused`: 1 if `collect` could not read `tasks-archive.jsonl`, otherwise 0. Old snapshots without this field read as 0.
+- `tasks_unpriced`: finished tasks that count in history and still lack a model split for some Claude or Codex use.
+  An empty split counts as present. Old snapshots without this field read as 0.
 - `repo_found`: lookups that found a name, including cache hits.
 - `repo_none`: lookups that found no usable repo.
 - `repo_refused`: lookups that did not pass a check.
@@ -852,12 +880,27 @@ A made task can freeze after more than 1 hour without a new row. It also needs a
 If that scan has no backlog but is not complete, the task waits up to 24 hours after it closes. Then it freezes with the tokens that tokenmeter could read.
 Rows that become readable after that can start a new task. Kimi and Cursor logs never delay a made task.
 A made task that has not frozen stays until its last row is before the UTC month that holds the start of the horizon.
-The history keeps the totals and the features that the task had at that time.
-A frozen row keeps its stored values. Tasks that froze before the update keep their old totals.
+The history keeps the raw totals, model counts that fit, and features of the task at that time.
+Invalid model data is ignored. Invalid raw totals still make the file unreadable.
+Each read uses the current price table. It does not change the raw totals.
 If a late session shares a slot with a frozen session, its saved cost cannot include tokens that already froze.
 The freeze waits until the one-time re-read is complete.
-A feature that you send after the freeze does not reach the frozen task.
-There is no command to cost a frozen row again, and no command to unfreeze it.
+A feature that you send after the freeze does not reach the frozen task. There is no command to unfreeze it.
+
+#### Price conversion of old tasks
+
+When the scan permits conversion, `collect` uses the mix of models from the local days of each task.
+It updates a Claude or Codex route only if it lacks a valid split and the saved days give a named model.
+It adds `models_from: "days"` to that task. The day mix is an estimate, not the models known to have run for the task.
+Tasks outside the 400-day store, or without a usable day mix, keep the reference rates until a split is available.
+A pass with a scan backlog or an incomplete session scan does not convert history. An unreadable archive stays unchanged.
+
+Before conversion writes either history file, `collect` makes a mode 0600 copy of each existing history file it will write.
+It does not replace a copy. The data folder must support hard links.
+If it cannot make or use the copies, it skips the conversion and adds a `note`. An ordinary freeze can still proceed.
+A failed conversion write can add a `note` that the pass used the history on disk.
+If a pass stops after a partial write, the next eligible pass tries the routes that still lack a split.
+Tokenmeter does not read the contents of the copies. You can move or delete them.
 
 ### Task history limits
 
@@ -901,7 +944,7 @@ If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not 
    echo "$work"
    ```
 
-3. Edit a copy. Each line must contain one JSON object. Restore each damaged line from a backup or remove it. If you do not know which line is damaged, save the copy unchanged. Step 4 shows its number.
+3. Edit a copy. Each line must contain one JSON object. Restore each damaged line from a backup or remove it. You can use `tasks-archive-old-prices.jsonl` as a source for those lines. Do not put it over the current archive. If you do not know which line is damaged, save the copy unchanged. Step 4 shows its number.
 
    ```sh
    cp "$work/original.jsonl" "$work/repaired.jsonl"
@@ -955,7 +998,7 @@ If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not 
 
 ### The estimate log and the self-check
 
-`collect` keeps a log of the ranges that it showed. The self-check compares these ranges with the real cost of the finished tasks.
+`collect` keeps a log of the ranges that it showed. The self-check compares eligible ranges with the cost of the finished tasks at current prices.
 
 The log has one file for each month in the data folder: `estimates-YYYY-MM.jsonl`. The month is the UTC month of the line time.
 A line has these fields:
@@ -967,7 +1010,7 @@ A line has these fields:
 - `basis_project`: the project value for a project range, or `null` for a shared range or no basis. An older line without this field reads it as `null`.
 - `low` and `high`: the range in weighted tokens. Both are `null` with no basis.
 - `estimator`: the rule version. The walk-forward update wrote `2`. The feature range rules of 0.8.0 wrote `3`.
-  The per-repo shift writes `4`. An absent or `null` value means version 1.
+  The per-repo shift wrote `4`. Model prices use `5`. An absent or `null` value means version 1.
 - `typical`: the typical cost in weighted tokens, at least as high as `low`.
   This field is `null` for an open range, no basis, or an invalid typical cost. An absent field reads as `null`.
 
@@ -1113,6 +1156,44 @@ When `n` is `null`, `projects` reads as `null` without a change to the other fie
 
 ### How to use an older tokenmeter
 
+#### Go back to 0.15.1
+
+1. Stop scheduled `collect` runs as in [Repair the archive](#repair-the-archive). Wait for any active pass to finish.
+2. Install 0.15.1. A normal downgrade does not need a restore.
+
+   ```sh
+   npm install --global @dean0x/tokenmeter@0.15.1
+   ```
+
+3. Run `tokenmeter collect` without `--min-age` before you use `estimate` or restart the schedule.
+   If you use a custom data folder, run `tokenmeter collect --data-dir "$data"` with `data` set to that folder.
+   Use the same source root flags as usual, if any. Before this pass, the old estimate can mix old and new units.
+
+0.15.1 reads the history but drops model detail from any task line it writes again. It does not use the price copies.
+If you update again, run `collect` to refresh the snapshot. An exact split lost in the downgrade can become a day estimate.
+If both files hold a task, the `tasks.jsonl` line counts, even if the archive line has more detail.
+
+#### Restore the history from before conversion
+
+Restore only if you need the old history, not for a normal downgrade.
+Tasks saved after the copies are absent from them. To keep those tasks, join the files instead of replacing them.
+For the archive, use the join procedure in [Repair the archive](#repair-the-archive).
+
+1. Stop scheduled `collect` runs. Wait for any active pass to finish. Install 0.15.1 as above.
+2. Set `data` to the absolute path of the data folder you want to restore. See [The data folder](#the-data-folder).
+3. Make a separate backup of the current data folder. Keep it until you check the result.
+4. For each copy that exists, run its command below. If a copy is absent, leave its target alone.
+
+   ```sh
+   install -m 600 "$data/tasks-old-prices.jsonl" "$data/tasks.jsonl"
+   install -m 600 "$data/tasks-archive-old-prices.jsonl" "$data/tasks-archive.jsonl"
+   ```
+
+5. Run `tokenmeter collect --data-dir "$data"` without `--min-age`. Use the same source root flags as usual, if any.
+6. Check that `collect` succeeds. Check the task history in `tokenmeter doctor --data-dir "$data"`. Restart the schedule only after these checks.
+
+#### Other older versions
+
 Version 0.13.0 can read `tasks.jsonl` after a move to the archive. It and earlier versions never read `tasks-archive.jsonl`.
 If an older version can read your data folder, these history limits apply:
 
@@ -1121,11 +1202,11 @@ If an older version can read your data folder, these history limits apply:
 - Version 0.13.0 drops provider estimate rows based on more than 5,000 tasks. Its next `collect` calculates new rows from the history it can read.
 - Version 0.13.0 can make session tasks when only the archive has synced tasks. Updates keep those session tasks. The two types of task can count the same tokens.
 - Versions 0.4.0 through 0.8.0 drop Kimi counts from task lines that they write again.
-- Use the file list in [The saved repo folder name](#the-saved-repo-folder-name) to remove old repo names. The instructions of an older version omit the archive.
+- Use the current file list in [The saved repo folder name](#the-saved-repo-folder-name) to remove old repo names. Older instructions can omit the archive or price copies.
 - Versions up to 0.14.0 do not know Devin. They count Devin replies in Claude logs as `proxy` use, also replies that a newer version already counted.
 
 The store uses version 2. The current build can read version 1.
-Before the first `collect` with the new build, make a copy of the data folder.
+If you update a version 1 store, back up the data folder before the first `collect`.
 An older build that supports only version 1 reports `store_newer` for version 2. It leaves the status snapshot unchanged.
 To use that build again, restore a version 1 copy from before the upgrade.
 
@@ -1157,9 +1238,8 @@ Such an item has no estimate and writes no line to the log.
 Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
 
 - `weighted` and `raw`: the tokens since the start of the task.
-  `raw` adds the five columns with no weight. `weighted` adds them with the weights.
-  Codex rollout events have no 1-hour cache write. That column is 0 for these events.
-  A Claude-format Codex reply can report a 1-hour cache write. These tokens count with weight 2.
+  `raw` adds the five columns without weights. `weighted` applies [model prices](#model-prices) to the columns.
+  Codex rollout events have no 1-hour cache write. A Claude-format Codex reply can have one, at its model input price.
 - `today_weighted`, `week_weighted` and `month_weighted`: the weighted tokens inside today, the current week and the month.
   These are the periods of `subscriptions[].tokens`. Hours that two tasks share are split evenly.
   The history of a finished task keeps its totals, not its tokens inside the periods.
@@ -1170,6 +1250,10 @@ Each entry of `tasks[].shares[]` in `status` and `tasks` has these fields:
   - the percent is unknown, or its week has ended (a Codex percent that was read before the reset time);
   - the percent is of another week than the tokens. For example, a Claude reading of the next week came after the last `collect`. The next `collect` fixes this;
   - the week has no tokens, or `week_weighted` is `null`.
+
+A finished task also has `price_from`. It is `days` if the task has a conversion mark.
+Otherwise it is `guess` if any Claude or Codex use lacks a listed price or model. It is `list` otherwise.
+Open tasks omit the field. A finished task in an older snapshot can show `null` until the next `collect`.
 
 `tasks[].routes.proxy` has `today_weighted`, `week_weighted` and `month_weighted` for proxy use.
 These fields use the local day and month and the last seven days. Tasks split time that they share in the same way.
@@ -1198,7 +1282,8 @@ For Gemini, this is pool `gemini`, window `week`. For Kimi, it is pool `main`, w
 Other non-Claude rows give the sum of medians when all items have a range.
 Their unit is `weighted_tokens` for a token basis and `pct_window` otherwise, even if the queue is empty.
 `collect` records non-Claude predictions in private `provider-estimates-YYYY-MM.jsonl` files, separate from the Claude log.
-`self_check_by_provider` reports scores by provider and unit. The Claude estimate fields and log format stay the same.
+`self_check_by_provider` reports scores by provider and unit. The provider log adds `estimator` to each Codex line.
+Only Codex ranges from version 5 or later count. Gemini and Kimi keep their own scoring rules.
 
 By default the providers are separate.
 Then `pool` is `{"mode":"separate"}`, and `pool_pct` of each task is `null`.
@@ -1234,7 +1319,8 @@ A day of 23 or 25 hours (a clock change) is one day. A day with no tokens has no
 The file keeps the last 400 days, today included. `collect` deletes the older days. The 15 minute rows keep their shorter horizon.
 
 A day row holds the five raw columns for each route and up to 40 route and model pairs.
-The pairs with the most weighted tokens stay. The route totals include all models.
+The pairs with the most weighted tokens stay. Claude and Codex use model prices for this order.
+The route totals include all models. Claude or Codex use outside the saved pairs takes its route reference price.
 Inside the horizon of the 15 minute rows, a day row is the sum of its 15 minute rows. `collect` changes both together.
 The normal scan does not change a day older than that horizon. A route's first backfill can add older totals.
 If you change the time zone, the days already stored keep their dates. New rows use the new zone.
@@ -1365,7 +1451,8 @@ Claude wk 80% | 140% by reset, runs out in 24h | today 2.7k, 3m ago
 - `wk` is the Claude week percent. It shows `?` when the value is unknown or old.
 - `by reset` is the forecast percent at the reset time, at the burn of this week so far.
 - `runs out in` shows only when the week limit runs out before the reset.
-- `today` is the weighted Claude tokens of today. It comes from the last `collect`, and the age is the age of that result.
+- `today` is the weighted Claude count for today, at the price rule of the last `collect`. The age is the age of that result.
+  A count that rounds to 1000 of a unit uses the next unit, for example `1M` instead of `1000k`. The largest text is `>999B`.
 
 With no result of `collect`, the line has the week and the forecast only.
 With no data folder, or an unsafe one, the line is `tokenmeter: no data`.
@@ -1435,7 +1522,7 @@ Otherwise it is `null`.
 If `codex_raw` is absent or damaged, the Codex week and month use `logs`, but `account` can still have a value.
 Codex log totals equal the sum of the five visible columns. Older snapshots can show `null` for cache writes until the next `collect`.
 
-`weighted` applies the weights to the five local log columns. It does not use the account total.
+`weighted` applies [model prices](#model-prices) to the five local log columns on Claude and Codex. It does not use the account total.
 Model families, shares, calibration and forecasts do not use the account total.
 The account total and the raw log sum can count different tokens.
 
@@ -1444,6 +1531,19 @@ Each row has `route`, the route with the most weighted tokens for the week.
 Its `routes` map gives the raw token sum for today, the week and the month for each route.
 `models[].subscription` can now be `claude`, `codex` or `null`. It is `null` if the row's `route` has no subscription.
 The schema stays `tokenmeter.v1`.
+
+`prices` in `status`, `usage` and `tasks` has these fields:
+
+- `rule`: the price rule of this build. `read_at` is the earlier date of the two source checks.
+- `snapshot_rule`: the rule of the saved counts, task marks and estimates, or `null` for a snapshot without a rule.
+- `converted_tasks`: the count of finished tasks with the `days` mark in the saved history totals, or `null` if absent.
+- `unlisted_count`: the number of unlisted model and route pairs with week use among the saved families.
+- `unlisted`: up to 8 of these pairs, largest first by raw `week_tokens`. Each also has `model`, `route` and `priced_as`.
+  `priced_as` is the substitute model, or `null` for the route reference. `tasks` omits the list but gives its count.
+
+If `snapshot_rule` differs from `rule`, `status` still shows the saved estimates and marks.
+`periods`, `rolling` and `unlisted` already use the new table. Claude and Codex `estimate` show basis `none` until `collect` saves a new snapshot.
+Use one version per data folder. Two versions can cause repeated collects.
 
 The top-level `routes` list has totals for `proxy`, `cursor` and direct `kimi` use, separate from `subscriptions`.
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
@@ -1473,7 +1573,7 @@ The `kimi` provider row adds direct Kimi use and Kimi relay use. The total count
   If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
-- `models` lists up to 16 families by weighted tokens, largest first. Ties go in name order.
+- `models` lists up to 16 families by weighted tokens, largest first. Claude and Codex use model prices for this order. Ties go in name order.
   Each row has `model` (the family name), `raw`, `in` and `out`. `models_other.count` counts the available families that did not fit.
 - `rolling_error` is `null` when `rolling` is present. On a days file fault, see [Error and empty states](#error-and-empty-states).
 

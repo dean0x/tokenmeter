@@ -33,12 +33,17 @@ The data folder also supplies these tokenmeter files:
 - Switches: `config.json`.
 
 `tasks.jsonl` and `tasks-archive.jsonl` store finished task labels, tags, times, token counts and features.
-They can store repo names, but they do not store log paths or session IDs from session tasks.
+They can store repo names and Claude and Codex model family names, but not log paths or session IDs from session tasks.
 The archive has limits of 20,000 lines and 48 MiB. tokenmeter writes both files with mode 0600.
 Only the newest 20,000 tasks count across both files. The newest 5,000 stay at any age.
 For the rest, `collect` removes tasks that ended more than 400 whole UTC days ago when it can freeze tasks.
 Version 0.13.0 reads `tasks.jsonl` but ignores the archive.
-To remove saved repo names from both files, follow [the README steps](README.md#the-saved-repo-folder-name).
+
+Before a price conversion, `collect` can save `tasks-old-prices.jsonl` and `tasks-archive-old-prices.jsonl` with mode 0600.
+Tokenmeter does not read the contents of these copies or replace them. They can contain saved repo and model names.
+To remove saved repo names from the data folder, follow [the README steps](README.md#the-saved-repo-folder-name).
+
+Model prices come only from the package. No command fetches prices or sends model names to look them up.
 
 ### Recent session reads
 

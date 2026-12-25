@@ -54,10 +54,12 @@ For the first version, check the provenance once (see "Verify"). If it is not th
 
 ## Prepare the version
 
-1. Change the version in `package.json` and `package-lock.json` through a pull request to `main`.
+1. Compare the table in `src/prices.ts` with the [Claude pricing page](https://platform.claude.com/docs/en/about-claude/pricing) and the [Codex rate card](https://learn.chatgpt.com/docs/pricing).
+   Set each `readOn` date to the date of its check. If the table changes, increase `PRICE_RULE` and update the price table test.
+2. Change the version in `package.json` and `package-lock.json` through a pull request to `main`.
    Add the version entry to `CHANGELOG.md` in the same pull request.
-2. Make a fresh clone of the repository. Use Node 22.18 or newer.
-3. Install from the lockfile. Build the command. Run the canary test.
+3. Make a fresh clone of the repository. Use Node 22.18 or newer.
+4. Install from the lockfile. Build the command. Run the canary test.
 
    ```sh
    npm ci
@@ -66,8 +68,8 @@ For the first version, check the provenance once (see "Verify"). If it is not th
    npm pack --dry-run --json
    ```
 
-4. Check that the file list has only `bin/`, `dist/`, `README.md`, `LICENSE` and `package.json`.
-5. Check that the package has no install scripts and no runtime dependencies.
+5. Check that the file list has only `bin/`, `dist/`, `README.md`, `LICENSE` and `package.json`.
+6. Check that the package has no install scripts and no runtime dependencies.
 
 ## Publish
 
