@@ -58,6 +58,7 @@ export const PRICE_ROWS: Readonly<Record<PriceRoute, readonly PriceRow[]>> = {
 
 const VENDORS = { claude: "claude", codex: "gpt" } as const;
 const LINE_WORDS = new Set(["fable", "mythos", "opus", "sonnet", "haiku", "astra", "sol", "terra", "luna"]);
+const UNLISTED_PRICE_LIMIT = 256;
 
 export interface ModelPrice {
   readonly kind: "listed" | "nearest" | "reference";
@@ -74,6 +75,7 @@ interface PriceCard {
   readonly listed: ReadonlyMap<string, ModelPrice>;
   readonly lines: ReadonlyMap<string, readonly VersionPrice[]>;
   readonly reference: ModelPrice;
+  readonly unlisted: Map<string, ModelPrice>;
 }
 
 function rowPrice(route: PriceRoute, [model, input, cacheRead, output]: PriceRow, kind: ModelPrice["kind"]): ModelPrice {
@@ -121,7 +123,7 @@ function priceCard(route: PriceRoute, reference: PriceRow): PriceCard {
     lines.set(line, entries);
   }
   for (const entries of lines.values()) entries.sort((a, b) => b.version - a.version);
-  return { listed, lines, reference: rowPrice(route, reference, "reference") };
+  return { listed, lines, reference: rowPrice(route, reference, "reference"), unlisted: new Map() };
 }
 
 const CARDS = { claude: priceCard("claude", CLAUDE_REFERENCE), codex: priceCard("codex", CODEX_REFERENCE) } as const;
@@ -138,8 +140,15 @@ export function priceOf(route: string, model: string): ModelPrice | null {
 export function priceOfFamily(route: PriceRoute, family: string): ModelPrice {
   const card = CARDS[route];
   if (family.length > MODEL_NAME_MAX) return card.reference;
-  const listed = card.listed.get(family);
-  if (listed !== undefined) return listed;
+  const known = card.listed.get(family) ?? card.unlisted.get(family);
+  if (known !== undefined) return known;
+  const price = unlistedPrice(route, card, family);
+  if (card.unlisted.size >= UNLISTED_PRICE_LIMIT) card.unlisted.clear();
+  card.unlisted.set(family, price);
+  return price;
+}
+
+function unlistedPrice(route: PriceRoute, card: PriceCard, family: string): ModelPrice {
   const words = wordsOf(family);
   if (!words.includes(VENDORS[route])) return card.reference;
   const lineWords = words.filter((word) => LINE_WORDS.has(word));
@@ -178,14 +187,16 @@ export function costOf(route: string, columns: readonly number[], modelRows?: Re
   if (modelRows === undefined || modelRows.size === 0) return weighted(tokensFromColumns(columns), reference);
   const rest = TOKEN_BUCKETS.map((_, index) => columns[index] ?? 0);
   for (const row of modelRows.values()) {
-    rest.forEach((value, index) => { rest[index] = value - (row[index] ?? 0); });
+    for (let i = 0; i < rest.length; i += 1) rest[i] = (rest[i] ?? 0) - (row[i] ?? 0);
   }
   // If the named rows exceed the route count, price that column with no split.
   const fits = rest.map((value) => value >= 0);
+  const allFit = fits.every(Boolean);
   let cost = 0;
   // A saved line and the live rows must give the same sum.
-  for (const [name, row] of [...modelRows].sort(([a], [b]) => compareText(a, b))) {
-    const split = fits.map((useName, index) => useName ? row[index] ?? 0 : 0);
+  for (const name of [...modelRows.keys()].sort(compareText)) {
+    const row = modelRows.get(name)!;
+    const split = allFit ? row : fits.map((useName, index) => useName ? row[index] ?? 0 : 0);
     cost += costOfFamily(route, name, split);
   }
   const unnamed = rest.map((value, index) => fits[index] ? value : columns[index] ?? 0);

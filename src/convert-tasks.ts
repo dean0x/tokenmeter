@@ -1,5 +1,5 @@
 // Use only saved day rows. The task's own token columns never change.
-import { EARLIEST_TIME_MS, TOKEN_BUCKETS, familyOf } from "./core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, EARLIEST_TIME_MS, TOKEN_BUCKETS, familyOf } from "./core.ts";
 import { type DayRows, type DayTotals, cutoffDateOf, localDateOf, zeroColumns } from "./days.ts";
 import type { Zone } from "./periods.ts";
 import type { PriceRoute } from "./prices.ts";
@@ -79,7 +79,7 @@ function prefixAt(points: readonly Point[], date: string, inclusive: boolean): r
   return points[low - 1]?.counts ?? ZEROS;
 }
 
-function routeMix(days: DayRows, dates: readonly string[], route: PriceRoute): (range: DayRange) => Weights {
+function routeMix<T>(days: DayRows, dates: readonly string[], route: PriceRoute, prepare: (weights: Weights) => T) {
   const series = new Map<string, Point[]>();
   for (const date of dates) {
     const day = days.get(date);
@@ -93,9 +93,14 @@ function routeMix(days: DayRows, dates: readonly string[], route: PriceRoute): (
       series.set(name, points);
     }
   }
-  let last: { readonly first: string; readonly end: string; readonly weights: Weights } | undefined;
-  return ([first, end]) => {
-    if (last?.first === first && last.end === end) return last.weights;
+  // Reuse exact ranges within this index. Keep at most one day-sized mix per slot.
+  const recent = new Map<string, T>();
+  let last: { readonly key: string; readonly mix: T } | undefined;
+  return ([first, end]: DayRange): T => {
+    const key = `${first}|${end}`;
+    if (last?.key === key) return last.mix;
+    const cached = recent.get(key);
+    if (cached !== undefined) return cached;
     const weights = new Map<string, number[]>();
     for (const [name, points] of series) {
       if (points[0]!.date > end || points.at(-1)!.date < first) continue;
@@ -103,12 +108,16 @@ function routeMix(days: DayRows, dates: readonly string[], route: PriceRoute): (
       const cols = prefixAt(points, end, true).map((sum, i) => Number(sum - before[i]!));
       if (cols.some((count) => count > 0)) weights.set(name, cols);
     }
-    last = { first, end, weights };
-    return weights;
+    const mix = prepare(weights);
+    if (recent.size < DAYS_HORIZON_DAYS && weights.size <= DAYS_MAX_MODELS) recent.set(key, mix);
+    last = { key, mix };
+    return mix;
   };
 }
 
-export function taskDayMix(days: DayRows, { cutoff, today }: NonNullable<ReturnType<typeof taskDayBounds>>) {
+export function taskDayMix<T>(
+  days: DayRows, { cutoff, today }: NonNullable<ReturnType<typeof taskDayBounds>>, prepare: (weights: Weights) => T,
+) {
   const dates = days.dates().filter((date) => date >= cutoff && date <= today);
-  return { claude: routeMix(days, dates, "claude"), codex: routeMix(days, dates, "codex") };
+  return { claude: routeMix(days, dates, "claude", prepare), codex: routeMix(days, dates, "codex", prepare) };
 }

@@ -35,6 +35,7 @@
 import type { Stats } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import {
+  DAYS_MAX_MODELS,
   EARLIEST_TIME_MS,
   type ErrorRecord,
   MADE_INCOMPLETE_WAIT_MS,
@@ -654,13 +655,18 @@ function entryBody(entry: TaskEntry) {
 
 function encodeEntry(entry: TaskEntry): string {
   const { models, models_from } = entry;
-  const saved = models === undefined ? {} : {
-    models: Object.fromEntries(TASK_PRICE_ROUTES.flatMap((route) => {
-      const rows = models[route];
-      return rows === undefined ? [] : [[route, Object.fromEntries(rows)]];
-    })),
-  };
-  return JSON.stringify({ ...entryBody(entry), ...saved, ...(models_from === undefined ? {} : { models_from }) });
+  const body = entryBody(entry);
+  const source = models_from === undefined ? {} : { models_from };
+  if (models === undefined) return JSON.stringify({ ...body, ...source });
+  const saved: Partial<Record<PriceRoute, Record<string, readonly number[]>>> = {};
+  for (const route of TASK_PRICE_ROUTES) {
+    const rows = models[route];
+    if (rows === undefined) continue;
+    const fields: Record<string, readonly number[]> = Object.create(null);
+    for (const [name, columns] of rows) fields[name] = columns;
+    saved[route] = fields;
+  }
+  return JSON.stringify({ ...body, models: saved, ...source });
 }
 
 function pricedTotals(route: PriceRoute, columns: readonly number[], models?: ModelColumns): TokenTotals {
@@ -669,28 +675,48 @@ function pricedTotals(route: PriceRoute, columns: readonly number[], models?: Mo
 
 // Fit the saved rows first. Both the freeze and the next read use that same mix.
 export function withTaskModels(entry: TaskEntry, models: TaskModels, modelsFrom = entry.models_from): TaskEntry {
+  return fitTaskModels(entry, models, modelsFrom).entry;
+}
+
+function fitTaskModels(entry: TaskEntry, models: TaskModels, modelsFrom: TaskEntry["models_from"]) {
   const kept: Partial<Record<PriceRoute, Map<string, readonly number[]>>> = {};
-  const ranked = TASK_PRICE_ROUTES.flatMap((route) => {
+  const ranked: Array<{ target: Map<string, readonly number[]>; name: string; columns: readonly number[]; cost: number }> = [];
+  for (const route of TASK_PRICE_ROUTES) {
     const rows = models[route];
-    if (rows === undefined) return [];
+    if (rows === undefined) continue;
     const target = new Map<string, readonly number[]>();
     kept[route] = target;
-    return [...rows].filter(([name]) => name !== "other").map(([name, columns]) =>
-      ({ target, name, columns, cost: costOfFamily(route, name, columns) }));
-  });
+    for (const [name, columns] of rows) {
+      if (name !== "other") ranked.push({ target, name, columns, cost: costOfFamily(route, name, columns) });
+    }
+  }
   ranked.sort((a, b) => b.cost - a.cost || compareText(a.name, b.name));
   const fitted = { ...entry, models: kept, ...(modelsFrom === undefined ? {} : { models_from: modelsFrom }) };
-  let room = TASK_LINE_MAX_BYTES - 1 - Buffer.byteLength(encodeEntry(fitted));
-  for (const { target, name, columns } of ranked) {
-    // The pair uses the same bytes as the field, plus two brackets.
-    const bytes = Buffer.byteLength(JSON.stringify([name, columns])) - 2 + (target.size === 0 ? 0 : 1);
-    if (bytes > room) break;
-    target.set(name, columns);
-    room -= bytes;
+  // Try the whole mix first, but do not encode a wide mix just to cut it.
+  let line: string | null = null;
+  if (ranked.length <= DAYS_MAX_MODELS) {
+    for (const { target, name, columns } of ranked) target.set(name, columns);
+    line = encodeEntry(fitted);
+    if (Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES) {
+      for (const target of Object.values(kept)) target.clear();
+      line = null;
+    }
+  }
+  if (line === null) {
+    let room = TASK_LINE_MAX_BYTES - 1 - Buffer.byteLength(encodeEntry(fitted));
+    for (const { target, name, columns } of ranked) {
+      // The pair uses the same bytes as the field, plus two brackets.
+      const bytes = Buffer.byteLength(JSON.stringify([name, columns])) - 2 + (target.size === 0 ? 0 : 1);
+      if (bytes > room) break;
+      target.set(name, columns);
+      room -= bytes;
+    }
+    line = encodeEntry(fitted);
+    if (Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES) line = null;
   }
   const claude = pricedTotals("claude", columnsOf(entry.totals.claude), kept.claude);
   const codex = pricedTotals("codex", columnsOf(entry.totals.codex), kept.codex);
-  return { ...fitted, totals: { claude, codex } };
+  return { entry: { ...fitted, totals: { claude, codex } }, line };
 }
 
 function entryLine(entry: TaskEntry): string {
@@ -712,10 +738,10 @@ function checkedModelRows(rows: Iterable<readonly [string, unknown]>, total: rea
     if (name === "other" || name !== sanitizeModel(name) || name !== name.toLowerCase() || name.includes("/")) return undefined;
     const columns = parseColumns(rawColumns);
     if (columns === null || !columns.some((count) => count > 0)) return undefined;
-    for (const [index, count] of columns.entries()) {
-      const left = (rest[index] ?? 0) - count;
+    for (let i = 0; i < columns.length; i += 1) {
+      const left = (rest[i] ?? 0) - columns[i]!;
       if (left < 0) return undefined;
-      rest[index] = left;
+      rest[i] = left;
     }
     parsed.set(name, columns);
   }
@@ -986,27 +1012,35 @@ const EMPTY_ROUTE_USAGE: RouteUsage = { total: ZERO_TOTALS, periods: { today: 0,
 // Share each whole column by its model weights. Round the running share, not
 // each row, so the split adds back to the original count. With no weight for a
 // column its tokens stay in the rest. The share of `other` also stays there.
-export function splitModelColumns(columns: readonly number[], weights: ModelColumns): ModelColumns {
-  const rows = new Map<string, number[]>();
-  if (!columns.some((count) => count > 0)) return rows;
+function modelSplitter(weights: ModelColumns, shape: readonly unknown[] = TOKEN_BUCKETS) {
   const ordered = [...weights].sort(([a], [b]) => compareText(a, b));
-  const sums = columns.map((_, i) => ordered.reduce((sum, [, row]) => sum + (row[i] ?? 0), 0));
-  const running = newColumns();
-  const assigned = newColumns();
-  for (const [name, weight] of ordered) {
-    const row = columns.map((count, i) => {
-      const sum = sums[i] ?? 0;
-      if (sum === 0) return 0;
-      const prefix = (running[i] ?? 0) + (weight[i] ?? 0);
-      running[i] = prefix;
-      const next = sum === count ? Math.round(prefix) : Math.round(count * (prefix / sum));
-      const share = next - (assigned[i] ?? 0);
-      assigned[i] = next;
-      return share;
-    });
-    if (name !== "other" && row.some((count) => count > 0)) rows.set(name, row);
-  }
-  return rows;
+  const sums = shape.map(() => 0);
+  const prefixes = ordered.map(([name, row]) => [name, shape.map((_, i) => {
+    const next = (sums[i] ?? 0) + (row[i] ?? 0);
+    sums[i] = next;
+    return next;
+  })] as const);
+  return (columns: readonly number[]): ModelColumns => {
+    const rows = new Map<string, number[]>();
+    const assigned = newColumns();
+    for (const [name, running] of prefixes) {
+      const row = columns.map((count, i) => {
+        const sum = sums[i] ?? 0;
+        if (sum === 0) return 0;
+        const prefix = running[i]!;
+        const next = sum === count ? Math.round(prefix) : Math.round(count * (prefix / sum));
+        const share = next - (assigned[i] ?? 0);
+        assigned[i] = next;
+        return share;
+      });
+      if (name !== "other" && row.some((count) => count > 0)) rows.set(name, row);
+    }
+    return rows;
+  };
+}
+
+export function splitModelColumns(columns: readonly number[], weights: ModelColumns): ModelColumns {
+  return columns.some((count) => count > 0) ? modelSplitter(weights, columns)(columns) : new Map();
 }
 
 function routeUsage(route: PriceRoute | "proxy", columns: RouteColumns | undefined): RouteUsage & { readonly models?: ModelColumns } {
@@ -1432,11 +1466,12 @@ function historySources(plan: HistoryPlan): readonly HistorySource[] {
 
 function writeHistory(
   dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock | undefined,
+  converted: ReadonlyMap<TaskEntry, string> | undefined,
 ): Result<null, CollectError> {
   const files = historySources(plan);
   const texts = files.map((file) => {
     const entries = file === ARCHIVE_SOURCE ? plan.archive : plan.recent;
-    return entries.length === 0 ? "" : `${entries.map(entryLine).join("\n")}\n`;
+    return entries.length === 0 ? "" : `${entries.map((entry) => converted?.get(entry) ?? entryLine(entry)).join("\n")}\n`;
   });
   for (const [i, file] of files.entries()) {
     if (Buffer.byteLength(texts[i]!, "utf8") > file.maxBytes) return failure("internal_error", file.name);
@@ -1475,35 +1510,35 @@ function writeHistory(
   }
 }
 
-function fitConversion(entry: TaskEntry, mix: TaskModels): TaskEntry {
-  let fitted = withTaskModels(entry, { ...entry.models, ...mix }, "days");
+function fitConversion(entry: TaskEntry, mix: TaskModels): { entry: TaskEntry; line: string } | null {
+  let fitted = fitTaskModels(entry, { ...entry.models, ...mix }, "days");
   // Never replace a route already on disk or mark a new route with no rows.
   const kept: Partial<Record<PriceRoute, ModelColumns>> = {};
   let omitted = false;
   for (const route of TASK_PRICE_ROUTES) {
     if (mix[route] === undefined) continue;
-    const rows = fitted.models?.[route];
+    const rows = fitted.entry.models?.[route];
     if (rows !== undefined && rows.size > 0) kept[route] = mix[route];
     else omitted = true;
   }
-  if (Object.keys(kept).length === 0) return entry;
-  if (omitted) fitted = withTaskModels(entry, { ...entry.models, ...kept }, "days");
+  if (Object.keys(kept).length === 0) return null;
+  if (omitted) fitted = fitTaskModels(entry, { ...entry.models, ...kept }, "days");
   for (const route of TASK_PRICE_ROUTES) {
     const original = entry.models?.[route];
-    const rows = fitted.models?.[route];
-    if (kept[route] !== undefined && (rows?.size ?? 0) === 0) return entry;
+    const rows = fitted.entry.models?.[route];
+    if (kept[route] !== undefined && (rows?.size ?? 0) === 0) return null;
     if (original !== undefined && (rows?.size !== original.size ||
-        [...original].some(([name, columns]) => rows.get(name) !== columns))) return entry;
+        [...original].some(([name, columns]) => rows.get(name) !== columns))) return null;
     // The base fields came from the reader. Recheck the new columns with its bounds.
-    if (rows !== undefined && checkedModelRows(rows, columnsOf(entry.totals[route])) === undefined) return entry;
+    if (rows !== undefined && checkedModelRows(rows, columnsOf(entry.totals[route])) === undefined) return null;
   }
-  return Buffer.byteLength(encodeEntry(fitted)) + 1 <= TASK_LINE_MAX_BYTES ? fitted : entry;
+  return fitted.line === null ? null : { entry: fitted.entry, line: fitted.line };
 }
 
 interface HistoryConversion {
   readonly recent: readonly TaskEntry[];
   readonly archive: readonly TaskEntry[];
-  readonly changed: ReadonlySet<TaskEntry>;
+  readonly changed: ReadonlyMap<TaskEntry, string>;
 }
 
 function convertHistory(dataDir: string, history: TaskHistory, nowMs: number, deps: FsDeps, zone: Zone): HistoryConversion | null {
@@ -1517,21 +1552,23 @@ function convertHistory(dataDir: string, history: TaskHistory, nowMs: number, de
   if (ranges.size === 0) return null;
   const days = loadDayRows(dataDir, deps);
   if (!days.ok) return null;
-  const mix = taskDayMix(days.value, bounds);
-  const changed = new Set<TaskEntry>();
+  const mix = taskDayMix(days.value, bounds, modelSplitter);
+  // Keep the line that passed the byte limit for each converted task.
+  const changed = new Map<TaskEntry, string>();
   const convert = (entry: TaskEntry): TaskEntry => {
     const range = ranges.get(entry);
     if (range === undefined) return entry;
     const models: Partial<Record<PriceRoute, ModelColumns>> = {};
     for (const route of TASK_PRICE_ROUTES) {
       if (!needsDayMix(entry, route)) continue;
-      const split = splitModelColumns(columnsOf(entry.totals[route]), mix[route](range));
+      const split = mix[route](range)(columnsOf(entry.totals[route]));
       if (split.size > 0) models[route] = split;
     }
     if (Object.keys(models).length === 0) return entry;
     const fitted = fitConversion(entry, models);
-    if (fitted !== entry) changed.add(fitted);
-    return fitted;
+    if (fitted === null) return entry;
+    changed.set(fitted.entry, fitted.line);
+    return fitted.entry;
   };
   const recent = history.recent.entries.map(convert);
   const archive = history.archive.entries.map(convert);
@@ -1593,7 +1630,7 @@ export function freezeTasks(
     }
   }
   if (!plan.writeRecent) return report(0, entries, history.value.featuresRefused);
-  const wrote = writeHistory(dataDir, plan, identities, deps, lock);
+  const wrote = writeHistory(dataDir, plan, identities, deps, lock, conversion?.changed);
   if (!wrote.ok) {
     if (ordinaryWrite || wrote.error.code !== "internal_error") return wrote;
     const reloaded = loadTaskHistory(dataDir, deps);
