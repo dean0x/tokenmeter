@@ -2,17 +2,19 @@
 
 ## [Unreleased]
 
-- `collect` counts Devin use that goes through Subswitch. `status` and `usage` show the prompts by model for each day, week and month.
+## 0.15.0
+
+- `collect` counts Devin use that goes through Subswitch 0.17.0 or newer. `status` and `usage` show the prompts by model for each day, week and month.
   Devin gives no full token count. The output says this in a `note`, and it shows `null` in place of 0 for tokens that are not known.
   Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 - `limits` shows the last limit that Devin reported and its retry time. The Subswitch record has no percent of the Devin limit.
 - The sign `estimated` shows that a Devin number includes estimates or can include them. The sign `uncounted` shows that it can be too low.
   See [Devin through Subswitch](README.md#devin-through-subswitch).
+- A Cursor model name with the shape of an email address or a path shows as `other`.
 - Update tokenmeter before you use the Devin route. Versions up to 0.14.0 count Devin replies as `proxy` use.
   That use stays under `proxy`. On a UTC date with such use, the Devin records add no tokens and `uncounted` is `true`.
 - If you go back to 0.14.0, it can count Devin replies as `proxy` use that this version already counted.
 - For scripts: if the Devin folder does not exist, no earlier `collect` read it and no Devin use is stored, the output has no Devin entry.
-- A Cursor model name with the shape of an email address or a path shows as `other`.
 
 ## 0.14.0
 

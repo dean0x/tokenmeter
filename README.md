@@ -17,7 +17,7 @@ Use it to:
 Use Node 22.0 or newer. Install the package at a fixed version:
 
 ```sh
-npm install --global @dean0x/tokenmeter@0.14.0
+npm install --global @dean0x/tokenmeter@0.15.0
 ```
 
 The examples below use the installed command `tokenmeter`.
@@ -370,7 +370,7 @@ Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI us
 
 ### Devin through Subswitch
 
-`collect` reads the Devin usage records that Subswitch writes. It counts the prompts by model and local day.
+`collect` reads the Devin usage records that Subswitch 0.17.0 or newer writes. It counts the prompts by model and local day.
 Devin gives no full token count today. Thus the prompts are the number to track, and most token numbers are missing or estimated.
 Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if `XDG_CACHE_HOME` is absolute. Otherwise it is `~/.cache/subswitch/devin-usage`.
