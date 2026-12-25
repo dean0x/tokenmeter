@@ -884,6 +884,47 @@ test("with no Devin folder, a lost days file gets its prompts from the dedupe da
   assert.equal(plain.days().hasMark("devin"), false);
 });
 
+test("a rebuild that cannot read the Devin folder leaves its old logs to the first pass that can, and counts each prompt once", (t) => {
+  const away = {
+    missing: (dir: string) => { fs.renameSync(dir, `${dir}-away`); return () => fs.renameSync(`${dir}-away`, dir); },
+    unsafe: (dir: string) => { fs.chmodSync(dir, 0o777); return () => fs.chmodSync(dir, 0o700); },
+  };
+  for (const hide of Object.values(away)) {
+    for (const late of [false, true]) {
+      const w = devinRun(t);
+      w.addOthers();
+      w.log("1234", [line(1, {}, OLD_AT), line(2, { source: "estimate" }, OLD_AT), line(3), line(4, { countScope: undefined })]);
+      w.pass();
+      const stateOf = () => w.days().dates().map((date) => [date, w.days().get(date), w.days().promptsOn(date)]);
+      const saved = stateOf();
+      const show = hide(w.devin);
+      fs.unlinkSync(join(w.dataDir, DAYS_FILE));
+      w.pass();
+      assert.deepEqual(promptsOf(w), { "swe-test": [2, 1] });
+      assert.notEqual(w.signs().uncountedAt, null);
+      assert.equal(w.pass().filesWritten, 0);
+      show();
+      const pass = late ? w.laterPass : w.pass;
+      pass();
+      assert.deepEqual(stateOf(), saved);
+      assert.notEqual(w.laterSign(), null);
+      assert.equal(pass().filesWritten, 0);
+    }
+  }
+});
+
+test("stored Devin use with no mark sets the sign, also when an earlier version built the days file again", (t) => {
+  const w = devinRun(t);
+  w.log("1234", [line(1, { countScope: undefined }, OLD_AT), line(2)]);
+  w.pass();
+  w.log("1234", [line(2)]);
+  const { marks: { devin: _devin, ...marks }, ...file } = w.json(DAYS_FILE);
+  fs.writeFileSync(join(w.dataDir, DAYS_FILE), JSON.stringify({ ...file, marks }), { mode: 0o600 });
+  w.pass();
+  assert.deepEqual(promptsOf(w), { "swe-test": [1, 0] });
+  assert.notEqual(w.signs().uncountedAt, null);
+});
+
 test("a prompt with a stored reply of an older version counts, and its record is not in the sum", (t) => {
   const w = devinRun(t);
   const older = must(Store.open(w.dataDir, { zone: ZONE, nowMs: NOW, backfillKeys: 10 }, DEPS));

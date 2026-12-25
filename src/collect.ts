@@ -1440,7 +1440,7 @@ function runPass(
   const { devin: devinRoot = null, ...otherRoots } = wanted.roots;
   const devinState = devinRootStateOf(devinRoot, deps.uid);
   const input = devinState === "scanned" ? wanted : { ...wanted, roots: otherRoots };
-  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned", devinMissing: devinState === "missing" };
+  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned" };
   const opened = Store.open(input.dataDir, {
     zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, ...scanFlags,
   }, deps);

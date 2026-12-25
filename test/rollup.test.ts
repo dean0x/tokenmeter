@@ -306,6 +306,7 @@ test("a period names the Devin models with the most prompts, and the rest go int
   const devin = periodsOf(inputOf(rows)).months[0]?.subs.devin;
   const names = Object.entries(devin?.prompts_by_model ?? {});
   assert.equal(devin?.prompts, 100 + PROMPT_MODELS_MAX);
+  assert.equal(devin?.prompts_without_count, 100 + PROMPT_MODELS_MAX);
   assert.equal(names.length, PROMPT_MODELS_MAX);
   assert.deepEqual(names.slice(0, 2), [["swe-heavy", 100], ["other", 2]]);
 });

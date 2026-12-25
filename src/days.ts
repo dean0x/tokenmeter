@@ -6,7 +6,8 @@
 // backfill read all rows, or the last day that a limit may have left incomplete.
 // A mark can also hold the times of its route (see RouteTimes). Older releases keep
 // them, because they keep each field of a mark that they do not know. The Devin mark
-// also holds `prompts`, the prompts of each day by model (see PromptCount).
+// also holds `prompts`, the prompts of each day by model (see PromptCount). It has
+// `logs_unread_before` while a rebuild without the logs waits for them.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -189,6 +190,7 @@ export interface PromptCount {
 export type PromptCounts = Map<string, PromptCount>;
 
 const PROMPT_ROUTE = "devin";
+const LOGS_UNREAD = "logs_unread_before";
 const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
 
 export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
@@ -270,9 +272,24 @@ export class DayRows {
     return this.#marks.has(route);
   }
 
-  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null): void {
-    if (this.hasMark(route)) return;
-    this.#marks.set(route, { cutThrough });
+  // Not null if a rebuild made the mark without the logs of the route. Then a later
+  // backfill still has to read the records from before this time.
+  logsUnreadBefore(route: string, nowMs: number): number | null {
+    const mark = this.#marks.get(route);
+    return mark !== undefined && Object.hasOwn(mark, LOGS_UNREAD) ? checkedTime(mark[LOGS_UNREAD], nowMs) : null;
+  }
+
+  // A saved mark changes only when a backfill has read the logs that it waited for.
+  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null, logsUnreadBefore: number | null = null): void {
+    const saved = this.#marks.get(route);
+    if (saved === undefined) {
+      this.#marks.set(route, logsUnreadBefore === null ? { cutThrough } : { cutThrough, [LOGS_UNREAD]: logsUnreadBefore });
+    } else if (logsUnreadBefore === null && Object.hasOwn(saved, LOGS_UNREAD)) {
+      const { [LOGS_UNREAD]: _read, ...mark } = saved;
+      this.#marks.set(route, { ...mark, cutThrough: cutThrough ?? saved.cutThrough });
+    } else {
+      return;
+    }
     this.#dirty = true;
   }
 

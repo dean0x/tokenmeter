@@ -387,6 +387,7 @@ The Devin entry in `periods` and `rolling`, and `use_d30` in `limits`, have thes
   A day keeps up to 16 model names, and each list shows up to 16. If there are more, `other` holds the rest.
 - `prompts_without_count` is the number of prompts with no Devin token count in the numbers. Their tokens are missing or are an estimate.
 - `note` says in words that Devin gives no full token count. It is `null` if `prompts_without_count` is 0 and no sign below is on.
+  `periods` has no `uncounted`, so its `note` does not show that sign. Compare `last_uncounted_at` with the period.
 - `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `limits` has no `raw`. A total of all providers does not include missing tokens.
 
 These rules decide which tokens count:
@@ -410,6 +411,7 @@ These cases set `uncounted`:
 - `collect` could not use a line. If the line has no usable time, the file time applies.
 - `collect` first read a record after its date left the store horizon, or the backfill did not read all old records.
 - `collect` built a lost `days.json` again. Prompts from before the store horizon come back only from logs that still exist.
+  If the folder is missing or unsafe at that time, the next `collect` with a usable folder reads these logs.
 - The folder is unsafe, or the last `collect` could not read all of it. Examples are a refused file or port folder, too many ports and a byte limit.
   Then the sign is on in each window until a later `collect` can read everything. `collect` shows this state in `devin_unread`.
 

@@ -693,7 +693,7 @@ function rowDigest(raw: Uint8Array): string {
 
 // One record of a Subswitch route that counts.
 export type SubswitchUse = Pick<CursorEntry, "at" | "model" | "runId" | "tokens">;
-type LocalOutcome = "added" | "skipped" | "day_full" | "no_room" | "stored_reply";
+type LocalOutcome = "added" | "skipped" | "day_full" | "no_room" | "stored_reply" | "late";
 
 function subswitchEntry(entry: SubswitchUse): DedupeEntry {
   const { input, cacheWrite5m, cacheWrite1h, cacheRead, output } = entry.tokens;
@@ -753,8 +753,6 @@ interface ClaudeLookup {
 // What open needs besides the folder: the zone of the local days, the time of the
 // pass, and the most message keys that the backfill holds in memory.
 export interface StoreSetup extends ScanFlags {
-  // There is no Devin folder. A store that lost days.json then still restores its own Devin use.
-  readonly devinMissing?: boolean;
   readonly zone: Zone;
   readonly nowMs: number;
   readonly backfillKeys: number;
@@ -805,6 +803,10 @@ export class Store {
   readonly #devinReplyDays = new Map<number, boolean>();
   #backfillCut = false;
   #lostDays = false;
+  // This pass restores the Devin prompts, but it can not read the Devin folder.
+  #devinLogsMissing = false;
+  // The horizon of an earlier rebuild that could not read the Devin folder.
+  #devinUnreadBefore: number | null;
   #promptsAdded = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -832,6 +834,7 @@ export class Store {
       if (saved === undefined || entry.offset < saved.offset) this.#savedSubswitch.set(key, entry);
     }
     this.#readRoutes = readRoutesFor(setup);
+    this.#devinUnreadBefore = days.logsUnreadBefore("devin", setup.nowMs);
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
@@ -875,12 +878,17 @@ export class Store {
       const folded = store.#foldBucketFiles(days.value === null);
       if (!folded.ok) return folded;
     }
-    if (days.value === null) {
-      store.#lostDays = !writeMeta.value || ledger.value.size > 0 || store.#days.dates().length > 0;
+    // Each flush with Devin use writes the mark. Use with no mark says that days.json was lost.
+    if (!store.#days.hasMark("devin")) {
       const holdsDevin = files.value.holdsDevin
         || [...ledger.value.values()].some((entry) => !("unread" in entry) && entry.provider === "devin")
         || store.#days.dates().some((date) => store.#days.get(date)?.routes.has("devin"));
-      if (setup.devinMissing === true && holdsDevin) store.#readRoutes = readRoutesFor({ ...setup, readDevin: true });
+      store.#lostDays = holdsDevin
+        || (days.value === null && (!writeMeta.value || ledger.value.size > 0 || store.#days.dates().length > 0));
+      if (holdsDevin && !store.#readRoutes.includes("devin")) {
+        store.#devinLogsMissing = true;
+        store.#readRoutes = readRoutesFor({ ...setup, readDevin: true });
+      }
     }
     return ok(store);
   }
@@ -908,10 +916,10 @@ export class Store {
   }
 
   get pendingBackfillRoutes(): readonly (typeof READ_ROUTES)[number][] {
-    return this.#readRoutes.filter((route) => !this.#days.hasMark(route));
+    return this.#readRoutes.filter((route) => !this.#days.hasMark(route) || (route === "devin" && this.#devinUnreadBefore !== null));
   }
 
-  // The store is not new, but it has no days.json. The Devin prompts from before the
+  // The store is not new, but it lost its days.json. The Devin prompts from before the
   // horizon were only in that file, so the logs possibly do not give all of them back.
   get lostDays(): boolean {
     return this.#lostDays;
@@ -1034,6 +1042,8 @@ export class Store {
     const slot = entry[SLOT_INDEX];
     const date = localDateOf(this.#zone, use.at);
     if (dayOfSlot(slot) >= this.#horizonDay || date < this.#cutoffDate || !this.#validBucket("devin", entry)) return "skipped";
+    // The rebuild restored the prompts from its horizon on. This one can be among them.
+    if (this.#devinUnreadBefore !== null && use.at >= this.#devinUnreadBefore) return "late";
     const claimed = this.#claimOldKey("devin", dayOfSlot(slot), runKey(port, raw, use.runId));
     if (claimed !== "added") return claimed;
     const replied = hasTokens(entry) && this.#days.get(date)?.models.has(`proxy|${requestedModel}`) === true;
@@ -1097,7 +1107,7 @@ export class Store {
   finishBackfill(cut: boolean): Result<BackfillStats, StoreError> {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
-    const restored = this.pendingBackfillRoutes.includes("devin") ? this.#restorePrompts() : ok(null);
+    const restored = this.#readRoutes.includes("devin") && !this.#days.hasMark("devin") ? this.#restorePrompts() : ok(null);
     if (!restored.ok) return restored;
     let rows = this.#keyless + this.#oldLocalCount;
     const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
@@ -1116,7 +1126,10 @@ export class Store {
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
-    for (const route of this.#readRoutes) this.#days.markBackfilled(route, cutThrough);
+    for (const route of this.#readRoutes) {
+      this.#days.markBackfilled(route, cutThrough, route === "devin" && this.#devinLogsMissing ? this.#horizonMs : null);
+    }
+    this.#devinUnreadBefore = null;
     return ok({ rows, cut: ended });
   }
 
