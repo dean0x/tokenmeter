@@ -122,6 +122,22 @@ test("the proxy residual is per day and per column, and unknown routes are skipp
   assert.deepEqual([window.total.in, window.total.out], [56, 16]);
 });
 
+test("rolling checks each day and column before it prices a route split", () => {
+  const rows = new DayRows();
+  rows.load("2026-11-30", {
+    routes: new Map([["codex", [4, 0, 0, 0, 2]]]),
+    models: new Map([["codex|gpt-6.3-astra", [6, 0, 0, 0, 2]], ["claude|claude-fable-5-2", [1, 0, 0, 0, 0]]]),
+  });
+  rows.add(TODAY, "codex", "gpt-6.3-astra", [6, 0, 0, 0, 0], 1);
+  const { d1, d7, d30 } = rolling(rows);
+  assert.equal(d1.total.raw.weighted, 24);
+  for (const window of [d7, d30]) {
+    assert.equal(window.providers.find(({ id }) => id === "codex")?.raw?.weighted, 68);
+    assert.equal(window.providers.find(({ id }) => id === "claude")?.raw?.weighted, 0);
+    assert.deepEqual(window.total.raw, raw(10, 0, 0, 0, 2, 68));
+  }
+});
+
 test("each cache hit rate uses all input columns and stays null for output-only use", () => {
   const rows = new DayRows();
   rows.add(TODAY, "claude", "opus", [1, 2, 3, 4, 5], 1);
@@ -129,7 +145,7 @@ test("each cache hit rate uses all input columns and stays null for output-only 
   rows.add(TODAY, "cursor", "model", [0, 0, 0, 0, 5], 1);
   const window = rolling(rows).d1;
   assert.deepEqual(window.providers.map(({ cache_hit_rate }) => cache_hit_rate), [0.4, 0.8, null, null, null, null, null]);
-  assert.deepEqual(window.total, { raw: raw(3, 2, 3, 12, 15, 87.7), ...inOut(20, 15) });
+  assert.deepEqual(window.total, { raw: raw(3, 2, 3, 12, 15, 87.1), ...inOut(20, 15) });
 });
 
 test("families sort by weight then name and the count excludes the top sixteen", () => {

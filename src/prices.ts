@@ -167,18 +167,27 @@ export function flatTotals(columns: readonly number[]): TokenRecord & { readonly
   return { ...tokens, weighted: weighted(tokens) };
 }
 
+export function costOfFamily(route: string, family: string, columns: readonly number[]): number {
+  const rates = isPriceRoute(route) ? priceOfFamily(route, family).rates : undefined;
+  return weighted(tokensFromColumns(columns), rates);
+}
+
 export function costOf(route: string, columns: readonly number[], modelRows?: ReadonlyMap<string, readonly number[]>): number {
   if (!isPriceRoute(route)) return weighted(tokensFromColumns(columns));
   const reference = CARDS[route].reference.rates;
   if (modelRows === undefined || modelRows.size === 0) return weighted(tokensFromColumns(columns), reference);
   const rest = TOKEN_BUCKETS.map((_, index) => columns[index] ?? 0);
+  for (const row of modelRows.values()) {
+    rest.forEach((value, index) => { rest[index] = value - (row[index] ?? 0); });
+  }
+  // If the named rows exceed the route count, price that column with no split.
+  const fits = rest.map((value) => value >= 0);
   let cost = 0;
   // A saved line and the live rows must give the same sum.
   for (const [name, row] of [...modelRows].sort(([a], [b]) => compareText(a, b))) {
-    cost += weighted(tokensFromColumns(row), priceOfFamily(route, name).rates);
-    TOKEN_BUCKETS.forEach((_, index) => {
-      rest[index] = Math.max(0, (rest[index] ?? 0) - (row[index] ?? 0));
-    });
+    const split = fits.map((useName, index) => useName ? row[index] ?? 0 : 0);
+    cost += costOfFamily(route, name, split);
   }
-  return cost + weighted(tokensFromColumns(rest), reference);
+  const unnamed = rest.map((value, index) => fits[index] ? value : columns[index] ?? 0);
+  return cost + weighted(tokensFromColumns(unnamed), reference);
 }

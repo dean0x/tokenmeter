@@ -83,8 +83,8 @@ test("unusable names and models from another route take the reference price with
 test("cost adds priced rows and charges the reference rate only for the rest", () => {
   const rows = new Map([["claude-fable-5-2", [10, 1, 1, 4, 1]], ["claude-sonnet-5-6", [3, 0, 0, 8, 0]]]);
   const columns = [20, 2, 1, 10, 3];
-  // The cache-read rows already exceed the route column, so there is no charge for a remainder.
-  assert.ok(Math.abs(costOf("claude", columns, rows) - 56.65) < 1e-9);
+  // The cache-read rows exceed the route column. Price that whole column at the reference rate.
+  assert.equal(costOf("claude", columns, rows), 56.75);
   assert.equal(costOf("codex", [10, 1, 1, 20, 1]), 18);
 });
 

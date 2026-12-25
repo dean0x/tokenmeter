@@ -24,9 +24,10 @@
 
 import {
   DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
-  asRow, compareText, isLimitRetry, isSubswitchModel, sanitizeEpochMs, scanEnabled, scanIds, weighted,
+  asRow, compareText, familyOf, isLimitRetry, isSubswitchModel, sanitizeEpochMs, scanEnabled, scanIds,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
+import { costOfFamily } from "./prices.ts";
 
 export const DAYS_FILE = "days.json";
 export const TRANSCRIPT_READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
@@ -98,25 +99,24 @@ function addColumns(target: number[], tokens: readonly number[], sign: 1 | -1): 
   }
 }
 
-function weightedColumns(columns: readonly number[]): number {
-  return weighted({
-    input: columns[0] ?? 0,
-    cacheWrite5m: columns[1] ?? 0,
-    cacheWrite1h: columns[2] ?? 0,
-    cacheRead: columns[3] ?? 0,
-    output: columns[4] ?? 0,
-  });
+function modelWeight(key: string, columns: readonly number[]): number {
+  const separator = key.indexOf("|");
+  const route = key.slice(0, separator);
+  return costOfFamily(route, familyOf(route, key.slice(separator + 1)), columns);
 }
 
 // The `limit` entries with the most weighted tokens, the larger first. Equal
 // entries go in text order of their key, so the cut is the same on every run.
-export function topModels<T extends readonly number[]>(
+export function topModels<T>(
   entries: Iterable<readonly [string, T]>,
-  limit: number = DAYS_MAX_MODELS,
+  weightOf: (key: string, value: T) => number,
+  limit: number,
 ): (readonly [string, T])[] {
   return [...entries]
-    .sort((a, b) => weightedColumns(b[1]) - weightedColumns(a[1]) || compareText(a[0], b[0]))
-    .slice(0, limit);
+    .map((entry) => ({ entry, weight: weightOf(...entry) }))
+    .sort((a, b) => b.weight - a.weight || compareText(a.entry[0], b.entry[0]))
+    .slice(0, limit)
+    .map(({ entry }) => entry);
 }
 
 export interface DayTotals {
@@ -415,7 +415,7 @@ export class DayRows {
         if (this.#fromFile.has(day) && !readRoutes.includes(route)) unread.push(entry);
         else read.push(entry);
       }
-      const kept = [...unread, ...topModels(read, DAYS_MAX_MODELS - unread.length)];
+      const kept = [...unread, ...topModels(read, modelWeight, DAYS_MAX_MODELS - unread.length)];
       const models = Object.fromEntries(kept.sort((a, b) => compareText(a[0], b[0])));
       days[date] = { routes: Object.fromEntries(day.routes), models };
     }

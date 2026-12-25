@@ -794,6 +794,20 @@ test("a day row keeps the 40 models with the most weighted tokens, and the provi
   assert.equal(rows.get("2026-11-03")?.routes.get("claude")?.[4], (45 * 46) / 2);
 });
 
+test("a day ranks route and model pairs by price and saves every raw route column", () => {
+  const rows = manyModels(DAYS_MAX_MODELS - 1, () => 1);
+  const date = "2026-11-03";
+  rows.add(date, "claude", "vendor/Claude-Haiku-5-5-20261103", [20, 0, 0, 0, 0], 1);
+  rows.add(date, "proxy", "vendor/Claude-Haiku-5-5-20261103", [8, 0, 0, 0, 0], 1);
+  const body = rows.toJson() as { days: Record<string, { routes: Record<string, number[]>; models: Record<string, number[]> }> };
+  const day = body.days[date];
+  assert.ok(day !== undefined);
+  assert.equal(Object.keys(day.models).length, DAYS_MAX_MODELS);
+  assert.equal(Object.hasOwn(day.models, "claude|vendor/Claude-Haiku-5-5-20261103"), false);
+  assert.equal(Object.hasOwn(day.models, "proxy|vendor/Claude-Haiku-5-5-20261103"), true);
+  assert.deepEqual(day.routes, { claude: [20, 0, 0, 0, 39], proxy: [8, 0, 0, 0, 0] });
+});
+
 test("models with equal tokens are cut in text order of their name", () => {
   const names = modelNamesOf(manyModels(41, () => 7));
   assert.equal(names.length, DAYS_MAX_MODELS);

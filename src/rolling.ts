@@ -7,7 +7,7 @@ import { type DayRows, type DayTotals, NO_ROUTE_TIMES, type RouteTimes, localDat
 import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
 import { HOUR_MS, type Zone } from "./periods.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
-import { type DevinUseJson, type TotalJson, addDay, addDevinPrompts, addInto, datesInHorizon, devinUseJson, newSum, totalJson } from "./rollup.ts";
+import { type DevinUseJson, type TotalJson, addDay, addDevinPrompts, addInto, datesInHorizon, devinUseJson, familyWeight, newSum, totalJson, totalOf } from "./rollup.ts";
 import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type RootName, type SubscriptionJson, forecastJson, rootName } from "./status.ts";
 
 export const PROVIDER_IDS = viewIds;
@@ -118,25 +118,22 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot, devinUnread =
       const relay = proxy.get(id);
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
       if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
-      const counts = totalJson(columns);
+      const counts = totalJson(columns, sum.pricedRoutes.get(id));
       const cache_hit_rate = counts.in === 0 ? null : counts.raw.cache_read / counts.in;
       if (id !== "devin") return { id, ...counts, cache_hit_rate };
       const uncounted = devinFault || holds(uncountedAt);
       return { id, ...devinUseJson(sum, uncounted), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate, uncounted };
     });
-    // Route rows keep the full count even when retained model rows omit use.
-    const total = zeroColumns();
-    for (const columns of sum.routes.values()) addInto(total, columns);
-    const candidates = [...sum.models].map(([name, family]) => [name, family.total] as const);
-    const models = topModels(candidates, MODEL_LIMIT).map(([model, columns]) => ({ model, ...totalJson(columns) }));
+    const models = topModels(sum.models, familyWeight, MODEL_LIMIT)
+      .map(([model, family]) => ({ model, ...totalJson(family.total, familyWeight(model, family)) }));
     return {
       start,
       end: today,
       complete: collect.state === "ok" && first !== undefined && start > first && (cutThrough === null || start > cutThrough),
       providers,
-      total: totalJson(total),
+      total: totalOf(sum),
       models,
-      models_other: { count: candidates.length - models.length },
+      models_other: { count: sum.models.size - models.length },
     };
   }
   return { today, d1: windowOf(1), d7: windowOf(7), d30: windowOf(30) };
