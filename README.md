@@ -1040,8 +1040,9 @@ With fewer than 30 finished tasks, it deletes nothing. It deletes nothing, too, 
 For a recent finished task, an open item and an ended window, the prune keeps the month of the latest line of each stage, not only the month of the latest line.
 So an old line of an early stage can keep an old month file.
 Two limits bound the growth: the 1 MiB cap of a month file, and the 24 month files that `collect` reads.
-The self-check can use lines from different estimator versions for its 30 most recent tasks.
-After a rule change, the self-check can mix versions until 30 more tasks finish.
+The Claude and Codex self-checks use only ranges from estimator version 5 or later.
+The Claude log prune uses the same version rule.
+A price table correction does not reset the check. It can change a task's score because the check uses current prices.
 
 `status` shows `self_check` in `data`:
 `{"n":10,"hit_rate":0.8,"error_factor":1.4,"bias":1.2,"band_low":0.5,"band_high":1,"width":2.5,"useful_rate":0.5,"under_floor":2,"stages":{"issue":{"n":5,"hit_rate":0.6,"error_factor":1.6,"bias":1.3,"band_low":0.4,"band_high":1,"width":3,"useful_rate":0.4}},"projects":{}}`.

@@ -41,7 +41,7 @@ import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
 import { DayRows, cutoffDateOf, localDateOf, shiftDate } from "../src/days.ts";
 import { ESTIMATE_LOG_CAP_BYTES, logLineText } from "../src/estimate-log.ts";
-import type { EstimateLogLine, RangedLogLine } from "../src/estimator.ts";
+import { ESTIMATOR_VERSION, type EstimateLogLine, type RangedLogLine } from "../src/estimator.ts";
 import { type FsDeps, acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import {
@@ -2982,7 +2982,8 @@ function logNames(w: World): string[] {
 }
 
 function oldLine(key: string, at: string, range: readonly [number, number] = [100, 400], over: Partial<RangedLogLine> = {}): RangedLogLine {
-  return { at: Date.parse(at), key, basis: "wide", basisName: "all", features: [], stage: null, low: range[0], high: range[1], ...over };
+  return { at: Date.parse(at), key, basis: "wide", basisName: "all", features: [], stage: null,
+    low: range[0], high: range[1], estimator: ESTIMATOR_VERSION, ...over };
 }
 
 // Writes a month file of the estimate log, as an earlier collect would have.

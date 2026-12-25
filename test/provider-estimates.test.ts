@@ -5,6 +5,7 @@ import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFi
 import { test, type TestContext } from "node:test";
 import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
 import { ok, PROVIDERS_REGISTRY, TASK_HISTORY_MAX } from "../src/core.ts";
+import { appendProviderEstimateLines, readProviderEstimateLog, type ProviderLogLine } from "../src/estimate-log.ts";
 import { acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits, readProviderSamples, writeLimitsState, writeProviderLimits,
   type ProviderWindow } from "../src/limits-store.ts";
@@ -442,6 +443,85 @@ test("the provider log records only new or changed rows with a closed range, exc
   assert.deepEqual(newProviderLogLines(rows, first, NOW + MIN), []);
   const changed = rows.map((row) => row.subscription === "kimi" ? { ...row, typical: 250 } : row);
   assert.deepEqual(newProviderLogLines(changed, first, NOW + MIN), [{ ...tokens, typical: 250, at: NOW + MIN }]);
+});
+
+const codexRange = { subscription: "codex", unit: "weighted_tokens", basis: "tokens", low: 90, typical: 100, high: 110 } as const;
+
+function codexHistory(): readonly TaskEntry[] {
+  return Array.from({ length: 5 }, (_, i) => {
+    const entry = task(i);
+    return { ...entry, totals: { ...entry.totals, codex: totalsOf([100]) } };
+  });
+}
+
+function codexLogCheck(history: readonly TaskEntry[], lines: readonly ProviderLogLine[]) {
+  const { data } = buildStatus({ ...input(history, []), providerLog: { lines, damaged: false } });
+  return data.self_check_by_provider?.find(({ subscription }) => subscription === "codex");
+}
+
+test("the Codex check excludes version four and unversioned ranges", () => {
+  const history = codexHistory();
+  const lines = history.map(({ label: key, start: at }, i) => ({ at, key, ...codexRange, ...(i % 2 ? { estimator: 4 } : {}) }));
+  assert.partialDeepStrictEqual(codexLogCheck(history, lines), { n: 0, hit_rate: null });
+});
+
+test("the provider log writes a fresh Codex version even when its range does not change", () => {
+  const row = { ...codexRange, key: item.key, main: false, reason: null, spent: null, n: 5 };
+  const before = { ...codexRange, key: row.key, at: NOW - MIN, estimator: 4 };
+  const fresh = newProviderLogLines([row], [before], NOW);
+  assert.deepEqual(fresh, [{ ...before, at: NOW, estimator: 5 }]);
+  assert.deepEqual(newProviderLogLines([row], fresh, NOW + MIN), []);
+});
+
+test("the provider log skips malformed Codex versions but reads lines with no version", (t) => {
+  const { dataDir, path } = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(dataDir, deps).ok);
+  const legacy = { at: NOW - MIN, key: item.key, ...codexRange };
+  const invalid = [0, -1, 5.5, "5", true, null, Number.MAX_SAFE_INTEGER + 1];
+  const lines = [legacy, ...invalid.map((estimator) => ({ ...legacy, estimator }))];
+  writeFileSync(path("data", "provider-estimates-2026-11.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
+  assert.deepEqual(readProviderEstimateLog(dataDir, NOW, deps).lines, [legacy]);
+});
+
+test("the provider log refuses a non-finite Codex version on append", (t) => {
+  const { dataDir, path } = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(dataDir, deps).ok);
+  const access = readProviderEstimateLog(dataDir, NOW, deps);
+  const bad = { at: NOW, key: item.key, ...codexRange, estimator: NaN };
+  assert.deepEqual(appendProviderEstimateLines(dataDir, [bad], access, deps), { appended: 0, failed: 1, full: 0 });
+  assert.equal(existsSync(path("data", "provider-estimates-2026-11.jsonl")), false);
+});
+
+test("the Codex check scores version five ranges after a write and read but skips a line with no range", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(dataDir, deps).ok);
+  const history = codexHistory();
+  const lines = history.map(({ label: key, start: at }) => ({ at, key, ...codexRange, estimator: 5 }));
+  const none = { at: START + 1, key: "task-0", subscription: "codex", unit: "weighted_tokens",
+    basis: "none", low: null, typical: null, high: null, estimator: 5 } as const;
+  const access = readProviderEstimateLog(dataDir, NOW, deps);
+  assert.equal(appendProviderEstimateLines(dataDir, lines, access, deps).appended, 5);
+  const read = readProviderEstimateLog(dataDir, NOW, deps);
+  assert.deepEqual(read.lines, lines);
+  assert.partialDeepStrictEqual(codexLogCheck(history, read.lines), { n: 5, hit_rate: 1 });
+  assert.equal(appendProviderEstimateLines(dataDir, [none], access, deps).appended, 1);
+  assert.partialDeepStrictEqual(codexLogCheck(history, readProviderEstimateLog(dataDir, NOW, deps).lines), { n: 4, hit_rate: null });
+});
+
+test("Kimi keeps the same task costs and log bytes", (t) => {
+  const { dataDir, path } = makeSandbox(t);
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  assert.ok(prepareDataDir(dataDir, deps).ok);
+  const history = kimiRelayHistory();
+  const { providerLogLines } = buildStatus(kimiInput(history));
+  const kimi = providerLogLines.filter(({ subscription }) => subscription === "kimi");
+  assert.deepEqual(history.map((entry) => entry.routes.kimi?.weighted), [100, 200, 300, 400, 500]);
+  assert.equal(appendProviderEstimateLines(dataDir, kimi, readProviderEstimateLog(dataDir, NOW, deps), deps).appended, 1);
+  assert.equal(readFileSync(path("data", "provider-estimates-2026-11.jsonl"), "utf8"),
+    `{"at":${NOW},"key":"open","subscription":"kimi","unit":"weighted_tokens","basis":"tokens","low":200,"typical":300,"high":460}\n`);
 });
 
 test("TP-51: scores use the item key, provider and unit", () => {

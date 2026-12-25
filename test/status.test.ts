@@ -15,6 +15,8 @@ import { writeSwitch } from "../src/config.ts";
 import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
 import {
   type EstimateLogLine,
+  type RangedLogLine,
+  ESTIMATOR_VERSION,
   MAX_STAGES,
   SELF_CHECK_MIN_SCORED,
   SELF_CHECK_TASKS,
@@ -1486,9 +1488,9 @@ function history(costs: readonly number[]): TaskEntry[] {
 }
 
 // A line for key `Ki` one hour before it starts, with the range 100 to 400.
-function lineBefore(index: number, stage: string | null, hoursBefore = 1): EstimateLogLine {
+function lineBefore(index: number, stage: string | null, hoursBefore = 1): RangedLogLine {
   const at = SEP_1 + (2 + index) * DAY - hoursBefore * HOUR;
-  return { at, key: `K${index}`, basis: "wide", basisName: "all", features: [], stage, low: 100, high: 400 };
+  return { at, key: `K${index}`, basis: "wide", basisName: "all", features: [], stage, low: 100, high: 400, estimator: ESTIMATOR_VERSION };
 }
 
 function buildInput(lines: readonly EstimateLogLine[], entries: readonly TaskEntry[], damaged = false): BuildInput {
@@ -1911,7 +1913,7 @@ test("TP-21: Codex log totals include the cache writes shown in subscriptions an
   const tokens = subscriptions.find((sub) => sub.id === "codex")?.tokens;
   const model = models[0];
   for (const period of ["today", "week", "month"] as const) {
-    const expected = { ...RAW, weighted: 71 };
+    const expected = { ...RAW, weighted: 67.25 };
     assert.deepEqual(model?.[period], expected);
     assert.deepEqual(tokens?.[period], { ...expected, total: 28, source: "logs" });
     assert.equal(model?.routes?.["codex"]?.[period], 28);
@@ -2041,17 +2043,10 @@ test("a built self_check whose width is not finite keeps the other numbers, and 
   // Two ranges of 100 to 200 and three of 1e-300 to 1e10, every cost 150: all five are hits, the median of the
   // five ratios is infinite, and the two narrow ranges are the only useful ones.
   const entries = history([150, 150, 150, 150, 150]);
-  const lines = entries.map(
-    (_, i): EstimateLogLine => ({
-      at: SEP_1 + (2 + i) * DAY - HOUR,
-      key: `K${i}`,
-      basis: "wide",
-      basisName: "all",
-      features: [],
-      stage: null,
-      ...(i < 2 ? { low: 100, high: 200 } : { low: 1e-300, high: 1e10 }),
-    }),
-  );
+  const lines = entries.map((_, i) => ({
+    ...lineBefore(i, null),
+    ...(i < 2 ? { low: 100, high: 200 } : { low: 1e-300, high: 1e10 }),
+  }));
   const built = buildStatus(buildInput(lines, entries)).data;
   const check = built.self_check;
   assert.ok(check !== null, "the self_check is missing");
