@@ -353,7 +353,7 @@
     ],
     "prices": {
       "rule": 1,
-      "read_at": "2026-12-25",
+      "read_at": "<price-read-date>",
       "snapshot_rule": 1,
       "unlisted": [],
       "unlisted_count": 0,
