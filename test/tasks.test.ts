@@ -9,9 +9,10 @@ import "./isolate.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs, { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import fs, { cpSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   FEATURE_NAME_MAX,
@@ -42,11 +43,14 @@ import {
   type PeriodName,
   type PeriodSlots,
   type SlotRange,
+  analyze,
   loadBucketRows,
 } from "../src/analysis.ts";
 import { type SignalEstimate, estimateFromSignals } from "../src/estimator.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
+import { SEPARATE_POOL } from "../src/pool.ts";
 import { flatTotals } from "../src/prices.ts";
+import { buildStatus } from "../src/status.ts";
 import { FILE_CAPS, type Provider, bucketKey, isCount, slotOf } from "../src/store.ts";
 import {
   type Features,
@@ -1503,6 +1507,42 @@ test("the read prices saved names, keeps a valid empty route and treats an unkno
   assert.deepEqual(entries[1]?.models?.codex, new Map());
   assert.equal(entries[1]?.models_from, "days");
   assert.ok(readFileSync(path, "utf8") === `${lines.join("\n")}\n`, "a read must not rewrite the history");
+});
+
+test("a saved unlisted model gets its list price without a rewrite when the table adds its name", async (t) => {
+  const sb = makeSandbox(t);
+  mkdirSync(sb.dataDir, { mode: 0o700 });
+  const model = "claude-haiku-5-5-qa";
+  const counts = [80, 0, 0, 0, 0];
+  const line = savedLine("repriced", T8, { claude: counts, models: { claude: { [model]: counts } } });
+  const path = saveLines(sb.dataDir, TASK_HISTORY_FILE, [line]);
+  const original = Buffer.from(`${line}\n`);
+  const statusInput = {
+    nowMs: NOW,
+    analysis: analyze({ nowMs: NOW, zone: { offsetMs: () => 0 }, rows: [], samples: [], observations: [], collectState: "ok" }),
+    collectState: "ok", progressPct: 100, roots: { claude: "scanned", codex: "scanned" },
+    usage: [], openItems: [], pool: SEPARATE_POOL, estimateLog: { lines: [], damaged: false },
+  } as const;
+  const assertPrice = (load: typeof loadTaskHistory, status: typeof buildStatus, weighted: number, mark: "guess" | "list") => {
+    const history = must(load(sb.dataDir)).entries;
+    assert.equal(history.length, 1);
+    assert.equal(history[0]?.totals.claude.weighted, weighted);
+    assert.equal(status({ ...statusInput, history }).data.tasks[0]?.price_from, mark);
+    assert.ok(readFileSync(path).equals(original), "the read changed the saved task bytes");
+  };
+
+  // The nearest row charges 0.10 per million input tokens. The new row charges 3.
+  assertPrice(loadTaskHistory, buildStatus, 2, "guess");
+  cpSync(new URL("../src/", import.meta.url), sb.path("src"), { recursive: true });
+  const table = sb.path("src", "prices.ts");
+  const before = readFileSync(table, "utf8");
+  const after = before.replace("  claude: [\n", `  claude: [\n    [${JSON.stringify(model)}, 3, 0.30, 15],\n`);
+  assert.ok(after !== before, "the copied price table did not change");
+  writeFileSync(table, after);
+
+  const updatedTasks: typeof import("../src/tasks.ts") = await import(pathToFileURL(sb.path("src", "tasks.ts")).href);
+  const updatedStatus: typeof import("../src/status.ts") = await import(pathToFileURL(sb.path("src", "status.ts")).href);
+  assertPrice(updatedTasks.loadTaskHistory, updatedStatus.buildStatus, 60, "list");
 });
 
 test("a bad model entry drops the whole key but leaves the route totals and file intact", (t) => {

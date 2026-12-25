@@ -1,16 +1,21 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { withCollectLock } from "../src/collect.ts";
 import { type Result, TASK_HISTORY_MAX } from "../src/core.ts";
 import { DAYS_FILE } from "../src/days.ts";
 import { defaultDeps, tempPathFor } from "../src/fsafe.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, freezeTasks, loadTaskHistory } from "../src/tasks.ts";
-import { makeSandbox } from "./sandbox.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+import { assertChildEnv } from "./sandbox.ts";
+
+installSuiteGuard();
 
 const NOW = Date.UTC(2026, 11, 25, 12);
 const HOUR = 3_600_000;
@@ -30,10 +35,10 @@ function must<T>(result: Result<T, unknown>): T {
 }
 
 function fixture(t: TestContext) {
-  const { dataDir } = makeSandbox(t);
+  const { dataDir, env } = makeSandbox(t);
   fs.mkdirSync(dataDir, { mode: 0o700 });
   const path = (name: string) => join(dataDir, name);
-  return { dataDir, path, put: (name: string, text: string | Buffer) => fs.writeFileSync(path(name), text, { mode: 0o600 }),
+  return { dataDir, env, path, put: (name: string, text: string | Buffer) => fs.writeFileSync(path(name), text, { mode: 0o600 }),
     read: (name: string) => fs.readFileSync(path(name), "utf8"), exists: (name: string) => fs.existsSync(path(name)) };
 }
 
@@ -90,6 +95,57 @@ test("copies both files before conversion and keeps the base fields and unnamed 
     codex: { [ASTRA]: [50, 0, 0, 0, 0] } });
   assert.deepEqual(pass.history, must(loadTaskHistory(f.dataDir)).entries);
 });
+
+for (const point of ["before archive", "after archive", "after recent"] as const) {
+  test(`a process stop ${point} rename preserves each task and lets the next pass finish`, (t) => {
+    const f = fixture(t);
+    const histories = [
+      { file: TASK_ARCHIVE_FILE, copy: ARCHIVE_COPY, rows: [row("archive-a"), row("archive-b")] },
+      { file: TASK_HISTORY_FILE, copy: RECENT_COPY, rows: [row("recent")] },
+    ].map((history) => ({ ...history, original: seed(f, history.file, ...history.rows) }));
+    days(f);
+    assertChildEnv(f.env);
+    const child = spawnSync(process.execPath, [join(import.meta.dirname, "fixtures", "stop-task-conversion.ts"),
+      point, String(NOW), String(ZONE.offsetMs())], {
+      env: f.env, encoding: "utf8", maxBuffer: 32 * 1024, timeout: 60_000, killSignal: "SIGKILL",
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, null, child.stderr);
+    assert.equal(child.signal, "SIGKILL");
+    assert.equal(child.stdout, point);
+
+    const assertDisk = (archiveConverted: boolean, recentConverted: boolean) => {
+      for (const { file, copy, rows, original } of histories) {
+        const converted = file === TASK_ARCHIVE_FILE ? archiveConverted : recentConverted;
+        assert.ok(f.read(copy) === original, `${copy}: the copy changed`);
+        const lines = f.read(file).trimEnd().split("\n");
+        assert.equal(lines.length, rows.length, `${file}: wrong task count`);
+        for (const [i, line] of lines.entries()) {
+          const saved: unknown = JSON.parse(line);
+          assert.ok(saved !== null && typeof saved === "object" && !Array.isArray(saved));
+          const { models, models_from, ...base } = saved as Record<string, unknown>;
+          assert.ok(isDeepStrictEqual(base, rows[i]), `${file}: saved task ${i} changed`);
+          assert.equal(models_from, converted ? "days" : undefined, `${file}: wrong conversion state`);
+          assert.equal(models !== undefined, converted, `${file}: wrong model state`);
+        }
+      }
+    };
+    assertDisk(point !== "before archive", point === "after recent");
+
+    // The next pass uses the same clock. Only the dead holder makes this lock stale.
+    const lock: unknown = JSON.parse(f.read("collect.lock"));
+    assert.ok(lock !== null && typeof lock === "object" && "pid" in lock && "startedAtMs" in lock);
+    assert.equal(lock.pid, child.pid);
+    assert.equal(lock.startedAtMs, NOW);
+    const pass = must(freeze(f));
+    assert.equal(pass.conversionNote, undefined);
+    assertDisk(true, true);
+    const { entries } = must(loadTaskHistory(f.dataDir));
+    assert.equal(entries.length, 3);
+    assert.ok(entries.every((entry) => entry.models_from === "days"), "some tasks did not convert");
+    assert.equal(f.exists("collect.lock"), false);
+  });
+}
 
 test("a second pass changes no inode, and a later conversion keeps the first copies", (t) => {
   const f = fixture(t);
