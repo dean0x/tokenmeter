@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { totalsOf } from "../src/analysis.ts";
+import { flatTotals } from "../src/prices.ts";
 import * as providerLog from "../src/estimate-log.ts";
 import { FEATURE_NAME_MAX, MAX_FEATURES, SYNC_MAX_OPEN_ITEMS } from "../src/core.ts";
 import {
@@ -689,7 +689,7 @@ function thirtyFinished(): FinishedTask[] {
     label: `K${i}`,
     start: Date.UTC(2026, 9, 20),
     end: Date.UTC(2026, 10, 1 + i),
-    totals: { claude: totalsOf([200, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: flatTotals([200, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) },
   }));
 }
 
@@ -710,7 +710,7 @@ test("TP-45: a long-open item keeps its month file, so its last line is still re
   assert.deepEqual(names(dir), ["estimates-2026-07.jsonl", "estimates-2026-10.jsonl"]);
 
   // The item finishes: its window ends after the line, and the line is still there to score.
-  const totals = { claude: totalsOf([200, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) };
+  const totals = { claude: flatTotals([200, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) };
   const long: FinishedTask = { label: "LONG", start: Date.UTC(2026, 10, 2), end: Date.UTC(2026, 10, 3), totals };
   assert.equal(selfCheck(readEstimateLog(dir, NOW, DEPS).lines, [long]).scored, 1);
 });

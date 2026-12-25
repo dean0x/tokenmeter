@@ -3,7 +3,9 @@ import "./isolate.ts";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
-import { analyze, CALIBRATION_LABEL, totalsOf, type Calibration } from "../src/analysis.ts";
+import { analyze, CALIBRATION_LABEL, type Calibration } from "../src/analysis.ts";
+import { flatTotals } from "../src/prices.ts";
+
 import { ok, PROVIDERS_REGISTRY, TASK_HISTORY_MAX } from "../src/core.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog, type ProviderLogLine } from "../src/estimate-log.ts";
 import { acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
@@ -23,7 +25,7 @@ const NOW = Date.UTC(2026, 10, 3, 12);
 const RESET = NOW + 60 * MIN;
 const START = NOW - 360 * MIN;
 const zone = { offsetMs: () => 0 };
-const zero = totalsOf([]);
+const zero = flatTotals([]);
 const item = { key: "open", tags: { type: "fix" }, features: {} };
 
 function task(index: number, start = START + index * 60 * MIN, end = start + 10 * MIN): TaskEntry {
@@ -66,7 +68,7 @@ function kimiInput(history: readonly TaskEntry[]): BuildInput {
 function kimiRelayHistory(count = 5): readonly TaskEntry[] {
   return Array.from({ length: count }, (_, i) => {
     const entry = task(i, NOW - (count - i) * 60 * MIN);
-    return { ...entry, routes: { ...entry.routes, kimi: totalsOf([(i + 1) * 100]) } };
+    return { ...entry, routes: { ...entry.routes, kimi: flatTotals([(i + 1) * 100]) } };
   });
 }
 
@@ -168,7 +170,7 @@ test("TP-92/98: relay history gives token ranges even with provider limits off",
 test("TP-29: Devin use in the task history adds no Devin row to the estimates or the queue", () => {
   const history = kimiRelayHistory();
   const withDevin = history.map((entry) => {
-    const routes = { ...entry.routes, devin: totalsOf([100]) };
+    const routes = { ...entry.routes, devin: flatTotals([100]) };
     return { ...entry, routes };
   });
   const listsOf = (entries: readonly TaskEntry[]) => {
@@ -422,7 +424,7 @@ test("TP-50: Codex spent uses the open Codex window, not the Claude window", () 
   const configured = input([], []);
   const [window] = attribute([{ ...task(0), label: item.key, end: null, folderKeys: [] }], []);
   assert.ok(window);
-  const { data } = buildStatus({ ...configured, usage: [{ ...window, totals: { claude: totalsOf([123]), codex: totalsOf([456]) } }] });
+  const { data } = buildStatus({ ...configured, usage: [{ ...window, totals: { claude: flatTotals([123]), codex: flatTotals([456]) } }] });
   assert.equal(data.provider_estimates?.[0]?.subscription, "codex");
   assert.equal(data.provider_estimates?.[0]?.spent, 456);
   assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "codex"), { unit: "pct_week", stat: "mean" });
@@ -450,7 +452,7 @@ const codexRange = { subscription: "codex", unit: "weighted_tokens", basis: "tok
 function codexHistory(): readonly TaskEntry[] {
   return Array.from({ length: 5 }, (_, i) => {
     const entry = task(i);
-    return { ...entry, totals: { ...entry.totals, codex: totalsOf([100]) } };
+    return { ...entry, totals: { ...entry.totals, codex: flatTotals([100]) } };
   });
 }
 
@@ -527,7 +529,7 @@ test("Kimi keeps the same task costs and log bytes", (t) => {
 test("TP-51: scores use the item key, provider and unit", () => {
   const history = Array.from({ length: 5 }, (_, i) => {
     const entry = task(i);
-    return { ...entry, routes: { ...entry.routes, kimi: totalsOf([100]) } };
+    return { ...entry, routes: { ...entry.routes, kimi: flatTotals([100]) } };
   });
   const configured = input(history, brackets(history));
   const lines = history.flatMap(({ label: key, start }, i) => {
@@ -563,7 +565,7 @@ test("failed or stale limits do not qualify a percent bracket", () => {
 test("Codex shared token estimates use the repo offset from their own history", () => {
   const history = Array.from({ length: 30 }, (_, i) => {
     const entry = task(i, START - (30 - i) * 120 * MIN);
-    const codex = totalsOf([100 + i]);
+    const codex = flatTotals([100 + i]);
     return { ...entry, tags: i % 3 === 2 ? { repo: "alpha" } : {}, totals: { claude: zero, codex } };
   });
   const configured = input(history, []);
@@ -583,7 +585,7 @@ test("Codex shared token estimates use the repo offset from their own history", 
 test("TP-49/50/93: Codex shows the token median and the queue mean without a change to Claude bytes", () => {
   const history = [100, 200, 300, 400, 1000].map((value, i) => {
     const entry = task(i);
-    const totals = totalsOf([value]);
+    const totals = flatTotals([value]);
     return { ...entry, tags: { ...entry.tags, repo: "alpha" }, totals: { claude: totals, codex: totals } };
   });
   const configured = input(history, brackets(history));

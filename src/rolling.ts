@@ -6,6 +6,7 @@ import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type LimitId, type LimitWindo
 import { type DayRows, type DayTotals, NO_ROUTE_TIMES, type RouteTimes, localDateOf, shiftDate, topModels, zeroColumns } from "./days.ts";
 import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
 import { HOUR_MS, type Zone } from "./periods.ts";
+import { costOf } from "./prices.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
 import { type DevinUseJson, type TotalJson, addDay, addDevinPrompts, addInto, datesInHorizon, devinUseJson, familyWeight, newSum, totalJson, totalOf } from "./rollup.ts";
 import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type RootName, type SubscriptionJson, forecastJson, rootName } from "./status.ts";
@@ -118,7 +119,7 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot, devinUnread =
       const relay = proxy.get(id);
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
       if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
-      const counts = totalJson(columns, sum.pricedRoutes.get(id));
+      const counts = totalJson(columns, sum.pricedRoutes.get(id) ?? costOf(id, columns));
       const cache_hit_rate = counts.in === 0 ? null : counts.raw.cache_read / counts.in;
       if (id !== "devin") return { id, ...counts, cache_hit_rate };
       const uncounted = devinFault || holds(uncountedAt);

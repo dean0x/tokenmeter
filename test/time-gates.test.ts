@@ -9,7 +9,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
+import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots } from "../src/analysis.ts";
+import { flatTotals } from "../src/prices.ts";
+
 import { withCollectLock } from "../src/collect.ts";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX } from "../src/core.ts";
 import { DAYS_FILE, localDateOf, shiftDate } from "../src/days.ts";
@@ -69,7 +71,7 @@ function fixture(count: number, { repos, types }: Shape) {
     const start = NOW - (count - i) * 2 * HOUR;
     return {
       label: `T${i}`, tags: tagsOf(i, repos, types), start, end: start + HOUR / 2, shared: false,
-      totals: { claude: totalsOf([cost]), codex: totalsOf([cost / 3]) }, routes: { proxy: totalsOf([]) }, features: own,
+      totals: { claude: flatTotals([cost]), codex: flatTotals([cost / 3]) }, routes: { proxy: flatTotals([]) }, features: own,
     };
   });
   const items = Array.from({ length: ITEM_COUNT }, (_, i): EstimateItem =>
@@ -109,7 +111,7 @@ for (const count of TASK_COUNTS) {
     const windows = openItems.filter((_, i) => i % 10 === 0).map(({ source, key, tags, features }) =>
       ({ source, label: key, start: NOW - HOUR, end: null, folderKeys: [`folder-${key}`], tags, features }));
     const usageRows = windows.map(({ folderKeys: [folderKey = ""] }) =>
-      ({ provider: "claude", model: "m", folderKey, slot: slotOf(NOW), tokens: totalsOf([200]) }));
+      ({ provider: "claude", model: "m", folderKey, slot: slotOf(NOW), tokens: flatTotals([200]) }));
     const analysis = analyze({ nowMs: NOW, zone: localZone(), rows: usageRows, samples: [], observations: [], collectState: "ok" });
     const input: BuildInput = {
       nowMs: NOW,

@@ -11,7 +11,7 @@ import "./isolate.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { CALIBRATION_LABEL, type Calibration, NOT_READY_LABEL, totalsOf } from "../src/analysis.ts";
+import { CALIBRATION_LABEL, type Calibration, NOT_READY_LABEL } from "../src/analysis.ts";
 import {
   BASIS_ALL,
   BASIS_NONE,
@@ -74,7 +74,7 @@ import {
   walkForward,
   weightedPoint,
 } from "../src/estimator.ts";
-import { costOf } from "../src/prices.ts";
+import { costOf, flatTotals } from "../src/prices.ts";
 
 test("TP-101: the own project tag takes precedence over the own repo tag", () => {
   assert.equal(projectOf({ project: "alpha" }), "alpha");
@@ -138,7 +138,7 @@ function taskFrom(columns: readonly number[], type: string | null, features: Rec
   return {
     tags: type === null ? {} : { type },
     features,
-    totals: { claude: totalsOf(columns), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: flatTotals(columns), codex: flatTotals([0, 0, 0, 0, 0]) },
   };
 }
 
@@ -1648,7 +1648,7 @@ function staged(key: string, stage: string, features: Record<string, number> = {
 }
 
 function finishedTask(label: string, start: number, end: number, weighted: number): FinishedTask {
-  return { label, start, end, totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) } };
+  return { label, start, end, totals: { claude: flatTotals([weighted, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) } };
 }
 
 // The estimate that the log line of a key would come from.
@@ -2981,7 +2981,7 @@ test("a repo outside the project cap can shift, but keeps the shared range if th
 
   // A factor of two can overflow the percent or raw high end even if the weighted high end fits.
   const cacheReads = finite.map((entry) => ({ ...entry, totals: {
-    ...entry.totals, claude: totalsOf([0, 0, 0, entry.totals.claude.weighted * 10, 0]),
+    ...entry.totals, claude: flatTotals([0, 0, 0, entry.totals.claude.weighted * 10, 0]),
   } }));
   const cases = [
     [historyAt(1e307), PER_PCT, "weightedHigh"],

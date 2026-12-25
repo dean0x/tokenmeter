@@ -1,4 +1,4 @@
-import { MODEL_NAME_MAX, TOKEN_BUCKETS, type TokenRecord, compareText, familyOf, weighted } from "./core.ts";
+import { MODEL_NAME_MAX, TOKEN_BUCKETS, type TokenRecord, compareText, familyOf } from "./core.ts";
 
 export const PRICE_RULE = 1;
 // USD per million tokens for Claude, credits per million tokens for Codex.
@@ -171,18 +171,36 @@ export function tokensFromColumns(columns: readonly number[]): TokenRecord {
   };
 }
 
+const FLAT_RATES: TokenRecord = { input: 1, cacheWrite5m: 1.25, cacheWrite1h: 2, cacheRead: 0.1, output: 5 };
+
+function weighted(tokens: TokenRecord, rates: TokenRecord): number {
+  return tokens.input * rates.input +
+    tokens.cacheWrite5m * rates.cacheWrite5m +
+    tokens.cacheWrite1h * rates.cacheWrite1h +
+    tokens.cacheRead * rates.cacheRead +
+    tokens.output * rates.output;
+}
+
 export function flatTotals(columns: readonly number[]): TokenRecord & { readonly weighted: number } {
   const tokens = tokensFromColumns(columns);
-  return { ...tokens, weighted: weighted(tokens) };
+  return { ...tokens, weighted: weighted(tokens, FLAT_RATES) };
+}
+
+function familyRates(route: string, family: string): TokenRecord {
+  return isPriceRoute(route) ? priceOfFamily(route, family).rates : FLAT_RATES;
+}
+
+export function familyCost(route: string, family: string): (tokens: TokenRecord) => number {
+  const rates = familyRates(route, family);
+  return (tokens) => weighted(tokens, rates);
 }
 
 export function costOfFamily(route: string, family: string, columns: readonly number[]): number {
-  const rates = isPriceRoute(route) ? priceOfFamily(route, family).rates : undefined;
-  return weighted(tokensFromColumns(columns), rates);
+  return weighted(tokensFromColumns(columns), familyRates(route, family));
 }
 
 export function costOf(route: string, columns: readonly number[], modelRows?: ReadonlyMap<string, readonly number[]>): number {
-  if (!isPriceRoute(route)) return weighted(tokensFromColumns(columns));
+  if (!isPriceRoute(route)) return weighted(tokensFromColumns(columns), FLAT_RATES);
   const reference = CARDS[route].reference.rates;
   if (modelRows === undefined || modelRows.size === 0) return weighted(tokensFromColumns(columns), reference);
   const rest = TOKEN_BUCKETS.map((_, index) => columns[index] ?? 0);

@@ -32,7 +32,6 @@ import {
   ROUTES,
   compareText,
   familyOf,
-  weighted,
 } from "./core.ts";
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import {
@@ -222,10 +221,9 @@ function ioOf(columns: readonly number[]): InOut {
   return [input + cacheWrite5m + cacheWrite1h + cacheRead, output];
 }
 
-export function totalJson(columns: readonly number[], weight?: number): TotalJson {
+export function totalJson(columns: readonly number[], weight: number): TotalJson {
   const [input, output] = ioOf(columns);
-  const tokens = tokensFromColumns(columns);
-  return { raw: tokensJson({ ...tokens, weighted: weight ?? weighted(tokens) }), in: input, out: output };
+  return { raw: tokensJson({ ...tokensFromColumns(columns), weighted: weight }), in: input, out: output };
 }
 
 // Route rows keep the full count even when retained model rows omit use.
@@ -247,7 +245,8 @@ export function addDevinPrompts(sum: Sum, prompts: ReadonlyMap<string, PromptCou
 
 // `uncounted` says that the caller knows of use that is possibly not in the sum.
 export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, uncounted = false): DevinUseJson {
-  const counts = totalJson(routes.get("devin") ?? NO_COLUMNS);
+  const columns = routes.get("devin") ?? NO_COLUMNS;
+  const counts = totalJson(columns, costOf("devin", columns));
   const byModel = topPrompts(devinPrompts);
   let prompts = 0;
   let withoutCount = 0;
@@ -298,12 +297,16 @@ function subsOf(sum: Sum, account: number | null): PeriodRowJson["subs"] {
   for (const [id, columns] of routes) {
     if (id === "claude" || id === "codex" || id === "devin" || columns.every((value) => value === 0)) continue;
     // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
-    other.set(id === "total" ? "route:total" : id, totalJson(columns));
+    other.set(id === "total" ? "route:total" : id, totalJson(columns, costOf(id, columns)));
   }
   const devin = devinUseJson(sum);
-  const codex = { ...totalJson(routes.get("codex") ?? NO_COLUMNS, pricedRoutes.get("codex")), account };
+  const priced = (id: PriceRoute): TotalJson => {
+    const columns = routes.get(id) ?? NO_COLUMNS;
+    return totalJson(columns, pricedRoutes.get(id) ?? costOf(id, columns));
+  };
+  const codex = { ...priced("codex"), account };
   return {
-    claude: totalJson(routes.get("claude") ?? NO_COLUMNS, pricedRoutes.get("claude")),
+    claude: priced("claude"),
     codex,
     ...Object.fromEntries(other),
     ...(devin.prompts === 0 && devin.in === 0 && devin.out === 0 ? {} : { devin }),

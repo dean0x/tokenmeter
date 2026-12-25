@@ -23,7 +23,6 @@ import {
   rawTokens,
   sampleOrder,
   transcriptIds,
-  weighted,
 } from "./core.ts";
 import { type FsDeps, defaultDeps } from "./fsafe.ts";
 import {
@@ -38,7 +37,7 @@ import {
   todayPeriod,
   weekPeriod,
 } from "./periods.ts";
-import { flatTotals, isPriceRoute, priceOfFamily, tokensFromColumns } from "./prices.ts";
+import { familyCost, flatTotals, tokensFromColumns } from "./prices.ts";
 import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
@@ -198,10 +197,6 @@ export function addColumns(columns: number[], tokens: TokenRecord): void {
   });
 }
 
-export function totalsOf(columns: readonly number[]): TokenTotals {
-  return flatTotals(columns);
-}
-
 function periodTotals(make: (period: PeriodName) => TokenTotals): PeriodTotals {
   return { today: make("today"), week: make("week"), month: make("month") };
 }
@@ -228,7 +223,7 @@ function summedPeriods(sum: PeriodSum): PeriodTotals {
 
 interface RatedFamily {
   readonly name: string;
-  readonly rates: TokenRecord | undefined;
+  readonly cost: (tokens: TokenRecord) => number;
 }
 
 function modelLookup(): (route: string, model: string) => RatedFamily {
@@ -242,7 +237,7 @@ function modelLookup(): (route: string, model: string) => RatedFamily {
     const known = models.get(model);
     if (known !== undefined) return known;
     const name = familyOf(route, model);
-    const price = { name, rates: isPriceRoute(route) ? priceOfFamily(route, name).rates : undefined };
+    const price = { name, cost: familyCost(route, name) };
     models.set(model, price);
     return price;
   };
@@ -288,7 +283,7 @@ const ROUTE_ORDER = new Map<string, number>(ROUTES.map((route, index) => [route,
 
 interface RatedPeriods {
   readonly columns: PeriodAcc;
-  readonly rates: TokenRecord | undefined;
+  readonly cost: (tokens: TokenRecord) => number;
 }
 
 interface FamilyAcc {
@@ -303,10 +298,10 @@ function modelUsage(name: string, family: FamilyAcc, subscriptions: Record<Provi
   let route = family.firstRoute;
   let bestWeight = -1;
   let priced = false;
-  for (const [id, { columns, rates }] of family.routes) {
+  for (const [id, { columns, cost }] of family.routes) {
     const totals = periodTotals((period) => {
       const tokens = tokensFromColumns(columns[period]);
-      return { ...tokens, weighted: weighted(tokens, rates) };
+      return { ...tokens, weighted: cost(tokens) };
     });
     routes.set(id, totals);
     addPeriods(sum, totals);
@@ -322,7 +317,7 @@ function modelUsage(name: string, family: FamilyAcc, subscriptions: Record<Provi
     }
   }
   // Keep the same arithmetic for families with no price on any of their routes.
-  const tokens = priced ? summedPeriods(sum) : periodTotals((period) => totalsOf(sum.columns[period]));
+  const tokens = priced ? summedPeriods(sum) : periodTotals((period) => flatTotals(sum.columns[period]));
   return { route, name, tokens, routes };
 }
 
@@ -431,7 +426,7 @@ function slotSums(
   for (const row of rows) {
     if (row.provider !== provider || row.slot < range.from || row.slot - range.from >= length) continue;
     const index = row.slot - range.from;
-    perSlot[index] = (perSlot[index] ?? 0) + weighted(row.tokens, modelOf(provider, row.model).rates);
+    perSlot[index] = (perSlot[index] ?? 0) + modelOf(provider, row.model).cost(row.tokens);
   }
   const prefix = [0];
   perSlot.forEach((value, index) => prefix.push((prefix[index] ?? 0) + value));
@@ -600,7 +595,7 @@ export function analyze(input: AnalysisInput): Analysis {
     const inWeek = within(row.slot, subscription === null ? rollingSlots : weekSlots[subscription]);
     const inMonth = within(row.slot, monthSlots);
     if (!inToday && !inWeek && !inMonth) continue;
-    const { name, rates } = modelOf(route, row.model);
+    const { name, cost } = modelOf(route, row.model);
     let family = byFamily.get(name);
     if (family === undefined) {
       family = { firstRoute: route, routes: new Map() };
@@ -608,7 +603,7 @@ export function analyze(input: AnalysisInput): Analysis {
     }
     let routeAcc = family.routes.get(route);
     if (routeAcc === undefined) {
-      routeAcc = { columns: newAcc(), rates };
+      routeAcc = { columns: newAcc(), cost };
       family.routes.set(route, routeAcc);
     }
     if (inToday) addColumns(routeAcc.columns.today, row.tokens);

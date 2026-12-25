@@ -26,13 +26,13 @@ import {
   TASK_HISTORY_KEEP,
   TASK_HISTORY_MAX,
   TASK_HISTORY_TOTAL_MAX,
+  TOKEN_BUCKETS,
   type Result,
   type TokenRecord,
   errorRecord,
   isFeatureName,
   isLabel,
   sanitizeFeature,
-  weighted,
 } from "../src/core.ts";
 import {
   type BucketRow,
@@ -46,6 +46,7 @@ import {
 } from "../src/analysis.ts";
 import { type SignalEstimate, estimateFromSignals } from "../src/estimator.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
+import { flatTotals } from "../src/prices.ts";
 import { FILE_CAPS, type Provider, bucketKey, isCount, slotOf } from "../src/store.ts";
 import {
   type Features,
@@ -2679,11 +2680,7 @@ function ready(perPctWeighted: number): Calibration {
 const NOT_READY: Calibration = { ready: false, label: NOT_READY_LABEL };
 
 function totalsOf(claudeWeighted: number, codexWeighted: number): Record<Provider, TokenRecord & { weighted: number }> {
-  const make = (value: number): TokenRecord & { weighted: number } => {
-    const record = tokens({ input: value });
-    return { ...record, weighted: weighted(record) };
-  };
-  return { claude: make(claudeWeighted), codex: make(codexWeighted) };
+  return { claude: flatTotals([claudeWeighted]), codex: flatTotals([codexWeighted]) };
 }
 
 test("TP-6: a finished task gets a share on each subscription it used, from that calibration", () => {
@@ -2732,7 +2729,7 @@ test("equal weighted tokens: claude is the main share", () => {
 function totalsFrom(claude: Partial<TokenRecord>, codex: Partial<TokenRecord> = {}): Record<Provider, TokenRecord & { weighted: number }> {
   const make = (part: Partial<TokenRecord>): TokenRecord & { weighted: number } => {
     const record = tokens(part);
-    return { ...record, weighted: weighted(record) };
+    return flatTotals(TOKEN_BUCKETS.map((bucket) => record[bucket]));
   };
   return { claude: make(claude), codex: make(codex) };
 }

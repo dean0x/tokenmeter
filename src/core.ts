@@ -64,7 +64,7 @@ export function errorRecord(code: ErrorCode): ErrorRecord {
 }
 
 // ---------------------------------------------------------------------------
-// Tokens and weights
+// Tokens
 // ---------------------------------------------------------------------------
 
 // Bucket order is the stored array order: [input, cw5m, cw1h, cacheRead, output].
@@ -79,28 +79,6 @@ export const TOKEN_BUCKETS = [
 export type TokenBucket = (typeof TOKEN_BUCKETS)[number];
 
 export type TokenRecord = { readonly [B in TokenBucket]: number };
-
-export const WEIGHTS: TokenRecord = {
-  input: 1,
-  cacheWrite5m: 1.25,
-  cacheWrite1h: 2,
-  cacheRead: 0.1,
-  output: 5,
-};
-
-// Keep the factor for the original flat weights.
-export const MODEL_FACTOR = 1;
-
-export function weighted(tokens: TokenRecord, rates: TokenRecord = WEIGHTS): number {
-  return (
-    MODEL_FACTOR *
-    (tokens.input * rates.input +
-      tokens.cacheWrite5m * rates.cacheWrite5m +
-      tokens.cacheWrite1h * rates.cacheWrite1h +
-      tokens.cacheRead * rates.cacheRead +
-      tokens.output * rates.output)
-  );
-}
 
 // The five columns added with no weight.
 export function rawTokens(tokens: TokenRecord): number {

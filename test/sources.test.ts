@@ -8,10 +8,8 @@ import {
   type Result,
   type TokenRecord,
   TOKEN_BUCKETS,
-  WEIGHTS,
   rawTokens,
   routeOfClaudeKey,
-  weighted,
 } from "../src/core.ts";
 import { type Row, type RowScan, readRows } from "../src/lines.ts";
 import {
@@ -277,14 +275,10 @@ test("claude fixture: a subagent copy gives the same key and values as its sourc
   assert.deepEqual(copy, source);
 });
 
-test("claude fixture: the 1 hour cache write sits in its own bucket and weighs 2", () => {
+test("claude fixture: the 1 hour cache write sits in its own bucket", () => {
   const { outcomes } = runClaude("claude-basic.jsonl");
   const entry = must(outcomes[7] as Result<ClaudeEntry, SkipReason>);
-  assert.equal(entry.tokens.cacheWrite1h, 600);
-  assert.equal(entry.tokens.cacheWrite5m, 400);
-  assert.equal(weighted(entry.tokens), 5 * 1 + 400 * 1.25 + 600 * 2 + 50 * 0.1 + 20 * 5);
-  const zero: TokenRecord = { input: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 };
-  assert.equal(weighted({ ...zero, cacheWrite1h: 600 }), 1200);
+  assert.deepEqual(bucketsOf(entry.tokens), [5, 400, 600, 50, 20]);
 });
 
 test("claude: the 5 minute write is the total minus the 1 hour write, never below 0", () => {
@@ -546,7 +540,6 @@ test("TP-30: a valid cache write moves from input to the five minute column; the
   assert.deepEqual(bucketsOf(plain.tokens), [600, 0, 0, 400, 100]);
   assert.deepEqual(bucketsOf(written.tokens), [300, 300, 0, 400, 100]);
   assert.equal(rawTokens(written.tokens), rawTokens(plain.tokens));
-  assert.equal(weighted(written.tokens) - weighted(plain.tokens), 300 * (WEIGHTS.cacheWrite5m - WEIGHTS.input));
   assert.equal(written.cacheInvalid, false);
   assert.equal(written.key, plain.key, "the dedupe text does not hold the cache write");
 });

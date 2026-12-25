@@ -60,7 +60,6 @@ import {
   forecastFrom,
   newColumns,
   periodSlots,
-  totalsOf,
 } from "./analysis.ts";
 import { ACCOUNT_MAX_ROWS, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import type { CollectReport, RootState } from "./collect.ts";
@@ -89,7 +88,7 @@ import { type FsDeps, defaultDeps, writeAtomic } from "./fsafe.ts";
 import { currentWeek, type WeekKind, type Zone } from "./periods.ts";
 import type { LatestQuota, LatestQuotas, QuotaSample, QuotaWriteReport, UnknownReason } from "./quota.ts";
 import { type PoolConfig, type PoolJson, type PoolProviderInput, poolJson } from "./pool.ts";
-import { PRICE_RULE, PRICE_SOURCES, priceOfFamily, type PriceRoute } from "./prices.ts";
+import { PRICE_RULE, PRICE_SOURCES, flatTotals, priceOfFamily, type PriceRoute } from "./prices.ts";
 import type { ProviderLogLine } from "./estimate-log.ts";
 import {
   buildProviderEstimates, deltasOf, newProviderLogLines, poolWindowReason, providerChecks,
@@ -1107,9 +1106,9 @@ function routeJson(analysis: Analysis, id: StatusRouteId, root: RootState): Rout
     label: PROVIDERS_REGISTRY[id].label,
     root: rootName(root),
     tokens: {
-      today: tokensJson(totalsOf(columns.today)),
-      week: tokensJson(totalsOf(columns.week)),
-      month: tokensJson(totalsOf(columns.month)),
+      today: tokensJson(flatTotals(columns.today)),
+      week: tokensJson(flatTotals(columns.week)),
+      month: tokensJson(flatTotals(columns.month)),
     },
   };
 }

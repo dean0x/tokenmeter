@@ -88,7 +88,6 @@ import {
   addColumns,
   loadBucketRows,
   newColumns,
-  totalsOf,
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
@@ -99,7 +98,7 @@ import {
   removeFile, renameFile, safeRead, safeReadBytes, stageAtomic, writeAtomic,
 } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
-import { costOf, costOfFamily, isPriceRoute, type PriceRoute, tokensFromColumns } from "./prices.ts";
+import { costOf, costOfFamily, flatTotals, isPriceRoute, type PriceRoute, tokensFromColumns } from "./prices.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   DAY_MS,
@@ -763,7 +762,7 @@ function parseModels(value: unknown, totals: Readonly<Record<PriceRoute, readonl
   return models;
 }
 
-const ZERO_TOTALS = totalsOf([]);
+const ZERO_TOTALS: TokenTotals = { ...tokensFromColumns([]), weighted: 0 };
 
 // A line holds raw columns only. The weighted value is worked out from them, so
 // a change of the weights cannot leave an old value in the history.
@@ -795,7 +794,7 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
   const totals = { claude: pricedTotals("claude", claude, models?.claude), codex: pricedTotals("codex", codex, models?.codex) };
   return ok({
     item: { label, tags, start, end, shared, totals, features: features.item,
-      routes: { proxy: totalsOf(proxy), ...(kimi === undefined ? {} : { kimi: totalsOf(kimi) }) },
+      routes: { proxy: flatTotals(proxy), ...(kimi === undefined ? {} : { kimi: flatTotals(kimi) }) },
       ...(models === undefined ? {} : { models }),
       // An unknown source cannot make the rows exact.
       ...(Object.hasOwn(body.value, "models_from") ? { models_from: "days" } : {}),
@@ -1098,8 +1097,8 @@ function longestKnownKey(byFolder: ReadonlyMap<string, readonly FolderMatch[]>, 
   return null;
 }
 
-function roundedTotals(columns: readonly number[]): TokenTotals {
-  return totalsOf(columns.map((value) => Math.round(value)));
+function roundedKimiTotals(columns: readonly number[]): TokenTotals {
+  return flatTotals(columns.map(Math.round));
 }
 
 // A late session can reduce a frozen window's share of a slot. Its saved
@@ -1276,7 +1275,7 @@ export function attribute(
       totals: { claude: claude.total, codex: codex.total },
       periods: { claude: claude.periods, codex: codex.periods },
       ...(claude.models === undefined && codex.models === undefined ? {} : { models }),
-      routes: { proxy: routeUsage("proxy", acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedTotals(acc.kimi) }) },
+      routes: { proxy: routeUsage("proxy", acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedKimiTotals(acc.kimi) }) },
       shared: acc.shared,
     };
   });
