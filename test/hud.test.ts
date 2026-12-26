@@ -336,6 +336,16 @@ test("hud rejects extra arguments instead of starting a refresh", (t) => {
   assert.equal(existsSync(box.dataDir), false);
 });
 
+test("hud --help prints the help instead of the limits", (t) => {
+  const box = makeSandbox(t);
+  const child = spawnSync(process.execPath, [BIN, "hud", "--help"], {
+    env: { ...box.env, PATH: box.path("bin") }, encoding: "utf8", timeout: 2_000,
+  });
+  assert.equal(child.status, 0);
+  assert.match(child.stdout, /^Usage: tokenmeter hud\n/);
+  assert.equal(existsSync(box.dataDir), false);
+});
+
 test("hud ignores a linked data folder and starts no refresher", POSIX, (t) => {
   const { box, env } = setup(t);
   storeRollout(box, NOW - MINUTE);

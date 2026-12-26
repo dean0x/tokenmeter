@@ -1933,7 +1933,8 @@ test("bin: an unknown command prints a JSON usage_error, and node_too_old on an 
   const sb = makeSandbox(t);
   const r = await runBin(["bogus"], "", sb.env);
   assert.equal(r.stderr, "");
-  assert.deepEqual(JSON.parse(r.stdout.toString("utf8")), { schema: SCHEMA_ID, ok: false, error: errorRecord("usage_error") });
+  assert.deepEqual(JSON.parse(r.stdout.toString("utf8")), { schema: SCHEMA_ID, ok: false,
+    error: { code: "usage_error", hint: "The command or a flag is not valid. Run tokenmeter --help." } });
   assert.equal(r.code, 2);
 
   const none = await runBin([], "", sb.env);

@@ -30,7 +30,7 @@ Use distinct task labels and item keys across sources so that estimates and task
 
 Labels, keys, source names, tag names and tag values use 1 to 64 ASCII letters, digits or `. _ : -`.
 Do not use these flag names as source names: `--data-dir`, `--claude-root`, `--codex-root`, `--cursor-root`,
-`--week-start`, `--backfill-ms`, `--min-age` and `--format`.
+`--week-start`, `--backfill-ms`, `--min-age` and `--format`. `--help` and `-h` print the help there.
 A plain sync counts refused entries and stores the rest. A named sync refuses the whole input if any entry or feature is refused.
 The combined store accepts at most 500 windows and 500 open items. A sync over a combined limit makes no change.
 Both sync commands use the same store lock as `collect`. If the lock is busy, they report `lock_held` and make no change.

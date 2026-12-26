@@ -1,5 +1,10 @@
 # Commands
 
+Run `tokenmeter --help` to see all commands and flags. `-h` and `help` do the same.
+Run `tokenmeter <command> --help` to see the flags of one command.
+Run `tokenmeter --version` or `tokenmeter -v` to see the version.
+Help and version print plain text and exit with code 0. They do not open, create or read the data folder.
+
 Except for `record`, `statusline` and `sessions --format table`, every public command prints one line of JSON:
 
 ```json
@@ -26,7 +31,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini` and `kimi`. It can start one detached refresh. |
 | `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits`, `kimi_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
 
-The table lists public commands. `refresh` is an internal command with no output.
+The table lists public commands. `refresh` is an internal command with no output. The help shows it as internal.
 With no `config.json`, `app_server` and `repo_tags` are on by default. The other switches are off.
 If a valid file omits `repo_tags`, it is on. All other omitted switches are off.
 If the file is invalid, all switches are off.
@@ -44,7 +49,7 @@ See [Cursor through subswitch](limits.md#cursor-through-subswitch) for the Curso
 The Devin root has no flag. See [Devin through Subswitch](limits.md#devin-through-subswitch).
 Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See [Days, weeks and months](json-output.md#days-weeks-and-months).
-An unknown command or flag gives `usage_error`.
+An unknown command or flag gives `usage_error`. Its hint names `tokenmeter --help`.
 A task sync can also write one warning line to stderr for a folder collision. See [The folder match](estimates.md#the-folder-match).
 
 Use `collect --min-age <seconds>` to skip a recent collect. Specify a nonnegative whole number of seconds.
@@ -58,6 +63,7 @@ A large backlog takes several passes.
 To estimate the number of passes, divide the Claude bytes found by the byte limit per pass and round up.
 Multiply the result by the interval between passes. The time limit or new log data can increase the wait.
 While a backlog remains, `status` shows `collect.state: counting` and a `progress_pct`.
+
 ## Recent session context
 
 `tokenmeter sessions` shows context use from local Claude, Codex and Kimi logs.

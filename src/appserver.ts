@@ -1,6 +1,6 @@
-import { createRequire } from "node:module";
 import { replyRows, type AccountRow, type UsageError } from "./account-usage.ts";
 import { RESET_SLACK_MS, asRow, err, fitsFiveHour, ok, parseJson, quotaPoint, type Result } from "./core.ts";
+import { packageVersion } from "./package-version.ts";
 import type { CodexQuotaSample } from "./sources.ts";
 import { checkCodexVersion, runCodex, type CodexExchange, type CodexRunError, type CodexRunOptions, type ResolvedCodex } from "./spawn.ts";
 
@@ -8,10 +8,7 @@ const DEADLINE_MS = 5_000;
 const INITIALIZE_ID = 1;
 const LIMITS_ID = 2;
 const USAGE_ID = 3;
-
-// Load the package version without an experimental JSON module warning on Node 22.0.
-const metadata: unknown = createRequire(import.meta.url)("../package.json");
-const packageVersion = asRow(metadata)?.["version"];
+const PACKAGE_VERSION = packageVersion();
 
 // Codex uses one JSON message per line and omits the JSON-RPC version marker.
 const READ_LIMITS = '{"method":"initialized"}\n'
@@ -83,7 +80,7 @@ function accountExchange({ now = Date.now, usage, mayStart }: AppServerOptions):
     ? ok({ limits: session.limits, usage: err(error) }) : undefined;
   return {
     initialInput: JSON.stringify({
-      id: INITIALIZE_ID, method: "initialize", params: { clientInfo: { name: "tokenmeter", version: packageVersion } },
+      id: INITIALIZE_ID, method: "initialize", params: { clientInfo: { name: "tokenmeter", version: PACKAGE_VERSION } },
     }) + "\n",
     onLine: (line, send) => {
       const parsed = parseJson(line);
@@ -122,7 +119,7 @@ export async function readAppServerLimits(
   options: AppServerOptions,
 ): Promise<Result<AppServerReading, AppServerError>> {
   if (codex === null) return err("missing");
-  if (typeof packageVersion !== "string" || packageVersion.length === 0) return err("error");
+  if (PACKAGE_VERSION === null) return err("error");
   const deadline = performance.now() + DEADLINE_MS;
   const version = await checkCodexVersion(codex, options);
   if (!version.ok) return err(outcome(version.error));

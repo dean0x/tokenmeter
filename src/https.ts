@@ -1,10 +1,10 @@
 import { isUtf8 } from "node:buffer";
 import { request, type RequestOptions } from "node:https";
-import { createRequire } from "node:module";
 import type { Readable } from "node:stream";
 import { debuglog } from "node:util";
-import { asRow, err, parseJson, type Result } from "./core.ts";
+import { err, parseJson, type Result } from "./core.ts";
 import type { LimitFailure } from "./limits-store.ts";
+import { packageVersion } from "./package-version.ts";
 
 const NETWORK_LOGS = ["http", "https", "net", "tls"].map((name) => debuglog(name));
 const BODY_CAP = 64 * 1024;
@@ -14,10 +14,8 @@ const PATH = /^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/;
 const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/;
 const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/;
 
-// Load package metadata without a JSON module warning on Node 22.0.
-const metadata: unknown = createRequire(import.meta.url)("../package.json");
-const version = asRow(metadata)?.["version"];
-const USER_AGENT = `tokenmeter/${typeof version === "string" && VERSION.test(version) ? version : "unknown"}`;
+const PACKAGE_VERSION = packageVersion();
+const USER_AGENT = `tokenmeter/${PACKAGE_VERSION !== null && VERSION.test(PACKAGE_VERSION) ? PACKAGE_VERSION : "unknown"}`;
 
 // Only an adapter-owned constant supplies these fields.
 export interface Destination {
