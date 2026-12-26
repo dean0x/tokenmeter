@@ -11,10 +11,7 @@ import { installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 installSuiteGuard();
 
 const REPO = join(import.meta.dirname, "..");
-const USAGE_ERROR = {
-  schema: SCHEMA_ID, ok: false,
-  error: { code: "usage_error", hint: "The command or a flag is not valid. Run tokenmeter --help." },
-};
+const UNKNOWN_HINT = "The command or a flag is not valid. Run tokenmeter --help.";
 
 // Written out here, so that a command or flag that leaves the tables fails a test.
 const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
@@ -39,6 +36,10 @@ const FLAGS = [...new Set(Object.values(COMMAND_FLAGS).flat())];
 // Any use of the input, the folders, the environment or the clock throws.
 function untouchable(name: string): never {
   return new Proxy({}, { get: () => assert.fail(`${name} was used`) }) as never;
+}
+
+function usageError(hint: string) {
+  return { schema: SCHEMA_ID, ok: false, error: { code: "usage_error", hint } };
 }
 
 async function run(args: readonly string[]) {
@@ -77,6 +78,7 @@ test("help, --help and -h print the same help with each command and each flag", 
   const commands = rowsOf(help.text, "Commands").map((row) => row.replace(/ [<[].*$/, ""));
   assert.deepEqual([...commands].sort(), [...COMMANDS].sort());
   assert.deepEqual([...flagsOf(help.text)].sort(), [...FLAGS, "--help", "--version"].sort());
+  assert.deepEqual(rowsOf(help.text, "Flags").slice(-2), ["--help, -h", "--version, -v"]);
 });
 
 test("the help of a command names its flags, and the parser takes no other flag", async () => {
@@ -114,14 +116,27 @@ test("--version and -v print only the version of package.json", async () => {
 test("an unknown command or flag stays a usage error that names the help", async () => {
   const cases = [
     [], ["bogus"], ["bogus", "--help"], ["tasks", "bogus", "--help"], ["status", "extra", "--help"], ["status", "--bogus"],
-    ["status", "--bogus=1", "--help"], ["status", "--format", "json", "--help"], ["status", "--data-dir", "--help"],
+    ["status", "--bogus=1", "--help"], ["status", "--format", "json", "--help"],
     ["status", "--help=1"], ["help", "extra"], ["status", "--version"], ["status", "-v"], ["--version", "extra"],
-    ["toString", "--help"], ["tasks sync"], ["hud", "extra"], ["sessions", "--format", "xml"],
+    ["toString", "--help"], ["tasks sync"], ["hud", "extra"],
   ];
   for (const args of cases) {
     const { code, text } = await run(args);
     assert.equal(code, 2, JSON.stringify(args));
-    assert.deepEqual(JSON.parse(text), USAGE_ERROR, JSON.stringify(args));
+    assert.deepEqual(JSON.parse(text), usageError(UNKNOWN_HINT), JSON.stringify(args));
+  }
+});
+
+test("a bad value of a known flag keeps its old hint", async () => {
+  const cases = [
+    ["status", "--data-dir"], ["status", "--data-dir="], ["status", "--data-dir", "--help"],
+    ["status", "--data-dir", "a", "--data-dir", "b"], ["sessions", "--format", "xml"], ["status", "--week-start", "xyz"],
+    ["collect", "--backfill-ms", "5"], ["collect", "--min-age", "x"],
+  ];
+  for (const args of cases) {
+    const { code, text } = await run(args);
+    assert.equal(code, 2, JSON.stringify(args));
+    assert.deepEqual(JSON.parse(text), usageError("The command or a flag is not valid."), JSON.stringify(args));
   }
 });
 

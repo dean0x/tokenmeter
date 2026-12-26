@@ -199,11 +199,11 @@ function fail(code: ErrorCode): Result<never, ErrorRecord> {
   return err(errorRecord(code));
 }
 
-// A fault in the arguments also names the help. A fault in the input does not.
-const ARGUMENT_HINT = `${errorRecord("usage_error").hint} Run tokenmeter --help.`;
+// The hint for an unknown command or flag also names the help.
+const UNKNOWN_HINT = `${errorRecord("usage_error").hint} Run tokenmeter --help.`;
 
-function argumentError(): Result<never, ErrorRecord> {
-  return err({ code: "usage_error", hint: ARGUMENT_HINT });
+function unknownArgument(): Result<never, ErrorRecord> {
+  return err({ code: "usage_error", hint: UNKNOWN_HINT });
 }
 
 // Reads stdin to its end, up to `capBytes`. More than that is a usage error.
@@ -292,7 +292,7 @@ function standaloneOf(argv: readonly string[]): Request | null {
 // Strict: an unknown command or flag, a flag without a value, a repeated flag
 // or a flag that the command does not take gives usage_error.
 export function parseArgs(argv: readonly string[]): Result<Parsed, ErrorRecord> {
-  if (argv.length > MAX_ARGS) return argumentError();
+  if (argv.length > MAX_ARGS) return fail("usage_error");
   const standalone = standaloneOf(argv);
   if (standalone !== null) return ok({ ...standalone, flags: new Map() });
   const words: string[] = [];
@@ -313,17 +313,17 @@ export function parseArgs(argv: readonly string[]): Result<Parsed, ErrorRecord> 
     const name = equals === -1 ? token : token.slice(0, equals);
     const value = equals === -1 ? argv[index + 1] : token.slice(equals + 1);
     if (equals === -1) index += 1;
-    if (!isFlagName(name) || flags.has(name)) return argumentError();
-    if (value === undefined || value === "" || (equals === -1 && value.startsWith("--"))) return argumentError();
+    if (!isFlagName(name)) return unknownArgument();
+    if (flags.has(name) || value === undefined || value === "" || (equals === -1 && value.startsWith("--"))) return fail("usage_error");
     flags.set(name, value);
   }
   const command = commandOf(words);
   const name = help ? topicOf(words) : command?.command ?? null;
-  if (name === null) return argumentError();
+  if (name === null) return unknownArgument();
   const allowed: readonly FlagName[] = COMMANDS[name].flags;
-  if (![...flags.keys()].every((flag) => allowed.includes(flag))) return argumentError();
+  if (![...flags.keys()].every((flag) => allowed.includes(flag))) return unknownArgument();
   if (help) return ok({ command: "help", topic: name, flags });
-  return command === null ? argumentError() : ok({ ...command, flags });
+  return command === null ? unknownArgument() : ok({ ...command, flags });
 }
 
 // ---------------------------------------------------------------------------
@@ -418,14 +418,14 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const flag = ctx.flags.get("--backfill-ms");
   let maxBackfillMs = BACKFILL_BUDGET_MS;
   if (flag !== undefined) {
-    if (!/^[0-9]{4,6}$/.test(flag)) return argumentError();
+    if (!/^[0-9]{4,6}$/.test(flag)) return fail("usage_error");
     maxBackfillMs = Number(flag);
-    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return argumentError();
+    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return fail("usage_error");
   }
   const age = ctx.flags.get("--min-age");
-  if (age !== undefined && !/^\d{1,13}$/.test(age)) return argumentError();
+  if (age !== undefined && !/^\d{1,13}$/.test(age)) return fail("usage_error");
   const minAgeMs = age === undefined ? null : Number(age) * 1_000;
-  if (minAgeMs !== null && !Number.isSafeInteger(minAgeMs)) return argumentError();
+  if (minAgeMs !== null && !Number.isSafeInteger(minAgeMs)) return fail("usage_error");
 
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
@@ -712,7 +712,7 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
 function weekStartOf(ctx: Ctx): Result<Weekday, ErrorRecord> {
   const flag = ctx.flags.get("--week-start");
   if (flag === undefined) return ok(firstWeekdayOf(ctx.io.locale ?? systemLocale()));
-  return isWeekday(flag) ? ok(flag) : argumentError();
+  return isWeekday(flag) ? ok(flag) : fail("usage_error");
 }
 
 // A days fault leaves the rest of the status and usage output available.
@@ -941,7 +941,7 @@ function configCommand(ctx: Ctx, update: SwitchUpdate | null): Result<unknown, E
 
 function formatOf(ctx: Ctx): Result<"json" | "table", ErrorRecord> {
   const format = ctx.flags.get("--format") ?? "json";
-  return format === "json" || format === "table" ? ok(format) : argumentError();
+  return format === "json" || format === "table" ? ok(format) : fail("usage_error");
 }
 
 function sessionsCommand(ctx: Ctx): number {

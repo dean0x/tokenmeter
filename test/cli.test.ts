@@ -124,7 +124,12 @@ function at<T>(list: readonly T[], index: number): T {
   return value;
 }
 
-const ARGUMENT_ERROR = { code: "usage_error", hint: "The command or a flag is not valid. Run tokenmeter --help." };
+// help.test.ts checks which fault gives which hint.
+function assertUsageError({ env }: Run, message: string): void {
+  const { hint } = errorRecord("usage_error");
+  const expected = env.error.hint === hint ? hint : `${hint} Run tokenmeter --help.`;
+  assert.deepEqual(env, { schema: SCHEMA_ID, ok: false, error: { code: "usage_error", hint: expected } }, message);
+}
 
 interface World {
   readonly sb: Sandbox;
@@ -601,7 +606,7 @@ test("sessions (TP-3): invalid flags and extra words give a fixed JSON error", a
     const run = await cli(w, ["sessions", ...args]);
     assert.equal(run.code, 2, JSON.stringify(args));
     assert.equal(run.stderr, "");
-    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: ARGUMENT_ERROR });
+    assertUsageError(run, JSON.stringify(args));
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
@@ -680,7 +685,7 @@ test("arguments: an unknown command or flag, or a bad shape, gives usage_error w
   for (const args of cases) {
     const run = await cli(w, args);
     assert.equal(run.code, 2, JSON.stringify(args));
-    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: ARGUMENT_ERROR }, JSON.stringify(args));
+    assertUsageError(run, JSON.stringify(args));
     assert.equal(run.text.includes(CANARY), false, "the input is not echoed");
   }
   assert.equal(existsSync(dataDir(w)), false, "a refused command makes no folder");

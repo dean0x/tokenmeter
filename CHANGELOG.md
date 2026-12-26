@@ -10,7 +10,7 @@
 ## 0.16.0
 
 - Task shares and estimates now count each model at its official price. Before, a token of each Claude model had the same price, and so did a token of each Codex model.
-  Shares and estimates stay estimates. For example, a Haiku task no longer takes as much of the week as an Opus task with the same tokens.
+  For example, a Haiku task no longer takes as much of the week as an Opus task with the same tokens. Shares and estimates stay estimates.
 - Run `collect` once after the update. Until then, `estimate` can show the basis `none`.
 - Claude weighted counts fall by about a third in our data. The latest Opus cache reads cost half the old weight, and Sonnet and Haiku cost less than Opus.
   The change depends on which models you use. Raw counts stay the same, but finished tasks can show a different percent of the week.

@@ -15,7 +15,7 @@ const FLAGS = {
   "--cursor-root": { value: "<folder>", text: "Read the Cursor records of Subswitch from this folder." },
   "--week-start": { value: "<day>", text: "First day of the week: sun, mon, tue, wed, thu, fri or sat." },
   "--backfill-ms": { value: "<ms>", text: "Time budget of the backfill, from 1000 to 600000 milliseconds." },
-  "--min-age": { value: "<seconds>", text: "Do nothing if the last collect is not older than this." },
+  "--min-age": { value: "<seconds>", text: "Skip the pass if the last good collect is not older than this." },
   "--format": { value: "<format>", text: "Output format: json (default) or table." },
 } as const satisfies Readonly<Record<`--${string}`, FlagInfo>>;
 
@@ -36,7 +36,7 @@ export const COMMANDS = {
   usage: { text: "Print the same as status, with more models.", flags: ["--data-dir", "--week-start"] },
   sessions: { text: "Show the context use of recent sessions.", flags: ["--claude-root", "--codex-root", "--format"] },
   tasks: { text: "Print the tasks with their shares of the week.", flags: ["--data-dir"] },
-  "tasks sync": { text: "Replace the task windows and open items. Reads JSON from stdin.", flags: ["--data-dir"] },
+  "tasks sync": { text: "Replace the task windows and open items that have no source. Reads JSON from stdin.", flags: ["--data-dir"] },
   "tasks sync-source": {
     args: "<name>",
     text: "Replace the task windows and open items of one source. Reads JSON from stdin.",
