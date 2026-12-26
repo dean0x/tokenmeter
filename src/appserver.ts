@@ -1,6 +1,6 @@
 import { replyRows, type AccountRow, type UsageError } from "./account-usage.ts";
 import { RESET_SLACK_MS, asRow, err, fitsFiveHour, ok, parseJson, quotaPoint, type Result } from "./core.ts";
-import { PACKAGE_VERSION } from "./package-version.ts";
+import { packageVersion } from "./package-version.ts";
 import type { CodexQuotaSample } from "./sources.ts";
 import { checkCodexVersion, runCodex, type CodexExchange, type CodexRunError, type CodexRunOptions, type ResolvedCodex } from "./spawn.ts";
 
@@ -8,6 +8,7 @@ const DEADLINE_MS = 5_000;
 const INITIALIZE_ID = 1;
 const LIMITS_ID = 2;
 const USAGE_ID = 3;
+const PACKAGE_VERSION = packageVersion();
 
 // Codex uses one JSON message per line and omits the JSON-RPC version marker.
 const READ_LIMITS = '{"method":"initialized"}\n'

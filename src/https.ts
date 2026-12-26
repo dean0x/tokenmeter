@@ -4,7 +4,7 @@ import type { Readable } from "node:stream";
 import { debuglog } from "node:util";
 import { err, parseJson, type Result } from "./core.ts";
 import type { LimitFailure } from "./limits-store.ts";
-import { PACKAGE_VERSION } from "./package-version.ts";
+import { packageVersion } from "./package-version.ts";
 
 const NETWORK_LOGS = ["http", "https", "net", "tls"].map((name) => debuglog(name));
 const BODY_CAP = 64 * 1024;
@@ -14,6 +14,7 @@ const PATH = /^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/;
 const DOT_SEGMENT = /\/\.{1,2}(?:\/|$)/;
 const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/;
 
+const PACKAGE_VERSION = packageVersion();
 const USER_AGENT = `tokenmeter/${PACKAGE_VERSION !== null && VERSION.test(PACKAGE_VERSION) ? PACKAGE_VERSION : "unknown"}`;
 
 // Only an adapter-owned constant supplies these fields.

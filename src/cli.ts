@@ -98,7 +98,7 @@ import {
 } from "./fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
 import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
-import { PACKAGE_VERSION } from "./package-version.ts";
+import { packageVersion } from "./package-version.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { PRICE_RULE } from "./prices.ts";
@@ -955,8 +955,9 @@ function sessionsCommand(ctx: Ctx): number {
 }
 
 function versionCommand(out: CliOutput): number {
-  if (PACKAGE_VERSION === null) return emit(out, fail("internal_error"));
-  out.write(`${PACKAGE_VERSION}\n`);
+  const version = packageVersion();
+  if (version === null) return emit(out, fail("internal_error"));
+  out.write(`${version}\n`);
   return 0;
 }
 
