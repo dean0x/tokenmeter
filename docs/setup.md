@@ -8,7 +8,7 @@ Use Node 22.0 or newer.
 npm install --global @dean0x/tokenmeter
 ```
 
-To stay on one version, add it to the package name, for example `@dean0x/tokenmeter@0.16.0`.
+To stay on one version, add it to the package name, for example `@dean0x/tokenmeter@0.17.0`.
 The pages use the installed command `tokenmeter`.
 
 ## Install from source
