@@ -342,6 +342,7 @@ These limits are known. tokenmeter does not fix them:
   With no collision, it is `{"keys": 0, "windows": []}`.
   With a collision, `tasks sync` also writes one line to stderr, and the exit code stays 0:
   `tokenmeter: warning: 1 folder key comes from 2 or more different paths (windows T-1, T-2). Their rows merge. See https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md#the-folder-match`
+  Version 0.16.0 and older versions name the README there, not this page.
   The output holds no path and no key.
   Only `tasks sync` warns. `status` and the other commands show no warning, because no path is stored.
   tokenmeter cannot see a collision between a folder of the logs and a folder of the sync, because it changes the folder of a log row to a key at once and keeps no path.

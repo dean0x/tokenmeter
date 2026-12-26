@@ -64,7 +64,7 @@ tokenmeter config kimi_limits on
 
 **Keep it all fresh.** Run `tokenmeter collect` and `tokenmeter hud` every five minutes, and every number on this page stays current. [One line of cron does it, or a launchd job on your Mac](https://github.com/dean0x/tokenmeter/blob/main/docs/setup.md#keep-the-numbers-fresh).
 
-Do you think of it all as one budget? Give each subscription a weight, and [the pool](https://github.com/dean0x/tokenmeter/blob/main/docs/limits.md#the-pool) turns them into a single number.
+Do you think of it all as one budget? Give Claude, Codex, Gemini and Kimi a weight each, and [the pool](https://github.com/dean0x/tokenmeter/blob/main/docs/limits.md#the-pool) turns them into a single number.
 
 ## Know what a session costs before you start it
 
@@ -83,7 +83,7 @@ The answer comes in **percent of your week**. These are its main fields, rounded
 A session like this usually takes 0.30% of your week. Set 0.61% aside. The last three in this repo really cost 0.56%, 0.28% and 0.14%.
 
 - **Price your whole backlog.** Send your open issues and your finished work with `tokenmeter tasks sync`, and see what the queue adds up to in percent of your week.
-- **See where the week went.** Each task shows its own share, even when several agents worked at the same time.
+- **See where the week went.** Each of your latest tasks shows its own share, even when several agents worked at the same time.
 - **A meter that grades itself.** Tokenmeter logs its range for each item in your queue. When you sync the finished work, it checks the range against the real cost and shows you its hit rate.
 
 [How estimates work](https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md)
@@ -95,7 +95,7 @@ A session like this usually takes 0.30% of your week. Set 0.61% aside. The last 
 - **Every kind of token.** Input, output, cache reads and cache writes are separate, with the cache hit rate for each provider.
 - **Every model, every day.** Totals by day, week and month, by model family, with up to 400 days of history.
 
-And it's fast: **100,000 replies, 149 MB of logs, in 1.7 seconds**. After that it reads only the new lines. Your answer from `tokenmeter status` takes 0.15 seconds. [How we measured it](https://github.com/dean0x/tokenmeter/blob/main/docs/data.md#speed).
+And it's fast: **100,000 replies, 149 MB of logs, in 1.7 seconds**. After that it reads only the new lines. Your answer from `tokenmeter status` takes 0.15 seconds. [How we measured it, on 0.14.0](https://github.com/dean0x/tokenmeter/blob/main/docs/data.md#speed).
 
 ## Private by design
 
@@ -117,7 +117,7 @@ Building your own view? Every number is JSON, with a stable schema name to check
 | `tokenmeter status` | Limits, forecasts, tokens, tasks and queue, in one reply |
 | `tokenmeter hud` | Codex, Cursor, Gemini and Kimi limits, refreshed in the background |
 | `tokenmeter sessions` | Your recent agent sessions and the size of their context |
-| `tokenmeter tasks` | Each task and the share of the week it used |
+| `tokenmeter tasks` | Your latest tasks and the share of the week each one used |
 | `tokenmeter estimate` | What the next piece of work will cost |
 | `tokenmeter collect` | Reads the new lines of your logs |
 
