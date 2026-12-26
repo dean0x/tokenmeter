@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
-import { cursorAdapter } from "../src/cursor-limits.ts";
 import { grokAdapter } from "../src/grok-limits.ts";
 import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
 import { providerAdapters } from "../src/providers.ts";
@@ -71,27 +70,10 @@ test("the scan policy requires a flag for Cursor and Devin", () => {
   assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always", devin: "readDevin" });
 });
 
-test("Cursor joins the limit registry before Gemini and Kimi", () => {
-  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi", "grok"]);
-  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits", "grok_limits"]);
-  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi", "grok"]);
-});
-
-test("Cursor limits offer included percent and monthly spend windows", () => {
-  const week = { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" };
-  const month = { key: "month", maxAheadMs: 31 * 24 * 60 * 60_000 + 300_000, unit: "percent" };
-  assert.deepEqual(registry.cursor.limits, {
-    source: "provider", switchKey: "cursor_limits", intervalMs: 300_000, staleAfterMs: 600_000,
-    pools: [
-      { id: "included", windows: [week, month] },
-      { id: "spend", windows: [{ ...month, unit: "usd" }] },
-    ],
-    poolWindow: { pool: "included", window: "month" },
-  });
-});
-
-test("the refresh registry uses the Cursor adapter for Cursor", () => {
-  assert.equal(Object.entries(providerAdapters).find(([id]) => id === "cursor")?.[1], cursorAdapter);
+test("the limit registry keeps the provider and switch order", () => {
+  assert.deepEqual(core.limitIds, ["claude", "codex", "gemini", "kimi", "grok"]);
+  assert.deepEqual(core.switchKeys, ["app_server", "gemini_limits", "kimi_limits", "grok_limits"]);
+  assert.deepEqual(core.refreshableIds, ["gemini", "kimi", "grok"]);
 });
 
 test("Kimi limits offer percent windows and use the main week for the pool", () => {

@@ -36,14 +36,6 @@ const DEFERRED: ProviderAdapter = {
   readLimits: async () => assert.fail("unexpected limits read"),
 };
 const SUCCESS: ProviderAdapter = { ...DEFERRED, readLimits: async (ctx) => ok(READING(ctx.nowMs)) };
-const CURSOR_SUCCESS: ProviderAdapter = { ...DEFERRED, async readLimits({ nowMs: at }) {
-  const base = { window: "month", over: false, resets_at: at + DAY, at } as const;
-  return ok({ plan: "other", windows: [
-    { ...base, pool: "included", unit: "percent", pct: 20 },
-    { ...base, pool: "spend", unit: "usd", pct: 50, used_cents: 50, limit_cents: 100 },
-  ] });
-} };
-
 function setup(t: TestContext, enabled = true, id: RefreshableId = "gemini") {
   const box = makeSandbox(t);
   mkdirSync(box.dataDir, { mode: 0o700 });
@@ -64,12 +56,6 @@ function setup(t: TestContext, enabled = true, id: RefreshableId = "gemini") {
   }
   if (enabled) switchTo("on");
   return { box, depsAt, path, attempt, run, switchTo };
-}
-
-function setupCursor(t: TestContext) {
-  const s = setup(t, false, "cursor");
-  writeFileSync(s.path("config.json"), JSON.stringify({ version: 1, cursor_limits: "on", grok_limits: "off" }), { mode: 0o600 });
-  return s;
 }
 
 for (const outcome of ["auth", "expired"] as const) {
@@ -288,15 +274,15 @@ test("a config without the provider switch starts no adapter and gives reason of
   assert.equal(judgeProvider(ok({}), ok({}), { id: "gemini", setting: "off" }, AT).reason, "off");
 });
 
-test("Cursor starts no read when its switch is absent or off", async (t) => {
-  const s = setup(t, false, "cursor");
+test("Kimi starts no read when its switch is absent or off", async (t) => {
+  const s = setup(t, false, "kimi");
   const readLimits = t.mock.fn(DEFERRED.readLimits);
-  assert.equal(readSwitches(s.box.dataDir)["cursor_limits"], "off");
+  assert.equal(readSwitches(s.box.dataDir)["kimi_limits"], "off");
   assert.ok((await s.run({ ...DEFERRED, readLimits })).ok);
   s.switchTo("on");
-  assert.equal(readSwitches(s.box.dataDir)["cursor_limits"], "on");
+  assert.equal(readSwitches(s.box.dataDir)["kimi_limits"], "on");
   s.switchTo("off");
-  assert.equal(readSwitches(s.box.dataDir)["cursor_limits"], "off");
+  assert.equal(readSwitches(s.box.dataDir)["kimi_limits"], "off");
   assert.ok((await s.run({ ...DEFERRED, readLimits })).ok);
   assert.equal(readLimits.mock.callCount(), 0);
   assert.equal(s.attempt(AT), undefined);
@@ -355,7 +341,7 @@ const GEMINI_DELAYS: Record<LimitOutcome, number> = {
   ok: FLOOR, off: FLOOR, timeout: 15 * MINUTE, error: 15 * MINUTE, missing: 60 * MINUTE,
   rate: 60 * MINUTE, auth: 6 * 60 * MINUTE, shape: PROBE, old: PROBE, bad_percent: PROBE, bad_reset: PROBE,
   unsafe: 15 * MINUTE, too_large: 15 * MINUTE, bad_token: 15 * MINUTE, expired: 15 * MINUTE,
-  moved: 15 * MINUTE, unsupported: 15 * MINUTE, zero_limit: 15 * MINUTE, stale: 15 * MINUTE,
+  moved: 15 * MINUTE, unsupported: 15 * MINUTE, stale: 15 * MINUTE,
 };
 for (const outcome of LIMIT_OUTCOMES) {
   test(`the Gemini ${outcome} outcome has a bounded delay`, async (t) => {
@@ -369,24 +355,6 @@ for (const outcome of LIMIT_OUTCOMES) {
     const hold = GEMINI_DELAYS[outcome] === PROBE;
     assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + GEMINI_DELAYS[outcome], outcome,
       ...(hold ? { hold_until: AT + DAY, key: KEY } : {}) });
-  });
-}
-
-const CURSOR_DELAYS: Record<LimitOutcome, number> = {
-  ok: FLOOR, off: FLOOR, timeout: 15 * MINUTE, error: 60 * MINUTE, missing: 60 * MINUTE,
-  rate: 60 * MINUTE, auth: 6 * 60 * MINUTE, shape: DAY, old: 15 * MINUTE, bad_percent: DAY, bad_reset: DAY,
-  unsafe: DAY, too_large: DAY, bad_token: 6 * 60 * MINUTE, expired: 60 * MINUTE,
-  moved: DAY, unsupported: DAY, zero_limit: 60 * MINUTE, stale: 15 * MINUTE,
-};
-for (const outcome of LIMIT_OUTCOMES) {
-  test(`TP-37: the Cursor ${outcome} outcome uses a delay with no hold`, async (t) => {
-    const s = setupCursor(t);
-    const holdKey = t.mock.fn(DEFERRED.holdKey);
-    await s.run({ holdKey, async readLimits(ctx) {
-      return outcome === "ok" ? CURSOR_SUCCESS.readLimits(ctx) : err(outcome);
-    } });
-    assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + CURSOR_DELAYS[outcome], outcome });
-    assert.equal(holdKey.mock.callCount(), 0);
   });
 }
 
@@ -482,46 +450,25 @@ test("a provider budget that does not fit leaves the due time and starts nothing
   assert.deepEqual(s.attempt(AT), prior);
 });
 
-for (const [name, elapsed, expectedStarts] of [
-  ["Cursor skips the read with 8,999 ms left", 11_001, 0],
-  ["Cursor starts the read with 9,000 ms left", 11_000, 1],
-] as const) {
-  test(name, async (t) => {
-    const s = setupCursor(t);
-    const prior = { ...successAttempt(AT - FLOOR), outcome: "error" };
-    assert.ok(writeLimitsState(s.box.dataDir, { cursor: prior }, s.depsAt(AT)).ok);
-    let clockCalls = 0;
-    let starts = 0;
-    await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return CURSOR_SUCCESS.readLimits(ctx); } }, AT, s.depsAt(AT),
-      () => clockCalls++ === 0 ? 0 : elapsed);
-    assert.equal(starts, expectedStarts);
-    assert.deepEqual(s.attempt(AT), expectedStarts === 0 ? prior : successAttempt(AT));
+test("Gemini has its own 6 s timeout and does not save a late success", async (t) => {
+  const s = setup(t);
+  const elapsed: number[] = [];
+  const providerTimeout = new AbortController();
+  const pass = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    elapsed.push(ms);
+    return ms === 6_000 ? providerTimeout.signal : pass.signal;
   });
-}
-
-for (const [id, budget, start, success] of [
-  ["Gemini", 6_000, setup, SUCCESS], ["Cursor", 9_000, setupCursor, CURSOR_SUCCESS],
-] as const) {
-  test(`${id} has its own ${budget / 1_000} s timeout and does not save a late success`, async (t) => {
-    const s = start(t);
-    const elapsed: number[] = [];
-    const providerTimeout = new AbortController();
-    const pass = new AbortController();
-    t.mock.method(AbortSignal, "timeout", (ms: number) => {
-      elapsed.push(ms);
-      return ms === budget ? providerTimeout.signal : pass.signal;
-    });
-    await s.run({ ...DEFERRED, async readLimits(ctx) {
-      providerTimeout.abort();
-      assert.equal(ctx.mayContinue(), false);
-      return success.readLimits(ctx);
-    } });
-    assert.deepEqual(elapsed, [20_000, budget]);
-    assert.equal(pass.signal.aborted, false);
-    assert.equal(existsSync(s.path("provider-limits.json")), false);
-    assert.equal(s.attempt(AT)?.outcome, "timeout");
-  });
-}
+  await s.run({ ...DEFERRED, async readLimits(ctx) {
+    providerTimeout.abort();
+    assert.equal(ctx.mayContinue(), false);
+    return SUCCESS.readLimits(ctx);
+  } });
+  assert.deepEqual(elapsed, [20_000, 6_000]);
+  assert.equal(pass.signal.aborted, false);
+  assert.equal(existsSync(s.path("provider-limits.json")), false);
+  assert.equal(s.attempt(AT)?.outcome, "timeout");
+});
 
 test("a provider writes one good file per pass", async (t) => {
   const s = setup(t);
@@ -647,22 +594,22 @@ for (const [name, prior] of [
 const HOUR = 60 * MINUTE;
 const GROK_FAILS: ProviderAdapter = { ...DEFERRED, readLimits: async () => err("error") };
 
-test("the pass has 20 s, Grok has 15 s, and Cursor, Gemini and Kimi keep their limits", async (t) => {
+test("the pass has 20 s, Grok has 15 s, and Gemini and Kimi keep their limits", async (t) => {
   const s = setup(t, true, "grok");
-  for (const key of ["cursor_limits", "gemini_limits", "kimi_limits"] as const) assert.ok(writeSwitch(s.box.dataDir, key, "on").ok);
+  for (const key of ["gemini_limits", "kimi_limits"] as const) assert.ok(writeSwitch(s.box.dataDir, key, "on").ok);
   const budgets: number[] = [];
   t.mock.method(AbortSignal, "timeout", (ms: number) => { budgets.push(ms); return new AbortController().signal; });
   await refresh(s.box.dataDir, {
     homeDir: s.box.home, env: { ...s.box.env, PATH: s.box.path("empty") },
-    adapters: { cursor: GROK_FAILS, gemini: GROK_FAILS, kimi: GROK_FAILS, grok: GROK_FAILS },
+    adapters: { gemini: GROK_FAILS, kimi: GROK_FAILS, grok: GROK_FAILS },
   }, s.depsAt(AT));
-  assert.deepEqual(budgets, [20_000, 9_000, 6_000, 5_000, 15_000]);
+  assert.deepEqual(budgets, [20_000, 6_000, 5_000, 15_000]);
 });
 
 const GROK_DELAYS: Record<LimitOutcome, number> = {
   ok: HOUR, off: HOUR, timeout: HOUR, error: HOUR, missing: HOUR, rate: HOUR, auth: HOUR,
   shape: DAY, old: DAY, bad_percent: DAY, bad_reset: HOUR, unsafe: HOUR, too_large: HOUR, bad_token: HOUR,
-  expired: HOUR, moved: HOUR, unsupported: DAY, zero_limit: HOUR, stale: HOUR,
+  expired: HOUR, moved: HOUR, unsupported: DAY, stale: HOUR,
 };
 const GROK_HOLDS: ReadonlySet<LimitOutcome> = new Set(["shape", "old", "bad_percent"]);
 for (const outcome of LIMIT_OUTCOMES) {

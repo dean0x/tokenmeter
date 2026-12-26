@@ -103,8 +103,6 @@ function deltaOf(
     after.at - task.end > MAX_SAMPLE_GAP_MS) return none("sample_gap");
   if (overlaps(before.at, after.at)) return none("shared_account");
   if (before.resets_at <= after.at || !sameLimitPeriod(before, after)) return none("reset_between");
-  if (before.unit !== after.unit || (before.unit === "usd" && after.unit === "usd" && before.limit_cents !== after.limit_cents))
-    return none("ambiguous_pool");
   const pct = after.pct - before.pct;
   return pct < 0 ? none("negative") : { id, pct, reason: null };
 }

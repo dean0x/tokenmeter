@@ -151,15 +151,11 @@ test("TP-30: week and five-hour windows keep the existing limits", () => {
   assert.equal(core.checkQuotaPoint(100, point.resets_at, NOW).ok, true);
 });
 
-test("TP-34: dollar windows keep raw cents and cap the percent", () => {
-  const spend = { unit: "usd", used_cents: 1200, limit_cents: 1000, resets_at: NOW + 1000 };
-  assert.deepEqual(core.checkWindowPoint("month", spend, NOW), { ok: true, value: { ...spend, pct: 100, over: true } });
-  assert.deepEqual(core.checkWindowPoint("month", { ...spend, used_cents: 1000 }, NOW), {
-    ok: true, value: { ...spend, used_cents: 1000, pct: 100, over: false },
-  });
-  assert.deepEqual(core.checkWindowPoint("month", { ...spend, limit_cents: 0 }, NOW), { ok: false, error: "zero_limit" });
-  for (const used_cents of [-1, 1.5, 1e9 + 1, Infinity]) {
-    assert.deepEqual(core.checkWindowPoint("month", { ...spend, used_cents }, NOW), { ok: false, error: "shape" });
+test("a limit window accepts only the percent unit", () => {
+  const month = { unit: "percent", pct: 50, resets_at: NOW + 1000 };
+  assert.deepEqual(core.checkWindowPoint("month", month, NOW), { ok: true, value: { ...month, over: false } });
+  for (const unit of ["usd", undefined]) {
+    assert.deepEqual(core.checkWindowPoint("month", { ...month, unit }, NOW), { ok: false, error: "shape" });
   }
 });
 

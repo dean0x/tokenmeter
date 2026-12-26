@@ -29,7 +29,7 @@ type HttpsResponse = Readable & {
 };
 interface RequestHandle {
   on(event: "error" | "close", listener: () => void): void;
-  end(data?: string): void;
+  end(): void;
   destroy(): void;
 }
 
@@ -84,25 +84,14 @@ function readReply(res: HttpsResponse, finish: (result: Reply) => void, isDone: 
   });
 }
 
-export function httpsGetJson(dest: Destination, authHeader: string, ctx: HttpsContext): Promise<Reply> {
-  return sendJson("GET", dest, authHeader, ctx);
-}
-
-export function httpsPostConnectJson(dest: Destination, authHeader: string, ctx: HttpsContext): Promise<Reply> {
-  return sendJson("POST", dest, authHeader, ctx);
-}
-
-async function sendJson(method: "GET" | "POST", dest: Destination, authHeader: string, ctx: HttpsContext): Promise<Reply> {
+export async function httpsGetJson(dest: Destination, authHeader: string, ctx: HttpsContext): Promise<Reply> {
   const { host, path } = dest;
   if (!HOST.test(host) || path.length > 2048 || !PATH.test(path) || DOT_SEGMENT.test(path)) return err("error");
   const options: RequestOptions = {
-    protocol: "https:", hostname: host, port: 443, path, method,
+    protocol: "https:", hostname: host, port: 443, path, method: "GET",
     agent: false, rejectUnauthorized: true,
     headers: {
       Authorization: authHeader, Accept: "application/json", "Accept-Encoding": "identity", "User-Agent": USER_AGENT,
-      ...(method === "POST" ? {
-        "Content-Type": "application/json", "Connect-Protocol-Version": "1", "Content-Length": "2",
-      } : {}),
     },
   };
   const transport = ctx.transport ?? request;
@@ -133,7 +122,6 @@ async function sendJson(method: "GET" | "POST", dest: Destination, authHeader: s
       req.on("error", fail);
       req.on("close", fail);
       if (done) req.destroy();
-      else if (method === "POST") req.end("{}");
       else req.end();
     } catch {
       fail();

@@ -221,7 +221,7 @@ interface ProviderRoles {
 interface LimitWindowDescriptor {
   readonly key: string;
   readonly maxAheadMs: number;
-  readonly unit: "percent" | "usd";
+  readonly unit: "percent";
 }
 
 interface LimitDescriptor {
@@ -245,7 +245,6 @@ const CLAUDE_FIVE_HOUR = { key: "five_hour", maxAheadMs: QUOTA_MAX_AHEAD_MS, uni
 const FIVE_HOUR_WINDOW = { ...CLAUDE_FIVE_HOUR, maxAheadMs: FIVE_HOUR_MS + RESET_SLACK_MS } as const;
 const PERCENT_WINDOWS = [FIVE_HOUR_WINDOW, WEEK_WINDOW] as const;
 const MAIN_WEEK = { pool: "main", window: "week" } as const;
-const CURSOR_INTERVAL_MS = 5 * MINUTE_MS;
 const GEMINI_INTERVAL_MS = 5 * MINUTE_MS;
 const GROK_INTERVAL_MS = 60 * MINUTE_MS;
 const KIMI_INTERVAL_MS = 5 * MINUTE_MS;
@@ -280,14 +279,7 @@ export const PROVIDERS_REGISTRY = {
   cursor: {
     label: "Cursor",
     roles: { route: true, transcript: false, view: true, scan: true },
-    limits: {
-      source: "provider", switchKey: "cursor_limits", intervalMs: CURSOR_INTERVAL_MS, staleAfterMs: 2 * CURSOR_INTERVAL_MS,
-      pools: [
-        { id: "included", windows: [WEEK_WINDOW, MONTH_WINDOW] },
-        { id: "spend", windows: [{ ...MONTH_WINDOW, unit: "usd" }] },
-      ],
-      poolWindow: { pool: "included", window: "month" },
-    },
+    limits: null,
     estimateBasis: "none",
   },
   gemini: {
@@ -672,22 +664,20 @@ function checkQuotaBounds(
 }
 
 export type LimitWindow = "five_hour" | "week" | "month";
-export type WindowPoint = { readonly pct: number; readonly resets_at: number } & (
-  | { readonly unit: "percent"; readonly over: false }
-  | { readonly unit: "usd"; readonly used_cents: number; readonly limit_cents: number; readonly over: boolean }
-);
+export interface WindowPoint {
+  readonly pct: number;
+  readonly resets_at: number;
+  readonly unit: "percent";
+  readonly over: false;
+}
 
 export function ownField(row: Readonly<Record<string, unknown>> | null, key: string): unknown {
   return row !== null && Object.hasOwn(row, key) ? row[key] : undefined;
 }
 
-function isCents(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 1e9;
-}
-
 export function checkWindowPoint(
   window: LimitWindow, input: unknown, atMs: number,
-): Result<WindowPoint, "shape" | "zero_limit" | "bad_percent" | "bad_reset"> {
+): Result<WindowPoint, "shape" | "bad_percent" | "bad_reset"> {
   if (!Number.isFinite(atMs)) return err("bad_reset");
   const row = asRow(input);
   const unit = ownField(row, "unit");
@@ -707,18 +697,9 @@ export function checkWindowPoint(
         return err("shape" as const);
     }
   };
-  if (unit === "percent") {
-    const point = bound(ownField(row, "pct"));
-    return point.ok ? ok({ unit, pct: point.value.usedPercent, resets_at: point.value.resetsAt, over: false }) : point;
-  }
-  if (unit !== "usd") return err("shape");
-  const used = ownField(row, "used_cents");
-  const limit = ownField(row, "limit_cents");
-  if (!isCents(used) || !isCents(limit)) return err("shape");
-  if (limit === 0) return err("zero_limit");
-  const point = bound(Math.min(PERCENT_MAX, used / limit * PERCENT_MAX));
-  if (!point.ok) return point;
-  return ok({ unit, pct: point.value.usedPercent, resets_at: point.value.resetsAt, used_cents: used, limit_cents: limit, over: used > limit });
+  if (unit !== "percent") return err("shape");
+  const point = bound(ownField(row, "pct"));
+  return point.ok ? ok({ unit, pct: point.value.usedPercent, resets_at: point.value.resetsAt, over: false }) : point;
 }
 
 // Same rule for a reading whose reset time is in epoch seconds or milliseconds.
