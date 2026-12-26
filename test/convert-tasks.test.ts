@@ -390,15 +390,21 @@ test("a pass that cannot freeze leaves the reference price and makes no copy", (
   assert.equal(f.exists(ARCHIVE_COPY), false);
 });
 
-test("an unreadable archive is left alone and converts after the repair", (t) => {
+test("recent history converts without a write or copy of the unreadable archive", (t) => {
   const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, row("recent"));
   f.put(TASK_ARCHIVE_FILE, "damaged\n");
   days(f);
+
   must(freeze(f));
-  assert.equal(f.read(TASK_ARCHIVE_FILE), "damaged\n");
+
+  assert.equal(must(loadTaskHistory(f.dataDir)).recent.entries[0]?.models_from, "days");
+  assert.ok(f.read(TASK_ARCHIVE_FILE) === "damaged\n", "the archive bytes changed");
   assert.equal(f.exists(ARCHIVE_COPY), false);
+
   const text = seed(f, TASK_ARCHIVE_FILE, row("repaired"));
-  assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+  must(freeze(f));
+  assert.equal(must(loadTaskHistory(f.dataDir)).archive.entries[0]?.models_from, "days");
   assert.equal(f.read(ARCHIVE_COPY), text);
 });
 
@@ -463,6 +469,35 @@ test("the local start and end days set the mix, with the invalid day column left
   const [entry] = must(freeze(f)).history;
   assert.deepEqual(Object.fromEntries(entry?.models?.claude ?? []),
     { [HAIKU]: [50, 0, 0, 0, 0], [OPUS]: [50, 3, 0, 0, 0] });
+});
+
+test("overlapping tasks in one pass get the mix of only their own days", (t) => {
+  const f = fixture(t);
+  const first = NOW - 2 * DAY;
+  const last = NOW - DAY;
+  const task = (label: string, start: number, end: number) => ({ ...row(label, start, end), codex: ZERO });
+  seed(f, TASK_HISTORY_FILE, task("early", first, first + HOUR), task("late", last, last + HOUR),
+    task("both", first, last + HOUR));
+  const used = (name: string) => ({ routes: { claude: [5, 0, 0, 0, 0] }, models: { [`claude|${name}`]: [5, 0, 0, 0, 0] } });
+  days(f, { "2026-12-23": used(OPUS), "2026-12-24": used(HAIKU), "2026-12-25": used(OPUS) });
+
+  const inputs = Object.fromEntries(must(freeze(f)).history.map(({ label, models }) =>
+    [label, Object.fromEntries([...models?.claude ?? []].map(([name, counts]) => [name, counts[0]]))]));
+
+  assert.deepEqual(inputs, { early: { [OPUS]: 100 }, late: { [HAIKU]: 100 }, both: { [OPUS]: 50, [HAIKU]: 50 } });
+});
+
+test("conversion adds raw names of one family and keeps the saved other share unnamed", (t) => {
+  const f = fixture(t);
+  seed(f, TASK_HISTORY_FILE, { ...row("recent"), codex: ZERO });
+  days(f, { "2026-12-24": { routes: { claude: [8, 0, 0, 0, 0] }, models: {
+    [`claude|${HAIKU}`]: [2, 0, 0, 0, 0], "claude|vendor/Claude-Haiku-4-5-20251001": [2, 0, 0, 0, 0],
+    "claude|other": [1, 0, 0, 0, 0],
+  } } });
+
+  const [entry] = must(freeze(f)).history;
+
+  assert.deepEqual(Object.fromEntries(entry?.models?.claude ?? []), { [HAIKU]: [50, 0, 0, 0, 0] });
 });
 
 test("a route whose rows exceed a day total gets no split for that column", (t) => {
