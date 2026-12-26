@@ -15,7 +15,10 @@
 //   record        the statusline filter (the bin runs it without this module)
 //   statusline    stores the rate limits as record does, then prints one short
 //                 line (the bin runs it without this module)
+//   --help        the help of the program or of one command, as plain text
+//   --version     the package version, as plain text
 //
+// Help and version read no input and do not touch the data folder.
 // JSON output uses one envelope: {schema, ok, data} or
 // {schema, ok:false, error:{code, hint}}. The hints are fixed. Exit code: 0 for
 // ok, 2 for usage_error, 1 for any other error. Only a config write prints its
@@ -46,6 +49,16 @@ import {
 } from "./core.ts";
 import { type AccountUsage, readAccountUsage } from "./account-usage.ts";
 import { type BucketRow, type CollectState, loadBucketRows, periodSlots, readAnalysis } from "./analysis.ts";
+import {
+  COMMANDS,
+  HELP_FLAGS,
+  VERSION_FLAGS,
+  type CommandName,
+  type FlagName,
+  isCommandName,
+  isFlagName,
+  renderHelp,
+} from "./commands.ts";
 import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, type ConfigKey, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
@@ -85,6 +98,7 @@ import {
 } from "./fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-store.ts";
 import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
+import { PACKAGE_VERSION } from "./package-version.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
 import { PRICE_RULE } from "./prices.ts";
@@ -185,6 +199,13 @@ function fail(code: ErrorCode): Result<never, ErrorRecord> {
   return err(errorRecord(code));
 }
 
+// A fault in the arguments also names the help. A fault in the input does not.
+const ARGUMENT_HINT = `${errorRecord("usage_error").hint} Run tokenmeter --help.`;
+
+function argumentError(): Result<never, ErrorRecord> {
+  return err({ code: "usage_error", hint: ARGUMENT_HINT });
+}
+
 // Reads stdin to its end, up to `capBytes`. More than that is a usage error.
 async function readBounded(stream: AsyncIterable<Buffer | string>, capBytes: number): Promise<Result<string, ErrorRecord>> {
   const parts: Buffer[] = [];
@@ -209,41 +230,6 @@ async function readBounded(stream: AsyncIterable<Buffer | string>, capBytes: num
 // Arguments
 // ---------------------------------------------------------------------------
 
-type CommandName =
-  | "collect"
-  | "status"
-  | "usage"
-  | "tasks sync"
-  | "tasks sync-source"
-  | "tasks"
-  | "estimate"
-  | "doctor"
-  | "config"
-  | "record"
-  | "statusline"
-  | "sessions";
-type FlagName = "--data-dir" | "--claude-root" | "--codex-root" | "--cursor-root" | "--week-start" | "--backfill-ms" | "--min-age" | "--format";
-
-const SINGLE_WORD_COMMANDS: readonly string[] = ["collect", "status", "usage", "estimate", "doctor", "record", "statusline", "sessions"];
-const FLAG_NAMES: readonly string[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--week-start", "--backfill-ms", "--min-age", "--format"];
-const DATA_FLAGS: readonly FlagName[] = ["--data-dir"];
-const ROOT_FLAGS: readonly FlagName[] = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"];
-// The periods of status and usage take the first day of the week.
-const PERIOD_FLAGS: readonly FlagName[] = ["--data-dir", "--week-start"];
-const COMMAND_FLAGS: Readonly<Record<CommandName, readonly FlagName[]>> = {
-  collect: [...ROOT_FLAGS, "--backfill-ms", "--min-age"],
-  doctor: ROOT_FLAGS,
-  sessions: ["--claude-root", "--codex-root", "--format"],
-  status: PERIOD_FLAGS,
-  usage: PERIOD_FLAGS,
-  tasks: DATA_FLAGS,
-  "tasks sync": DATA_FLAGS,
-  "tasks sync-source": DATA_FLAGS,
-  estimate: DATA_FLAGS,
-  config: DATA_FLAGS,
-  record: [],
-  statusline: [],
-};
 const MAX_ARGS = 16;
 
 interface SwitchUpdate {
@@ -251,11 +237,24 @@ interface SwitchUpdate {
   readonly setting: SwitchSetting;
 }
 
+// The bin runs these commands without this module. Only their help comes from here.
+type BinCommand = "hud" | "refresh";
+type PlainCommand = Exclude<CommandName, "config" | "tasks sync-source" | BinCommand>;
+
 type Command =
   | { readonly command: "config"; readonly update: SwitchUpdate | null }
   | { readonly command: "tasks sync-source"; readonly source: string }
-  | { readonly command: Exclude<CommandName, "config" | "tasks sync-source"> };
-type Parsed = Command & { readonly flags: ReadonlyMap<string, string> };
+  | { readonly command: PlainCommand };
+type Request =
+  | Command
+  | { readonly command: "help"; readonly topic: CommandName | null }
+  | { readonly command: "version" };
+type Parsed = Request & { readonly flags: ReadonlyMap<string, string> };
+
+// A command of two words, for example "tasks sync", is never one argument.
+function isPlainWord(word: string): word is PlainCommand {
+  return isCommandName(word) && !word.includes(" ") && word !== "hud" && word !== "refresh";
+}
 
 function commandOf(words: readonly string[]): Command | null {
   const [first, second, value] = words;
@@ -265,7 +264,7 @@ function commandOf(words: readonly string[]): Command | null {
     return { command: "config", update: { key: second, setting: value } };
   }
   if (first === "tasks" && second === "sync-source") {
-    if (words.length !== 3 || !isLabel(value) || FLAG_NAMES.includes(value)) return null;
+    if (words.length !== 3 || !isLabel(value) || isFlagName(value)) return null;
     return { command: "tasks sync-source", source: value };
   }
   if (first === undefined || words.length > 2) return null;
@@ -273,18 +272,38 @@ function commandOf(words: readonly string[]): Command | null {
     if (second === undefined) return { command: "tasks" };
     return second === "sync" ? { command: "tasks sync" } : null;
   }
-  if (second !== undefined || !SINGLE_WORD_COMMANDS.includes(first)) return null;
-  return { command: first as Exclude<CommandName, "config" | "tasks sync-source"> };
+  return second === undefined && isPlainWord(first) ? { command: first } : null;
+}
+
+// The command that the help is about. Its own words can be missing or complete.
+function topicOf(words: readonly string[]): CommandName | null {
+  const name = words.join(" ");
+  return isCommandName(name) ? name : commandOf(words)?.command ?? null;
+}
+
+// `help` and the version flags stand alone. The help flags also follow a command.
+function standaloneOf(argv: readonly string[]): Request | null {
+  const [only] = argv;
+  if (argv.length !== 1 || only === undefined) return null;
+  if (only === "help" || HELP_FLAGS.includes(only)) return { command: "help", topic: null };
+  return VERSION_FLAGS.includes(only) ? { command: "version" } : null;
 }
 
 // Strict: an unknown command or flag, a flag without a value, a repeated flag
 // or a flag that the command does not take gives usage_error.
 export function parseArgs(argv: readonly string[]): Result<Parsed, ErrorRecord> {
-  if (argv.length > MAX_ARGS) return fail("usage_error");
+  if (argv.length > MAX_ARGS) return argumentError();
+  const standalone = standaloneOf(argv);
+  if (standalone !== null) return ok({ ...standalone, flags: new Map() });
   const words: string[] = [];
-  const flags = new Map<string, string>();
+  const flags = new Map<FlagName, string>();
+  let help = false;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index] ?? "";
+    if (HELP_FLAGS.includes(token)) {
+      help = true;
+      continue;
+    }
     const sourceName = words.length === 2 && words[0] === "tasks" && words[1] === "sync-source";
     if (sourceName || !token.startsWith("--")) {
       words.push(token);
@@ -294,15 +313,17 @@ export function parseArgs(argv: readonly string[]): Result<Parsed, ErrorRecord> 
     const name = equals === -1 ? token : token.slice(0, equals);
     const value = equals === -1 ? argv[index + 1] : token.slice(equals + 1);
     if (equals === -1) index += 1;
-    if (!FLAG_NAMES.includes(name) || flags.has(name)) return fail("usage_error");
-    if (value === undefined || value === "" || (equals === -1 && value.startsWith("--"))) return fail("usage_error");
+    if (!isFlagName(name) || flags.has(name)) return argumentError();
+    if (value === undefined || value === "" || (equals === -1 && value.startsWith("--"))) return argumentError();
     flags.set(name, value);
   }
   const command = commandOf(words);
-  if (command === null) return fail("usage_error");
-  const allowed: readonly string[] = COMMAND_FLAGS[command.command];
-  if (![...flags.keys()].every((name) => allowed.includes(name))) return fail("usage_error");
-  return ok({ ...command, flags });
+  const name = help ? topicOf(words) : command?.command ?? null;
+  if (name === null) return argumentError();
+  const allowed: readonly FlagName[] = COMMANDS[name].flags;
+  if (![...flags.keys()].every((flag) => allowed.includes(flag))) return argumentError();
+  if (help) return ok({ command: "help", topic: name, flags });
+  return command === null ? argumentError() : ok({ ...command, flags });
 }
 
 // ---------------------------------------------------------------------------
@@ -397,14 +418,14 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const flag = ctx.flags.get("--backfill-ms");
   let maxBackfillMs = BACKFILL_BUDGET_MS;
   if (flag !== undefined) {
-    if (!/^[0-9]{4,6}$/.test(flag)) return fail("usage_error");
+    if (!/^[0-9]{4,6}$/.test(flag)) return argumentError();
     maxBackfillMs = Number(flag);
-    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return fail("usage_error");
+    if (maxBackfillMs < 1000 || maxBackfillMs > 600_000) return argumentError();
   }
   const age = ctx.flags.get("--min-age");
-  if (age !== undefined && !/^\d{1,13}$/.test(age)) return fail("usage_error");
+  if (age !== undefined && !/^\d{1,13}$/.test(age)) return argumentError();
   const minAgeMs = age === undefined ? null : Number(age) * 1_000;
-  if (minAgeMs !== null && !Number.isSafeInteger(minAgeMs)) return fail("usage_error");
+  if (minAgeMs !== null && !Number.isSafeInteger(minAgeMs)) return argumentError();
 
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
@@ -691,7 +712,7 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
 function weekStartOf(ctx: Ctx): Result<Weekday, ErrorRecord> {
   const flag = ctx.flags.get("--week-start");
   if (flag === undefined) return ok(firstWeekdayOf(ctx.io.locale ?? systemLocale()));
-  return isWeekday(flag) ? ok(flag) : fail("usage_error");
+  return isWeekday(flag) ? ok(flag) : argumentError();
 }
 
 // A days fault leaves the rest of the status and usage output available.
@@ -920,7 +941,7 @@ function configCommand(ctx: Ctx, update: SwitchUpdate | null): Result<unknown, E
 
 function formatOf(ctx: Ctx): Result<"json" | "table", ErrorRecord> {
   const format = ctx.flags.get("--format") ?? "json";
-  return format === "json" || format === "table" ? ok(format) : fail("usage_error");
+  return format === "json" || format === "table" ? ok(format) : argumentError();
 }
 
 function sessionsCommand(ctx: Ctx): number {
@@ -933,9 +954,15 @@ function sessionsCommand(ctx: Ctx): number {
   return 0;
 }
 
+function versionCommand(out: CliOutput): number {
+  if (PACKAGE_VERSION === null) return emit(out, fail("internal_error"));
+  out.write(`${PACKAGE_VERSION}\n`);
+  return 0;
+}
+
 type Handler = (ctx: Ctx) => Result<unknown, ErrorRecord> | Promise<Result<unknown, ErrorRecord>>;
 
-const HANDLERS: Readonly<Record<Exclude<CommandName, "record" | "statusline" | "config" | "sessions" | "tasks sync-source">, Handler>> = {
+const HANDLERS: Readonly<Record<Exclude<PlainCommand, "record" | "statusline" | "sessions">, Handler>> = {
   collect: collectCommand,
   status: statusCommand,
   usage: usageCommand,
@@ -952,6 +979,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     const parsed = parseArgs(argv);
     if (!parsed.ok) return emit(io.stdout, parsed);
     const { command, flags } = parsed.value;
+    if (command === "help") {
+      io.stdout.write(`${renderHelp(parsed.value.topic)}\n`);
+      return 0;
+    }
+    if (command === "version") return versionCommand(io.stdout);
     if (command === "record") {
       await recordMain();
       return 0;

@@ -10,7 +10,7 @@ const CONFIG_CAP_BYTES = 4 * 1024;
 const CONFIG_VERSION = 1;
 const UNKNOWN_KEY = /^[a-z][a-z0-9_]{0,31}$/;
 const UNKNOWN_KEY_CAP = 16;
-const configKeys = [...switchKeys, "repo_tags"] as const;
+export const configKeys = [...switchKeys, "repo_tags"] as const;
 const configKeySet: ReadonlySet<unknown> = new Set(configKeys);
 
 export type ConfigKey = (typeof configKeys)[number];

@@ -7,7 +7,8 @@
 // If Node is too old or the import fails, it prints a fixed short line.
 // `refresh` does quota work without output and does not open stdin.
 // `hud` reads stored quota and prints one JSON envelope without opening stdin.
-// Other commands check the Node version first. Then dist/cli.js prints one JSON envelope.
+// `--help` or `-h` after one of these commands does not run it: dist/cli.js prints the help.
+// Other commands check the Node version first. Then dist/cli.js runs the command.
 
 const [major = 0] = process.versions.node.split(".").map(Number);
 const nodeOk = major >= 22;
@@ -42,14 +43,17 @@ function printLine(text) {
   }
 }
 
-if (process.argv[2] === "record") {
+const commandHelp = process.argv.length === 4 && ["--help", "-h"].includes(process.argv[3]);
+const command = commandHelp ? undefined : process.argv[2];
+
+if (command === "record") {
   exitZeroAlways();
   if (nodeOk) {
     import("../dist/record.js").then((record) => record.recordMain().then(undefined, () => undefined), passThrough);
   } else {
     passThrough();
   }
-} else if (process.argv[2] === "statusline") {
+} else if (command === "statusline") {
   exitZeroAlways();
   if (nodeOk) {
     import("../dist/statusline.js").then(
@@ -59,9 +63,9 @@ if (process.argv[2] === "record") {
   } else {
     printLine("tokenmeter: needs Node 22.0");
   }
-} else if (process.argv[2] === "refresh") {
+} else if (command === "refresh") {
   if (nodeOk) import("../dist/refresh.js").then((module) => module.refreshMain()).catch(() => undefined);
-} else if (nodeOk && process.argv[2] === "hud" && process.argv.length === 3) {
+} else if (nodeOk && command === "hud" && process.argv.length === 3) {
   import("../dist/hud.js").then((hud) => hud.hudMain(import.meta.filename))
     .catch(() => failure("internal_error", "An internal error occurred."));
 } else if (nodeOk) {

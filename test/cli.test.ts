@@ -124,6 +124,8 @@ function at<T>(list: readonly T[], index: number): T {
   return value;
 }
 
+const ARGUMENT_ERROR = { code: "usage_error", hint: "The command or a flag is not valid. Run tokenmeter --help." };
+
 interface World {
   readonly sb: Sandbox;
   readonly claude: string;
@@ -599,7 +601,7 @@ test("sessions (TP-3): invalid flags and extra words give a fixed JSON error", a
     const run = await cli(w, ["sessions", ...args]);
     assert.equal(run.code, 2, JSON.stringify(args));
     assert.equal(run.stderr, "");
-    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("usage_error") });
+    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: ARGUMENT_ERROR });
   }
   assert.equal(existsSync(w.sb.dataDir), false);
 });
@@ -666,8 +668,6 @@ test("arguments: an unknown command or flag, or a bad shape, gives usage_error w
     ["record", "--data-dir", "/x"],
     ["statusline", "--data-dir", "/x"],
     ["statusline", "extra"],
-    ["-h"],
-    ["--help"],
     ["collect", "-x"],
     ["status", "--now", "5"],
     ["status", "--out", "x"],
@@ -680,7 +680,7 @@ test("arguments: an unknown command or flag, or a bad shape, gives usage_error w
   for (const args of cases) {
     const run = await cli(w, args);
     assert.equal(run.code, 2, JSON.stringify(args));
-    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: errorRecord("usage_error") }, JSON.stringify(args));
+    assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: false, error: ARGUMENT_ERROR }, JSON.stringify(args));
     assert.equal(run.text.includes(CANARY), false, "the input is not echoed");
   }
   assert.equal(existsSync(dataDir(w)), false, "a refused command makes no folder");
