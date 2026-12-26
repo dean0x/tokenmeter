@@ -1234,7 +1234,7 @@ test("TP-57 and sessions TP-33: read commands do not import refresh, network or 
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
-  const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
+  const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|grok-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
   for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {
     const pending = new Set([join(dist, `${entry}.js`)]);
     const seen = new Set<string>();
@@ -1263,7 +1263,7 @@ test("static: network and process modules do not reach task data", () => {
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
-  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "cli-limits", "gemini-limits", "appserver", "limits-refresh", "refresh"];
+  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "cli-limits", "gemini-limits", "grok-limits", "appserver", "limits-refresh", "refresh"];
   const taskData = new Set(["tasks", "made-tasks", "repo", "status", "estimate-log", "provider-estimates", "estimator", "store", "collect"]
     .map((name) => join(dist, `${name}.js`)));
   // The Codex limits read shares the log discovery of collect, and nothing else.
