@@ -17,7 +17,6 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 | Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
 | Devin use through Subswitch | Each port folder can have `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`. The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if the cache path is absolute, then `~/.cache/subswitch/devin-usage`. The reader keeps times, token counts, model names and digests of run IDs. If a record has no usable run ID, the digest is of the port and the full line. It reads no file of Devin itself. |
 | Direct Kimi use | `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`. The reader skips lines without the literal `"usage.record"` before it parses JSON. It keeps timestamps, token counts and fixed model IDs, not session text. |
-| Cursor limits | On macOS, if `cursor_limits` is on, `refresh` can read only the keychain item `cursor-access-token` for `cursor-user`. It ignores file and memory stores. |
 | Kimi limits | If `kimi_limits` is on, `refresh` reads the contents of at most one slot file. It can check metadata for both `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`. |
 | Gemini | No local Gemini or `agy` files. `refresh` reads the reply from `agy usage --json` and keeps numbers and fixed IDs, not reply text. |
 | Grok | tokenmeter opens no file in `~/.grok`. It checks the path, owner, mode, size and time of the program file, which can be in that folder. `refresh` reads the reply from `grok usage --json` and keeps numbers and fixed IDs, not reply text. |
@@ -29,7 +28,7 @@ The data folder also supplies these tokenmeter files:
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
 - Codex account requests: `refresh-state.json`, `codex-version.json` and `account-usage.json`.
-- Cursor, Gemini, Kimi and Grok: `limits-state.json`, `provider-limits.json`, `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl`.
+- Gemini, Kimi and Grok: `limits-state.json`, `provider-limits.json`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl`.
 - Gemini executable check: `agy-version.json`.
 - Grok executable check: `grok-version.json`.
 - Grok start record: `grok-start.json`, with the time of the last attempt.
@@ -74,12 +73,11 @@ The wire file must not exceed 256 MiB.
 | `codex --version` and `codex app-server` | `app_server` is on when `config.json` is absent. | The installed Codex CLI can contact OpenAI for account rate limits and daily token totals. |
 | `agy --version` and `agy usage --json` | `gemini_limits` is off by default. | The installed `agy` CLI contacts Google with its own sign-in. |
 | `grok --version` and `grok usage --json` | `grok_limits` is on by default. | The installed `grok` CLI contacts its own service with its own sign-in. |
-| `/usr/bin/security` and `tokenmeter refresh` | `cursor_limits` is off by default and works only on macOS. | One keychain read and up to three direct HTTPS POSTs to `api2.cursor.sh` per attempt. No proxy. |
 | `tokenmeter refresh` | `kimi_limits` is off by default. | HTTPS GET to `https://api.kimi.com/coding/v1/usages` for `kimi-code.json`, or `https://api.kimi.ai/coding/v1/usages` for the global slot. |
 
 If a valid `config.json` omits `grok_limits` or `repo_tags`, that switch is on. All other omitted switches are off.
 An invalid file sets all switches off.
-With `cursor_limits` off, tokenmeter does not access the Cursor keychain item or contact Cursor.
+tokenmeter does not read the system keychain or contact Cursor.
 tokenmeter does not run Kimi or Cursor programs.
 
 Each Kimi file can send its access token only to its own host, in the authorization header.
@@ -97,17 +95,6 @@ It attempts `grok usage --json` at most once per hour per data folder.
 Turn on `gemini_limits` in one data folder per machine.
 Each enabled folder has its own schedule, so two folders can make twice as many `agy` calls.
 The same applies to `grok` calls, because `grok_limits` is on by default in each data folder.
-
-### Cursor keychain access
-
-The Cursor token goes only in the `Authorization` header of the fixed requests to `api2.cursor.sh`.
-tokenmeter does not store, log or refresh the token. It stores no Cursor key or digest.
-The keychain read times out after three seconds.
-The macOS keychain prompt names the `security` tool. tokenmeter starts this tool.
-If the prompt appears, choose "Deny".
-Then run `tokenmeter config cursor_limits off` for that data folder.
-If `cursor_limits` stays on, a later refresh can show the prompt again after six hours.
-"Always Allow" lets any local program of your user account read the token through `security`.
 
 ## Report a problem
 

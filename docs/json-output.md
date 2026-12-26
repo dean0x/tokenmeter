@@ -182,16 +182,15 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   An unknown window is `null`. `unknown` gives its reason code, or `null` for a known window.
   `forecast` has `five_hour` and `seven_day` entries. Each forecast is `null` or has the same fields as the subscription forecast.
   `windows` lists their known windows with `pool: "main"`, `window`, `unit: "percent"`, `over: false`, the same quota fields, and the matching forecast.
-- If its limit switch is off or absent, Cursor, Gemini or Kimi appears only with nonzero `d30` use, even if a saved value exists.
+- If its limit switch is off or absent, Gemini or Kimi appears only with nonzero `d30` use, even if a saved value exists.
   Its row has only `id`, `has_limit: false` and `use_d30`.
-- If its limit switch is on, Cursor, Gemini or Kimi has `has_limit: true`.
+- If its limit switch is on, Gemini or Kimi has `has_limit: true`.
   The row does not appear if the last outcome is `missing` and the provider has no use or saved value.
   Its row has `state`, `reason`, `last_good_at`, `plan` and `windows`. It has no legacy window fields.
   The Gemini pools `gemini` and `claude_gpt` can each have `five_hour` and `week` windows. Other Gemini groups map to `other`.
   A Kimi reply can omit any window. The other windows can still be known. A reply with no known window is `shape`.
   If a Kimi five-hour or week ratio is 0, tokenmeter reads the count fields of the same reset period.
-  Each window has `pool`, `window`, `unit`, `pct` from 0 to 100, `over`, `resets_at`, `at`, `source: "provider"` and `forecast`.
-  A `percent` window has `over: false`. For Cursor's `usd` window, see below.
+  Each window has `pool`, `window`, `unit: "percent"`, `pct` from 0 to 100, `over: false`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   The last attempt must succeed and match the saved value.
   A value is stale after two refresh intervals: ten minutes, or two hours for Grok.
   `windows` omits expired windows. If the last attempt failed, the list is empty.
@@ -204,7 +203,7 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   Its row has `has_limit: true`, `use_d30: null`, `state: "known"`, `reason: null`, `last_good_at`, `plan` and `windows`.
   It has one pool, `main`, with a `week` or `month` window. The window fields and forecasts are those of the other provider windows.
   See [Provider limits and refresh](limits.md#provider-limits-and-refresh).
-- Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
+- Cursor, Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
   Their entries have only `id`, `has_limit: false` and `use_d30`.
 
 ## Week shares

@@ -13,6 +13,10 @@
 - Each provider limit is saved when its call finishes. A slow answer of one provider no longer delays the limits of the other providers.
 - For scripts: `config` shows `grok_limits`, and `doctor` shows `limits.grok`. `estimate` accepts the subscription `grok` and returns the basis `none`.
 
+### Removed
+
+- Cursor limits: `status` and `usage` show only the Cursor use through Subswitch, `config cursor_limits` gives a usage error, and an existing `config.json` stays valid.
+
 ## 0.17.0 (2026-12-26)
 
 - `tokenmeter --help` shows all commands and flags. `-h` and `help` do the same. `tokenmeter <command> --help` shows the flags of one command.

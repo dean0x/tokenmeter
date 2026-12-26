@@ -20,8 +20,8 @@ These files supply the saved quota data:
 
 - `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
 - `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
-- `limits-state.json` holds the Cursor, Gemini, Kimi and Grok attempt results and schedules. `provider-limits.json` holds their last valid windows.
-- `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl` hold limit samples. Cursor forecasts use the last valid snapshot, not the sample log.
+- `limits-state.json` holds the Gemini, Kimi and Grok attempt results and schedules. `provider-limits.json` holds their last valid windows.
+- `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl` hold limit samples.
 - `agy-version.json` holds the key for a supported `agy` executable. `grok-version.json` holds the key for a supported `grok` executable.
 - `grok-start.json` holds the time of the last Grok attempt. It keeps the limit of one attempt per hour.
 - `config.json` holds the refresh switches and the `repo_tags` switch.
