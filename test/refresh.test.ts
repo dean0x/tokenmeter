@@ -17,8 +17,9 @@ import { readRefreshState, REFRESH_INTERVAL_MS, writeRefreshState, type RefreshO
 import { readLimitsState, type ProviderAdapter } from "../src/limits-store.ts";
 import { readCodexLatest, storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
-import { resolveCodex } from "../src/spawn.ts";
+import { resolveCodex, resolveGrok } from "../src/spawn.ts";
 import type { StatusOutputData } from "../src/status.ts";
+import { writeFakeGrok } from "./fixtures/fake-agy.mjs";
 import { writeFakeCodex, type FakeMode } from "./fixtures/fake-codex.mjs";
 import { installSuiteGuard, makeSandbox, type Sandbox } from "./helpers.ts";
 
@@ -236,6 +237,27 @@ test("refresh is silent and records a missing Codex but still stores the rollout
   assertQuiet(await runBin(env, "refresh", t).done);
   assert.deepEqual([state(box)?.outcome, state(box)?.codexFound], ["missing", false]);
   assert.deepEqual(readCodexLatest(box.dataDir, NOW).map(({ at, src }) => [at, src]), [[at, "rollouts"]]);
+});
+
+test("TP-47: refresh is silent and exits with 0 with no Grok program or a failed Grok call", posix, async (t) => {
+  const grokOutcome = (box: Sandbox) => {
+    const stored = readLimitsState(box.dataDir, depsAt(Date.now()));
+    return stored.ok ? stored.value.grok?.outcome : stored.error;
+  };
+  const absent = setup(t);
+  assertQuiet(await runBin(absent.env, "refresh", t).done);
+  assert.equal(grokOutcome(absent.box), "missing");
+
+  const failed = setup(t);
+  writeFakeGrok(failed.env.PATH);
+  const binary = resolveGrok(failed.env);
+  assert.ok(binary.ok);
+  // The version of this file is already accepted, so the usage call is the one that fails.
+  writeFileSync(join(failed.box.dataDir, "grok-version.json"), JSON.stringify(binary.value.binKey), { mode: 0o600 });
+  writeFileSync(join(failed.box.dataDir, "grok-replies.json"), JSON.stringify({ exitCode: 1, stderr: CANARY }), { mode: 0o600 });
+  assertQuiet(await runBin(failed.env, "refresh", t).done);
+  assert.equal(grokOutcome(failed.box), "error");
+  assert.equal(readFileSync(join(failed.box.dataDir, "grok-usage-calls"), "utf8"), '["usage","--json"]\n');
 });
 
 test("refresh repairs malformed private state and stores a new rollout reading", posix, async (t) => {
