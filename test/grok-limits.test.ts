@@ -7,9 +7,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { PROVIDERS_REGISTRY } from "../src/core.ts";
+import { PROVIDERS_REGISTRY, ok } from "../src/core.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { grokAdapter } from "../src/grok-limits.ts";
-import type { FetchCtx } from "../src/limits-store.ts";
+import { readLimitsState, writeLimitsState, type FetchCtx } from "../src/limits-store.ts";
+import { refresh } from "../src/refresh.ts";
 import { GROK_CANARY, grokCanaryReply, writeFakeGrok, type FakeAgyMode } from "./fixtures/fake-agy.mjs";
 import { installSuiteGuard } from "./helpers.ts";
 
@@ -315,4 +317,56 @@ test("the hour of the start record is the registry interval", posix, async (t) =
   assert.equal((await grokAdapter.readLimits(ctx)).ok, true);
   assert.deepEqual(await grokAdapter.readLimits(at(NOW + interval - 1)), failure("rate"));
   assert.equal((await grokAdapter.readLimits(at(NOW + interval))).ok, true);
+});
+
+const depsAt = (now: number) => ({ ...defaultDeps(), nowMs: () => now });
+
+// Full refresh passes: the state file and the start record work together.
+function passWorld(t: TestContext) {
+  const s = world(t);
+  const pass = async (now: number) => assert.deepEqual(
+    await refresh(s.ctx.dataDir, { homeDir: s.ctx.homeDir, env: s.ctx.env }, depsAt(now)), ok(null));
+  const attempt = (now: number) => {
+    const state = readLimitsState(s.ctx.dataDir, depsAt(now));
+    assert.ok(state.ok, "the state file is readable");
+    return state.value.grok;
+  };
+  return { ...s, pass, attempt };
+}
+
+test("after the state file loses the Grok entry, only a pass one hour later starts grok", posix, async (t) => {
+  const { ctx, pass, attempt, calls } = passWorld(t);
+  // An older release writes the state file without the entry.
+  const erase = (now: number) => assert.ok(writeLimitsState(ctx.dataDir, {}, depsAt(now)).ok);
+  await pass(NOW);
+  for (const now of [NOW + 60_000, NOW + HOUR / 2, NOW + HOUR - 1]) {
+    erase(now);
+    await pass(now);
+    assert.deepEqual(attempt(now), { attempt_at: now, next_at: now + HOUR, outcome: "rate" });
+  }
+  assert.equal(calls("version") + calls("usage"), VERSION_CALL + USAGE_CALL);
+  erase(NOW + HOUR);
+  await pass(NOW + HOUR);
+  assert.equal(attempt(NOW + HOUR)?.outcome, "ok");
+  assert.equal(calls("usage"), USAGE_CALL.repeat(2));
+});
+
+test("after the clock moves back three hours, a pass starts grok within two hours and the state stays readable", posix, async (t) => {
+  const { ctx, pass, attempt, calls } = passWorld(t);
+  await pass(NOW);
+  const back = NOW - 3 * HOUR;
+  // The saved times are ahead of the clock now, so the first pass must repair the state file.
+  assert.deepEqual(readLimitsState(ctx.dataDir, depsAt(back)), { ok: false, error: "shape" });
+  const seen: unknown[] = [];
+  for (let half = 0; half <= 4; half += 1) {
+    const now = back + half * HOUR / 2;
+    await pass(now);
+    attempt(now);
+    seen.push(calls("usage").length / USAGE_CALL.length);
+  }
+  assert.deepEqual(seen, [1, 1, 1, 1, 2]);
+  // The saved limit is also ahead of the clock. It takes new values again when the clock reaches its time.
+  await pass(NOW);
+  assert.equal(attempt(NOW)?.outcome, "ok");
+  assert.equal(calls("usage"), USAGE_CALL.repeat(3));
 });

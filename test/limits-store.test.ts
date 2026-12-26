@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { chmodSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { Result } from "../src/core.ts";
+import { writeSwitch } from "../src/config.ts";
+import { PROVIDERS_REGISTRY, ok, refreshableIds, type RefreshableId, type Result } from "../src/core.ts";
 import { defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import * as store from "../src/limits-store.ts";
 import { readLatestQuotas } from "../src/quota.ts";
+import { refresh } from "../src/refresh.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -328,4 +330,85 @@ test("TP-56: the store copies fixed fields and refuses invalid points without re
     assert.equal(readFileSync(path(GOOD), "utf8"), before);
   }
   assert.equal(value(readProviderLimits(dataDir, deps)).gemini?.plan, "other");
+});
+
+// Each window of each pool in the registry, with long numbers.
+function largestWindows(id: RefreshableId, at: number) {
+  return PROVIDERS_REGISTRY[id].limits.pools.flatMap((pool) => pool.windows.map(({ key, unit }) => ({
+    pool: pool.id, window: key, unit, over: false, pct: 100 / 3, at, resets_at: NOW + 4 * 60 * MIN,
+    // 1e9 cents is the largest amount that the store accepts.
+    ...(unit === "usd" ? { used_cents: 333_333_333, limit_cents: 1_000_000_000 } : {}),
+  })));
+}
+
+test("TP-37: with each provider at its largest window set, both limit files stay under their caps and read back", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  // Two writes ten minutes apart, so that each window also holds a previous point.
+  for (const at of [NOW - 10 * MIN, NOW]) {
+    for (const id of refreshableIds) {
+      const update = { [id]: { good_at: at, plan: "other", windows: largestWindows(id, at) } };
+      assert.deepEqual(value(writeProviderLimits(dataDir, update, { ...deps, nowMs: () => at })), { [id]: "ok" });
+    }
+  }
+  const longest = { attempt_at: NOW, next_at: NOW + DAY, outcome: "unsupported" } as const;
+  const attempts = Object.fromEntries(refreshableIds.map((id) =>
+    // Cursor has no hold.
+    [id, id === "cursor" ? longest : { ...longest, hold_until: NOW + DAY, key: "f".repeat(64) }]));
+  value(writeLimitsState(dataDir, attempts, deps));
+
+  assert.ok(statSync(path(GOOD)).size <= 16 * 1024);
+  assert.ok(statSync(path(STATE)).size <= 4 * 1024);
+  const good = value(readProviderLimits(dataDir, deps));
+  assert.deepEqual(refreshableIds.map((id) => good[id]?.windows.filter((window) => window.prev !== null).length),
+    refreshableIds.map((id) => largestWindows(id, NOW).length));
+  assert.deepEqual(value(readLimitsState(dataDir, deps)), attempts);
+});
+
+// The registry can not fill the good file to its cap. So this adds pools with the longest names for one test.
+// A control character takes six bytes in the file.
+function addWidePools(t: TestContext, id: RefreshableId): readonly string[] {
+  const pools = PROVIDERS_REGISTRY[id].limits.pools as unknown as { id: string; windows: { key: string; unit: string }[] }[];
+  const real = pools.length;
+  const names = Array.from({ length: store.MAX_PROVIDER_WINDOWS }, (_, index) => `${"\u0001".repeat(63)}${index}`);
+  pools.push(...names.map((name) => ({ id: name, windows: [{ key: "month", unit: "percent" }] })));
+  t.after(() => { pools.splice(real); });
+  return names;
+}
+
+test("in a refresh pass, only the provider that takes the good file over its cap gets too_large", async (t) => {
+  const { writeProviderLimits, readLimitsState, readProviderLimits } = store;
+  const box = makeSandbox(t);
+  value(prepareDataDir(box.dataDir));
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const earlier = NOW - 60 * MIN;
+  const seed = { pool: "main", window: "week", unit: "percent", over: false, pct: 7, at: earlier, resets_at: NOW + DAY };
+  value(writeProviderLimits(box.dataDir, { grok: { good_at: earlier, plan: "other", windows: [seed] } }, deps));
+  for (const id of refreshableIds) value(writeSwitch(box.dataDir, PROVIDERS_REGISTRY[id].limits.switchKey, "on"));
+  const adapterOf = (id: RefreshableId, wait: () => Promise<unknown> = async () => null): store.ProviderAdapter => {
+    const names = addWidePools(t, id);
+    return {
+      holdKey: () => assert.fail("unexpected key check"),
+      readLimits: async ({ nowMs: at }) => {
+        await wait();
+        return ok({ plan: "other", windows: names.map((pool) =>
+          ({ pool, window: "month", unit: "percent", over: false, pct: 20, at, resets_at: at + DAY })) });
+      },
+    };
+  };
+  // Grok finishes last, after the three other providers are in the file.
+  const adapters = {
+    cursor: adapterOf("cursor"), gemini: adapterOf("gemini"), kimi: adapterOf("kimi"),
+    grok: adapterOf("grok", () => new Promise((resolve) => setImmediate(resolve))),
+  };
+
+  assert.deepEqual(await refresh(box.dataDir,
+    { homeDir: box.home, env: { ...box.env, PATH: box.path("empty") }, adapters }, deps), ok(null));
+
+  const state = value(readLimitsState(box.dataDir, deps));
+  assert.deepEqual(refreshableIds.map((id) => [id, state[id]?.outcome]),
+    refreshableIds.map((id) => [id, id === "grok" ? "too_large" : "ok"]));
+  const good = value(readProviderLimits(box.dataDir, deps));
+  assert.deepEqual(refreshableIds.map((id) => [id, good[id]?.good_at, good[id]?.windows.length]),
+    refreshableIds.map((id) => (id === "grok" ? [id, earlier, 1] : [id, NOW, store.MAX_PROVIDER_WINDOWS])));
 });
