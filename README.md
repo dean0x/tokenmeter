@@ -57,7 +57,7 @@ Both have room to spare here. That's the moment to start something big.
 
 Claude, Codex and Grok need no switch. The Grok limit needs a scheduled `tokenmeter hud`, with `grok` on its `PATH`. It runs `grok usage --json` at most once per hour per data folder. To turn it off, run `tokenmeter config grok_limits off`.
 
-Turn on the others with one command each. Tokenmeter uses the sign-in you already have, for Gemini through the `agy` CLI and for Grok through the `grok` CLI:
+Tokenmeter uses the sign-in you already have, for Gemini through the `agy` CLI and for Grok through the `grok` CLI. Turn on Cursor, Gemini and Kimi with one command each:
 
 ```bash
 tokenmeter config cursor_limits on

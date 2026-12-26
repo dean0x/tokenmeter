@@ -370,3 +370,19 @@ test("after the clock moves back three hours, a pass starts grok within two hour
   assert.equal(attempt(NOW)?.outcome, "ok");
   assert.equal(calls("usage"), USAGE_CALL.repeat(3));
 });
+
+test("a hold after an old version starts no program until the program file changes", posix, async (t) => {
+  const { pass, attempt, calls, bin, setReplies } = passWorld(t);
+  setReplies(reply(), "grok 1.9.9\n");
+  await pass(NOW);
+  assert.equal(attempt(NOW)?.outcome, "old");
+  setReplies();
+  await pass(NOW + HOUR);
+  assert.equal(attempt(NOW + HOUR)?.outcome, "old");
+  assert.equal(calls("version") + calls("usage"), VERSION_CALL);
+
+  utimesSync(bin, new Date(NOW), new Date(NOW - 60_000));
+  await pass(NOW + 1.5 * HOUR);
+  assert.equal(attempt(NOW + 1.5 * HOUR)?.outcome, "ok");
+  assert.equal(calls("version") + calls("usage"), VERSION_CALL.repeat(2) + USAGE_CALL);
+});
