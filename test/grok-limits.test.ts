@@ -127,7 +127,7 @@ for (const [label, usage, outcome] of [
   ["a weekly reset nine days ahead", reply({ period: "weekly", resetsAt: "2026-12-17T13:20:00Z" }), "bad_reset"],
   ["a monthly reset 32 days ahead", reply({ resetsAt: "2027-01-09T13:20:00Z" }), "bad_reset"],
   ["fields under a proto key", `{"__proto__":${reply()}}`, "shape"],
-  ["a percent under a proto key", reply({ usedPercent: undefined }).replace("{", `{"__proto__":{"usedPercent":1},`), "shape"],
+  ["a percent under a proto key", `{"__proto__":{"usedPercent":1},${reply({ usedPercent: undefined }).slice(1)}`, "shape"],
   ["a usage answer above 16 KiB", reply({ plan: "x".repeat(16 * 1024) }), "too_large"],
 ] as const) {
   test(`the adapter gives ${outcome} for ${label}`, posix, async (t) => {
