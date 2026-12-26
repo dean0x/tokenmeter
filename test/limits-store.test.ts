@@ -72,6 +72,19 @@ test("TP-8: a failed attempt gives its fixed code without a write to the last go
   }
 });
 
+test("the good file has the registry order of providers for each order of the writes", (t) => {
+  const { writeProviderLimits } = store;
+  const month = { pool: "included", window: "month", unit: "percent", over: false, pct: 35, at: NOW, resets_at: NOW + DAY };
+  const cursor = { cursor: { good_at: NOW, plan: "other", windows: [month] } };
+  const bytesAfter = (...updates: readonly unknown[]) => {
+    const { dataDir, deps, path } = world(t);
+    for (const one of updates) value(writeProviderLimits(dataDir, one, deps));
+    return readFileSync(path(GOOD), "utf8");
+  };
+
+  assert.equal(bytesAfter(update(), cursor), bytesAfter(cursor, update()));
+});
+
 test("TP-9 and TP-55: stamp mismatch, age and switch each make an ok attempt unknown", (t) => {
   const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
   const { dataDir, deps } = world(t);

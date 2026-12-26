@@ -132,7 +132,7 @@ export function sameLimitPeriod(earlier: LimitSample, later: LimitSample): boole
     Math.abs(earlier.resets_at - later.resets_at) <= RESET_TOLERANCE_MS;
 }
 
-function sampleOf(point: ProviderWindow): LimitSample {
+function sampleOf(point: LimitSample): LimitSample {
   const { at, pct, resets_at } = point;
   return point.unit === "usd"
     ? { at, pct, resets_at, unit: point.unit, over: point.over, used_cents: point.used_cents, limit_cents: point.limit_cents }
@@ -147,7 +147,8 @@ function sameSampleBasis(a: LimitSample, b: LimitSample): boolean {
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
   const sample = parseSample(window, input, latest.at);
   if (!sample.ok || !sameSampleBasis(sample.value, latest) || !sameLimitPeriod(sample.value, latest)) return null;
-  return sample.value;
+  // The same key order as a new sample, so a read and a new write give the same bytes.
+  return sampleOf(sample.value);
 }
 
 function parseSnapshot(
@@ -422,17 +423,21 @@ function saveAccepted(
   dataDir: string, prior: ProviderLimits, candidates: ProviderLimits, outcomes: ProviderWriteOutcomes, deps: FsDeps, refusal: WriteRefusal,
 ): Result<ProviderWriteOutcomes, LimitsStoreFailure> {
   const results = { ...outcomes };
-  const accepted = { ...prior };
+  const accepted: Partial<Record<RefreshableId, ProviderGood>> = {};
   let changed = false;
+  // There is one write for each provider, so the key order must not follow the order of the writes.
   for (const id of refreshableIds) {
+    let good = prior[id];
     const candidate = candidates[id];
-    if (candidate === undefined) continue;
-    const stopped = refusal(id);
-    if (stopped !== null) results[id] = stopped;
-    else {
-      accepted[id] = candidate;
-      changed = true;
+    if (candidate !== undefined) {
+      const stopped = refusal(id);
+      if (stopped !== null) results[id] = stopped;
+      else {
+        good = candidate;
+        changed = true;
+      }
     }
+    if (good !== undefined) accepted[id] = good;
   }
   if (!changed) return ok(results);
   const body = fileBody(accepted, GOOD_CAP);
