@@ -21,6 +21,18 @@ npm test
 
 tokenmeter needs Node.js 22 or later.
 
+The tests need Node.js 22.18 or later.
+Build the command before you run a test that calls it.
+To run one test file:
+
+```bash
+npm run build
+node --test test/cli.test.ts
+```
+
+The tests keep every write inside a folder of their own, `state-test/`.
+They never use your home folder or your real data folder.
+
 ## Pull requests
 
 1. Make a branch from `main`.

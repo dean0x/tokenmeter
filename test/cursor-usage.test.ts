@@ -649,7 +649,7 @@ test("TP-45: a full Cursor month at the model cap fits the bucket size formula",
     return slots * widths.reduce((sum, width) => sum + width, 0) + '{"version":2,"rows":{}}'.length - 1;
   };
   assert.equal(statSync(w.path("data", bucketsFileName("2026-10"))).size, bytesAt(TOKEN_MAX));
-  // The README formula uses the longest slot and column widths for the month.
+  // The formula in docs/data.md uses the longest slot and column widths for the month.
   const daySum = DAY_CAP * TOKEN_MAX;
   const rowBase = String(first + slots - 1).length + 27 + 4 * String(daySum).length;
   const monthBound = slots * (ROUTE_MAX_MODELS_PER_MONTH * (rowBase + MODEL_NAME_MAX) + rowBase + "other".length) + 22;

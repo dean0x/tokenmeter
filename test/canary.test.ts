@@ -638,7 +638,7 @@ test("archive rotation does not copy an unknown field or its path", async (t) =>
   }
 });
 
-test("the README steps remove an old repo name from both task files after rotation", async (t) => {
+test("the docs steps remove an old repo name from both task files after rotation", async (t) => {
   const w = makeWorld(t);
   const repo = "old.repo";
   seedFullHistory(w, { repo });
@@ -650,9 +650,9 @@ test("the README steps remove an old repo name from both task files after rotati
 
   const off = await runHere(w, { name: "repo tags off", args: ["config", "repo_tags", "off"], stdin: "" });
   assert.equal(off.code, 0);
-  const readme = readFileSync(join(REPO, "README.md"), "utf8");
-  const step = readme.match(/^Move .+ out of the data folder\.$/m)?.[0];
-  assert.ok(step !== undefined, "README has a file removal step");
+  const page = readFileSync(join(REPO, "docs", "data.md"), "utf8");
+  const step = page.match(/^Move .+ out of the data folder\.$/m)?.[0];
+  assert.ok(step !== undefined, "docs/data.md has a file removal step");
   const names = new Set(Array.from(step.matchAll(/`([^`]+)`/g), ([, name]) => name));
   const backup = w.sb.path("backup");
   mkdirSync(backup);
@@ -1760,11 +1760,20 @@ test("publish probes: unexpected files, manifest fields and registry URLs fail t
 });
 
 // ---------------------------------------------------------------------------
-// The README
+// The README and the docs pages
 // ---------------------------------------------------------------------------
 
-test("README: it names every command, every error code and the limits of what it counts", () => {
-  const text = readFileSync(join(REPO, "README.md"), "utf8");
+// The manual is the README and each page in docs/, read as one text.
+function manualText(): string {
+  const pages = readdirSync(join(REPO, "docs")).filter((name) => name.endsWith(".md")).sort();
+  assert.ok(pages.length > 0, "docs/ has pages");
+  return [join(REPO, "README.md"), ...pages.map((name) => join(REPO, "docs", name))]
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+}
+
+test("README and docs: they name every command, every error code and the limits of what tokenmeter counts", () => {
+  const text = manualText();
   for (const command of ["collect", "status", "usage", "sessions", "tasks sync", "tasks", "estimate", "doctor", "record", "statusline", "hud", "config", "config app_server off"]) {
     assert.ok(text.includes(`tokenmeter ${command}`), `the command ${command}`);
   }
@@ -1780,13 +1789,13 @@ test("README: it names every command, every error code and the limits of what it
   assert.ok(text.includes("tokenmeter collect"), "the schedule line");
 });
 
-test("README and 0.4.0 notes describe proxy counts, the re-read and the mixed source", () => {
-  const readme = readFileSync(join(REPO, "README.md"), "utf8");
+test("the docs and the 0.4.0 notes describe proxy counts, the re-read and the mixed source", () => {
+  const manual = manualText();
   const changelog = readFileSync(join(REPO, "CHANGELOG.md"), "utf8");
   const notes = changelog.split("\n## ").find((section) => section.startsWith("0.4.0\n"));
   assert.ok(notes !== undefined, "the 0.4.0 section exists");
   for (const term of ["proxy", "re-read", "`rev`", "`mixed`"]) {
-    assert.ok(readme.includes(term), `README: ${term}`);
+    assert.ok(manual.includes(term), `docs: ${term}`);
     assert.ok(notes.includes(term), `0.4.0: ${term}`);
   }
 });
