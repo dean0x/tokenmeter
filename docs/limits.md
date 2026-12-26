@@ -98,7 +98,9 @@ Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
 If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
 Grok needs `grok` 2.0.0 or newer on `PATH`. An older version gives `old`, and a version text of another form gives `shape`.
 In these cases, `grok usage --json` does not run.
-If `grok` stays `unsafe` or `too_large`, delete `grok-start.json` and `grok-version.json` in the data folder.
+`grok-start.json` or `grok-version.json` in the data folder can cause `unsafe` or `too_large` for `grok`.
+If one of these files is the cause, delete them both.
+`too_large` can also come from a `grok` answer or a `provider-limits.json` over its size limit.
 A full disk or simultaneous calls before the first refresh takes its lock can cause extra refresh starts.
 
 The Codex account requests need Codex 0.56.0 or newer on `PATH`.
