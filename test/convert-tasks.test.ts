@@ -354,6 +354,55 @@ test("a copy that loses privacy after the archive rename keeps the recent file a
   assert.equal(f.read(TASK_HISTORY_FILE), recent);
 });
 
+for (const fault of ["stage", "after archive rename"] as const) {
+  test(`a full disk at ${fault} still permits an ordinary freeze`, (t) => {
+    const f = fixture(t);
+    seed(f, TASK_HISTORY_FILE, row("recent"));
+    seed(f, TASK_ARCHIVE_FILE, row("archive", NOW - DAY - HOUR));
+    days(f);
+    due(f);
+    const open = fs.openSync;
+    const rename = fs.renameSync;
+    const recentTemp = tempPathFor(f.path(TASK_HISTORY_FILE), "full");
+    let failed = false;
+    let archiveRenamed = false;
+    const full = () => {
+      failed = true;
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    };
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (fault === "stage" && !failed && args[0] === recentTemp) full();
+      return open(...args);
+    });
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (fault === "after archive rename" && archiveRenamed && !failed && args[1] === f.path(TASK_HISTORY_FILE)) full();
+      rename(...args);
+      if (args[1] === f.path(TASK_ARCHIVE_FILE)) archiveRenamed = true;
+    });
+    syncBuiltinESMExports();
+    const saved = () => must(loadTaskHistory(f.dataDir)).entries.map(({ label, models_from }) => [label, models_from]);
+    try {
+      const result = freeze(f, true, { ...DEPS, suffix: () => "full" });
+      assert.equal(result.ok, true, "an ordinary freeze must survive the failed conversion write");
+      const pass = must(result);
+      assert.equal(failed, true);
+      assert.equal(archiveRenamed, fault === "after archive rename");
+      assert.equal(pass.frozen, 1);
+      assert.match(pass.conversionNote ?? "", /task history on disk/);
+      assert.deepEqual(pass.history, must(loadTaskHistory(f.dataDir)).entries);
+      assert.deepEqual(saved(), [["archive", archiveRenamed ? "days" : undefined], ["recent", undefined], ["due", undefined]]);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(fs.readdirSync(f.dataDir).some((name) => name.endsWith(".tmp")), false);
+    const later = must(freeze(f));
+    assert.equal(later.frozen, 0);
+    assert.equal(later.conversionNote, undefined);
+    assert.deepEqual(saved(), [["archive", "days"], ["recent", "days"], ["due", undefined]]);
+  });
+}
+
 test("a lock refresh error stops a conversion-only write", (t) => {
   const f = fixture(t);
   const recent = seed(f, TASK_HISTORY_FILE, row("recent"));

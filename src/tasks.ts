@@ -1626,40 +1626,41 @@ function saveHistory(
   dataDir: string, nowMs: number, history: TaskHistory, fresh: readonly TaskEntry[], windowsRefused: number,
   conversion: HistoryConversion | null, deps: FsDeps, lock: Lock | undefined, waits: WaitCheck | undefined,
 ): Result<FreezeResult, CollectError> {
-  const { recent, archive, archiveError, identities } = history;
   const report = (frozen: number, saved: readonly TaskEntry[], refused: number,
-    savedRecent: readonly TaskEntry[], savedArchive: readonly TaskEntry[], note?: string): Result<FreezeResult, CollectError> =>
+    recent: readonly TaskEntry[], archive: readonly TaskEntry[], note?: string): Result<FreezeResult, CollectError> =>
     ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: windowsRefused, history: refused },
-      ...waitReport(savedRecent, savedArchive, waits), ...(note === undefined ? {} : { conversionNote: note }) });
-  const written = (plan: HistoryPlan, note?: string) => {
+      ...waitReport(recent, archive, waits), ...(note === undefined ? {} : { conversionNote: note }) });
+  const written = (plan: HistoryPlan, archive: HistoryFile, alreadyFrozen = 0, note?: string) => {
     const savedArchive = plan.writeArchive ? plan.archive : archive.entries;
-    return report(plan.frozen, mergeHistory(savedArchive, plan.recent), plan.writeArchive ? 0 : archive.featuresRefused,
-      plan.recent, savedArchive, note);
+    return report(plan.frozen + alreadyFrozen, mergeHistory(savedArchive, plan.recent),
+      plan.writeArchive ? 0 : archive.featuresRefused, plan.recent, savedArchive, note);
   };
-  const planFor = (recent: readonly TaskEntry[], archive: readonly TaskEntry[]) =>
-    planHistory({ recent, archive: withoutCopies(archive, recent), fresh, nowMs, archiveReadable: archiveError === null });
-  let plan = planFor(conversion?.recent ?? recent.entries, conversion?.archive ?? archive.entries);
-  const converted = conversion === null ? null : conversionPlan(plan, conversion);
-  let note: string | undefined;
-  if (converted !== null && conversion !== null && lock !== undefined) {
-    const copied = copyHistory(dataDir, converted, identities, deps, lock);
-    if (!copied.ok) return copied;
-    const wrote = copied.value ? writeHistory(dataDir, converted, identities, deps, lock, conversion.changed) : copied;
-    if (!wrote.ok) {
-      // Lock faults have no file. Only a conversion-only file fault permits a reload.
-      if (plan.writeRecent || wrote.error.code !== "internal_error" || wrote.error.file === null) return wrote;
-      const reloaded = loadTaskHistory(dataDir, deps);
-      if (!reloaded.ok) return reloaded;
-      return report(0, reloaded.value.entries, reloaded.value.featuresRefused,
-        reloaded.value.recent.entries, reloaded.value.archive.entries, CONVERSION_WRITE_NOTE);
-    }
-    if (wrote.value) return written(converted);
-    plan = planFor(recent.entries, archive.entries);
-    note = COPY_NOTE;
+  const planFor = (recent: readonly TaskEntry[], archive: readonly TaskEntry[], pending: readonly TaskEntry[], archiveReadable: boolean) =>
+    planHistory({ recent, archive: withoutCopies(archive, recent), fresh: pending, nowMs, archiveReadable });
+  const ordinary = (base: TaskHistory, pending: readonly TaskEntry[], note?: string) => {
+    const plan = planFor(base.recent.entries, base.archive.entries, pending, base.archiveError === null);
+    const alreadyFrozen = fresh.length - pending.length;
+    if (!plan.writeRecent) return report(alreadyFrozen, base.entries, base.featuresRefused, base.recent.entries, base.archive.entries, note);
+    const wrote = writeHistory(dataDir, plan, base.identities, deps, lock);
+    return wrote.ok ? written(plan, base.archive, alreadyFrozen, note) : wrote;
+  };
+  if (conversion === null || lock === undefined) return ordinary(history, fresh);
+  const { archive, archiveError, identities } = history;
+  const plan = planFor(conversion.recent, conversion.archive, fresh, archiveError === null);
+  const converted = conversionPlan(plan, conversion);
+  if (converted === null) return ordinary(history, fresh);
+  const copied = copyHistory(dataDir, converted, identities, deps, lock);
+  if (!copied.ok) return copied;
+  const wrote = copied.value ? writeHistory(dataDir, converted, identities, deps, lock, conversion.changed) : copied;
+  if (!wrote.ok) {
+    // Lock faults have no file. After a file fault, reload before an ordinary write.
+    if (wrote.error.code !== "internal_error" || wrote.error.file === null) return wrote;
+    const reloaded = loadTaskHistory(dataDir, deps);
+    if (!reloaded.ok) return reloaded;
+    const ids = new Set([...reloaded.value.recent.entries, ...reloaded.value.archive.entries].map(entryId));
+    return ordinary(reloaded.value, fresh.filter((entry) => !ids.has(entryId(entry))), CONVERSION_WRITE_NOTE);
   }
-  if (!plan.writeRecent) return report(0, history.entries, history.featuresRefused, recent.entries, archive.entries, note);
-  const wrote = writeHistory(dataDir, plan, identities, deps, lock);
-  return wrote.ok ? written(plan, note) : wrote;
+  return wrote.value ? written(converted, archive) : ordinary(history, fresh, COPY_NOTE);
 }
 
 // Write due windows and apply retention when the scan permits a freeze.
