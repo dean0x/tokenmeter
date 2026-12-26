@@ -529,3 +529,112 @@ test("a provider writes one good file per pass", async (t) => {
   assert.deepEqual(counts, [1]);
   assert.deepEqual(s.attempt(AT), successAttempt(AT));
 });
+
+const KIMI_INTERVAL = PROVIDERS_REGISTRY.kimi.limits.intervalMs;
+const KIMI_READING = (at: number): ProviderReading => ({ plan: "other", windows: [
+  { pool: "main", window: "week", unit: "percent", pct: 30, over: false, resets_at: at + DAY, at },
+] });
+const kimiAttempt = (at: number, outcome: LimitOutcome): LimitAttempt =>
+  ({ attempt_at: at, next_at: at + KIMI_INTERVAL, outcome });
+
+// Gemini and Kimi run in one pass.
+function setupPair(t: TestContext) {
+  const s = setup(t);
+  assert.ok(writeSwitch(s.box.dataDir, "kimi_limits", "on").ok);
+  const run = (gemini: ProviderAdapter, kimi: ProviderAdapter, deps: FsDeps = s.depsAt(AT), signal?: AbortSignal) =>
+    refresh(s.box.dataDir, {
+      homeDir: s.box.home, env: { ...s.box.env, PATH: s.box.path("empty") }, adapters: { gemini, kimi }, signal,
+    }, deps);
+  const state = () => {
+    const stored = readLimitsState(s.box.dataDir, s.depsAt(AT));
+    assert.ok(stored.ok);
+    return stored.value;
+  };
+  const good = () => {
+    const stored = readProviderLimits(s.box.dataDir, s.depsAt(AT));
+    assert.ok(stored.ok);
+    return Object.fromEntries(Object.entries(stored.value).map(([id, row]) => [id, row.windows[0]?.pct]));
+  };
+  return { ...s, run, state, good };
+}
+
+// A Kimi read that ends after every other read of the pass is saved.
+function slowKimi(during: () => void): ProviderAdapter {
+  return { ...DEFERRED, async readLimits(ctx) {
+    await new Promise((done) => setImmediate(done));
+    during();
+    return ok(KIMI_READING(ctx.nowMs));
+  } };
+}
+
+test("a finished provider is on disk while another provider still runs", async (t) => {
+  const s = setupPair(t);
+  let seen: unknown;
+  assert.deepEqual(await s.run(SUCCESS, slowKimi(() => { seen = { good: s.good(), state: s.state() }; })), ok(null));
+  assert.deepEqual(seen, { good: { gemini: 20 }, state: { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "error") } });
+  assert.deepEqual(s.good(), { gemini: 20, kimi: 30 });
+  assert.deepEqual(s.state(), { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "ok") });
+});
+
+test("a pass that ends during a read keeps the finished provider and the reservation of the other", async (t) => {
+  const s = setupPair(t);
+  const pass = new AbortController();
+  await s.run(SUCCESS, slowKimi(() => pass.abort()), s.depsAt(AT), pass.signal);
+  assert.deepEqual(s.good(), { gemini: 20 });
+  assert.deepEqual(s.state(), { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "error") });
+});
+
+for (const failure of ["throws", "fails"] as const) {
+  test(`a state write that ${failure} for one provider keeps the lock until the others end`, async (t) => {
+    const s = setupPair(t);
+    const deps = s.depsAt(AT);
+    let armed = false;
+    let lockHeld: boolean | undefined;
+    const gemini: ProviderAdapter = { ...SUCCESS, async readLimits(ctx) {
+      armed = true;
+      return SUCCESS.readLimits(ctx);
+    } };
+    // The first write after the good file is the state write of the same provider.
+    const suffix = () => {
+      if (!armed || !existsSync(s.path("provider-limits.json"))) return deps.suffix();
+      armed = false;
+      if (failure === "throws") throw new Error("broken write");
+      return "";
+    };
+    const kimi = slowKimi(() => { lockHeld = existsSync(s.path("refresh.lock")); });
+    assert.deepEqual(await s.run(gemini, kimi, { ...deps, suffix }), err("error"));
+    assert.equal(lockHeld, true);
+    assert.deepEqual(s.good(), { gemini: 20, kimi: 30 });
+    assert.deepEqual(s.state().kimi, kimiAttempt(AT, "ok"));
+  });
+}
+
+test("a pass that ends after the reservation and before the reads puts the earlier entries back", async (t) => {
+  const s = setupPair(t);
+  const prior = successAttempt(AT - FLOOR);
+  assert.ok(writeLimitsState(s.box.dataDir, { gemini: prior }, s.depsAt(AT)).ok);
+  const pass = new AbortController();
+  // The Gemini time budget starts after the reservation write and before the read.
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms === 6_000) pass.abort();
+    return new AbortController().signal;
+  });
+  await s.run(DEFERRED, DEFERRED, s.depsAt(AT), pass.signal);
+  assert.equal(pass.signal.aborted, true);
+  assert.deepEqual(s.state(), { gemini: prior });
+});
+
+for (const [name, prior] of [
+  ["its earlier entry returns", kimiAttempt(AT - KIMI_INTERVAL, "ok")],
+  ["no entry stays", undefined],
+] as const) {
+  test(`when one provider stops before its read, ${name} and the other keeps its result`, async (t) => {
+    const s = setupPair(t);
+    if (prior !== undefined) assert.ok(writeLimitsState(s.box.dataDir, { kimi: prior }, s.depsAt(AT)).ok);
+    // The Kimi time budget is over before its read starts.
+    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? AbortSignal.abort() : new AbortController().signal);
+    await s.run(SUCCESS, DEFERRED);
+    assert.deepEqual(s.good(), { gemini: 20 });
+    assert.deepEqual(s.state(), { gemini: successAttempt(AT), ...(prior === undefined ? {} : { kimi: prior }) });
+  });
+}
