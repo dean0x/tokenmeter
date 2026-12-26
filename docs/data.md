@@ -20,9 +20,10 @@ These files supply the saved quota data:
 
 - `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
 - `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
-- `limits-state.json` holds the Cursor, Gemini and Kimi attempt results and schedules. `provider-limits.json` holds their last valid windows.
-- `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl` hold limit samples. Cursor forecasts use the last valid snapshot, not the sample log.
-- `agy-version.json` holds the key for a supported `agy` executable.
+- `limits-state.json` holds the Cursor, Gemini, Kimi and Grok attempt results and schedules. `provider-limits.json` holds their last valid windows.
+- `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl` hold limit samples. Cursor forecasts use the last valid snapshot, not the sample log.
+- `agy-version.json` holds the key for a supported `agy` executable. `grok-version.json` holds the key for a supported `grok` executable.
+- `grok-start.json` holds the time of the last Grok attempt. It keeps the limit of one attempt per hour.
 - `config.json` holds the refresh switches and the `repo_tags` switch.
 
 `windows.json` holds synced task windows and open items. `made-tasks.json` holds session spans.
@@ -404,6 +405,8 @@ If an older version can read your data folder, these history limits apply:
 - Version 0.13.0 drops provider estimate rows based on more than 5,000 tasks. Its next `collect` calculates new rows from the history it can read.
 - Version 0.13.0 can make session tasks when only the archive has synced tasks. Updates keep those session tasks. The two types of task can count the same tokens.
 - Versions 0.4.0 through 0.8.0 drop Kimi counts from task lines that they write again.
+- Versions up to 0.8.0 keep only `app_server` when they write `config.json`. A stored `grok_limits: "off"` is then gone, and Grok is on again after an update. An older version that replaces an invalid `config.json` has the same effect.
+- An older version drops the Grok entry when it writes `limits-state.json` or `provider-limits.json`. It does not write `grok-start.json`, so the hourly limit stays.
 - Use the current file list in [The saved repo folder name](#the-saved-repo-folder-name) to remove old repo names. Older instructions can omit the archive or price copies.
 - Versions up to 0.14.0 do not know Devin. They count Devin replies in Claude logs as `proxy` use, also replies that a newer version already counted.
 

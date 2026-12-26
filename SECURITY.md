@@ -20,6 +20,7 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 | Cursor limits | On macOS, if `cursor_limits` is on, `refresh` can read only the keychain item `cursor-access-token` for `cursor-user`. It ignores file and memory stores. |
 | Kimi limits | If `kimi_limits` is on, `refresh` reads the contents of at most one slot file. It can check metadata for both `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`. |
 | Gemini | No local Gemini or `agy` files. `refresh` reads the reply from `agy usage --json` and keeps numbers and fixed IDs, not reply text. |
+| Grok | tokenmeter opens no file in `~/.grok`. It checks the path, owner, mode, size and time of the program file, which can be in that folder. `refresh` reads the reply from `grok usage --json` and keeps numbers and fixed IDs, not reply text. |
 | Tasks | `tasks sync` and `estimate` read JSON from stdin. |
 
 The data folder also supplies these tokenmeter files:
@@ -28,8 +29,10 @@ The data folder also supplies these tokenmeter files:
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
 - Codex account requests: `refresh-state.json`, `codex-version.json` and `account-usage.json`.
-- Cursor, Gemini and Kimi: `limits-state.json`, `provider-limits.json`, `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl` and `limits-kimi-YYYY-MM.jsonl`.
+- Cursor, Gemini, Kimi and Grok: `limits-state.json`, `provider-limits.json`, `limits-cursor-YYYY-MM.jsonl`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl`.
 - Gemini executable check: `agy-version.json`.
+- Grok executable check: `grok-version.json`.
+- Grok start record: `grok-start.json`, with the time of the last attempt.
 - Switches: `config.json`.
 
 `tasks.jsonl` and `tasks-archive.jsonl` store finished task labels, tags, times, token counts and features.
@@ -70,10 +73,12 @@ The wire file must not exceed 256 MiB.
 |---|---|---|
 | `codex --version` and `codex app-server` | `app_server` is on when `config.json` is absent. | The installed Codex CLI can contact OpenAI for account rate limits and daily token totals. |
 | `agy --version` and `agy usage --json` | `gemini_limits` is off by default. | The installed `agy` CLI contacts Google with its own sign-in. |
+| `grok --version` and `grok usage --json` | `grok_limits` is on by default. | The installed `grok` CLI contacts its own service with its own sign-in. |
 | `/usr/bin/security` and `tokenmeter refresh` | `cursor_limits` is off by default and works only on macOS. | One keychain read and up to three direct HTTPS POSTs to `api2.cursor.sh` per attempt. No proxy. |
 | `tokenmeter refresh` | `kimi_limits` is off by default. | HTTPS GET to `https://api.kimi.com/coding/v1/usages` for `kimi-code.json`, or `https://api.kimi.ai/coding/v1/usages` for the global slot. |
 
-If a valid `config.json` omits a switch, that switch is off. An invalid file sets all switches off.
+If a valid `config.json` omits `grok_limits` or `repo_tags`, that switch is on. All other omitted switches are off.
+An invalid file sets all switches off.
 With `cursor_limits` off, tokenmeter does not access the Cursor keychain item or contact Cursor.
 tokenmeter does not run Kimi or Cursor programs.
 
@@ -84,12 +89,14 @@ The limits store holds fixed IDs, checked numbers, outcome codes and, for a hold
 
 `status`, `usage`, `record`, `statusline` and `sessions` start no process.
 `hud` can start one detached Node process for tokenmeter's `refresh` command per call.
-Only `refresh` can start either provider CLI, and only when its switch is on.
+Only `refresh` can start any provider CLI, and only when its switch is on.
 `refresh` reads tokenmeter's package version from `package.json` for the Codex request.
 It attempts `agy usage --json` at most once every five minutes per data folder.
+It attempts `grok usage --json` at most once per hour per data folder.
 
 Turn on `gemini_limits` in one data folder per machine.
 Each enabled folder has its own schedule, so two folders can make twice as many `agy` calls.
+The same applies to `grok` calls, because `grok_limits` is on by default in each data folder.
 
 ### Cursor keychain access
 

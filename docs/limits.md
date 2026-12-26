@@ -13,6 +13,13 @@ It attempts `agy usage --json` at most once every five minutes per data folder.
 Turn on `gemini_limits` in one data folder per machine.
 Each enabled folder has its own schedule, so two folders can make twice as many `agy` calls.
 
+`grok_limits` is on by default. Only `refresh` can run `grok --version` and `grok usage --json`.
+It attempts `grok usage --json` at most once per hour per data folder.
+`grok` contacts its own service with its own sign-in. tokenmeter opens no file in `~/.grok`.
+Each data folder has its own hourly schedule, so two folders can make twice as many `grok` calls.
+`grok` runs with the data folder as its working folder. Do not put a data folder in a repo.
+tokenmeter does not give `GROK_HOME` to `grok`, so `grok` reads only its default home.
+
 `kimi_limits` is off by default. Only `refresh` reads a Kimi credential file when you turn it on.
 It checks `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`.
 The first file supplies the access token for `https://api.kimi.com/coding/v1/usages`.
@@ -44,7 +51,7 @@ If macOS shows a keychain prompt, see the [prompt trust rule](../SECURITY.md#cur
 The [security policy](../SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
 tokenmeter does not report or store session messages. `record` still copies its stdin to stdout.
-The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi session text or `agy` reply text reaches the output or store.
+The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi session text, `agy` reply text or `grok` reply text reaches the output or store.
 
 ## Provider limits and refresh
 
@@ -55,12 +62,12 @@ Read `data.hud` for the format version (1). `data.codex` keeps the same format a
 The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-Read `data.providers` for the current Codex, Cursor, Gemini and Kimi limits, in that order.
+Read `data.providers` for the current Codex, Cursor, Gemini, Kimi and Grok limits, in that order.
 This list excludes Claude and omits expired windows. If the HUD refuses the data folder, the list is empty.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
 Each window adds `window_minutes`. This value is `null` for a `month` window.
 Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
-`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.cursor`, `data.limits.gemini` and `data.limits.kimi`.
+`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.cursor`, `data.limits.gemini`, `data.limits.kimi` and `data.limits.grok`.
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
 
 Cursor limits have two pools:
@@ -74,19 +81,33 @@ Cursor reports `plan: "other"` and has no `five_hour` window. Accounts with no p
 Cursor limits do not supply task estimates or a weight in the combined pool.
 When `cursor_limits` is off, its HUD row has `reason: "off"` and no windows. `last_good_at` keeps the last valid snapshot time, if one exists.
 
+Grok has one pool, `main`, with a `week` or `month` window. Grok limits do not supply task estimates or a weight in the combined pool.
+tokenmeter counts no Grok tokens.
+`status`, `usage` and `hud` have a Grok row only with a current value. Without one, they show no row and no error.
+Thus `hud` has no Grok row with `reason: "off"`.
+One failure hides the row until the next good call. The row is also away while a call runs.
+`doctor` gives the outcome of the last attempt in `data.limits.grok`.
+There, `error` can mean that `grok` is not signed in. The next attempt can take up to one hour.
+After `shape`, `old`, `bad_percent` or `unsupported`, the next attempt can take up to 24 hours.
+
 If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
-If a Cursor, Gemini or Kimi attempt is due and its switch is on, `hud` can also start a refresh.
+If a Cursor, Gemini, Kimi or Grok attempt is due and its switch is on, `hud` can also start a refresh.
 After a Cursor `auth` or `bad_token` outcome, the next attempt waits six hours. A new sign-in does not end the wait.
 Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
 If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
+Grok needs `grok` 2.0.0 or newer on `PATH`. An older version gives `old`, and a version text of another form gives `shape`.
+In these cases, `grok usage --json` does not run.
+If `grok` stays `unsafe` or `too_large`, delete `grok-start.json` and `grok-version.json` in the data folder.
 A full disk or simultaneous calls before the first refresh takes its lock can cause extra refresh starts.
 
 The Codex account requests need Codex 0.56.0 or newer on `PATH`.
-The Codex and `agy` child processes do not run on Windows.
+The Codex, `agy` and `grok` child processes do not run on Windows.
 The executable lookup and child `PATH` use only absolute folders that you or root own.
 You or root must also own each executable and its folder.
 Group and other users must not have write access to these paths.
+For `grok`, the lookup and the child `PATH` also skip each `node_modules/.bin` folder.
+They trust each other folder of your `PATH` that passes these checks.
 The refresher checks `codex --version` when necessary. It runs `codex app-server` to request account rate limits over stdin and stdout.
 It tries the limits read at most once per minute per data folder. Some failures extend the wait before another attempt.
 After a limits reply, it can request daily account totals in the same process.
@@ -99,6 +120,7 @@ tokenmeter config app_server off
 tokenmeter config cursor_limits on
 tokenmeter config gemini_limits on
 tokenmeter config kimi_limits on
+tokenmeter config grok_limits off
 ```
 
 `app_server off` prevents new Codex processes. The refresh still reads local Codex logs.
@@ -107,6 +129,7 @@ Run `tokenmeter config app_server on` to enable both account requests again.
 Run `tokenmeter config cursor_limits off` to stop new Cursor attempts.
 Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
 Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
+Run `tokenmeter config grok_limits off` to stop new Grok attempts.
 
 For current provider limits, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
 `status` and `usage` read the saved values. These commands and `sessions` start no process.
