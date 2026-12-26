@@ -594,11 +594,11 @@ test("collision: the warning line counts the keys, names the windows, and holds 
   assert.equal(collisionWarning({ keys: 0, windows: [] }), null);
   assert.equal(
     collisionWarning({ keys: 1, windows: ["T-1", "T-2"] }),
-    'tokenmeter: warning: 1 folder key comes from 2 or more different paths (windows T-1, T-2). Their rows merge. See "The folder match" in the README.\n',
+    'tokenmeter: warning: 1 folder key comes from 2 or more different paths (windows T-1, T-2). Their rows merge. See https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md#the-folder-match\n',
   );
   assert.equal(
     collisionWarning({ keys: 2, windows: ["T-1"] }),
-    'tokenmeter: warning: 2 folder keys come from 2 or more different paths (windows T-1). Their rows merge. See "The folder match" in the README.\n',
+    'tokenmeter: warning: 2 folder keys come from 2 or more different paths (windows T-1). Their rows merge. See https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md#the-folder-match\n',
   );
 });
 

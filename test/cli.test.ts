@@ -1905,7 +1905,7 @@ const COLLISION_BODY = JSON.stringify({
   open: [],
 });
 const COLLISION_WARNING =
-  'tokenmeter: warning: 1 folder key comes from 2 or more different paths (windows T-1, T-2). Their rows merge. See "The folder match" in the README.\n';
+  'tokenmeter: warning: 1 folder key comes from 2 or more different paths (windows T-1, T-2). Their rows merge. See https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md#the-folder-match\n';
 
 test("tasks sync: a folder collision gives the collisions field, one warning line on stderr, and exit 0", async (t) => {
   const w = makeWorld(t);
@@ -4893,7 +4893,7 @@ test("the archive repair steps keep uniquely saved tasks and use the copy from t
   const before = sessionHistory(w).map(({ label }) => label);
   assert.ok(readFileSync(path, "utf8").includes('"label":"synced"'));
 
-  const section = readFileSync(join(import.meta.dirname, "..", "README.md"), "utf8").split("### Repair the archive\n")[1];
+  const section = readFileSync(join(import.meta.dirname, "..", "docs", "data.md"), "utf8").split("### Repair the archive\n")[1];
   const merge = section?.split("<<'NODE'\n")[1]?.split("\n   NODE\n")[0];
   assert.ok(merge, "the repair steps must show how to merge both archives");
   const run = await runBin(["--input-type=module", "-", data, work], w.sb.env, merge, process.execPath);

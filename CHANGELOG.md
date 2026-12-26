@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The README is shorter. The full manual is in the [docs pages](docs/setup.md).
+- The warning for a folder collision links to the page that explains it.
 - `tokenmeter --help` shows all commands and flags. `-h` and `help` do the same. `tokenmeter <command> --help` shows the flags of one command.
 - `tokenmeter --version` and `-v` print the version.
 - Help and version do not open, create or read the data folder.
@@ -20,7 +22,7 @@
 - The Claude and Codex self-checks start again at zero, because only ranges in the new unit count.
 - If you go back to 0.15.1, run `collect` before you use `estimate`. Before that pass, the old estimate can mix old and new units.
   `collect` saves private copies of the history before the conversion.
-  See [How to use an older tokenmeter](README.md#how-to-use-an-older-tokenmeter) for downgrade and restore steps.
+  See [How to use an older tokenmeter](docs/data.md#how-to-use-an-older-tokenmeter) for downgrade and restore steps.
 - Separately, in our own measurements, 1% of the Claude week holds about twice as much use since about 2026-12-21.
 - The status line shows `1M` instead of `1000k` when the token count rounds up. The same rule applies at `1k` and `1B`.
 - For scripts: the weighted fields keep their names but have a new unit. The new `prices` fields show the rule, unlisted models and conversion count.
@@ -50,7 +52,7 @@
   Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
 - `limits` shows the last limit that Devin reported and its retry time. The Subswitch record has no percent of the Devin limit.
 - The sign `estimated` shows that a Devin number includes estimates or can include them. The sign `uncounted` shows that it can be too low.
-  See [Devin through Subswitch](README.md#devin-through-subswitch).
+  See [Devin through Subswitch](docs/limits.md#devin-through-subswitch).
 - A Cursor model name with the shape of an email address or a path shows as `other`.
 - Update tokenmeter before you use the Devin route. Versions up to 0.14.0 count Devin replies as `proxy` use.
   That use stays under `proxy`. On a UTC date with such use, the Devin records add no tokens and `uncounted` is `true`.
@@ -68,15 +70,15 @@
   When `tasks.jsonl` is full, 0.13.0 removes the oldest tasks from it. A removed task that is not in the archive is lost.
   0.13.0 can also save a task again that is only in the archive. After you update again, that task counts once.
   If only the archive has synced tasks, 0.13.0 can make session tasks. These can count the same tokens as the synced tasks.
-  See [How to use an older tokenmeter](README.md#how-to-use-an-older-tokenmeter).
+  See [How to use an older tokenmeter](docs/data.md#how-to-use-an-older-tokenmeter).
 - For scripts: `collect` has a new error code, `history_changed`, with exit code 1. It means that a history file changed during the pass.
   `collect` does not replace the changed file. No task is lost and the last snapshot stays. The next `collect` reads the new file.
 - For scripts that read `tasks.jsonl`: read `tasks-archive.jsonl` too. If a task is in both files, use the line from `tasks.jsonl`.
   In `doctor`, `tasks.finished` counts both files. The new counter `tasks_archive_refused` is 1 if `collect` cannot read the archive.
 - If tokenmeter cannot read the archive, it does not change that file, and only `tasks.jsonl` counts.
   `collect` and `estimate` add a `note`. `doctor` shows `store_corrupt` or `store_newer` in `tasks.archive.error`.
-  Until you repair the archive or update tokenmeter, a task that falls out of `tasks.jsonl` is lost. See [Repair the archive](README.md#repair-the-archive).
-- To remove saved repo names, use [the current README steps](README.md#the-saved-repo-folder-name). They include both history files.
+  Until you repair the archive or update tokenmeter, a task that falls out of `tasks.jsonl` is lost. See [Repair the archive](docs/data.md#repair-the-archive).
+- To remove saved repo names, use [the current steps](docs/data.md#the-saved-repo-folder-name). They include both history files.
 
 ## 0.13.0
 

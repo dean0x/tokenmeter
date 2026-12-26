@@ -1139,7 +1139,7 @@ function writeWideEntries(
   writeFileSync(path, `{"version":2,"${field}":{${entries.join(",")}}}`);
 }
 
-// These counts come from the store size table in the README, not the current byte caps.
+// These counts come from the store size table in docs/data.md, not the current byte caps.
 test("TP-27: the store reads every documented full-width dedupe entry", (t) => {
   const w = makeWorld(t);
   const count = 107_374;
