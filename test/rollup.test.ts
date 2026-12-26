@@ -26,17 +26,20 @@ import {
   parseJson,
   PROMPT_MODELS_MAX,
 } from "../src/core.ts";
+import { analyze } from "../src/analysis.ts";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION, type AccountFile, type AccountUsage } from "../src/account-usage.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DAYS_FILE, DayRows, cutoffDateOf, shiftDate } from "../src/days.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
+import { tokensFromColumns } from "../src/prices.ts";
+import { rollingOf } from "../src/rolling.ts";
 import { DEVIN_NOTE, type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
 import { GUIDE_SIZE } from "../src/estimator.ts";
 import type { ProviderEstimate } from "../src/provider-estimates.ts";
 import { STATUS_FILE, type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
-import { FILE_CAPS } from "../src/store.ts";
+import { FILE_CAPS, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -212,7 +215,7 @@ test("in is input and every cache column, out is output, raw keeps the form of t
   assert.ok(day !== undefined);
   assert.deepEqual(day.subs.claude, { raw: { input: 2, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 20, weighted: 102 }, in: 2, out: 20 });
   assert.deepEqual(day.subs.codex, {
-    raw: { input: 4, cache_write: 3, cache_write_1h: 0, cache_read: 2, output: 1, weighted: 12.95 },
+    raw: { input: 4, cache_write: 3, cache_write_1h: 0, cache_read: 2, output: 1, weighted: 12.1 },
     in: 9, out: 1, account: null,
   });
   assert.equal(day.subs.total.in, 11);
@@ -221,7 +224,7 @@ test("in is input and every cache column, out is output, raw keeps the form of t
   assert.deepEqual(Object.keys(day.subs.total.raw), ["input", "cache_write", "cache_write_1h", "cache_read", "output", "weighted"]);
 });
 
-test("TP-17 / TP-29: raw model variants share one family and keep the v1 totals in every period", () => {
+test("TP-17 / TP-29: raw model variants share one family in every period", () => {
   const date = "2026-11-10";
   const entries: readonly Entry[] = [
     [date, "claude", "vendor/Shared-20261110", [1, 0, 0, 0, 1]],
@@ -235,13 +238,77 @@ test("TP-17 / TP-29: raw model variants share one family and keep the v1 totals 
   for (const row of [days[0], weeks[0], months[0]]) {
     assert.deepEqual(Object.keys(row?.models ?? {}), ["only-codex", "shared", "constructor"]);
     assert.deepEqual(row?.models["shared"], {
-      raw: { input: 4, cache_write: 5, cache_write_1h: 0, cache_read: 0, output: 12, weighted: 70.25 },
+      raw: { input: 4, cache_write: 5, cache_write_1h: 0, cache_read: 0, output: 12, weighted: 69 },
       in: 9, out: 12, route: "proxy", routes: { claude: [1, 1], codex: [7, 0], proxy: [0, 10], cursor: [1, 1] },
     });
     assert.deepEqual(row?.models["only-codex"], {
       raw: { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 100, weighted: 500 },
       in: 0, out: 100, route: "codex", routes: { codex: [0, 100] },
     });
+  }
+});
+
+test("one day uses the same model prices in rolling, periods and subscriptions", () => {
+  const date = "2026-11-11";
+  const entries: readonly Entry[] = [
+    [date, "claude", "vendor/Claude-Haiku-5-5-20261111", [80, 0, 0, 0, 0]],
+    [date, "claude", "claude-fable-5-2", [0, 0, 0, 0, 2]],
+    [date, "proxy", "claude-haiku-5-5", [10, 0, 0, 0, 0]],
+    [date, "codex", "gpt-6.3-astra", [1, 1, 0, 0, 1]],
+    [date, "codex", "gpt-6-luna", [40, 0, 0, 0, 0]],
+  ];
+  const rows = rowsOf(entries);
+  const window = rollingOf({ rows, zone: NEW_YORK, nowMs: NOW, collect: { state: "ok" } }).d1;
+  const result = analyze({ nowMs: NOW, zone: NEW_YORK, samples: [], observations: [], collectState: "ok",
+    rows: entries.map(([, provider, model, columns]) => ({
+      slot: slotOf(NOW - HOUR_MS), provider, model, folderKey: "test", tokens: tokensFromColumns(columns),
+    })),
+  });
+  assert.deepEqual(result.subscriptions.map((sub) => sub.tokens.today.weighted), [22, 30]);
+  assert.deepEqual(window.providers.slice(0, 2).map((row) => row.raw?.weighted), [22, 30]);
+  assert.equal(window.total.raw.weighted, 62);
+  const want = [["gpt-6.3-astra", 28], ["claude-fable-5-2", 20], ["claude-haiku-5-5", 12], ["gpt-6-luna", 2]];
+  assert.deepEqual(window.models.map((model) => [model.model, model.raw.weighted]), want);
+  const { days, weeks, months } = periodsOf(inputOf(rows));
+  for (const row of [days[0], weeks[0], months[0]]) {
+    assert.ok(row !== undefined);
+    assert.deepEqual([row.subs.claude.raw.weighted, row.subs.codex.raw.weighted, row.subs.total.raw.weighted], [22, 30, 62]);
+    assert.deepEqual(Object.entries(row.models).map(([name, model]) => [name, model.raw.weighted]), want);
+    assert.equal(row.models["claude-haiku-5-5"]?.route, "proxy");
+  }
+});
+
+test("a capped day uses the reference price for use left out of its model list", () => {
+  const date = "2026-11-11";
+  const rows = rowsOf(Array.from({ length: DAYS_MAX_MODELS - 1 }, (_, index): Entry =>
+    [date, "claude", `model-${index}`, [1, 0, 0, 0, 0]]));
+  rows.add(date, "claude", "claude-haiku-5-5", [20, 0, 0, 0, 0], 1);
+  rows.add(date, "claude", "claude-fable-5-2", [1, 0, 0, 0, 0], 1);
+  const saved = rows.toJson() as { days: Record<string, { routes: Record<string, number[]>; models: Record<string, number[]> }> };
+  const day = saved.days[date];
+  assert.ok(day !== undefined);
+  const read = new DayRows();
+  read.load(date, { routes: new Map(Object.entries(day.routes)), models: new Map(Object.entries(day.models)) });
+  const window = rollingOf({ rows: read, zone: NEW_YORK, nowMs: NOW, collect: { state: "ok" } }).d1;
+  const { days } = periodsOf(inputOf(read));
+  assert.equal(window.total.raw.weighted, 61);
+  assert.equal(days[0]?.subs.total.raw.weighted, 61);
+  assert.equal(days[0]?.subs.claude.raw.input, 60);
+});
+
+test("periods check a price split for each day and column before adding the days", () => {
+  const rows = new DayRows();
+  rows.load("2026-11-10", {
+    routes: new Map([["claude", [4, 0, 0, 0, 2]]]),
+    models: new Map([["claude|claude-fable-5-2", [6, 0, 0, 0, 2]], ["codex|gpt-6.3-astra", [1, 0, 0, 0, 0]]]),
+  });
+  rows.add("2026-11-11", "claude", "claude-fable-5-2", [6, 0, 0, 0, 0], 1);
+  const { days, weeks, months } = periodsOf(inputOf(rows));
+  assert.deepEqual(days.map((row) => row.subs.claude.raw.weighted), [24, 12]);
+  for (const row of [weeks[0], months[0]]) {
+    assert.equal(row?.subs.claude.raw.weighted, 36);
+    assert.equal(row?.subs.codex.raw.weighted, 0);
+    assert.equal(row?.subs.total.raw.weighted, 36);
   }
 });
 
@@ -271,7 +338,7 @@ test("TP-18: route sums include all routes and do not count the Codex account ov
     const routeIO = Object.fromEntries(Object.entries({ claude, codex, ...other }).map(([id, value]) => [id, [value?.in, value?.out]]));
     assert.deepEqual(routeIO, { claude: [1, 2], codex: [14, 4], proxy: [3, 8], cursor: [4, 16], constructor: [5, 32], "route:total": [6, 64] });
     assert.deepEqual(total, {
-      raw: { input: 21, cache_write: 4, cache_write_1h: 8, cache_read: 0, output: 126, weighted: 672 },
+      raw: { input: 21, cache_write: 4, cache_write_1h: 8, cache_read: 0, output: 126, weighted: 663 },
       in: 33, out: 126,
     });
   }

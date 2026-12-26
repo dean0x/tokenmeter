@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- Claude weighted counts fall by about a third in our data. The latest Opus cache reads cost half the old weight, and Sonnet and Haiku cost less than Opus.
+  Tokenmeter now uses model prices for Claude and Codex. Raw counts stay the same, but finished tasks can show a different percent of the week.
+  The change depends on which models you use. The Codex rate card is not proven to match the week limit.
+- Separately, in our own measurements, 1% of the Claude week holds about twice as much use since about 2026-12-21.
+- `collect` estimates the model mix of older tasks from their days and saves private copies of the history before conversion.
+  The `prices` fields show the rule, unlisted models and conversion count. Finished tasks show `price_from` as `list`, `guess` or `days`.
+  Only ranges in the new unit count in the Claude and Codex self-checks.
+  See [How to use an older tokenmeter](README.md#how-to-use-an-older-tokenmeter) for downgrade and restore steps.
+- The status line shows `1M` instead of `1000k` when the token count rounds up. The same rule applies at `1k` and `1B`.
+
 ## 0.15.1
 
 - New Codex tokens count again when you continue a session in a later month. Before, `collect` could skip the new tokens of such a session.

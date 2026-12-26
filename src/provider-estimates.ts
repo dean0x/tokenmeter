@@ -6,8 +6,8 @@ import {
 } from "./core.ts";
 import { predictionOf, type Prediction, type ProviderLogLine } from "./estimate-log.ts";
 import {
-  SELF_CHECK_MIN_SCORED, SELF_CHECK_TASKS, estimateFromSignals, fitFloorOf, queueSum, selfCheck,
-  type EstimateItem, type SelfCheck,
+  ESTIMATOR_VERSION, SELF_CHECK_MIN_SCORED, SELF_CHECK_TASKS, estimateFromSignals, fitFloorOf, queueSum, selfCheck,
+  type EstimateItem, type EstimateLogLine, type SelfCheck,
 } from "./estimator.ts";
 import type { FsDeps } from "./fsafe.ts";
 import { readProviderSamples, sameLimitPeriod, type ProviderWindow } from "./limits-store.ts";
@@ -282,9 +282,11 @@ export function newProviderLogLines(rows: readonly ProviderEstimate[], previous:
   const latest = new Map([...previous].sort((a, b) => a.at - b.at).map((line) => [logKey(line), line]));
   return rows.flatMap(({ key, subscription, unit, basis, low, typical, high }) => {
     if (subscription === "claude" || (basis !== "none" && high === null)) return [];
-    const line = { at, key, subscription, unit, basis, low, typical, high };
+    const estimator = subscription === "codex" ? ESTIMATOR_VERSION : undefined;
+    const line = { at, key, subscription, unit, basis, low, typical, high, ...(estimator === undefined ? {} : { estimator }) };
     const before = latest.get(logKey(line));
-    return before?.basis === basis && before.low === low && before.typical === typical && before.high === high ? [] : [line];
+    return before?.basis === basis && (before.estimator ?? 1) === (estimator ?? 1) &&
+      before.low === low && before.typical === typical && before.high === high ? [] : [line];
   });
 }
 
@@ -322,16 +324,20 @@ function scoreOf(lines: readonly ProviderLogLine[], history: readonly TaskEntry[
   return { n, hit_rate: n < SELF_CHECK_MIN_SCORED ? null : hits / n };
 }
 
+function codexLineOf({ at, key, low, high, typical, estimator }: ProviderLogLine): EstimateLogLine {
+  const head = { at, key, features: [], stage: null, estimator: estimator ?? null };
+  return low === null || high === null
+    ? { ...head, basis: "none", basisName: "none", low: null, high: null }
+    : { ...head, basis: "wide", basisName: "all", low, high, typical };
+}
+
 export function providerChecks(
   log: { readonly lines: readonly ProviderLogLine[]; readonly damaged: boolean }, context: Context,
   history: readonly TaskEntry[], calibrations: Calibrations,
 ): { readonly rows: readonly ProviderCheck[]; readonly codex: SelfCheck | null } {
   const forUnit = (subscription: RegistryId, unit: Prediction["unit"]) => log.lines.filter((line) => line.subscription === subscription && line.unit === unit);
-  const codex = log.damaged ? null : selfCheck(forUnit("codex", "weighted_tokens").map(({ at, key, low, high, typical }) =>
-    low === null || high === null
-      ? { at, key, basis: "none", basisName: "none", features: [], stage: null, low: null, high: null }
-      : { at, key, basis: "wide", basisName: "all", features: [], stage: null, low, high, typical }),
-  history, "codex", fitFloorOf(calibrations.codex));
+  const codex = log.damaged ? null : selfCheck(forUnit("codex", "weighted_tokens").map(codexLineOf),
+    history, "codex", fitFloorOf(calibrations.codex));
   const unknown = { n: null, hit_rate: null };
   const check = (subscription: RegistryId, unit: Prediction["unit"], valueOf: (task: TaskEntry) => number | null | undefined): ProviderCheck => ({
     subscription, unit, ...(log.damaged ? unknown : scoreOf(forUnit(subscription, unit), history, valueOf)),

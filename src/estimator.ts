@@ -1986,7 +1986,9 @@ export function hitRateBand(n: number): { readonly low: number; readonly high: n
   return { low: low / n, high: high / n };
 }
 
-export const ESTIMATOR_VERSION = 4;
+export const ESTIMATOR_VERSION = 5;
+// This floor marks the unit change. A price table change does not move it.
+const FIRST_PRICED_ESTIMATOR = 5;
 
 interface EstimateLogLineBase {
   // Epoch milliseconds.
@@ -2023,6 +2025,10 @@ export interface NoBasisLogLine extends EstimateLogLineBase {
 // One line of the estimate log: what the estimate of an item rested on when the
 // line was written.
 export type EstimateLogLine = RangedLogLine | NoBasisLogLine;
+
+function hasPricedUnit(line: EstimateLogLine): boolean {
+  return (line.estimator ?? 1) >= FIRST_PRICED_ESTIMATOR;
+}
 
 // A numeric typical cost must sit inside the logged range.
 export function isLogTypical(value: unknown, low: number, high: number): value is number {
@@ -2363,10 +2369,11 @@ function projectChecks(top: readonly ScoredPair[], subscription: Subscription, f
   return keptChecks(checks.filter(([, check]) => check.scored > 0), MAX_PROJECTS);
 }
 
-// How the logged ranges did against the cost of the SELF_CHECK_TASKS most recent
-// finished tasks. The top level and the project checks use the latest line not
-// on the spent basis. Each stage uses its latest line. A task under `floor`
-// weighted tokens is scored at no level: the top level counts these tasks apart.
+// How the logged ranges in the new unit did against the cost of the
+// SELF_CHECK_TASKS most recent finished tasks. The top level and the project
+// checks use the latest line not on the spent basis. Each stage uses its latest
+// line. A task under `floor` weighted tokens is scored at no level: the top level
+// counts these tasks apart.
 // This function has no file and no clock.
 export function selfCheck(
   lines: readonly EstimateLogLine[],
@@ -2374,7 +2381,7 @@ export function selfCheck(
   subscription: Subscription = "claude",
   floor = 0,
 ): SelfCheck {
-  const recent = recentLinked(lines, finished);
+  const recent = recentLinked(lines.filter(hasPricedUnit), finished);
   const pairsOfStage = new Map<string, ScoredPair[]>();
   for (const { task, byStage } of recent) {
     const project = task.tags === undefined ? null : projectOf(task.tags);
@@ -2478,7 +2485,8 @@ function linesOfEndedWindows(input: KeepInput): readonly EstimateLogLine[] {
 // no file and no clock.
 export function keepTime(input: KeepInput): number | null {
   if (input.damaged || input.finished.length < SELF_CHECK_TASKS) return null;
-  const needed = [...linesOfRecentTasks(input), ...linesOfOpenItems(input), ...linesOfEndedWindows(input)];
+  const priced = { ...input, lines: input.lines.filter(hasPricedUnit) };
+  const needed = [...linesOfRecentTasks(priced), ...linesOfOpenItems(priced), ...linesOfEndedWindows(priced)];
   // A loop, not Math.min(...times): the list can hold a line for each stage of each
   // key, and a spread of that many arguments overflows the stack.
   let oldest: number | null = null;

@@ -53,7 +53,6 @@ import {
   sanitizeTime,
   sanitizeTokens,
   utcMonthOf,
-  weighted,
 } from "../src/core.ts";
 import {
   type FsDeps,
@@ -334,11 +333,6 @@ test("sanitizeTime bounds 2020-01-01 to now + 60 s", () => {
   assert.equal(sanitizeTime("2026-11-03T13:00:00+01:00", NOW).ok, true);
   assert.equal(sanitizeTime("Jan 1 2021", NOW).ok, false);
   assert.equal(sanitizeTime(1_700_000_000_000, NOW).ok, false);
-});
-
-test("weighted applies the five weights", () => {
-  const w = weighted({ input: 10, cacheWrite5m: 8, cacheWrite1h: 5, cacheRead: 100, output: 2 });
-  assert.equal(w, 10 + 10 + 10 + 10 + 10);
 });
 
 test("rawTokens adds the five columns with no weight", () => {

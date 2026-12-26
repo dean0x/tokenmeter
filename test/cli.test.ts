@@ -18,6 +18,7 @@ import fs, {
   appendFileSync,
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -32,16 +33,17 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX, asRow, errorRecord, folderKey, weighted } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX, asRow, errorRecord, folderKey } from "../src/core.ts";
 import { loadBucketRows } from "../src/analysis.ts";
 import { type CliIo, parseArgs, runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { DEFAULT_APP_SERVER } from "../src/config.ts";
 import { DayRows, cutoffDateOf, localDateOf, shiftDate } from "../src/days.ts";
 import { ESTIMATE_LOG_CAP_BYTES, logLineText } from "../src/estimate-log.ts";
-import type { EstimateLogLine, RangedLogLine } from "../src/estimator.ts";
+import { ESTIMATOR_VERSION, type EstimateLogLine, type RangedLogLine } from "../src/estimator.ts";
 import { type FsDeps, acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import {
@@ -54,12 +56,12 @@ import {
 } from "../src/quota.ts";
 import { writeProviderLimits } from "../src/limits-store.ts";
 import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
-import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
+import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, horizonStartMs, loadDayRows, slotOf } from "../src/store.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
-import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type StatusData, type StatusOutputData } from "../src/status.ts";
+import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type PricesJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
@@ -85,9 +87,9 @@ const CODEX_WEEK_RESET = Date.parse("2026-11-07T00:00:00Z");
 const CODEX_WEEK_AT = Date.parse("2026-11-03T08:05:00Z");
 const CODEX_WEEK_PCT = 42;
 
-// Weighted tokens of the two Claude fixture rows (see collect.test.ts).
-const SONNET_ALPHA_WEIGHTED = 655;
-const OPUS_BETA_WEIGHTED = 2012;
+// Weighted tokens at the Sonnet 5.5 and Opus 4.5 rates.
+const SONNET_ALPHA_WEIGHTED = 320;
+const OPUS_BETA_WEIGHTED = 2515;
 const CLAUDE_FIXTURE_WEIGHTED = SONNET_ALPHA_WEIGHTED + OPUS_BETA_WEIGHTED;
 // The same two tasks in raw tokens: the five columns added with no weight.
 // Alpha: 100 + 200 + 0 + 300 + 55. Beta: 12 + 520 + 600 + 50 + 29.
@@ -140,6 +142,7 @@ function makeWorld(t: TestContext): World {
 interface CliOptions {
   readonly stdin?: string;
   readonly io?: Partial<CliIo>;
+  readonly runCli?: typeof runCli;
 }
 
 async function cliText(sb: Sandbox, args: readonly string[], options: CliOptions = {}): Promise<TextRun> {
@@ -157,7 +160,7 @@ async function cliText(sb: Sandbox, args: readonly string[], options: CliOptions
     budget: DEFAULT_BUDGET,
     ...options.io,
   };
-  const code = await runCli(args, io);
+  const code = await (options.runCli ?? runCli)(args, io);
   return { code, text: out.join(""), stderr: errs.join("") };
 }
 
@@ -1079,7 +1082,7 @@ test("status: the top level fields, the subscriptions and the token columns", as
   const data = run.env.data;
   assert.deepEqual(Object.keys(data), ["version", "written_at", "collect", "subscriptions", "models", "tasks", "estimates",
     "provider_estimates", "provider_queue", "self_check_by_provider", "self_check", "pool", "queue", "queue_by_source", "routes",
-    "rolling", "rolling_error", "limits", "periods", "periods_error"]);
+    "prices", "rolling", "rolling_error", "limits", "periods", "periods_error"]);
   const snapshot = readSnapshot(dataDir(w), DEPS);
   assert.ok(snapshot.ok && snapshot.value?.data);
   for (const key of ["rolling", "rolling_error", "limits"]) assert.equal(Object.hasOwn(snapshot.value.data, key), false, key);
@@ -1228,7 +1231,7 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   assert.equal((await cli(w, ["tasks", "sync"], { ...options, stdin })).code, 0);
   await collectOk(w, options);
 
-  const logs: StatusOutputData & { periods: PeriodsJson | null } = await dataOf(w, "status", options);
+  const logs: Omit<StatusOutputData, "prices"> & { prices: PricesJson; periods: PeriodsJson | null } = await dataOf(w, "status", options);
   const before = at(logs.subscriptions, 1);
   const read = readSnapshot(dataDir(w), DEPS);
   assert.ok(read.ok && read.value?.data);
@@ -1245,16 +1248,16 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
   assert.equal(claude.tokens.month.total, SONNET_ALPHA_RAW + OPUS_BETA_RAW);
   const model = logs.models.find(({ name }) => name === "gpt-9-test");
   assert.equal(model?.subscription, "codex");
-  assert.equal(model?.month.weighted, 658);
+  assert.equal(model?.month.weighted, 654);
   assert.ok(before.calibration !== null);
   assert.equal(before.calibration.confidence, "rough");
   // Only the previous day's proxy tokens precede the latest quota sample's slot.
-  near(before.calibration.per_pct_weighted, 329 / CODEX_WEEK_PCT, "Codex calibration includes proxy tokens");
+  near(before.calibration.per_pct_weighted, 327 / CODEX_WEEK_PCT, "Codex calibration includes proxy tokens");
   const task = logs.tasks.find(({ label }) => label === "T-PROXY");
   assert.ok(task !== undefined && task.pool_pct !== null);
   const share = task.shares.find(({ subscription }) => subscription === "codex");
   assert.equal(share?.raw, 65);
-  assert.equal(share?.weighted, 76);
+  assert.equal(share?.weighted, 75.5);
 
   const localMonth = logs.periods?.months.find(({ current }) => current);
   assert.ok(localMonth !== undefined);
@@ -1284,8 +1287,8 @@ test("proxy tokens reach Codex models and task shares, and count only once on ea
     assert.equal(month.subs.proxy?.raw?.output, 2);
     assert.equal(month.subs.total.in + month.subs.total.out, SONNET_ALPHA_RAW + OPUS_BETA_RAW + 2855 + proxyRaw);
   }
-  const tasks: { tasks: StatusData["tasks"] } = await dataOf(w, "tasks", options);
-  assert.deepEqual(tasks, { tasks: logs.tasks });
+  const { unlisted: _unlisted, ...prices } = logs.prices;
+  assert.deepEqual(await dataOf(w, "tasks", options), { tasks: logs.tasks, prices });
 });
 
 test("an optional Codex raw field does not change the version 1 snapshot check", async (t) => {
@@ -1580,10 +1583,21 @@ for (const command of ["status", "usage"] as const) {
     seedFixtures(w);
     await collectOk(w);
     plantWorstPeriods(w);
+    const path = join(dataDir(w), STATUS_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    const [model] = saved.data.models;
+    const count = 9_000_000_000_000_000;
+    const split = { today: count, week: count, month: count };
+    saved.data.models = Array.from({ length: 200 }, (_, i) => ({ ...model,
+      name: `claude-opus-5-7-gpt-${i}`.padEnd(64, "x"), subscription: "claude", route: "claude", routes: { claude: split, codex: split },
+    }));
+    writeFileSync(path, JSON.stringify(saved));
 
     const run = await cli(w, [command]);
 
     assert.equal(run.code, 0, run.text.slice(0, 200));
+    assert.equal(run.env.data.prices?.unlisted_count, 400);
+    assert.equal(run.env.data.prices.unlisted.length, 8);
     assert.ok(Buffer.byteLength(run.text) <= STATUS_OUTPUT_MAX_BYTES, `${Buffer.byteLength(run.text)} bytes`);
     assert.ok(STATUS_OUTPUT_MAX_BYTES < MIB);
     const { periods } = run.env.data;
@@ -1607,6 +1621,8 @@ function longKey(index: number): string {
 const FIXED_OUTPUT_CEILING_BYTES = 13 * 16 * 1024 + 256;
 // The top-level route rows, model route splits, and task route periods share this budget.
 const ROUTES_OUTPUT_CEILING_BYTES = 2 * 1024;
+// Eight long model names and marks on eight finished tasks.
+const PRICES_OUTPUT_CEILING_BYTES = 2 * 1024;
 // Three windows with 16 long family names each, plus the limits.
 const USAGE_FIELDS_OUTPUT_CEILING_BYTES = 18 * 1024;
 // Up to three guide costs of the longest accepted form in each of 500 rows.
@@ -1659,7 +1675,11 @@ function checkFixedOutput(run: Run, command: string) {
   } })) + 1;
   const routeBytes = beforeUsage - earlier;
   assert.ok(routeBytes <= ROUTES_OUTPUT_CEILING_BYTES, `route fields: ${routeBytes} bytes`);
-  return { fixed, earlier, usageBytes, routeBytes };
+  const { prices } = rest;
+  const priceBytes = Buffer.byteLength(JSON.stringify(prices)) + ',"prices":'.length + tasks.reduce((bytes, task) =>
+    bytes + (task.price_from === undefined ? 0 : Buffer.byteLength(JSON.stringify(task.price_from)) + ',"price_from":'.length), 0);
+  assert.ok(priceBytes <= PRICES_OUTPUT_CEILING_BYTES, `price fields: ${priceBytes} bytes`);
+  return { fixed, earlier, usageBytes, routeBytes, priceBytes };
 }
 
 test("TP-64/132: 500 long project estimates with full guides keep the snapshot and output within their byte budgets", async (t) => {
@@ -1694,14 +1714,14 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     const { periods, queue, self_check, subscriptions: [, codex] } = run.env.data;
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
-    const { fixed, earlier, usageBytes, routeBytes } = checkFixedOutput(run, command);
+    const { fixed, earlier, usageBytes, routeBytes, priceBytes } = checkFixedOutput(run, command);
     const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
     assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
     const periodRoom = STATUS_OUTPUT_MAX_BYTES - fixed;
     const output = Buffer.byteLength(run.text);
     t.diagnostic(`${command}: fixed=${fixed}, fixed_with_guides=${earlier}, guides=${guideBytes}, usage=${usageBytes}, routes=${routeBytes}, period_room=${periodRoom}, output=${output}, rows=${[periods.days.length, periods.weeks.length, periods.months.length]}, cut=${JSON.stringify(periods.cut)}`);
-    const fixedWithoutGuides = earlier - guideBytes;
+    const fixedWithoutGuides = earlier - guideBytes - priceBytes;
     assert.ok(fixedWithoutGuides <= FIXED_OUTPUT_CEILING_BYTES, `fixed part without guides: ${fixedWithoutGuides} bytes`);
     assert.ok(guideBytes <= GUIDES_OUTPUT_CEILING_BYTES, `guide fields: ${guideBytes} bytes`);
     assert.ok(output <= STATUS_OUTPUT_MAX_BYTES, `${command}: ${output} bytes`);
@@ -2136,9 +2156,9 @@ test("tasks: a snapshot from an older build has no period tokens, and status sti
 
 interface CostTask {
   readonly label: string;
-  // The input tokens of its one Claude row. The row has one output token as
-  // well, so the weighted tokens of the task are cost + ROW_OUTPUT_WEIGHTED.
+  // The row has this input count and one output token.
   readonly cost: number;
+  readonly model?: string;
   readonly tags?: Readonly<Record<string, string>>;
   readonly features?: Readonly<Record<string, number>>;
   // A running task has an open window.
@@ -2161,7 +2181,7 @@ function weightedOf(task: CostTask): number {
 function seedCostTasks(w: World, tasks: readonly CostTask[]): object[] {
   const rows = tasks.map((task, index) => {
     const at = task.startAt === undefined ? "2026-11-03T08:00:00Z" : new Date(Date.parse(task.startAt) + MINUTE_MS).toISOString();
-    return claudeLine({ id: `cost${index}`, at, model: "claude-sonnet-5-5", cwd: `/work/c${index}`, input: task.cost });
+    return claudeLine({ id: `cost${index}`, at, model: task.model ?? "claude-opus-5-6", cwd: `/work/c${index}`, input: task.cost });
   });
   put(claudeFile(w, "sess-costs"), rows.join(""));
   return tasks.map((task, index) => ({
@@ -2187,11 +2207,27 @@ async function syncCostTasks(w: World, tasks: readonly CostTask[], open: readonl
 
 const THREE_COSTS: readonly CostTask[] = [1000, 2000, 4000].map((cost, index): CostTask => ({ label: `T${index + 1}`, cost }));
 
+test("status and estimate use the saved price of tasks with a double date suffix", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, THREE_COSTS.map((task) => ({ ...task, model: "claude-haiku-5-5-2025-2026" })), items);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  const path = join(dataDir(w), TASK_HISTORY_FILE);
+  const saved = readFileSync(path, "utf8");
+  const { tasks, estimates } = await dataOf(w, "status");
+  assert.deepEqual(tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [25.125, 50.125, 100.125]);
+  assert.ok(sessionHistory(w).every(({ models }) => models?.claude?.has("claude-haiku-5-5-2025")));
+  const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+  assert.deepEqual(direct.estimates, estimates);
+  near(estimates[0]?.typical_pct * await perPctOf(w), 50.125, "typical cost");
+  assert.ok(readFileSync(path, "utf8") === saved, "status and estimate must not rewrite history");
+});
+
 test("synced task and estimate rows match the pre-session-task release", async (t) => {
   const w = makeWorld(t);
   const items = [{ key: "queued", tags: {} }];
   await syncCostTasks(w, THREE_COSTS, items);
-  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-sonnet-5-5", input: 100 }));
+  put(claudeFile(w, "sess-unsynced"), claudeLine({ id: "unsynced", at: "2026-11-03T11:30:00Z", model: "claude-opus-5-6", input: 100 }));
   await collectOk(w);
 
   const { tasks, estimates } = await dataOf(w, "status");
@@ -2201,7 +2237,7 @@ test("synced task and estimate rows match the pre-session-task release", async (
     const { label, cost } = at(THREE_COSTS, i);
     const weighted = cost + 5;
     return {
-      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false,
+      label, tags: {}, open: false, start: 1793689200000, end: 1793696400000, shared: false, price_from: "list",
       shares: [{ subscription: "claude", weighted, raw: cost + 1, pct,
         today_weighted: weighted, week_weighted: weighted, month_weighted: weighted, week_pct: pct }],
       pool_pct: null, routes: { proxy: { today_weighted: 0, week_weighted: 0, month_weighted: 0 } },
@@ -2364,7 +2400,7 @@ test("TP-61: the top level and the self_check keep the keys of the earlier statu
   const data = await dataOf(w, "status");
 
   const top = Object.keys(data);
-  const added = new Set<string>(["queue", "queue_by_source", "routes", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
+  const added = new Set<string>(["queue", "queue_by_source", "routes", "prices", ...USAGE_FIELDS, "provider_estimates", "provider_queue", "self_check_by_provider"]);
   assert.deepEqual(top.filter((key) => !added.has(key)), OLD_TOP_KEYS);
   assert.equal(top.indexOf("queue"), top.indexOf("pool") + 1, "queue comes right after pool");
   assert.deepEqual([data.version, data.written_at, data.collect, data.pool, data.periods_error], [2, NOW, { at: NOW, state: "ok", progress_pct: 100 }, { mode: "separate" }, null]);
@@ -2892,10 +2928,8 @@ test("TP-31: an invalid Codex cache write counts as 0 and stays one event; a rep
   assert.equal(counters.skipped.bad_token, undefined, "the bad cache write is not a skipped event");
 
   // The bad event counts with a cache write of 0. The good event moves 300 of its 700 uncached input.
-  const columns = { cacheWrite1h: 0 };
-  const expected =
-    weighted({ ...columns, input: 600, cacheWrite5m: 0, cacheRead: 400, output: 100 }) +
-    weighted({ ...columns, input: 400, cacheWrite5m: 300, cacheRead: 100, output: 50 });
+  // Codex reference rates: input and cache write 1, cache read 0.05, output 5.
+  const expected = 1300 + 500 * 0.05 + 150 * 5;
   const today = (await dataOf(w, "status")).subscriptions[1].tokens.today;
   assert.equal(today.weighted, expected);
   assert.equal(today.input, 1000);
@@ -2968,7 +3002,8 @@ function logNames(w: World): string[] {
 }
 
 function oldLine(key: string, at: string, range: readonly [number, number] = [100, 400], over: Partial<RangedLogLine> = {}): RangedLogLine {
-  return { at: Date.parse(at), key, basis: "wide", basisName: "all", features: [], stage: null, low: range[0], high: range[1], ...over };
+  return { at: Date.parse(at), key, basis: "wide", basisName: "all", features: [], stage: null,
+    low: range[0], high: range[1], estimator: ESTIMATOR_VERSION, ...over };
 }
 
 // Writes a month file of the estimate log, as an earlier collect would have.
@@ -3268,8 +3303,8 @@ test("an open item tagged with a stage stores a line with that stage, a later sy
 async function syncTwoWindowTasks(w: World): Promise<void> {
   const labels = ["X0", "X1", "X2"];
   const rows = labels.flatMap((_, i) => [
-    claudeLine({ id: `a${i}`, at: "2026-11-03T06:30:00Z", model: "claude-sonnet-5-5", cwd: `/work/a${i}`, input: 1000 }),
-    claudeLine({ id: `b${i}`, at: "2026-11-03T08:00:00Z", model: "claude-sonnet-5-5", cwd: `/work/b${i}`, input: 3000 }),
+    claudeLine({ id: `a${i}`, at: "2026-11-03T06:30:00Z", model: "claude-opus-5-6", cwd: `/work/a${i}`, input: 1000 }),
+    claudeLine({ id: `b${i}`, at: "2026-11-03T08:00:00Z", model: "claude-opus-5-6", cwd: `/work/b${i}`, input: 3000 }),
   ]);
   put(claudeFile(w, "sess-links"), rows.join(""));
   const windows = labels.flatMap((label, i) => [
@@ -3552,7 +3587,7 @@ test("doctor: a quota month file at its cap shows in codex_quota_full, apart fro
 const SESSION_CWD = "/work/session";
 
 function sessionLine(id: string, at: number, cwd = SESSION_CWD): string {
-  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-sonnet-5-5", input: 195 });
+  return claudeLine({ id, at: new Date(at).toISOString(), cwd, model: "claude-opus-5-6", input: 195 });
 }
 
 function sessionRepo(w: World, name: string): string {
@@ -3564,7 +3599,7 @@ function sessionRepo(w: World, name: string): string {
 function putCostSession(w: World, id: string, start: number, cost: number, root: string): void {
   const cwd = join(root, id);
   mkdirSync(cwd, { recursive: true });
-  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-sonnet-5-5", input: cost, output: 0 }));
+  put(claudeFile(w, id), claudeLine({ id, at: new Date(start).toISOString(), cwd, model: "claude-opus-5-6", input: cost, output: 0 }));
 }
 
 function collectAt(w: World, nowMs: number): Promise<Envelope> {
@@ -3704,7 +3739,7 @@ test("an older session can add a folder without taking cost from its frozen task
   put(claudeFile(w, "shared"), sessionLine("shared", at, shared));
   assert.equal((await collectOk(w)).data.counters.tasks_frozen, 1);
   appendFileSync(older, claudeLine({ id: "new-folder", at: new Date(at + 1).toISOString(), cwd: shared,
-    model: "claude-sonnet-5-5", input: 100, output: 0 }));
+    model: "claude-opus-5-6", input: 100, output: 0 }));
   assert.equal((await collectAt(w, at + 3 * HOUR_MS)).data.counters.tasks_frozen, 1);
   assert.deepEqual(sessionHistory(w).map(({ start, totals }) => [start, totals.claude.weighted]),
     [[at, 200], [at - MINUTE_MS, 700]]);
@@ -4192,10 +4227,15 @@ test("a span too old for a full history does not count as frozen", async (t) => 
   const w = makeWorld(t);
   const start = NOW - 3 * HOUR_MS;
   put(claudeFile(w, "session"), sessionLine("too-old", start));
+  // Use tasks that need no day split. This test checks the admission of a new span.
+  const priced = (label: string, at: number) => JSON.stringify({
+    ...JSON.parse(savedMadeTask(label, at, 200, { made: "1" })),
+    models: { claude: { "claude-opus-5-6": [200, 0, 0, 0, 0] } },
+  });
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_MAX }, (_, i) =>
-    savedMadeTask(`made:archive${i}`, NOW - HOUR_MS + i, 200, { made: "1" })), TASK_ARCHIVE_FILE);
+    priced(`made:archive${i}`, NOW - HOUR_MS + i)), TASK_ARCHIVE_FILE);
   seedMadeHistory(w, Array.from({ length: TASK_HISTORY_MAX }, (_, i) =>
-    savedMadeTask(`made:kept${i}`, start + HOUR_MS + i, 200, { made: "1" })));
+    priced(`made:kept${i}`, start + HOUR_MS + i)));
   const inodes = () => [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE].map((name) => statSync(join(dataDir(w), name)).ino);
   const before = inodes();
 
@@ -4441,6 +4481,316 @@ for (const [text, error] of [["{bad", "store_corrupt"], ['{"version":100}', "sto
     assert.equal(failureOf(await cli(w, ["estimate"], { stdin: '{"items":[]}' })), error);
     assert.equal(failureOf(await cli(w, collectArgs(w))), error);
     assert.deepEqual(taskFiles(), before);
+  });
+}
+
+async function conversionWorld(t: TestContext) {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  await syncCostTasks(w, [], items);
+  put(claudeFile(w, "conversion"), claudeLine({ id: "conversion", at: new Date(NOW - HOUR_MS).toISOString(),
+    model: "claude-haiku-4-5", input: 400_000, output: 0 }));
+  seedMadeHistory(w, [savedMadeTask("recent", NOW - HOUR_MS, 600_000, {})]);
+  seedMadeHistory(w, [savedMadeTask("archive-a", NOW - 3 * HOUR_MS, 200_000, {}),
+    savedMadeTask("archive-b", NOW - 2 * HOUR_MS, 400_000, {})], TASK_ARCHIVE_FILE);
+  return { w, items };
+}
+
+test("collect shows a note when a copy name does not permit conversion", async (t) => {
+  const { w } = await conversionWorld(t);
+  const target = join(dataDir(w), TASK_HISTORY_FILE);
+  symlinkSync(target, join(dataDir(w), "tasks-old-prices.jsonl"));
+  const before = readFileSync(target, "utf8");
+
+  const { data } = await collectOk(w);
+  assert.match(data.note, /private copy/);
+  assert.equal(data.counters.tasks_unpriced, 3);
+  const status = await dataOf(w, "status");
+  assert.equal(status.prices.converted_tasks, 0);
+  assert.deepEqual(status.tasks.map((task: { price_from: unknown }) => task.price_from), ["guess", "guess", "guess"]);
+  assert.equal(readFileSync(target, "utf8"), before);
+});
+
+test("a partial scan saves the current price rule without a history conversion", async (t) => {
+  const { w } = await conversionWorld(t);
+  const dir = dataDir(w);
+  const path = join(dir, TASK_HISTORY_FILE);
+  const before = readFileSync(path, "utf8");
+  const { data } = await collectOk(w, { io: { budget: { ...DEFAULT_BUDGET, bytes: 1 } } });
+  assert.equal(data.state, "counting");
+  assert.equal(data.counters.tasks_unpriced, 3);
+  const { prices, tasks } = await dataOf(w, "status");
+  assert.equal(prices.snapshot_rule, prices.rule);
+  assert.equal(prices.converted_tasks, 0);
+  assert.deepEqual(tasks.map(({ price_from }: StatusData["tasks"][number]) => price_from), ["guess", "guess", "guess"]);
+  assert.equal(existsSync(join(dir, "tasks-old-prices.jsonl")), false);
+  assert.ok(readFileSync(path, "utf8") === before, "the task file changed");
+});
+
+const HORIZON_ZONE: Zone = { offsetMs: () => -5 * HOUR_MS };
+const BACKLOG_PRICE_NOTE = "1 old task still needs a price update because log files are still in the queue.";
+const REFUSED_PRICE_NOTE = "1 old task still needs a price update because tokenmeter could not read all Claude and Codex log files.";
+const LISTING_PRICE_NOTE = "1 old task still needs a price update because the Claude and Codex log listing did not finish.";
+
+async function seedHorizonHistory(w: World, { made = false, edge = false, prime = false } = {}) {
+  const horizon = horizonStartMs(NOW);
+  const settled = horizon - DAY_MS - HOUR_MS;
+  const newer = edge ? horizon - HOUR_MS : NOW - 3 * HOUR_MS;
+  const expired = NOW - (DAYS_HORIZON_DAYS + 2) * DAY_MS;
+  const tags: Readonly<Record<string, string>> = made ? { made: "1" } : {};
+  const labelOf = (at: number, name: string) => made ? `made:${at.toString(36)}` : name;
+  const labels = { settled: labelOf(settled, "settled"), newer: labelOf(newer, "newer"), expired: labelOf(expired, "expired") };
+  const recent = join(dataDir(w), TASK_HISTORY_FILE);
+  const archive = join(dataDir(w), TASK_ARCHIVE_FILE);
+  const newerPath = made ? archive : recent;
+  const settledPath = made ? recent : archive;
+  const line = (label: string, at: number) => claudeLine({ id: label, at: new Date(at).toISOString(),
+    model: "claude-haiku-4-5", cwd: "", input: 400_000, output: 0 });
+  put(claudeFile(w, "settled"), line("settled", settled), settled);
+  put(claudeFile(w, "newer"), line("newer", newer));
+  if (prime) await collectOk(w, { io: { zone: HORIZON_ZONE } });
+  seedMadeHistory(w, [savedMadeTask(labels.newer, newer, 200_000, tags), savedMadeTask(labels.expired, expired, 200_000, tags)], basename(newerPath));
+  seedMadeHistory(w, [savedMadeTask(labels.settled, settled, 200_000, tags)], basename(settledPath));
+  return { labels, newerPath, settledPath };
+}
+
+async function assertHorizonPrices(w: World, { labels, newerPath, settledPath }: Awaited<ReturnType<typeof seedHorizonHistory>>,
+  settled: "guess" | "days", newer: "guess" | "days"): Promise<void> {
+  const { tasks, prices } = await dataOf(w, "status", { io: { zone: HORIZON_ZONE } });
+  assert.equal(prices.converted_tasks, Number(settled === "days") + Number(newer === "days"));
+  assert.deepEqual(Object.fromEntries(tasks.map(({ label, price_from }: StatusData["tasks"][number]) => [label, price_from])),
+    { [labels.settled]: settled, [labels.newer]: newer, [labels.expired]: "guess" });
+  const saved = (path: string, label: string): unknown => readFileSync(path, "utf8").trimEnd().split("\n")
+    .map((line) => JSON.parse(line)).find((row) => row.label === label)?.models_from;
+  assert.equal(saved(settledPath, labels.settled), settled === "days" ? "days" : undefined);
+  assert.equal(saved(newerPath, labels.newer), newer === "days" ? "days" : undefined);
+  assert.equal(saved(newerPath, labels.expired), undefined);
+}
+
+for (const state of ["synced refused log", "session refused log", "session Cursor backlog",
+  "synced listing cut", "local horizon day", "synced backlog"] as const) {
+  test(`old task price scan gate: ${state}`, async (t) => {
+    const w = makeWorld(t);
+    const made = state.startsWith("session");
+    const listing = state === "synced listing cut";
+    const blocked = state === "synced backlog";
+    const backlog = state === "session Cursor backlog" || blocked;
+    const seed = await seedHorizonHistory(w, { made, edge: state === "local horizon day", prime: backlog || listing });
+    const io = { zone: HORIZON_ZONE };
+    const cursor = w.sb.path("cursor", "12345", "cursor-usage.jsonl");
+    const refused = claudeFile(w, "refused");
+    const first = codexFile(w, "first");
+    const later = join(w.codex, "2026", "11", "02", "rollout-later.jsonl");
+    let cut = false;
+    const collect = async (repair = false) => {
+      const args = backlog ? [...collectArgs(w), "--cursor-root", w.sb.path("cursor")] : collectArgs(w);
+      const run = await cli(w, args, { io: { ...io,
+        ...(backlog && !repair ? { budget: { ...DEFAULT_BUDGET, bytes: 1 } } : {}),
+        ...(listing && !repair ? { deps: { ...DEPS, nowMs: () => cut ? NOW + DEFAULT_BUDGET.ms : NOW } } : {}),
+      } });
+      assert.equal(run.code, 0, run.text);
+      return run.env.data;
+    };
+    if (backlog) {
+      put(cursor, "{}\n", NOW);
+      chmodSync(cursor, 0o600);
+    } else if (listing) {
+      put(first, "");
+      put(later, "");
+    } else {
+      put(refused, "{}\n");
+      chmodSync(refused, 0o000);
+    }
+    const lstat = fs.lstatSync;
+    const clock = listing ? t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      const info = lstat(...args);
+      if (args[0] === first) cut = true;
+      return info;
+    }) : null;
+    syncBuiltinESMExports();
+    let pass: Envelope["data"];
+    try {
+      pass = await collect();
+    } finally {
+      clock?.mock.restore();
+      syncBuiltinESMExports();
+    }
+    let note = REFUSED_PRICE_NOTE;
+    if (listing) note = LISTING_PRICE_NOTE;
+    if (backlog) note = BACKLOG_PRICE_NOTE;
+    if (blocked) note = "2 old tasks still need a price update because log files are still in the queue.";
+    assert.equal(pass.counters.backlog_bytes > 0, backlog);
+    assert.equal(pass.counters.unreadable > 0, !listing && !backlog);
+    assert.equal(pass.counters.tasks_unpriced, blocked ? 3 : 2);
+    assert.equal(pass.note, made && !backlog ? `${SESSION_LOG_NOTE} ${note}` : note);
+    await assertHorizonPrices(w, seed, blocked ? "guess" : "days", "guess");
+    if (state === "synced refused log") {
+      assert.partialDeepStrictEqual(pass.days_backfill, { ran: true, cut: true });
+      const days = loadDayRows(dataDir(w), DEPS);
+      assert.ok(days.ok);
+      for (const route of ["claude", "codex"]) assert.equal(days.value.hasMark(route), true);
+      const files = [seed.newerPath, seed.settledPath];
+      const before = files.map((path) => [lstatSync(path).ino, readFileSync(path, "utf8")]);
+      const next = await collect();
+      assert.equal(next.note, note);
+      assert.equal(next.counters.tasks_unpriced, 2);
+      assert.deepEqual(files.map((path) => [lstatSync(path).ino, readFileSync(path, "utf8")]), before);
+    }
+    if (!listing && !backlog) chmodSync(refused, 0o600);
+    const repaired = await collect(true);
+    assert.equal(repaired.counters.tasks_unpriced, 1);
+    assert.equal(Object.hasOwn(repaired, "note"), false);
+    await assertHorizonPrices(w, seed, "days", "days");
+  });
+}
+
+for (const rule of [undefined, 2]) {
+  test(`estimate waits for collect when the snapshot price rule is ${String(rule)}`, async (t) => {
+    const { w, items } = await conversionWorld(t);
+    await collectOk(w);
+    const before = await dataOf(w, "status");
+    assert.notEqual(before.estimates[0]?.basis, "none");
+    const path = join(dataDir(w), STATUS_FILE);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    saved.data.prices = rule === undefined ? undefined : { ...saved.data.prices, rule };
+    writeFileSync(path, JSON.stringify(saved));
+
+    const options = { stdin: JSON.stringify({ items }) };
+    const estimate = await dataOf(w, "estimate", options);
+    assert.equal(estimate.estimates[0]?.basis, "none");
+    const stale = await dataOf(w, "status");
+    assert.equal(stale.prices.snapshot_rule, rule ?? null);
+    assert.equal(stale.prices.rule, 1);
+    assert.deepEqual(stale.tasks, before.tasks);
+    assert.deepEqual(stale.estimates, before.estimates);
+    assert.deepEqual(stale.rolling, before.rolling);
+    assert.deepEqual(stale.periods, before.periods);
+
+    await collectOk(w);
+    const fresh = await dataOf(w, "status");
+    assert.equal(fresh.prices.snapshot_rule, fresh.prices.rule);
+    assert.deepEqual(fresh.estimates, (await dataOf(w, "estimate", options)).estimates);
+  });
+}
+
+test("estimate waits for collect after a release adds a model price", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  const model = "claude-haiku-5-5-qa";
+  await syncCostTasks(w, THREE_COSTS.map((task) => ({ ...task, model })), items);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  const before = await dataOf(w, "status");
+  assert.equal(before.prices.snapshot_rule, 1);
+  assert.deepEqual(before.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [25.125, 50.125, 100.125]);
+
+  cpSync(new URL("../src/", import.meta.url), w.sb.path("src"), { recursive: true });
+  const table = w.sb.path("src", "prices.ts");
+  const updated = readFileSync(table, "utf8")
+    .replace("export const PRICE_RULE = 1;", "export const PRICE_RULE = 2;")
+    .replace("  claude: [\n", `  claude: [\n    [${JSON.stringify(model)}, 3, 0.30, 15],\n`);
+  writeFileSync(table, updated);
+  const release: typeof import("../src/cli.ts") = await import(pathToFileURL(w.sb.path("src", "cli.ts")).href);
+  const options = { runCli: release.runCli, stdin: JSON.stringify({ items }) };
+
+  assert.equal((await dataOf(w, "estimate", options)).estimates[0]?.basis, "none");
+  await collectOk(w, { runCli: release.runCli });
+  const fresh = await dataOf(w, "status", options);
+  assert.equal(fresh.prices.snapshot_rule, 2);
+  assert.equal(fresh.prices.rule, 2);
+  assert.deepEqual(fresh.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [753.75, 1503.75, 3003.75]);
+  const [estimate]: StatusData["estimates"] = fresh.estimates;
+  assert.equal(estimate?.basis, "wide");
+  assert.ok(estimate.typical_pct !== null);
+  near(estimate.typical_pct * fresh.subscriptions[0].calibration.per_pct_weighted, 1503.75, "typical cost at the new price");
+  assert.deepEqual(fresh.estimates, (await dataOf(w, "estimate", options)).estimates);
+});
+
+test("a new collect prices history again after a legacy writer drops model rows", async (t) => {
+  const { w, items } = await conversionWorld(t);
+  await collectOk(w);
+  const before = await dataOf(w, "status");
+  const dir = dataDir(w);
+  const originalCopy = readFileSync(join(dir, "tasks-old-prices.jsonl"), "utf8");
+  for (const file of [TASK_HISTORY_FILE, TASK_ARCHIVE_FILE]) {
+    const path = join(dir, file);
+    const lines = readFileSync(path, "utf8").trimEnd().split("\n").map((line) => {
+      const { models: _models, models_from: _from, ...legacy } = JSON.parse(line);
+      return JSON.stringify(legacy);
+    });
+    writeFileSync(path, `${lines.join("\n")}\n`);
+  }
+  const path = join(dir, STATUS_FILE);
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  delete saved.data.prices;
+  writeFileSync(path, JSON.stringify(saved));
+
+  const options = { stdin: JSON.stringify({ items }) };
+  assert.equal((await dataOf(w, "estimate", options)).estimates[0]?.basis, "none");
+  assert.equal((await collectOk(w)).data.counters.tasks_unpriced, 0);
+  const after = await dataOf(w, "status");
+  assert.equal(after.prices.converted_tasks, 3);
+  assert.deepEqual(after.tasks, before.tasks);
+  assert.deepEqual(after.estimates, (await dataOf(w, "estimate", options)).estimates);
+  assert.equal(readFileSync(join(dir, "tasks-old-prices.jsonl"), "utf8"), originalCopy);
+});
+
+for (const fault of ["stage", "archive rename", "archive sync", "recent rename", "after recent rename"] as const) {
+  test(`a conversion-only ${fault} failure publishes the history on disk and retries the rest`, async (t) => {
+    const { w, items } = await conversionWorld(t);
+    const dir = dataDir(w);
+    const open = fs.openSync;
+    const rename = fs.renameSync;
+    const sync = fs.fsyncSync;
+    let archiveRenamed = false;
+    let failed = false;
+    const refuse = () => {
+      failed = true;
+      throw Object.assign(new Error("write refused"), { code: "EIO" });
+    };
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+      if (fault === "stage" && dirname(String(args[0])) === dir && basename(String(args[0])).startsWith(`.${TASK_HISTORY_FILE}.`)) refuse();
+      return open(...args);
+    });
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      if (String(args[1]) === join(dir, TASK_ARCHIVE_FILE)) {
+        if (fault === "archive rename") refuse();
+        archiveRenamed = true;
+      }
+      const recent = String(args[1]) === join(dir, TASK_HISTORY_FILE);
+      if (fault === "recent rename" && recent) refuse();
+      rename(...args);
+      if (fault === "after recent rename" && recent) refuse();
+    });
+    t.mock.method(fs, "fsyncSync", (fd: number) => {
+      if (fault === "archive sync" && archiveRenamed && !failed && fs.fstatSync(fd).isDirectory()) refuse();
+      sync(fd);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.match((await collectOk(w)).data.note, /task history on disk/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(failed, true);
+    const disk = sessionHistory(w);
+    assert.deepEqual(disk.map(({ label, models_from }) => [label, models_from ?? null]), [
+      ["archive-a", archiveRenamed ? "days" : null], ["archive-b", archiveRenamed ? "days" : null],
+      ["recent", fault === "after recent rename" ? "days" : null],
+    ]);
+    const status = await dataOf(w, "status");
+    assert.deepEqual(status.tasks.map((task: StatusData["tasks"][number]) => [task.shares[0]?.weighted, task.price_from]),
+      [...disk].reverse().map(({ totals, models_from }) => [totals.claude.weighted, models_from ?? "guess"]));
+    const direct = await dataOf(w, "estimate", { stdin: JSON.stringify({ items }) });
+    assert.notEqual(direct.estimates[0]?.basis, "none");
+    assert.deepEqual(direct.estimates, status.estimates);
+
+    const inodes = () => [TASK_ARCHIVE_FILE, TASK_HISTORY_FILE].map((name) => statSync(join(dir, name)).ino);
+    const before = inodes();
+    assert.equal(Object.hasOwn((await collectOk(w)).data, "note"), false);
+    assert.deepEqual(sessionHistory(w).map(({ models_from }) => models_from), ["days", "days", "days"]);
+    if (fault === "after recent rename") assert.deepEqual(inodes(), before);
   });
 }
 
@@ -5114,6 +5464,25 @@ test("statusline line: token counts are short, and the age uses minutes, hours o
   }
 });
 
+for (const [weighted, text] of [
+  [999.49, "999"],
+  [999.5, "1k"],
+  [999_499, "999k"],
+  [999_500, "1M"],
+  [999_999, "1M"],
+  [999_499_999, "999M"],
+  [999_500_000, "1B"],
+  [999_000_000_000, "999B"],
+  [999_000_000_001, ">999B"],
+] as const) {
+  test(`statusline line: shows ${weighted} tokens as ${text}`, () => {
+    const line = renderStatusline({
+      nowMs: NOW, week: { known: false, reason: "missing" }, today: { weighted, writtenAt: NOW },
+    });
+    assert.equal(line, `Claude wk ? | today ${text}, <1m ago`);
+  });
+}
+
 test("statusline line: the worst case is plain ASCII and at most 80 characters", () => {
   const extreme = renderStatusline({
     nowMs: NOW,
@@ -5233,7 +5602,7 @@ test("statusline: with a snapshot the line adds today's tokens and the age of th
   seedFixtures(w);
   await collectOk(w);
   const printed = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS), NOW + 3 * MINUTE_MS);
-  assert.equal(printed.text, "Claude wk 40% | 70% by reset | today 2.7k, 3m ago\n");
+  assert.equal(printed.text, "Claude wk 40% | 70% by reset | today 2.8k, 3m ago\n");
 });
 
 test("statusline: it reads the quota file when stdin carries no limits", async (t) => {

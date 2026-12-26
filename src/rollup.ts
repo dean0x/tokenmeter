@@ -34,11 +34,11 @@ import {
   familyOf,
 } from "./core.ts";
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
-import { totalsOf } from "./analysis.ts";
 import {
   type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, topPrompts, zeroColumns,
 } from "./days.ts";
 import { type Zone, localDayStart } from "./periods.ts";
+import { type PriceRoute, costOf, costOfFamily, isPriceRoute, tokensFromColumns } from "./prices.ts";
 import { type TokenColumnsJson, tokensJson } from "./status.ts";
 
 // Index is the day of the week as JS counts it: 0 is Sunday.
@@ -146,6 +146,7 @@ interface FamilySum {
 
 export interface Sum {
   readonly routes: RouteSums;
+  readonly pricedRoutes: Map<string, number>;
   readonly models: Map<string, FamilySum>;
   // The Devin use holds an estimate, or can hold one.
   devinEstimated: boolean;
@@ -154,7 +155,7 @@ export interface Sum {
 }
 
 export function newSum(): Sum {
-  return { routes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map() };
+  return { routes: new Map(), pricedRoutes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map() };
 }
 
 export function addInto(target: number[], columns: readonly number[]): void {
@@ -189,9 +190,7 @@ function holdsDevinEstimate(day: DayTotals): boolean {
 export function addDay(sum: Sum, day: DayTotals | undefined, routes?: ReadonlySet<string>): void {
   if (day === undefined) return;
   if (holdsDevinEstimate(day)) sum.devinEstimated = true;
-  for (const [route, columns] of day.routes) {
-    if (routes === undefined || routes.has(route)) addRoute(sum.routes, route, columns);
-  }
+  const priced = new Map<PriceRoute, RouteSums>();
   for (const [key, columns] of day.models) {
     const separator = key.indexOf("|");
     const route = key.slice(0, separator);
@@ -201,6 +200,19 @@ export function addDay(sum: Sum, day: DayTotals | undefined, routes?: ReadonlySe
     addInto(family.total, columns);
     addRoute(family.routes, route, columns);
     sum.models.set(name, family);
+    if (isPriceRoute(route)) {
+      const named = priced.get(route) ?? new Map();
+      addRoute(named, name, columns);
+      priced.set(route, named);
+    }
+  }
+  // Check each split against its own day, not against the whole window.
+  for (const [route, columns] of day.routes) {
+    if (routes !== undefined && !routes.has(route)) continue;
+    addRoute(sum.routes, route, columns);
+    if (!isPriceRoute(route)) continue;
+    const weight = costOf(route, columns, priced.get(route));
+    sum.pricedRoutes.set(route, (sum.pricedRoutes.get(route) ?? 0) + weight);
   }
 }
 
@@ -209,9 +221,20 @@ function ioOf(columns: readonly number[]): InOut {
   return [input + cacheWrite5m + cacheWrite1h + cacheRead, output];
 }
 
-export function totalJson(columns: readonly number[]): TotalJson {
+export function totalJson(columns: readonly number[], weight: number): TotalJson {
   const [input, output] = ioOf(columns);
-  return { raw: tokensJson(totalsOf(columns)), in: input, out: output };
+  return { raw: tokensJson({ ...tokensFromColumns(columns), weighted: weight }), in: input, out: output };
+}
+
+// Route rows keep the full count even when retained model rows omit use.
+export function totalOf(sum: Sum): TotalJson {
+  const total = zeroColumns();
+  let weight = 0;
+  for (const [route, columns] of sum.routes) {
+    addInto(total, columns);
+    weight += sum.pricedRoutes.get(route) ?? costOf(route, columns);
+  }
+  return totalJson(total, weight);
 }
 
 const ROUTE_ORDER = new Map<string, number>(ROUTES.map((id, index) => [id, index]));
@@ -222,7 +245,8 @@ export function addDevinPrompts(sum: Sum, prompts: ReadonlyMap<string, PromptCou
 
 // `uncounted` says that the caller knows of use that is possibly not in the sum.
 export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, uncounted = false): DevinUseJson {
-  const counts = totalJson(routes.get("devin") ?? NO_COLUMNS);
+  const columns = routes.get("devin") ?? NO_COLUMNS;
+  const counts = totalJson(columns, costOf("devin", columns));
   const byModel = topPrompts(devinPrompts);
   let prompts = 0;
   let withoutCount = 0;
@@ -239,47 +263,54 @@ export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, unco
   };
 }
 
+export function familyWeight(name: string, family: FamilySum): number {
+  let weight = 0;
+  for (const [route, columns] of family.routes) weight += costOfFamily(route, name, columns);
+  return weight;
+}
+
 function modelsOf(sum: Sum, limit: number): PeriodRowJson["models"] {
-  const candidates = [...sum.models].map(([name, family]) => [name, family.total] as const);
   const models = new Map<string, PeriodModelJson>();
-  for (const [name, columns] of topModels(candidates, limit)) {
-    const family = sum.models.get(name);
-    if (family === undefined) continue;
+  for (const [name, family] of topModels(sum.models, familyWeight, limit)) {
     const splits = new Map<string, InOut>();
     let route = "";
     let bestWeight = -1;
+    let totalWeight = 0;
     for (const [id, counts] of family.routes) {
       splits.set(id, ioOf(counts));
-      const weight = totalsOf(counts).weighted;
+      const weight = costOfFamily(id, name, counts);
+      totalWeight += weight;
       const order = (ROUTE_ORDER.get(id) ?? ROUTES.length) - (ROUTE_ORDER.get(route) ?? ROUTES.length);
       if (weight > bestWeight || (weight === bestWeight && (order || compareText(id, route)) < 0)) {
         route = id;
         bestWeight = weight;
       }
     }
-    models.set(name, { ...totalJson(columns), route, routes: Object.fromEntries(splits) });
+    models.set(name, { ...totalJson(family.total, totalWeight), route, routes: Object.fromEntries(splits) });
   }
   return Object.fromEntries(models);
 }
 
 function subsOf(sum: Sum, account: number | null): PeriodRowJson["subs"] {
-  const { routes } = sum;
-  const total = zeroColumns();
+  const { routes, pricedRoutes } = sum;
   const other = new Map<string, TotalJson>();
   for (const [id, columns] of routes) {
-    addInto(total, columns);
     if (id === "claude" || id === "codex" || id === "devin" || columns.every((value) => value === 0)) continue;
     // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
-    other.set(id === "total" ? "route:total" : id, totalJson(columns));
+    other.set(id === "total" ? "route:total" : id, totalJson(columns, costOf(id, columns)));
   }
   const devin = devinUseJson(sum);
-  const codex = { ...totalJson(routes.get("codex") ?? NO_COLUMNS), account };
+  const priced = (id: PriceRoute): TotalJson => {
+    const columns = routes.get(id) ?? NO_COLUMNS;
+    return totalJson(columns, pricedRoutes.get(id) ?? costOf(id, columns));
+  };
+  const codex = { ...priced("codex"), account };
   return {
-    claude: totalJson(routes.get("claude") ?? NO_COLUMNS),
+    claude: priced("claude"),
     codex,
     ...Object.fromEntries(other),
     ...(devin.prompts === 0 && devin.in === 0 && devin.out === 0 ? {} : { devin }),
-    total: totalJson(total),
+    total: totalOf(sum),
   };
 }
 

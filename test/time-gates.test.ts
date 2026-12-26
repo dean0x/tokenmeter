@@ -7,13 +7,21 @@ import "./isolate.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
-import { TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX } from "../src/core.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CALIBRATION_LABEL, type Calibration, analyze, periodSlots } from "../src/analysis.ts";
+import { flatTotals } from "../src/prices.ts";
+
+import { withCollectLock } from "../src/collect.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX } from "../src/core.ts";
+import { DAYS_FILE, localDateOf, shiftDate } from "../src/days.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { type EstimateItem, MAX_PROJECTS, estimateFromSignals } from "../src/estimator.ts";
 import { localZone } from "../src/periods.ts";
 import { type BuildInput, buildStatus } from "../src/status.ts";
 import { slotOf } from "../src/store.ts";
-import { type TaskEntry, attribute } from "../src/tasks.ts";
+import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, type TaskEntry, attribute, freezeTasks, loadTaskHistory } from "../src/tasks.ts";
+import { makeSandbox } from "./sandbox.ts";
 
 const TASK_COUNTS = [TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX];
 const ITEM_COUNT = 500;
@@ -63,7 +71,7 @@ function fixture(count: number, { repos, types }: Shape) {
     const start = NOW - (count - i) * 2 * HOUR;
     return {
       label: `T${i}`, tags: tagsOf(i, repos, types), start, end: start + HOUR / 2, shared: false,
-      totals: { claude: totalsOf([cost]), codex: totalsOf([cost / 3]) }, routes: { proxy: totalsOf([]) }, features: own,
+      totals: { claude: flatTotals([cost]), codex: flatTotals([cost / 3]) }, routes: { proxy: flatTotals([]) }, features: own,
     };
   });
   const items = Array.from({ length: ITEM_COUNT }, (_, i): EstimateItem =>
@@ -103,7 +111,7 @@ for (const count of TASK_COUNTS) {
     const windows = openItems.filter((_, i) => i % 10 === 0).map(({ source, key, tags, features }) =>
       ({ source, label: key, start: NOW - HOUR, end: null, folderKeys: [`folder-${key}`], tags, features }));
     const usageRows = windows.map(({ folderKeys: [folderKey = ""] }) =>
-      ({ provider: "claude", model: "m", folderKey, slot: slotOf(NOW), tokens: totalsOf([200]) }));
+      ({ provider: "claude", model: "m", folderKey, slot: slotOf(NOW), tokens: flatTotals([200]) }));
     const analysis = analyze({ nowMs: NOW, zone: localZone(), rows: usageRows, samples: [], observations: [], collectState: "ok" });
     const input: BuildInput = {
       nowMs: NOW,
@@ -131,3 +139,41 @@ for (const count of TASK_COUNTS) {
     assert.ok(elapsed < STATUS_LIMIT_MS, `${elapsed} ms`);
   });
 }
+
+test("the 25000-line task conversion over 400 days and the history read each finish in five seconds", (t) => {
+  const { dataDir } = makeSandbox(t);
+  mkdirSync(dataDir, { mode: 0o700 });
+  const zone = { offsetMs: () => 0 };
+  const deps = { ...defaultDeps(), nowMs: () => NOW };
+  const today = localDateOf(zone, NOW);
+  const dayMs = 24 * HOUR;
+  const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) =>
+    [`claude|claude-haiku-4-5-fixture-${i}m`, [10, 0, 0, 0, 0]]));
+  const days = Object.fromEntries(Array.from({ length: DAYS_HORIZON_DAYS }, (_, i) =>
+    [shiftDate(today, -i), { routes: { claude: [10 * DAYS_MAX_MODELS, 0, 0, 0, 0] }, models }]));
+  writeFileSync(join(dataDir, DAYS_FILE), JSON.stringify({ version: 2, days, marks: {} }), { mode: 0o600 });
+  for (const [file, count] of [[TASK_HISTORY_FILE, TASK_HISTORY_MAX], [TASK_ARCHIVE_FILE, TASK_HISTORY_TOTAL_MAX]] as const) {
+    const lines = Array.from({ length: count }, (_, i) => JSON.stringify({
+      version: 2, label: `${file}:${i}`, tags: {}, features: {}, shared: false,
+      start: NOW - (DAYS_HORIZON_DAYS - 1) * dayMs + HOUR * (i % 24), end: NOW - (i % 397) * dayMs,
+      claude: [10_000 + i, 0, 0, 0, 0], codex: [0, 0, 0, 0, 0],
+    }));
+    writeFileSync(join(dataDir, file), `${lines.join("\n")}\n`, { mode: 0o600 });
+  }
+
+  const start = performance.now();
+  const frozen = withCollectLock(dataDir, deps, (lock) => freezeTasks(dataDir, NOW, true, deps, { lock, conversionZone: zone }));
+  const elapsed = performance.now() - start;
+  t.diagnostic(`25000 converted tasks: ${elapsed.toFixed(0)} ms`);
+  assert.ok(frozen.ok);
+  assert.equal(frozen.value.conversionNote, undefined);
+  const readStart = performance.now();
+  const history = loadTaskHistory(dataDir, deps);
+  const readElapsed = performance.now() - readStart;
+  t.diagnostic(`25000 converted tasks read: ${readElapsed.toFixed(0)} ms`);
+  assert.ok(history.ok);
+  assert.equal(history.value.recent.entries.filter(({ models_from }) => models_from === "days").length, TASK_HISTORY_MAX);
+  assert.equal(history.value.archive.entries.filter(({ models_from }) => models_from === "days").length, TASK_HISTORY_TOTAL_MAX);
+  assert.ok(elapsed < 5_000, `${elapsed} ms`);
+  assert.ok(readElapsed < 5_000, `history read: ${readElapsed} ms`);
+});

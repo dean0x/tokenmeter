@@ -12,9 +12,13 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { collect, DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeSwitch } from "../src/config.ts";
-import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots, totalsOf } from "../src/analysis.ts";
+import { CALIBRATION_LABEL, RESET_TOLERANCE_MS, type AnalysisInput, analyze, periodSlots } from "../src/analysis.ts";
+import { PRICE_SOURCES, flatTotals } from "../src/prices.ts";
+
 import {
   type EstimateLogLine,
+  type RangedLogLine,
+  ESTIMATOR_VERSION,
   MAX_STAGES,
   SELF_CHECK_MIN_SCORED,
   SELF_CHECK_TASKS,
@@ -45,6 +49,7 @@ import {
   type TaskJson,
   type TokenColumnsJson,
   buildStatus,
+  calibrationsOf,
   countersOf,
   estimateJson,
   overlayCodexAccount,
@@ -128,6 +133,7 @@ function data(subscriptions: readonly SubscriptionJson[], tasks: readonly TaskJs
     queue: null,
     queue_by_source: [],
     routes: [],
+    prices: null,
   };
 }
 
@@ -203,6 +209,35 @@ function quotaStatusWorld(t: TestContext) {
     },
   };
 }
+
+test("status and usage rank unlisted raw week use across all saved model splits", async (t) => {
+  const w = quotaStatusWorld(t);
+  const report = readSnapshot(w.dataDir);
+  assert.ok(report.ok && report.value?.report);
+  const row = { model: "claude-opus-5-7", folderKey: "p", slot: slotOf(NOW), tokens: flatTotals([42]) };
+  const models = buildUsage([
+    { ...row, provider: "proxy", tokens: flatTotals([1_000]) }, { ...row, provider: "claude" },
+    { ...row, provider: "claude", model: "claude-opus-5-6" }, { ...row, provider: "codex", model: "claude-opus-5-6" },
+    { ...row, provider: "claude", model: "other", tokens: flatTotals([43]) }, { ...row, provider: "codex", model: "other" },
+    ...Array.from({ length: 8 }, (_, i) => ({ ...row, provider: "claude", model: `x${i}` })),
+    ...Array.from({ length: 8 }, (_, i) => ({ ...row, provider: "proxy", model: `proxy${i}`, tokens: flatTotals([500]) })),
+    { ...row, slot: slotOf(NOW - 8 * 24 * HOUR), provider: "codex", model: "older" },
+  ]).models;
+  const snapshot = { ...report.value, data: { ...legacyStatusFixture(), models } };
+  assert.ok(writeSnapshot(w.dataDir, snapshot).ok);
+  const expected = [
+    ["other", "claude", null], ["claude-opus-5-6", "codex", null],
+    ["claude-opus-5-7", "claude", "claude-opus-5-6"], ["other", "codex", null], ...Array.from({ length: 4 }, (_, i) => [`x${i}`, "claude", null]),
+  ].map(([model, route, priced_as], i) => ({ model, route, priced_as, week_tokens: i === 0 ? 43 : 42 }));
+  for (const command of ["status", "usage"] as const) {
+    const output = await w.run(command);
+    assert.partialDeepStrictEqual(output?.prices, { unlisted_count: 12, unlisted: expected });
+  }
+  const output = await w.run("tasks");
+  const readAt = Object.values(PRICE_SOURCES).map(({ readOn }) => readOn).sort()[0];
+  assert.partialDeepStrictEqual(output?.prices, { rule: 1, read_at: readAt, snapshot_rule: 1, unlisted_count: 12, converted_tasks: 0 });
+  assert.ok(!Object.hasOwn(asRow(output?.prices) ?? {}, "unlisted"));
+});
 
 test("TP-94: collect and the live overlay agree on a pool without a Codex weight or reading", async (t) => {
   const w = quotaStatusWorld(t);
@@ -1015,7 +1050,7 @@ function spentRow(usedPct: number): EstimateJson {
   const history = Array.from({ length: 10 }, (_, i) => ({
     tags: {},
     features: {},
-    totals: { claude: totalsOf([(i + 1) * week, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: flatTotals([(i + 1) * week, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) },
   }));
   const item = { key: "A", tags: {}, features: {}, spent: usedPct * week };
   const [estimate] = estimateFromSignals([item], history, { claude: calibration, codex: calibration });
@@ -1479,16 +1514,16 @@ function history(costs: readonly number[]): TaskEntry[] {
     start: SEP_1 + (2 + i) * DAY,
     end: SEP_1 + (3 + i) * DAY,
     shared: false,
-    totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([]) },
-    routes: { proxy: totalsOf([]) },
+    totals: { claude: flatTotals([weighted, 0, 0, 0, 0]), codex: flatTotals([]) },
+    routes: { proxy: flatTotals([]) },
     features: {},
   }));
 }
 
 // A line for key `Ki` one hour before it starts, with the range 100 to 400.
-function lineBefore(index: number, stage: string | null, hoursBefore = 1): EstimateLogLine {
+function lineBefore(index: number, stage: string | null, hoursBefore = 1): RangedLogLine {
   const at = SEP_1 + (2 + index) * DAY - hoursBefore * HOUR;
-  return { at, key: `K${index}`, basis: "wide", basisName: "all", features: [], stage, low: 100, high: 400 };
+  return { at, key: `K${index}`, basis: "wide", basisName: "all", features: [], stage, low: 100, high: 400, estimator: ESTIMATOR_VERSION };
 }
 
 function buildInput(lines: readonly EstimateLogLine[], entries: readonly TaskEntry[], damaged = false): BuildInput {
@@ -1512,7 +1547,7 @@ function buildUsage(rows: AnalysisInput["rows"], samples: AnalysisInput["samples
 }
 
 test("TP-18: route totals include families below the snapshot model limit", () => {
-  const row = { model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]) };
+  const row = { model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: flatTotals([2]) };
   const rows = [
     ...Array.from({ length: SNAPSHOT_MAX_MODELS + 1 }, (_, i) => ({ ...row, provider: "proxy", model: `model-${i}` })),
     { ...row, provider: "cursor" }, { ...row, provider: "claude" }, { ...row, provider: "codex" },
@@ -1546,16 +1581,16 @@ test("status uses the Claude root for Proxy and the Cursor root for Cursor", () 
 test("TP-19: proxy week counts the latest seven days of slots through now", () => {
   const first = slotOf(NOW - WEEK_MS + SLOT_MS);
   const slots = [[first - 1, 8], [first, 2], [slotOf(NOW), 4], [slotOf(NOW) + 1, 16]] as const;
-  const rows = slots.map(([slot, count]) => ({ provider: "proxy", model: "m", folderKey: "p", slot, tokens: totalsOf([count]) }));
+  const rows = slots.map(([slot, count]) => ({ provider: "proxy", model: "m", folderKey: "p", slot, tokens: flatTotals([count]) }));
   const { routes } = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
   assert.equal(routes?.find(({ id }) => id === "proxy")?.tokens.week.input, 6);
 });
 
 test("TP-20: task proxy periods use the rolling week without an effect on shares, calibration, pool or estimates", () => {
-  const taskRow = { model: "m", folderKey: "-work", slot: slotOf(START + SLOT_MS), tokens: totalsOf([100]) };
+  const taskRow = { model: "m", folderKey: "-work", slot: slotOf(START + SLOT_MS), tokens: flatTotals([100]) };
   const native = [{ ...taskRow, provider: "claude" }, { ...taskRow, provider: "codex" }];
   const proxy = ([[NOW - WEEK_MS, 1_000], [START - HOUR, 200], [START + SLOT_MS, 300]] as const).map(([at, count]) =>
-    ({ ...taskRow, slot: slotOf(at), tokens: totalsOf([count]), provider: "proxy" }));
+    ({ ...taskRow, slot: slotOf(at), tokens: flatTotals([count]), provider: "proxy" }));
   const samples: AnalysisInput["samples"] = (["claude", "codex"] as const).map((provider) => ({
     provider, window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 10,
   }));
@@ -1586,7 +1621,7 @@ test("TP-20: task proxy periods use the rolling week without an effect on shares
 test("TP-20: a frozen proxy task has period counts while its window stays and unknown counts after it is dropped", () => {
   const end = START - HOUR;
   const windows = [{ label: "A", start: end - HOUR, end, folderKeys: ["-work"], tags: {}, features: {} }];
-  const rows = [{ model: "m", folderKey: "-work", slot: slotOf(end - SLOT_MS), tokens: totalsOf([42]), provider: "proxy" }];
+  const rows = [{ model: "m", folderKey: "-work", slot: slotOf(end - SLOT_MS), tokens: flatTotals([42]), provider: "proxy" }];
   const entries = freezeDue({ windows, history: [], rows, nowMs: NOW });
   const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples: [], observations: [], collectState: "ok" });
   const input = { ...buildInput([], entries), analysis };
@@ -1606,8 +1641,64 @@ function emptyReport(dataDir: string): ReturnType<typeof countersOf> {
   const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
   assert.ok(collected.ok);
   return countersOf({ report: collected.value, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
-    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+    freeze: { frozen: 0, total: 0, history: [] }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
 }
+
+test("the saved price rule must match before either calibration is ready", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const calibration = { per_pct_weighted: 200, confidence: "low", intervals: 1, label: CALIBRATION_LABEL } as const;
+  const fixture = legacyStatusFixture();
+  const subscriptions = fixture.subscriptions.map((sub) => ({ ...sub, calibration }));
+  const save = (prices: unknown) => {
+    const saved = { ...fixture, prices, subscriptions };
+    writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report, stopped: null, data: saved }), { mode: 0o600 });
+    const read = readSnapshot(dataDir);
+    assert.ok(read.ok && read.value?.data);
+    return read.value.data;
+  };
+  const prices = { rule: 1, converted_tasks: 0 };
+  assert.equal(calibrationsOf(save(prices)).claude.ready, true);
+  for (const bad of [undefined, "new", [], { ...prices, rule: 0 }, { ...prices, rule: "1" }, { ...prices, converted_tasks: -1 }]) {
+    const data = save(bad);
+    assert.equal(data.prices, null);
+    assert.ok(Object.values(calibrationsOf(data)).every(({ ready }) => !ready));
+  }
+  const newer = { ...prices, rule: 2 };
+  const data = save(newer);
+  assert.deepEqual(data.prices, newer);
+  assert.ok(Object.values(calibrationsOf(data)).every(({ ready }) => !ready));
+});
+
+test("finished tasks keep their price marks through a read and refresh", (t) => {
+  const { dataDir } = makeSandbox(t);
+  const report = emptyReport(dataDir);
+  const [entry] = history([10]);
+  assert.ok(entry);
+  const cases = [
+    { label: "exact", models: { claude: new Map([["claude-opus-5-6", [10]]]) } },
+    { label: "nearest", models: { claude: new Map([["claude-opus-5-7", [10]]]) } },
+    { label: "other", models: { claude: new Map([["other", [10]]]) } },
+    { label: "empty", models: { claude: new Map() } },
+    { label: "rest", models: { claude: new Map([["claude-opus-5-6", [9]]]) } },
+    { label: "missing" },
+    { label: "converted", models_from: "days" as const },
+  ];
+  const built = buildStatus(buildInput([], cases.map((row) => ({ ...entry, ...row })))).data;
+  assert.ok(writeSnapshot(dataDir, { stopped: null, data: built, report }).ok);
+  const path = join(dataDir, STATUS_FILE);
+  const text = readFileSync(path, "utf8");
+  assert.deepEqual(asRow(asRow(JSON.parse(text))?.data)?.prices, { rule: 1, converted_tasks: 1 });
+  const marks = () => {
+    const read = readSnapshot(dataDir);
+    assert.ok(read.ok && read.value?.data);
+    return refreshShares(read.value.data, SEPARATE, NOW).tasks.map((task) => task.price_from);
+  };
+  assert.deepEqual(marks(), ["list", "guess", "guess", "guess", "guess", "guess", "days"]);
+
+  writeFileSync(path, text.replace('"price_from":"list",', "").replace('"price_from":"days"', '"price_from":"broken"'));
+  assert.deepEqual(marks(), [null, "guess", "guess", "guess", "guess", "guess", null]);
+});
 
 const CURSOR_COUNTERS = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
 
@@ -1622,7 +1713,7 @@ test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters",
   assert.ok(collected.ok);
   const report = { ...collected.value, cursorPortsCapped: 4, rows: { ...collected.value.rows, cursorEstimates: 2, cursorDayFull: 3 } };
   const counters = countersOf({ report, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
-    freeze: { frozen: 0, total: 0 }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
+    freeze: { frozen: 0, total: 0, history: [] }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
   assert.deepEqual(pickCursorCounters(counters), CURSOR_COUNTERS);
 });
 
@@ -1664,7 +1755,7 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const report = emptyReport(dataDir);
   const data = legacyStatusFixture();
   const expected = { made_new: 3, made_skipped: 2, made_folder_skipped: 8, made_store_refused: 1, made_incomplete: 9,
-    tasks_archive_refused: 1, repo_found: 4, repo_none: 5, repo_refused: 6, repo_skipped: 7 };
+    tasks_archive_refused: 1, tasks_unpriced: 8, repo_found: 4, repo_none: 5, repo_refused: 6, repo_skipped: 7 };
   const save = (saved: Record<string, unknown>) => {
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
@@ -1678,10 +1769,10 @@ test("the snapshot retains session task counters, defaults missing fields and re
   const legacy = save(old);
   assert.ok(legacy.ok);
   assert.partialDeepStrictEqual(legacy.value?.report, { made_new: 0, made_skipped: 0, made_folder_skipped: 0, made_store_refused: 0,
-    made_incomplete: 0, tasks_archive_refused: 0, repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 });
+    made_incomplete: 0, tasks_archive_refused: 0, tasks_unpriced: 0, repo_found: 0, repo_none: 0, repo_refused: 0, repo_skipped: 0 });
 
   for (const [key, value] of [["made_new", -1], ["made_skipped", "1"], ["made_folder_skipped", -1], ["made_store_refused", 0.5],
-    ["made_incomplete", -1], ["tasks_archive_refused", -1],
+    ["made_incomplete", -1], ["tasks_archive_refused", -1], ["tasks_unpriced", -1],
     ["repo_found", -1], ["repo_none", "1"], ["repo_refused", 0.5], ["repo_skipped", null]] as const) {
     const bad = save({ ...report, [key]: value });
     assert.equal(bad.ok ? null : bad.error.code, "store_corrupt", key);
@@ -1884,10 +1975,10 @@ test("TP-17 / TP-29: a family week adds quota and rolling weeks, and the model k
   const model = "m";
   const folderKey = "p";
   const rows = [
-    { model, folderKey, provider: "claude", slot: slotOf(START - HOUR), tokens: totalsOf([11]) },
-    { model, folderKey, provider: "proxy", slot: slotOf(START - HOUR), tokens: totalsOf([0, 0, 0, 0, 4]) },
-    { model, folderKey, provider: "proxy", slot: slotOf(NOW - 7 * 24 * HOUR), tokens: totalsOf([90]) },
-    { model, folderKey, provider: "claude", slot: slotOf(NOW), tokens: totalsOf([7]) },
+    { model, folderKey, provider: "claude", slot: slotOf(START - HOUR), tokens: flatTotals([11]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(START - HOUR), tokens: flatTotals([0, 0, 0, 0, 4]) },
+    { model, folderKey, provider: "proxy", slot: slotOf(NOW - 7 * 24 * HOUR), tokens: flatTotals([90]) },
+    { model, folderKey, provider: "claude", slot: slotOf(NOW), tokens: flatTotals([7]) },
   ];
   const built = buildUsage(rows, [{ provider: "claude", window: "week", resetsAt: WEEK_END, at: NOW, usedPercent: 5 }]);
   const read = refreshShares(JSON.parse(JSON.stringify(built)) as StatusData, SEPARATE, NOW);
@@ -1900,18 +1991,18 @@ test("TP-17 / TP-29: a family week adds quota and rolling weeks, and the model k
 
 test("TP-17: equal family weights choose the first route in the registry", () => {
   const rows = ["proxy", "codex", "claude", "ahead"].map((provider) => ({
-    provider, model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([2]),
+    provider, model: "shared", folderKey: "p", slot: slotOf(NOW), tokens: flatTotals([2]),
   }));
   assert.equal(buildUsage(rows).models[0]?.subscription, "claude");
 });
 
 test("TP-21: Codex log totals include the cache writes shown in subscriptions and models", () => {
-  const rows = [{ provider: "codex", model: "m", folderKey: "p", slot: slotOf(NOW), tokens: totalsOf([7, 2, 3, 5, 11]) }];
+  const rows = [{ provider: "codex", model: "m", folderKey: "p", slot: slotOf(NOW), tokens: flatTotals([7, 2, 3, 5, 11]) }];
   const { subscriptions, models } = overlay(buildUsage(rows), null);
   const tokens = subscriptions.find((sub) => sub.id === "codex")?.tokens;
   const model = models[0];
   for (const period of ["today", "week", "month"] as const) {
-    const expected = { ...RAW, weighted: 71 };
+    const expected = { ...RAW, weighted: 67.25 };
     assert.deepEqual(model?.[period], expected);
     assert.deepEqual(tokens?.[period], { ...expected, total: 28, source: "logs" });
     assert.equal(model?.routes?.["codex"]?.[period], 28);
@@ -2041,17 +2132,10 @@ test("a built self_check whose width is not finite keeps the other numbers, and 
   // Two ranges of 100 to 200 and three of 1e-300 to 1e10, every cost 150: all five are hits, the median of the
   // five ratios is infinite, and the two narrow ranges are the only useful ones.
   const entries = history([150, 150, 150, 150, 150]);
-  const lines = entries.map(
-    (_, i): EstimateLogLine => ({
-      at: SEP_1 + (2 + i) * DAY - HOUR,
-      key: `K${i}`,
-      basis: "wide",
-      basisName: "all",
-      features: [],
-      stage: null,
-      ...(i < 2 ? { low: 100, high: 200 } : { low: 1e-300, high: 1e10 }),
-    }),
-  );
+  const lines = entries.map((_, i) => ({
+    ...lineBefore(i, null),
+    ...(i < 2 ? { low: 100, high: 200 } : { low: 1e-300, high: 1e10 }),
+  }));
   const built = buildStatus(buildInput(lines, entries)).data;
   const check = built.self_check;
   assert.ok(check !== null, "the self_check is missing");
@@ -2179,12 +2263,13 @@ test("TP-43: a snapshot from an older build has no queue key and reads queue nul
   delete older["queue"];
   delete older["queue_by_source"];
   delete older["routes"];
+  delete older["prices"];
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
   assert.equal(read.queue, null);
   assert.deepEqual(read.queue_by_source, []);
   assert.deepEqual(Object.keys(read).slice(-3), ["pool", "queue", "queue_by_source"], "the queues come after the pool");
   assert.equal(read.tasks.length, 1);
-  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-4), ["pool", "queue", "queue_by_source", "routes"]);
+  assert.deepEqual(Object.keys(refreshShares(data([], []), SEPARATE, NOW)).slice(-5), ["pool", "queue", "queue_by_source", "routes", "prices"]);
 });
 
 // Open items for a built status: the key only.
@@ -2194,7 +2279,7 @@ function openItems(count: number): BuildInput["openItems"] {
 
 test("TP-43: a built status has the queue right after the pool: count of the open items, and no sums while the week is not known", () => {
   const built = buildStatus({ ...buildInput([], history([100, 200, 300])), openItems: openItems(2) }).data;
-  assert.deepEqual(Object.keys(built).slice(-5), ["pool", "queue", "queue_by_source", "codex_raw", "routes"]);
+  assert.deepEqual(Object.keys(built).slice(-6), ["pool", "queue", "queue_by_source", "codex_raw", "routes", "prices"]);
   assert.deepEqual(built.queue, { count: 2, ...NO_SUMS });
   assert.deepEqual(Object.keys(built.queue ?? {}), QUEUE_KEYS);
 });
@@ -2220,7 +2305,7 @@ test("each source queue equals the queue sum over the items of that source, in t
   // K0 to K5 are open windows with a cost so far. K5 has used more than any finished task.
   const spent = new Map(openItems.slice(0, 6).map(({ key }, i) => [key, 300 * (i + 1)]));
   const windows = openItems.slice(0, 6).map(({ key, ...item }) => ({ ...item, label: key, start: START, end: null, folderKeys: [key] }));
-  const rows = [...spent].map(([key, cost]) => ({ provider: "claude", model: "m", folderKey: key, slot: slotOf(START), tokens: totalsOf([cost]) }));
+  const rows = [...spent].map(([key, cost]) => ({ provider: "claude", model: "m", folderKey: key, slot: slotOf(START), tokens: flatTotals([cost]) }));
   const input = buildInput([], entries);
   const analysis = { ...input.analysis, subscriptions: input.analysis.subscriptions.map((sub) => ({ ...sub, calibration })) };
   const { queue, queue_by_source } = buildStatus({ ...input, analysis, openItems, usage: attribute(windows, rows, periodSlots(analysis)) }).data;
@@ -2248,6 +2333,7 @@ test("TP-63: a snapshot from before the change keeps its old fields through refr
   delete older["queue_by_source"];
   delete older["codex_raw"];
   delete older["routes"];
+  delete older["prices"];
 
   const read = refreshShares(older as unknown as StatusData, SEPARATE, NOW);
 
@@ -2363,7 +2449,7 @@ test("TP-98: five frozen relay tasks keep raw Kimi columns across a fresh histor
   }
   const estimates = buildStatus({ ...buildInput([], loaded.value.entries), openItems: [{ key: "next", tags: {}, features: {} }] }).data;
   assert.partialDeepStrictEqual(estimates.provider_estimates?.find(({ subscription }) => subscription === "kimi"), {
-    basis: "tokens", typical: totalsOf([3, 2, 3, 4, 5]).weighted, n: 5,
+    basis: "tokens", typical: flatTotals([3, 2, 3, 4, 5]).weighted, n: 5,
   });
   const body = readFileSync(path, "utf8");
   writeFileSync(path, body.replace('"kimi":[1,2,3,4,5]', '"kimi":[-1,2,3,4,5]'));

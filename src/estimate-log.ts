@@ -141,6 +141,10 @@ function lineWithBasis(head: LineHead, basis: unknown, low: unknown, high: unkno
   return { ...head, basis, ...range, typical };
 }
 
+function isEstimatorVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
 // A trust boundary: the file is private to this user, but a line is checked as
 // if it were not. A line that is not valid reads as null.
 export function parseLogLine(text: string, nowMs: number): EstimateLogLine | null {
@@ -155,7 +159,7 @@ export function parseLogLine(text: string, nowMs: number): EstimateLogLine | nul
   const basisProject = labelOfRow(row, "basis_project");
   if (features === null || stage === undefined || basisProject === undefined) return null;
   const estimator = Object.hasOwn(row, "estimator") ? row["estimator"] : null;
-  if (estimator !== null && !(typeof estimator === "number" && Number.isSafeInteger(estimator) && estimator >= 1)) return null;
+  if (estimator !== null && !isEstimatorVersion(estimator)) return null;
   const typical = Object.hasOwn(row, "typical") ? row["typical"] : null;
   return lineWithBasis({ at, key, basisName, features, stage, basisProject, estimator }, basis, low, high, typical);
 }
@@ -321,6 +325,8 @@ export interface Prediction {
 export interface ProviderLogLine extends Prediction {
   readonly at: number;
   readonly key: string;
+  // Only Codex writes a version. An old Codex line has no version field.
+  readonly estimator?: number;
 }
 
 // Only fixed providers, units and basis names pass. Percent costs can be zero.
@@ -347,7 +353,10 @@ function parseProviderLine(text: string, nowMs: number): ProviderLogLine | null 
   const prediction = predictionOf(row);
   if (typeof at !== "number" || !Number.isSafeInteger(at) || !(at >= EARLIEST_TIME_MS && at <= nowMs + FUTURE_SLACK_MS) ||
     !isLabel(key) || prediction === null || prediction.subscription === "claude") return null;
-  return { at, key, ...prediction };
+  const line = { at, key, ...prediction };
+  if (prediction.subscription !== "codex" || !Object.hasOwn(row, "estimator")) return line;
+  const estimator = row["estimator"];
+  return isEstimatorVersion(estimator) ? { ...line, estimator } : null;
 }
 
 export function readProviderEstimateLog(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): EstimateLogRead<ProviderLogLine> {
@@ -357,12 +366,13 @@ export function readProviderEstimateLog(dataDir: string, nowMs: number, deps: Fs
 export function appendProviderEstimateLines(dataDir: string, lines: readonly ProviderLogLine[], access: MonthAccess,
   deps: FsDeps = defaultDeps()): AppendReport {
   const counts = { appended: 0, full: 0, failed: 0 };
-  for (const { at, key, subscription, unit, basis, low, typical, high } of lines) {
+  for (const { at, key, subscription, unit, basis, low, typical, high, estimator } of lines) {
     const month = utcMonthOf(at);
     const file = month === null ? null : providerFileOf(month);
-    const text = JSON.stringify({ at, key, subscription, unit, basis, low, typical, high });
+    const text = JSON.stringify({ at, key, subscription, unit, basis, low, typical, high, estimator });
     const back = parseProviderLine(text, deps.nowMs());
-    if (file === null || !PROVIDER_FILE_NAME.test(file) || back === null || back.low !== low || back.high !== high || back.typical !== typical) {
+    if (file === null || !PROVIDER_FILE_NAME.test(file) || back === null ||
+      back.low !== low || back.high !== high || back.typical !== typical || back.estimator !== estimator) {
       counts.failed += 1;
     } else {
       counts[appendMonth(dataDir, file, providerFileOf, text, access, deps)] += 1;

@@ -11,7 +11,7 @@ import "./isolate.ts";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { CALIBRATION_LABEL, type Calibration, NOT_READY_LABEL, totalsOf } from "../src/analysis.ts";
+import { CALIBRATION_LABEL, type Calibration, NOT_READY_LABEL } from "../src/analysis.ts";
 import {
   BASIS_ALL,
   BASIS_NONE,
@@ -74,6 +74,7 @@ import {
   walkForward,
   weightedPoint,
 } from "../src/estimator.ts";
+import { costOf, flatTotals } from "../src/prices.ts";
 
 test("TP-101: the own project tag takes precedence over the own repo tag", () => {
   assert.equal(projectOf({ project: "alpha" }), "alpha");
@@ -137,7 +138,7 @@ function taskFrom(columns: readonly number[], type: string | null, features: Rec
   return {
     tags: type === null ? {} : { type },
     features,
-    totals: { claude: totalsOf(columns), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: flatTotals(columns), codex: flatTotals([0, 0, 0, 0, 0]) },
   };
 }
 
@@ -1647,7 +1648,7 @@ function staged(key: string, stage: string, features: Record<string, number> = {
 }
 
 function finishedTask(label: string, start: number, end: number, weighted: number): FinishedTask {
-  return { label, start, end, totals: { claude: totalsOf([weighted, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) } };
+  return { label, start, end, totals: { claude: flatTotals([weighted, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) } };
 }
 
 // The estimate that the log line of a key would come from.
@@ -1684,12 +1685,12 @@ test("TP-18: absent, null and explicit version 1 count as one basis until the ve
   assert.deepEqual(settledLines([...old, ...fresh]), [legacy, ...fresh]);
 });
 
-test("version four replaces a version three basis once and ignores later numeric changes", () => {
+test("version five replaces a version four basis once and ignores later numeric changes", () => {
   const entries = [item("A", null)];
-  const old = [{ ...logged("A", day(1)), estimator: 3, basisProject: null }];
+  const old = [{ ...logged("A", day(1)), estimator: 4, basisProject: null }];
   const estimates = [estimateOf("A", "all")];
   const first = newLogLines(entries, estimates, old, LOG_NOW);
-  assert.deepEqual(first.map((line) => line.estimator), [4]);
+  assert.deepEqual(first.map((line) => line.estimator), [5]);
   for (let pass = 1; pass <= 10; pass++) {
     const factor = 1 + pass / 10;
     const moved = [estimateOf("A", "all", 100 * factor, 400 * factor)];
@@ -1857,6 +1858,26 @@ function checkedTasks(costs: readonly number[], range: readonly [number, number]
   const tasks = costs.map((cost, i) => finishedTask(`K${i}`, day(2 + i), day(3 + i), cost));
   return { lines, tasks };
 }
+
+test("the Claude check excludes old units at the top level, by stage and by project", () => {
+  const { lines, tasks } = checkedTasks([200, 200, 200, 200, 200]);
+  const old = lines.flatMap((line) => [
+    { ...line, estimator: 4, stage: "plan" },
+    { ...line, estimator: null, stage: "issue" },
+  ]);
+  const check = selfCheck(old, tasks.map((task) => ({ ...task, tags: { project: "alpha" } })));
+  assert.deepEqual([check.scored, check.stages.size, check.projects.size], [0, 0, 0]);
+});
+
+test("a price correction can move finished costs out of their first ranges", () => {
+  const { lines, tasks } = checkedTasks([200, 200, 200, 200, 200]);
+  const input = [200, 0, 0, 0, 0];
+  const weighted = costOf("claude", input, new Map([["claude-haiku-5-5", input]]));
+  const corrected = tasks.map((task) => ({ ...task, totals: { ...task.totals, claude: { ...task.totals.claude, weighted } } }));
+  const first = lines.map((line) => ({ ...line, estimator: 5 }));
+  assert.equal(selfCheck(first, tasks).hitRate, 1);
+  assert.equal(selfCheck(first, corrected).hitRate, 0);
+});
 
 test("TP-28: four scored tasks give nulls and five scored tasks give the hit rate and the error factor", () => {
   // Range 100 to 400 has the middle 200. The factors are 1, 4, 4, 2 and 2, so the median is 2.
@@ -2435,6 +2456,20 @@ test("TP-64: the keep time is the time of the oldest line linked to the thirty m
   assert.equal(keepMonthOf(replaced, tasks), "2026-10");
 });
 
+test("the keep rule uses only lines in the new unit for open items and windows that are not frozen", () => {
+  const { lines, tasks } = thirtyTasks();
+  const july = Date.UTC(2026, 6, 15);
+  const august = Date.UTC(2026, 7, 15);
+  const september = Date.UTC(2026, 8, 15);
+  const mixed = [
+    ...lines, logged("OPEN", july, [100, 400], { estimator: 5 }), logged("OPEN", september, [100, 400], { estimator: 4 }),
+    logged("ENDED", august, [100, 400], { estimator: 5 }), logged("ENDED", september, [100, 400], { estimator: 4 }),
+  ];
+  const windows = [{ label: "ENDED", start: september, end: september + DAY_MS }];
+  assert.equal(keepTime({ lines: mixed, damaged: false, finished: tasks, openKeys: ["OPEN"], windows }), july);
+  assert.equal(keepTime({ lines: mixed, damaged: false, finished: tasks, openKeys: [], windows }), august);
+});
+
 test("TP-64: a finished task outside the thirty most recent keeps no month", () => {
   const { lines, tasks } = thirtyTasks();
   const oldest = finishedTask("OLD", Date.UTC(2026, 9, 1), Date.UTC(2026, 9, 2), 200);
@@ -2946,7 +2981,7 @@ test("a repo outside the project cap can shift, but keeps the shared range if th
 
   // A factor of two can overflow the percent or raw high end even if the weighted high end fits.
   const cacheReads = finite.map((entry) => ({ ...entry, totals: {
-    ...entry.totals, claude: totalsOf([0, 0, 0, entry.totals.claude.weighted * 10, 0]),
+    ...entry.totals, claude: flatTotals([0, 0, 0, entry.totals.claude.weighted * 10, 0]),
   } }));
   const cases = [
     [historyAt(1e307), PER_PCT, "weightedHigh"],

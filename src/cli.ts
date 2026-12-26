@@ -63,7 +63,7 @@ import {
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
-import { NO_ROUTE_TIMES } from "./days.ts";
+import { NO_ROUTE_TIMES, localDateOf } from "./days.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -87,6 +87,7 @@ import { judgeProvider, readLimitsState, readProviderLimits } from "./limits-sto
 import { loadMadeRecords, madeWindows, sessionWindows } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { poolFromEnv } from "./pool.ts";
+import { PRICE_RULE } from "./prices.ts";
 import { otherEstimates, readTaskSamples, taskEstimateContext } from "./provider-estimates.ts";
 import { type LatestQuotas, type QuotaWriteReport, readLatestQuota, readLatestQuotas, storeCodexQuota } from "./quota.ts";
 import { recordMain } from "./record.ts";
@@ -97,6 +98,7 @@ import { statuslineMain } from "./statusline.ts";
 import {
   type BuiltStatus,
   type Counters,
+  type PricesJson,
   type Snapshot,
   type StatusData,
   type StatusOutputData,
@@ -108,6 +110,7 @@ import {
   fitModelRows,
   overlayCodexAccount,
   overlayLatestQuota,
+  pricesJson,
   progressPercent,
   readSnapshot,
   withTopModels,
@@ -119,6 +122,7 @@ import {
   type StoreError,
   crossDayClaudeKeys,
   fileKeyOf,
+  horizonStartMs,
   loadDayRows,
   openVersioned,
   readJson,
@@ -410,7 +414,8 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     if (minAgeMs !== null) {
       const current = readSnapshot(dataDir, deps);
       if (!current.ok && current.error.code !== "store_corrupt") return fail(current.error.code);
-      const last = current.ok ? current.value?.data?.collect : undefined;
+      const data = current.ok ? current.value?.data : null;
+      const last = data?.prices?.rule === PRICE_RULE ? data.collect : undefined;
       const now = deps.nowMs();
       if (last !== undefined && (last.state === "ok" || last.state === "counting") &&
           Number.isSafeInteger(last.at) && last.at >= EARLIEST_TIME_MS && last.at <= now && now - last.at <= minAgeMs) {
@@ -465,7 +470,8 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   if (!published.ok) return published;
   return ok({
     ...update.value.built.data.collect,
-    ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null, archiveNote(history.value)),
+    ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null,
+      archiveNote(history.value), update.value.conversionNote ?? null, update.value.conversionWaitNote),
     counters: update.value.counters,
     ...published.value,
     days_backfill: scanned.value.backfill,
@@ -490,6 +496,14 @@ function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> 
   return folders;
 }
 
+function conversionWaitNote(count: number, report: CollectReport): string | null {
+  if (count === 0) return null;
+  const tasks = count === 1 ? "1 old task still needs" : `${count} old tasks still need`;
+  if (report.backlogBytes > 0) return `${tasks} a price update because log files are still in the queue.`;
+  if (report.made?.logsUnavailable) return `${tasks} a price update because tokenmeter could not read all Claude and Codex log files.`;
+  return `${tasks} a price update because the Claude and Codex log listing did not finish.`;
+}
+
 function buildPublication(
   ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, scanMs, nowMs }: PublicationInput,
 ): Result<Publication, ErrorRecord> {
@@ -506,8 +520,12 @@ function buildPublication(
   const madeCanFreeze = saved?.state === "ready" && report.made?.backlogBytes === 0;
   const madeIncomplete = madeCanFreeze && report.made?.complete === false;
   const canFreeze = madeIds === null ? complete : madeCanFreeze;
+  // Collect flushes the one-time Claude and Codex backfill before this call, even if it was cut.
+  const convert = complete && !report.sessionListingIncomplete && report.made?.logsUnavailable !== true;
   const frozen = freezeTasks(dataDir, scanMs, canFreeze, deps, {
-    lock, extraWindows, attributionOnly, madeIncomplete, preloaded: { windows: tasks, history, rows: rows.value },
+    lock, conversionZone: zone, ...(convert ? {} : { conversionBefore: localDateOf(zone, horizonStartMs(scanMs)) }),
+    extraWindows, attributionOnly, madeIncomplete,
+    preloaded: { windows: tasks, history, rows: rows.value },
   });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
 
@@ -541,7 +559,10 @@ function buildPublication(
   const counters = countersOf({ report, quota, freeze: frozen.value, featuresRefused, estimateLog: log,
     madeWindowsSkipped: made.skipped, madeReadRefused: saved?.state === "refused",
     madeIncomplete: madeIncomplete ? frozen.value.frozen : 0, archiveRefused: history.archiveError !== null });
-  return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks });
+  const { conversionNote } = frozen.value;
+  return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks,
+    conversionWaitNote: conversionWaitNote(frozen.value.conversionWaiting ?? 0, report),
+    ...(conversionNote === undefined ? {} : { conversionNote }) });
 }
 
 // What the estimate log did in a collect: lines written, lines refused at the
@@ -581,6 +602,8 @@ function updateEstimateLog(dataDir: string, { lines, read, keepAtMs }: EstimateL
 interface Publication {
   readonly built: BuiltStatus;
   readonly counters: Counters;
+  readonly conversionNote?: string;
+  readonly conversionWaitNote: string | null;
   // The read of the estimate log that the status was built with.
   readonly log: EstimateLogRead;
   readonly providerLog: EstimateLogRead<ProviderLogLine>;
@@ -674,7 +697,8 @@ function weekStartOf(ctx: Ctx): Result<Weekday, ErrorRecord> {
 // A days fault leaves the rest of the status and usage output available.
 type DaysFault = Exclude<StoreError["code"], "internal_error">;
 
-type StatusWithRolling = StatusData & {
+type StatusWithRolling = Omit<StatusData, "prices"> & {
+  readonly prices: PricesJson;
   readonly rolling: RollingJson | null;
   readonly rolling_error: DaysFault | null;
   readonly limits: readonly LimitJson[];
@@ -725,7 +749,8 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot, devinUnread }) : null;
   const devin = { root: devinRoot, times: rows.ok ? rows.value.timesOf("devin", nowMs) : NO_ROUTE_TIMES };
   const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devin });
-  const shaped = { ...shape(data), rolling, rolling_error, limits };
+  const prices = pricesJson(data);
+  const shaped = { ...shape(data), rolling, rolling_error, limits, prices };
   const room = statusRowsBudget(shaped);
   const frame = rows.ok ? PERIODS_FRAME_BYTES : NULL_PERIODS_BYTES;
   if (room < frame) return fail("internal_error");
@@ -744,7 +769,10 @@ function usageCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 // The tasks of the snapshot use the latest week percents, as in `status`.
 function tasksCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const current = currentStatus(ctx);
-  return current.ok ? ok({ tasks: current.value.data.tasks }) : current;
+  if (!current.ok) return current;
+  const { data } = current.value;
+  const { unlisted: _unlisted, ...prices } = pricesJson(data);
+  return ok({ tasks: data.tasks, prices });
 }
 
 async function tasksSyncCommand(ctx: Ctx, source?: string): Promise<Result<unknown, ErrorRecord>> {

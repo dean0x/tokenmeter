@@ -89,7 +89,7 @@ function totals(part: Partial<TokenRecord>, weighted: number): TokenTotals {
 
 function row(
   ms: number,
-  provider: Provider,
+  provider: string,
   model: string,
   part: Partial<TokenRecord>,
   folderKey = "proj",
@@ -371,14 +371,37 @@ const SPLIT_ROWS: readonly BucketRow[] = [
 test("tokens split by period and subscription with five columns and the weighted value", () => {
   const analysis = run({ rows: SPLIT_ROWS, samples: [sample("claude", utc("2026-11-05T09:00:00Z"), 40)] });
   const claude = sub(analysis, "claude");
-  // 1 h cache write has weight 2, 5 min 1.25, cache read 0.1, output 5.
-  assert.deepEqual(claude.tokens.today, totals({ input: 101, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 371));
-  assert.deepEqual(claude.tokens.week, totals({ input: 113, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 23 }, 398));
-  assert.deepEqual(claude.tokens.month, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 23 }, 393));
+  // The unlisted names use their route references. Both cache read rates are 0.05.
+  assert.deepEqual(claude.tokens.today, totals({ input: 101, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 321));
+  assert.deepEqual(claude.tokens.week, totals({ input: 113, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 23 }, 348));
+  assert.deepEqual(claude.tokens.month, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 23 }, 343));
   const codex = sub(analysis, "codex");
-  assert.deepEqual(codex.tokens.today, totals({ input: 50, cacheRead: 500, output: 5 }, 125));
-  assert.deepEqual(codex.tokens.week, totals({ input: 59, cacheRead: 500, output: 5 }, 134));
-  assert.deepEqual(codex.tokens.month, totals({ input: 50, cacheRead: 500, output: 5 }, 125));
+  assert.deepEqual(codex.tokens.today, totals({ input: 50, cacheRead: 500, output: 5 }, 100));
+  assert.deepEqual(codex.tokens.week, totals({ input: 59, cacheRead: 500, output: 5 }, 109));
+  assert.deepEqual(codex.tokens.month, totals({ input: 50, cacheRead: 500, output: 5 }, 100));
+});
+
+test("calibration and subscription periods use the list price of each family", () => {
+  const at = START + HOUR_MS;
+  const rows = [row(at, "claude", "claude-fable-5-2", { input: 100, cacheRead: 200, output: 10 }),
+    row(at, "claude", "claude-opus-5-6", { input: 100, cacheRead: 200, output: 10 }),
+    row(at, "claude", "claude-haiku-5-5", { input: 100, cacheRead: 200, output: 10 })];
+  const claude = sub(run({ rows, samples: [sample("claude", at + HOUR_MS, 5)] }), "claude");
+  // Fable 310, Opus 160, Haiku 4.25. The sample covers 5 percent of the week.
+  assert.deepEqual(claude.tokens.week, totals({ input: 300, cacheRead: 600, output: 30 }, 474.25));
+  near(readyOf(claude.calibration).perPctWeighted * 100, 9485);
+});
+
+test("one family uses the list price on its own route and flat weights on Proxy", () => {
+  const at = NOW - HOUR_MS;
+  const rows = [row(at, "claude", "vendor/claude-fable-5-2-20261225", { input: 75 }),
+    row(at, "proxy", "claude-fable-5-2", { input: 100 }),
+    row(at, "claude", "claude-opus-5-6", { input: 230 })];
+  const [fable] = run({ rows }).models;
+  assert.equal(fable?.name, "claude-fable-5-2");
+  assert.equal(fable.route, "claude");
+  assert.equal(fable.tokens.week.weighted, 250);
+  assert.equal(fable.routes.get("proxy")?.week.weighted, 100);
 });
 
 test("a 1 hour cache write counts with weight 2", () => {
@@ -393,10 +416,10 @@ test("tokens split by model, with folders merged and the models sorted by the we
     [["claude", "opus"], ["codex", "gpt-5"], ["claude", "sonnet"]],
   );
   const [opus, gpt, sonnet] = analysis.models;
-  assert.deepEqual(opus?.tokens.today, totals({ input: 101, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 371));
-  assert.deepEqual(opus?.tokens.week, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 378));
-  assert.deepEqual(opus?.tokens.month, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 378));
-  assert.deepEqual(gpt?.tokens.week, totals({ input: 59, cacheRead: 500, output: 5 }, 134));
+  assert.deepEqual(opus?.tokens.today, totals({ input: 101, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 321));
+  assert.deepEqual(opus?.tokens.week, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 328));
+  assert.deepEqual(opus?.tokens.month, totals({ input: 108, cacheWrite5m: 40, cacheWrite1h: 10, cacheRead: 1000, output: 20 }, 328));
+  assert.deepEqual(gpt?.tokens.week, totals({ input: 59, cacheRead: 500, output: 5 }, 109));
   assert.deepEqual(sonnet?.tokens.today, totals({}, 0));
   assert.deepEqual(sonnet?.tokens.week, totals({ input: 5, output: 3 }, 20));
   assert.deepEqual(sonnet?.tokens.month, totals({ output: 3 }, 15));

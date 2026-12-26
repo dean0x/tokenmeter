@@ -3,7 +3,8 @@
 //   windows.json   { version, windows: [{label, start, end, folderKeys, tags, features, source?}],
 //                    open: [{key, tags, features, source?}] }
 //   tasks.jsonl    one line for each frozen task:
-//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5], features}
+//                  {version, label, tags, start, end, shared, claude: [5], codex: [5], proxy: [5],
+//                   kimi?: [5], features, models?, models_from?}
 //   tasks-archive.jsonl    older frozen tasks, in the same line format
 //
 // The history is the newest tasks of tasks.jsonl and the archive together. A task
@@ -34,6 +35,7 @@
 import type { Stats } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import {
+  DAYS_MAX_MODELS,
   EARLIEST_TIME_MS,
   type ErrorRecord,
   MADE_INCOMPLETE_WAIT_MS,
@@ -59,6 +61,7 @@ import {
   compareText,
   err,
   errorRecord,
+  familyOf,
   folderKey,
   isFeatureName,
   isLabel,
@@ -69,6 +72,7 @@ import {
   parseJson,
   rawTokens,
   sanitizeFeature,
+  sanitizeModel,
   sanitizeTime,
   transcriptIds,
   windowId,
@@ -84,12 +88,17 @@ import {
   addColumns,
   loadBucketRows,
   newColumns,
-  totalsOf,
   within,
 } from "./analysis.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { type CollectError, refreshCollectLock, withCollectLock } from "./collect.ts";
-import { type FsDeps, type Lock, defaultDeps, fsyncDir, lstatEntry, removeFile, renameFile, safeRead, stageAtomic, writeAtomic } from "./fsafe.ts";
+import { TASK_PRICE_ROUTES, needsDayMix, taskDayBounds, taskDayMix } from "./convert-tasks.ts";
+import {
+  type FsDeps, type Lock, defaultDeps, fsyncDir, isOwnPrivateFile, linkFileExclusive, lstatEntry,
+  removeFile, renameFile, safeReadBytes, stageAtomic, writeAtomic,
+} from "./fsafe.ts";
+import type { Zone } from "./periods.ts";
+import { costOf, costOfFamily, flatTotals, isPriceRoute, type PriceRoute, tokensFromColumns } from "./prices.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
 import {
   DAY_MS,
@@ -100,6 +109,7 @@ import {
   horizonStartMs,
   isCount,
   isSubscriptionRoute,
+  loadDayRows,
   openVersioned,
   readJson,
 } from "./store.ts";
@@ -190,6 +200,9 @@ export interface StoredTasks {
 
 export type SubscriptionTotals = Readonly<Record<Provider, TokenTotals>>;
 
+type ModelColumns = ReadonlyMap<string, readonly number[]>;
+export type TaskModels = Readonly<Partial<Record<PriceRoute, ModelColumns>>>;
+
 // Weighted tokens inside today, the week and the month.
 export type PeriodWeighted = Readonly<Record<PeriodName, number>>;
 
@@ -203,6 +216,7 @@ interface RouteUsage {
 export interface WindowUsage {
   readonly window: TaskWindow;
   readonly totals: SubscriptionTotals;
+  readonly models?: TaskModels;
   // The weighted tokens of the window inside each period, split like `totals`.
   readonly periods: SubscriptionPeriods;
   /** Proxy use is measured apart from the quota and estimate inputs. */
@@ -221,6 +235,8 @@ export interface TaskEntry {
   readonly totals: SubscriptionTotals;
   readonly routes: { readonly proxy: TokenTotals; readonly kimi?: TokenTotals };
   readonly features: Features;
+  readonly models?: TaskModels;
+  readonly models_from?: "days";
 }
 
 // One history file with all its lines, in the order of the file.
@@ -262,6 +278,9 @@ export interface FreezeReport {
 
 export interface FreezeOptions {
   readonly lock?: Lock;
+  readonly conversionZone?: Zone;
+  // An incomplete scan permits conversion only before this local day.
+  readonly conversionBefore?: string;
   readonly extraWindows?: readonly TaskWindow[];
   // These windows still split rows but cannot freeze again.
   readonly attributionOnly?: ReadonlySet<TaskWindow>;
@@ -276,6 +295,8 @@ export interface FreezeOptions {
 
 export interface FreezeResult extends FreezeReport {
   readonly history: readonly TaskEntry[];
+  readonly conversionNote?: string;
+  readonly conversionWaiting?: number;
   // Refusals in the files that the pass did not write.
   readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
@@ -615,8 +636,11 @@ function columnsOf(totals: TokenRecord): number[] {
   return TOKEN_BUCKETS.map((bucket) => totals[bucket]);
 }
 
-function entryLine(entry: TaskEntry): string {
-  return JSON.stringify({
+// Include the newline in the budget for each archive line.
+const TASK_LINE_MAX_BYTES = Math.floor(FILE_CAPS.tasksArchive / TASK_HISTORY_TOTAL_MAX);
+
+function entryBody(entry: TaskEntry) {
+  return {
     version: STORE_VERSION,
     label: entry.label,
     tags: entry.tags,
@@ -628,16 +652,120 @@ function entryLine(entry: TaskEntry): string {
     proxy: columnsOf(entry.routes.proxy),
     ...(entry.routes.kimi === undefined ? {} : { kimi: columnsOf(entry.routes.kimi) }),
     features: entry.features,
-  });
+  };
 }
 
-function parseColumns(value: unknown): TokenTotals | null {
-  const columns = Array.isArray(value) ? (value as unknown[]) : null;
-  const valid = columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount);
-  return valid ? totalsOf(columns as number[]) : null;
+function encodeEntry(entry: TaskEntry): string {
+  const { models, models_from } = entry;
+  const body = entryBody(entry);
+  const source = models_from === undefined ? {} : { models_from };
+  if (models === undefined) return JSON.stringify({ ...body, ...source });
+  const saved: Partial<Record<PriceRoute, Record<string, readonly number[]>>> = {};
+  for (const route of TASK_PRICE_ROUTES) {
+    const rows = models[route];
+    if (rows === undefined) continue;
+    const fields: Record<string, readonly number[]> = Object.create(null);
+    for (const [name, columns] of rows) fields[name] = columns;
+    saved[route] = fields;
+  }
+  return JSON.stringify({ ...body, models: saved, ...source });
 }
 
-const ZERO_TOTALS = totalsOf([]);
+function pricedTotals(route: PriceRoute, columns: readonly number[], models?: ModelColumns): TokenTotals {
+  return { ...tokensFromColumns(columns), weighted: costOf(route, columns, models) };
+}
+
+// Fit the saved rows first. Both the freeze and the next read use that same mix.
+export function withTaskModels(entry: TaskEntry, models: TaskModels, modelsFrom = entry.models_from): TaskEntry {
+  return fitTaskModels(entry, models, modelsFrom).entry;
+}
+
+function fitTaskModels(entry: TaskEntry, models: TaskModels, modelsFrom: TaskEntry["models_from"]) {
+  const kept: Partial<Record<PriceRoute, Map<string, readonly number[]>>> = {};
+  const ranked: Array<{ target: Map<string, readonly number[]>; name: string; columns: readonly number[]; cost: number }> = [];
+  for (const route of TASK_PRICE_ROUTES) {
+    const rows = models[route];
+    if (rows === undefined) continue;
+    const target = new Map<string, readonly number[]>();
+    kept[route] = target;
+    for (const [name, columns] of rows) {
+      if (name !== "other") ranked.push({ target, name, columns, cost: costOfFamily(route, name, columns) });
+    }
+  }
+  ranked.sort((a, b) => b.cost - a.cost || compareText(a.name, b.name));
+  const fitted = { ...entry, models: kept, ...(modelsFrom === undefined ? {} : { models_from: modelsFrom }) };
+  // Try the whole mix first, but do not encode a wide mix just to cut it.
+  let line: string | null = null;
+  if (ranked.length <= DAYS_MAX_MODELS) {
+    for (const { target, name, columns } of ranked) target.set(name, columns);
+    line = encodeEntry(fitted);
+    if (Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES) {
+      for (const target of Object.values(kept)) target.clear();
+      line = null;
+    }
+  }
+  if (line === null) {
+    let room = TASK_LINE_MAX_BYTES - 1 - Buffer.byteLength(encodeEntry(fitted));
+    for (const { target, name, columns } of ranked) {
+      // The pair uses the same bytes as the field, plus two brackets.
+      const bytes = Buffer.byteLength(JSON.stringify([name, columns])) - 2 + (target.size === 0 ? 0 : 1);
+      if (bytes > room) break;
+      target.set(name, columns);
+      room -= bytes;
+    }
+    line = encodeEntry(fitted);
+    if (Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES) line = null;
+  }
+  const claude = pricedTotals("claude", columnsOf(entry.totals.claude), kept.claude);
+  const codex = pricedTotals("codex", columnsOf(entry.totals.codex), kept.codex);
+  return { entry: { ...fitted, totals: { claude, codex } }, line };
+}
+
+function entryLine(entry: TaskEntry): string {
+  const line = encodeEntry(entry);
+  // A hand-written line can grow when missing base fields are added.
+  return entry.models !== undefined && Buffer.byteLength(line) + 1 > TASK_LINE_MAX_BYTES
+    ? encodeEntry(withTaskModels(entry, entry.models)) : line;
+}
+
+function parseColumns(value: unknown): readonly number[] | null {
+  const columns: readonly unknown[] | null = Array.isArray(value) ? value : null;
+  return columns !== null && columns.length === TOKEN_BUCKETS.length && columns.every(isCount) ? columns : null;
+}
+
+function checkedModelRows(rows: Iterable<readonly [string, unknown]>, total: readonly number[]): ModelColumns | undefined {
+  const rest = [...total];
+  const parsed = new Map<string, readonly number[]>();
+  for (const [name, rawColumns] of rows) {
+    if (name === "other" || name !== sanitizeModel(name) || name !== name.toLowerCase() || name.includes("/")) return undefined;
+    const columns = parseColumns(rawColumns);
+    if (columns === null || !columns.some((count) => count > 0)) return undefined;
+    for (let i = 0; i < columns.length; i += 1) {
+      const left = (rest[i] ?? 0) - columns[i]!;
+      if (left < 0) return undefined;
+      rest[i] = left;
+    }
+    parsed.set(name, columns);
+  }
+  return parsed;
+}
+
+function parseModels(value: unknown, totals: Readonly<Record<PriceRoute, readonly number[]>>): TaskModels | undefined {
+  const body = asRow(value);
+  if (body === null) return undefined;
+  const models: Partial<Record<PriceRoute, ModelColumns>> = {};
+  for (const [route, rawRows] of Object.entries(body)) {
+    if (!isPriceRoute(route)) return undefined;
+    const rows = asRow(rawRows);
+    if (rows === null) return undefined;
+    const parsed = checkedModelRows(Object.entries(rows), totals[route]);
+    if (parsed === undefined) return undefined;
+    models[route] = parsed;
+  }
+  return models;
+}
+
+const ZERO_TOTALS: TokenTotals = { ...tokensFromColumns([]), weighted: 0 };
 
 // A line holds raw columns only. The weighted value is worked out from them, so
 // a change of the weights cannot leave an old value in the history.
@@ -651,7 +779,7 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
   const features = parseFeatures(body.value["features"]);
   const claude = parseColumns(body.value["claude"]);
   const codex = parseColumns(body.value["codex"]);
-  const proxy = body.value["proxy"] === undefined ? ZERO_TOTALS : parseColumns(body.value["proxy"]);
+  const proxy = body.value["proxy"] === undefined ? [] : parseColumns(body.value["proxy"]);
   const kimi = body.value["kimi"] === undefined ? undefined : parseColumns(body.value["kimi"]);
   const valid =
     isLabel(label) &&
@@ -664,14 +792,22 @@ function parseEntryLine(file: string, line: string): Result<Parsed<TaskEntry>, S
     codex !== null &&
     proxy !== null && kimi !== null;
   if (!valid) return failure("store_corrupt", file);
+  const models = Object.hasOwn(body.value, "models") && Buffer.byteLength(line) + 1 <= TASK_LINE_MAX_BYTES
+    ? parseModels(body.value["models"], { claude, codex }) : undefined;
+  const totals = { claude: pricedTotals("claude", claude, models?.claude), codex: pricedTotals("codex", codex, models?.codex) };
   return ok({
-    item: { label, tags, start, end, shared, totals: { claude, codex }, routes: { proxy, ...(kimi === undefined ? {} : { kimi }) }, features: features.item },
+    item: { label, tags, start, end, shared, totals, features: features.item,
+      routes: { proxy: flatTotals(proxy), ...(kimi === undefined ? {} : { kimi: flatTotals(kimi) }) },
+      ...(models === undefined ? {} : { models }),
+      // An unknown source cannot make the rows exact.
+      ...(Object.hasOwn(body.value, "models_from") ? { models_from: "days" } : {}),
+    },
     featuresRefused: features.featuresRefused,
   });
 }
 
 interface HistorySource {
-  readonly name: string;
+  readonly name: keyof HistoryIdentities;
   readonly maxBytes: number;
   readonly maxLines: number;
 }
@@ -687,22 +823,28 @@ function historyIdentity(path: string): HistoryIdentity {
   return { dev, ino, size, mtimeMs };
 }
 
-function sameHistoryIdentity(path: string, expected: HistoryIdentity): boolean {
-  const current = historyIdentity(path);
+function sameIdentity(current: HistoryIdentity, expected: HistoryIdentity): boolean {
   if (expected === "missing") return current === "missing";
   return typeof expected === "object" && typeof current === "object" &&
     current.dev === expected.dev && current.ino === expected.ino &&
     current.size === expected.size && current.mtimeMs === expected.mtimeMs;
 }
 
+function sameHistoryIdentity(path: string, expected: HistoryIdentity): boolean {
+  return sameIdentity(historyIdentity(path), expected);
+}
+
 function readHistoryFile(
   path: string, { name, maxBytes, maxLines }: HistorySource, deps: FsDeps,
 ): Result<HistoryFile, StoreError> {
-  const read = safeRead(path, maxBytes, deps);
+  const read = safeReadBytes(path, maxBytes, deps);
   if (!read.ok) return read.error.code === "not_found" ? ok(NO_HISTORY) : failure("store_corrupt", name);
+  // A short read can end at a complete line. Never rewrite just that prefix.
+  if (read.value.bytes.length !== read.value.size) return failure("store_corrupt", name);
+  const text = new TextDecoder().decode(read.value.bytes);
   // A full file has one part for each line and an empty one after its last newline.
   // With one part more, the split can hide the end of the file, so refuse it.
-  const parts = read.value.split("\n", maxLines + 2);
+  const parts = text.split("\n", maxLines + 2);
   const lines = parts.filter((line) => line !== "");
   if (parts.length > maxLines + 1 || lines.length > maxLines) return failure("store_corrupt", name);
   const entries: TaskEntry[] = [];
@@ -729,7 +871,7 @@ function orderedFields<T>(fields: Readonly<Record<string, T>>): Record<string, T
 // How an archive entry matches its copy in tasks.jsonl, the best match first: the
 // same content, the same end, or only the same label and start.
 const COPY_KEYS: ReadonlyArray<(entry: TaskEntry) => string> = [
-  (entry) => entryLine({ ...entry, tags: orderedFields(entry.tags), features: orderedFields(entry.features) }),
+  (entry) => JSON.stringify(entryBody({ ...entry, tags: orderedFields(entry.tags), features: orderedFields(entry.features) })),
   (entry) => `${entryId(entry)}|${entry.end}`,
   entryId,
 ];
@@ -856,6 +998,10 @@ export function sync(
 interface RouteColumns {
   readonly total: number[];
   readonly periods: Readonly<Record<PeriodName, number[]>>;
+  readonly models?: {
+    readonly total: Map<string, number[]>;
+    readonly periods: Readonly<Record<PeriodName, Map<string, number[]>>>;
+  };
 }
 
 // Private accumulator of one attribute() call, changed in place.
@@ -868,19 +1014,61 @@ interface Acc {
 
 const EMPTY_ROUTE_USAGE: RouteUsage = { total: ZERO_TOTALS, periods: { today: 0, week: 0, month: 0 } };
 
-function routeUsage(columns: RouteColumns | undefined): RouteUsage {
-  return columns === undefined ? EMPTY_ROUTE_USAGE : {
-    total: roundedTotals(columns.total),
-    periods: periodWeighted(columns.periods),
+// Share each whole column by its model weights. Round the running share, not
+// each row, so the split adds back to the original count. With no weight for a
+// column its tokens stay in the rest. The share of `other` also stays there.
+function modelSplitter(weights: ModelColumns, shape: readonly unknown[] = TOKEN_BUCKETS) {
+  const ordered = [...weights].sort(([a], [b]) => compareText(a, b));
+  const sums = shape.map(() => 0);
+  const prefixes = ordered.map(([name, row]) => [name, shape.map((_, i) => {
+    const next = (sums[i] ?? 0) + (row[i] ?? 0);
+    sums[i] = next;
+    return next;
+  })] as const);
+  return (columns: readonly number[]): ModelColumns => {
+    const rows = new Map<string, number[]>();
+    const assigned = newColumns();
+    for (const [name, running] of prefixes) {
+      const row = columns.map((count, i) => {
+        const sum = sums[i] ?? 0;
+        if (sum === 0) return 0;
+        const prefix = running[i]!;
+        const next = sum === count ? Math.round(prefix) : Math.round(count * (prefix / sum));
+        const share = next - (assigned[i] ?? 0);
+        assigned[i] = next;
+        return share;
+      });
+      if (name !== "other" && row.some((count) => count > 0)) rows.set(name, row);
+    }
+    return rows;
   };
 }
 
-function periodWeighted(columns: Readonly<Record<PeriodName, readonly number[]>>): PeriodWeighted {
-  return {
-    today: roundedTotals(columns.today).weighted,
-    week: roundedTotals(columns.week).weighted,
-    month: roundedTotals(columns.month).weighted,
+export function splitModelColumns(columns: readonly number[], weights: ModelColumns): ModelColumns {
+  return columns.some((count) => count > 0) ? modelSplitter(weights, columns)(columns) : new Map();
+}
+
+function routeUsage(route: PriceRoute | "proxy", columns: RouteColumns | undefined): RouteUsage & { readonly models?: ModelColumns } {
+  if (columns === undefined) return EMPTY_ROUTE_USAGE;
+  const raw = columns.total.map(Math.round);
+  const models = columns.models === undefined || !raw.some((count) => count > 0)
+    ? undefined : splitModelColumns(raw, columns.models.total);
+  const periodCost = (period: PeriodName): number => {
+    const raw = columns.periods[period].map(Math.round);
+    const weights = columns.models?.periods[period];
+    return costOf(route, raw, weights === undefined ? undefined : splitModelColumns(raw, weights));
   };
+  return {
+    total: { ...tokensFromColumns(raw), weighted: costOf(route, raw, models) },
+    periods: { today: periodCost("today"), week: periodCost("week"), month: periodCost("month") },
+    ...(models === undefined ? {} : { models }),
+  };
+}
+
+function addModelColumns(rows: Map<string, number[]>, name: string, tokens: TokenRecord): void {
+  const columns = rows.get(name) ?? newColumns();
+  addColumns(columns, tokens);
+  rows.set(name, columns);
 }
 
 interface FolderMatch {
@@ -915,8 +1103,8 @@ function longestKnownKey(byFolder: ReadonlyMap<string, readonly FolderMatch[]>, 
   return null;
 }
 
-function roundedTotals(columns: readonly number[]): TokenTotals {
-  return totalsOf(columns.map((value) => Math.round(value)));
+function roundedKimiTotals(columns: readonly number[]): TokenTotals {
+  return flatTotals(columns.map(Math.round));
 }
 
 // A late session can reduce a frozen window's share of a slot. Its saved
@@ -1058,28 +1246,42 @@ export function attribute(
     }
     const tokens = matched.length === 1 ? row.tokens : scaled(row.tokens, 1 / matched.length);
     const kimiRelay = provider === "proxy" && providerOf(provider, row.model) === "kimi";
+    const family = isPriceRoute(provider) ? familyOf(provider, row.model) : undefined;
     const inside = PERIOD_NAMES.filter((period) => within(row.slot, slots[provider][period]));
     for (const { acc } of matched) {
       let columns = acc.routes.get(provider);
       if (columns === undefined) {
-        columns = { total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() } };
+        columns = {
+          total: newColumns(), periods: { today: newColumns(), week: newColumns(), month: newColumns() },
+          ...(family === undefined ? {} : { models: { total: new Map(), periods: { today: new Map(), week: new Map(), month: new Map() } } }),
+        };
         acc.routes.set(provider, columns);
       }
       addColumns(columns.total, tokens);
+      const models = columns.models;
+      if (family !== undefined && models !== undefined) addModelColumns(models.total, family, tokens);
       if (kimiRelay) addColumns(acc.kimi ??= newColumns(), tokens);
-      for (const period of inside) addColumns(columns.periods[period], tokens);
+      for (const period of inside) {
+        addColumns(columns.periods[period], tokens);
+        if (family !== undefined && models !== undefined) addModelColumns(models.periods[period], family, tokens);
+      }
       if (matched.length > 1) acc.shared = true;
     }
   }
   groups?.reserve(accs, madeHistory ?? new Map());
   return accs.map((acc) => {
-    const claude = routeUsage(acc.routes.get("claude"));
-    const codex = routeUsage(acc.routes.get("codex"));
+    const claude = routeUsage("claude", acc.routes.get("claude"));
+    const codex = routeUsage("codex", acc.routes.get("codex"));
+    const models = {
+      ...(claude.models === undefined ? {} : { claude: claude.models }),
+      ...(codex.models === undefined ? {} : { codex: codex.models }),
+    };
     return {
       window: acc.window,
       totals: { claude: claude.total, codex: codex.total },
       periods: { claude: claude.periods, codex: codex.periods },
-      routes: { proxy: routeUsage(acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedTotals(acc.kimi) }) },
+      ...(claude.models === undefined && codex.models === undefined ? {} : { models }),
+      routes: { proxy: routeUsage("proxy", acc.routes.get("proxy")), ...(acc.kimi === null ? {} : { kimi: roundedKimiTotals(acc.kimi) }) },
       shared: acc.shared,
     };
   });
@@ -1102,7 +1304,7 @@ function dueWindows(input: Omit<FreezeInput, "rows">): readonly TaskWindow[] {
 function entryOf(usage: WindowUsage): TaskEntry | null {
   const { window } = usage;
   if (window.end === null) return null;
-  return {
+  const entry: TaskEntry = {
     label: window.label,
     tags: window.tags,
     start: window.start,
@@ -1112,6 +1314,7 @@ function entryOf(usage: WindowUsage): TaskEntry | null {
     routes: { proxy: usage.routes.proxy.total, ...(usage.routes.kimi === undefined ? {} : { kimi: usage.routes.kimi }) },
     features: window.features,
   };
+  return usage.models === undefined ? entry : withTaskModels(entry, usage.models);
 }
 
 // The new history entries, oldest end first. The split with other windows counts
@@ -1186,13 +1389,100 @@ export function planHistory({ recent, archive, fresh, nowMs, archiveReadable }: 
     writeRecent: true, writeArchive: true, frozen };
 }
 
+const COPY_NAMES = {
+  [TASK_HISTORY_FILE]: "tasks-old-prices.jsonl",
+  [TASK_ARCHIVE_FILE]: "tasks-archive-old-prices.jsonl",
+} as const;
+const COPY_NOTE = "Tokenmeter could not make a private copy of task history. It did not update prices in old task lines.";
+const CONVERSION_WRITE_NOTE = "Tokenmeter could not complete the update of prices in old task lines. It used the task history on disk.";
+
+function recheckHistory(dataDir: string, identities: HistoryIdentities): Result<null, CollectError> {
+  for (const { name } of [RECENT_SOURCE, ARCHIVE_SOURCE]) {
+    if (!sameHistoryIdentity(join(dataDir, name), identities[name])) return err({ code: "history_changed", file: name });
+  }
+  return ok(null);
+}
+
+function privateCopy(path: string, identities: HistoryIdentities, deps: FsDeps): boolean {
+  const stat = lstatEntry(path);
+  if (!stat.ok || !isOwnPrivateFile(stat.value, deps.uid)) return false;
+  return !Object.values(identities).some((source) =>
+    typeof source === "object" && source.dev === stat.value.dev && source.ino === stat.value.ino);
+}
+
+// Only a verified original or an existing private copy permits the rewrite.
+function copyHistoryFile(
+  dataDir: string, { name, maxBytes }: HistorySource, identities: HistoryIdentities, deps: FsDeps, lock: Lock,
+): Result<boolean, CollectError> {
+  const expected = identities[name];
+  if (expected === "missing") return ok(true);
+  const copy = join(dataDir, COPY_NAMES[name]);
+  const existing = lstatEntry(copy);
+  let staged: string | undefined;
+  try {
+    if (!existing.ok && existing.error.sys === "ENOENT") {
+      const original = safeReadBytes(join(dataDir, name), maxBytes, deps);
+      if (!original.ok || original.value.bytes.length !== original.value.size) {
+        const checked = recheckHistory(dataDir, identities);
+        return checked.ok ? ok(false) : checked;
+      }
+      if (!sameIdentity(original.value, expected)) return err({ code: "history_changed", file: name });
+      const temp = stageAtomic(copy, original.value.bytes, deps);
+      if (!temp.ok) return ok(false);
+      staged = temp.value;
+    }
+    const held = refreshCollectLock(lock, deps);
+    if (!held.ok) return held;
+    const checked = recheckHistory(dataDir, identities);
+    if (!checked.ok) return checked;
+    if (staged !== undefined) {
+      const linked = linkFileExclusive(staged, copy);
+      if (!linked.ok && linked.error.sys !== "EEXIST") return ok(false);
+      if (!removeFile(staged).ok) return ok(false);
+      staged = undefined;
+    }
+    return ok(privateCopy(copy, identities, deps));
+  } finally {
+    if (staged !== undefined) removeFile(staged);
+  }
+}
+
+function copyHistory(
+  dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock,
+): Result<boolean, CollectError> {
+  const files = historySources(plan);
+  let ready = true;
+  for (const file of files) {
+    const copy = copyHistoryFile(dataDir, file, identities, deps, lock);
+    if (!copy.ok) return copy;
+    ready = copy.value;
+    if (!ready) break;
+  }
+  const synced = ready && fsyncDir(dataDir).ok;
+  const checked = recheckHistory(dataDir, identities);
+  if (!checked.ok) return checked;
+  return ok(synced && copiesReady(dataDir, files, identities, deps));
+}
+
+function copiesReady(dataDir: string, files: readonly HistorySource[], identities: HistoryIdentities, deps: FsDeps): boolean {
+  return files.every(({ name }) =>
+    identities[name] === "missing" || privateCopy(join(dataDir, COPY_NAMES[name]), identities, deps));
+}
+
+function historySources(plan: HistoryPlan): readonly HistorySource[] {
+  return plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
+}
+
+// False means that a copy check failed before any rename. Only then can the
+// ordinary plan still use the original file identities.
 function writeHistory(
   dataDir: string, plan: HistoryPlan, identities: HistoryIdentities, deps: FsDeps, lock: Lock | undefined,
-): Result<null, CollectError> {
-  const files = plan.writeArchive ? [ARCHIVE_SOURCE, RECENT_SOURCE] : [RECENT_SOURCE];
+  converted?: ReadonlyMap<TaskEntry, string>,
+): Result<boolean, CollectError> {
+  const files = historySources(plan);
   const texts = files.map((file) => {
     const entries = file === ARCHIVE_SOURCE ? plan.archive : plan.recent;
-    return entries.length === 0 ? "" : `${entries.map(entryLine).join("\n")}\n`;
+    return entries.length === 0 ? "" : `${entries.map((entry) => converted?.get(entry) ?? entryLine(entry)).join("\n")}\n`;
   });
   for (const [i, file] of files.entries()) {
     if (Buffer.byteLength(texts[i]!, "utf8") > file.maxBytes) return failure("internal_error", file.name);
@@ -1213,22 +1503,164 @@ function writeHistory(
         const held = refreshCollectLock(lock, deps);
         if (!held.ok) return held;
       }
-      if (!sameHistoryIdentity(join(dataDir, TASK_HISTORY_FILE), identities[TASK_HISTORY_FILE])) {
-        return err({ code: "history_changed", file: TASK_HISTORY_FILE });
-      }
-      // After the first rename of a rotation, the archive is our own file.
-      if (i === 0 && !sameHistoryIdentity(join(dataDir, TASK_ARCHIVE_FILE), identities[TASK_ARCHIVE_FILE])) {
-        return err({ code: "history_changed", file: TASK_ARCHIVE_FILE });
+      // A copy can disappear while the files or the lock sync.
+      const ready = converted === undefined || copiesReady(dataDir, files.slice(i), identities, deps);
+      if (i === 0) {
+        const checked = recheckHistory(dataDir, identities);
+        if (!checked.ok) return checked;
+        if (!ready) return ok(false);
+      } else {
+        // The archive is already new. Never retry with the old identities.
+        if (!sameHistoryIdentity(target, identities[file.name])) return err({ code: "history_changed", file: file.name });
+        if (!ready) return failure("internal_error", file.name);
       }
       if (!renameFile(temp, target).ok) return failure("internal_error", file.name);
       staged.delete(temp);
       // Make the archive durable before the recent file can lose a task.
       if (file === ARCHIVE_SOURCE && !fsyncDir(dataDir).ok) return failure("internal_error", ".");
     }
-    return ok(null);
+    return ok(true);
   } finally {
     for (const temp of staged) removeFile(temp);
   }
+}
+
+function fitConversion(entry: TaskEntry, mix: TaskModels): { entry: TaskEntry; line: string } | null {
+  let fitted = fitTaskModels(entry, { ...entry.models, ...mix }, "days");
+  // Never replace a route already on disk or mark a new route with no rows.
+  const kept: Partial<Record<PriceRoute, ModelColumns>> = {};
+  let omitted = false;
+  for (const route of TASK_PRICE_ROUTES) {
+    if (mix[route] === undefined) continue;
+    const rows = fitted.entry.models?.[route];
+    if (rows !== undefined && rows.size > 0) kept[route] = mix[route];
+    else omitted = true;
+  }
+  if (Object.keys(kept).length === 0) return null;
+  if (omitted) fitted = fitTaskModels(entry, { ...entry.models, ...kept }, "days");
+  for (const route of TASK_PRICE_ROUTES) {
+    const original = entry.models?.[route];
+    const rows = fitted.entry.models?.[route];
+    if (kept[route] !== undefined && (rows?.size ?? 0) === 0) return null;
+    if (original !== undefined && (rows?.size !== original.size ||
+        [...original].some(([name, columns]) => rows.get(name) !== columns))) return null;
+    // The base fields came from the reader. Recheck the new columns with its bounds.
+    if (rows !== undefined && checkedModelRows(rows, columnsOf(entry.totals[route])) === undefined) return null;
+  }
+  return fitted.line === null ? null : { entry: fitted.entry, line: fitted.line };
+}
+
+interface HistoryConversion {
+  readonly recent: readonly TaskEntry[];
+  readonly archive: readonly TaskEntry[];
+  readonly changed: ReadonlyMap<TaskEntry, string>;
+}
+
+type WaitCheck = (entry: TaskEntry) => boolean;
+
+function waitReport(recent: readonly TaskEntry[], archive: readonly TaskEntry[], waits: WaitCheck | undefined) {
+  if (waits === undefined) return {};
+  const count = [...recent, ...withoutCopies(archive, recent)].filter(waits).length;
+  return count === 0 ? {} : { conversionWaiting: count };
+}
+
+function conversionRanges(history: TaskHistory, nowMs: number, zone: Zone, canFreeze: boolean, before: string | undefined) {
+  const bounds = taskDayBounds(zone, nowMs);
+  if (bounds === null) return null;
+  type Range = NonNullable<ReturnType<typeof bounds.rangeOf>>;
+  const ranges = new Map<TaskEntry, Range>();
+  const permits = (range: Range) => canFreeze && (before === undefined || range[1] < before);
+  const waiting = new Set<string>();
+  for (const entry of [...history.recent.entries, ...history.archive.entries]) {
+    const range = bounds.rangeOf(entry);
+    if (range === null) continue;
+    if (permits(range)) ranges.set(entry, range);
+    else waiting.add(entryId(entry));
+  }
+  // Use task IDs so a reload can still check a task. Do not count fresh tasks.
+  const waits: WaitCheck | undefined = waiting.size === 0 ? undefined : (entry) => {
+    if (!waiting.has(entryId(entry))) return false;
+    const range = bounds.rangeOf(entry);
+    return range !== null && !permits(range);
+  };
+  return { bounds, ranges, waits };
+}
+
+function convertHistory(dataDir: string, history: TaskHistory, deps: FsDeps, candidates: ReturnType<typeof conversionRanges>): HistoryConversion | null {
+  if (candidates === null || candidates.ranges.size === 0) return null;
+  const { bounds, ranges } = candidates;
+  const days = loadDayRows(dataDir, deps);
+  if (!days.ok) return null;
+  const mix = taskDayMix(days.value, bounds, modelSplitter);
+  // Keep the line that passed the byte limit for each converted task.
+  const changed = new Map<TaskEntry, string>();
+  const convert = (entry: TaskEntry): TaskEntry => {
+    const range = ranges.get(entry);
+    if (range === undefined) return entry;
+    const models: Partial<Record<PriceRoute, ModelColumns>> = {};
+    for (const route of TASK_PRICE_ROUTES) {
+      if (!needsDayMix(entry, route)) continue;
+      const split = mix[route](range)(columnsOf(entry.totals[route]));
+      if (split.size > 0) models[route] = split;
+    }
+    if (Object.keys(models).length === 0) return entry;
+    const fitted = fitConversion(entry, models);
+    if (fitted === null) return entry;
+    changed.set(fitted.entry, fitted.line);
+    return fitted.entry;
+  };
+  const recent = history.recent.entries.map(convert);
+  const archive = history.archive.entries.map(convert);
+  return changed.size === 0 ? null : { recent, archive, changed };
+}
+
+function conversionPlan(plan: HistoryPlan, conversion: HistoryConversion): HistoryPlan | null {
+  const changedArchive = plan.archive.some((entry) => conversion.changed.has(entry));
+  if (!changedArchive && !plan.recent.some((entry) => conversion.changed.has(entry))) return null;
+  // If conversion alone adds an archive write, keep the physical copies too.
+  return { ...plan, writeArchive: plan.writeArchive || changedArchive, writeRecent: true,
+    archive: plan.writeArchive ? plan.archive : conversion.archive };
+}
+
+function saveHistory(
+  dataDir: string, nowMs: number, history: TaskHistory, fresh: readonly TaskEntry[], windowsRefused: number,
+  conversion: HistoryConversion | null, deps: FsDeps, lock: Lock | undefined, waits: WaitCheck | undefined,
+): Result<FreezeResult, CollectError> {
+  const report = (frozen: number, saved: readonly TaskEntry[], refused: number,
+    recent: readonly TaskEntry[], archive: readonly TaskEntry[], note?: string): Result<FreezeResult, CollectError> =>
+    ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: windowsRefused, history: refused },
+      ...waitReport(recent, archive, waits), ...(note === undefined ? {} : { conversionNote: note }) });
+  const written = (plan: HistoryPlan, archive: HistoryFile, alreadyFrozen = 0, note?: string) => {
+    const savedArchive = plan.writeArchive ? plan.archive : archive.entries;
+    return report(plan.frozen + alreadyFrozen, mergeHistory(savedArchive, plan.recent),
+      plan.writeArchive ? 0 : archive.featuresRefused, plan.recent, savedArchive, note);
+  };
+  const planFor = (recent: readonly TaskEntry[], archive: readonly TaskEntry[], pending: readonly TaskEntry[], archiveReadable: boolean) =>
+    planHistory({ recent, archive: withoutCopies(archive, recent), fresh: pending, nowMs, archiveReadable });
+  const ordinary = (base: TaskHistory, pending: readonly TaskEntry[], note?: string) => {
+    const plan = planFor(base.recent.entries, base.archive.entries, pending, base.archiveError === null);
+    const alreadyFrozen = fresh.length - pending.length;
+    if (!plan.writeRecent) return report(alreadyFrozen, base.entries, base.featuresRefused, base.recent.entries, base.archive.entries, note);
+    const wrote = writeHistory(dataDir, plan, base.identities, deps, lock);
+    return wrote.ok ? written(plan, base.archive, alreadyFrozen, note) : wrote;
+  };
+  if (conversion === null || lock === undefined) return ordinary(history, fresh);
+  const { archive, archiveError, identities } = history;
+  const plan = planFor(conversion.recent, conversion.archive, fresh, archiveError === null);
+  const converted = conversionPlan(plan, conversion);
+  if (converted === null) return ordinary(history, fresh);
+  const copied = copyHistory(dataDir, converted, identities, deps, lock);
+  if (!copied.ok) return copied;
+  const wrote = copied.value ? writeHistory(dataDir, converted, identities, deps, lock, conversion.changed) : copied;
+  if (!wrote.ok) {
+    // Lock faults have no file. After a file fault, reload before an ordinary write.
+    if (wrote.error.code !== "internal_error" || wrote.error.file === null) return wrote;
+    const reloaded = loadTaskHistory(dataDir, deps);
+    if (!reloaded.ok) return reloaded;
+    const ids = new Set([...reloaded.value.recent.entries, ...reloaded.value.archive.entries].map(entryId));
+    return ordinary(reloaded.value, fresh.filter((entry) => !ids.has(entryId(entry))), CONVERSION_WRITE_NOTE);
+  }
+  return wrote.value ? written(converted, archive) : ordinary(history, fresh, COPY_NOTE);
 }
 
 // Write due windows and apply retention when the scan permits a freeze.
@@ -1239,20 +1671,24 @@ export function freezeTasks(
   deps: FsDeps = defaultDeps(),
   options: FreezeOptions = {},
 ): Result<FreezeResult, CollectError> {
-  const { lock, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
+  const { lock, conversionZone, conversionBefore, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
   const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
-  const { entries, recent, archive, archiveError } = history.value;
-  const report = (frozen: number, saved: readonly TaskEntry[], refused: number): Result<FreezeResult, CollectError> =>
-    ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: stored.value.featuresRefused, history: refused } });
-  if (!canFreeze) return report(0, entries, history.value.featuresRefused);
+  const { entries, recent, archive } = history.value;
+  const candidates = lock === undefined || conversionZone === undefined || (!canFreeze && conversionBefore === undefined) ? null
+    : conversionRanges(history.value, nowMs, conversionZone, canFreeze, conversionBefore);
+  const waits = candidates?.waits;
+  if (!canFreeze) return ok({ frozen: 0, total: entries.length, history: entries,
+    ...waitReport(recent.entries, archive.entries, waits),
+    featuresRefused: { windows: stored.value.featuresRefused, history: history.value.featuresRefused } });
 
+  const conversion = convertHistory(dataDir, history.value, deps, candidates);
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
   const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
   // A task in a line of either file is not due, also if it is too old to count.
-  const saved = [...archive.entries, ...recent.entries];
+  const saved = [...(conversion?.archive ?? archive.entries), ...(conversion?.recent ?? recent.entries)];
   const input = { windows, history: saved, nowMs, ...(made ? { attributionOnly, madeIncomplete: madeIncomplete === true } : {}) };
   let fresh: readonly TaskEntry[] = [];
   if (dueWindows(input).length > 0) {
@@ -1260,13 +1696,7 @@ export function freezeTasks(
     if (!rows.ok) return rows;
     fresh = freezeDue({ ...input, rows: rows.value });
   }
-  const plan = planHistory({ recent: recent.entries, archive: withoutCopies(archive.entries, recent.entries),
-    fresh, nowMs, archiveReadable: archiveError === null });
-  if (!plan.writeRecent) return report(0, entries, history.value.featuresRefused);
-  const wrote = writeHistory(dataDir, plan, history.value.identities, deps, lock);
-  if (!wrote.ok) return wrote;
-  const merged = mergeHistory(plan.writeArchive ? plan.archive : archive.entries, plan.recent);
-  return report(plan.frozen, merged, plan.writeArchive ? 0 : archive.featuresRefused);
+  return saveHistory(dataDir, nowMs, history.value, fresh, stored.value.featuresRefused, conversion, deps, lock, waits);
 }
 
 // ---------------------------------------------------------------------------

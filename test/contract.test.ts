@@ -58,12 +58,18 @@ function hud(env: NodeJS.ProcessEnv) {
   return { schema: SCHEMA_ID, ok: true, data };
 }
 
-function assertGolden(name: string, reply: unknown, update = true): void {
+// Keep all bytes except the date of the price source check.
+function stablePriceReadDate(text: string): string {
+  return text.replace(/("prices":\s*\{\s*"rule":\s*\d+,\s*"read_at":\s*)"\d{4}-\d{2}-\d{2}"/, '$1"<price-read-date>"');
+}
+
+function assertGolden(name: string, reply: unknown): void {
   const path = join(import.meta.dirname, "fixtures", "contract", `${name}.json`);
-  const actual = `${JSON.stringify(reply, null, 2)}\n`;
-  if (update && process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
+  const text = `${JSON.stringify(reply, null, 2)}\n`;
+  const actual = name.startsWith("status-") ? stablePriceReadDate(text) : text;
+  if (process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
   assert.ok(existsSync(path), `Missing contract fixture: ${name}`);
-  assert.equal(actual, readFileSync(path, "utf8"), `${name} changed`);
+  assert.ok(actual === readFileSync(path, "utf8"), `${name} changed`);
 }
 
 function seedLegacy(dataDir: string): void {
@@ -351,7 +357,11 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
     ["tasks", ["tasks"]],
     ["estimate", ["estimate"], '{"items":[{"key":"test","tags":{}}]}'],
     ["config", ["config"]],
-  ] as const) hashes[name] = sha256(await runBytes(box, args, input));
+  ] as const) {
+    const bytes = await runBytes(box, args, input);
+    const hasPriceDate = name === "status" || name === "usage" || name === "tasks";
+    hashes[name] = sha256(hasPriceDate ? stablePriceReadDate(bytes) : bytes);
+  }
   hashes.hud = sha256(`${JSON.stringify(hud(env))}\n`);
   for (const name of readdirSync(box.dataDir, { encoding: "utf8", recursive: true }).sort()) {
     const path = join(box.dataDir, name);
@@ -365,12 +375,13 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
   return hashes;
 }
 
-// These hashes come from 0.14.0 (5d4f61f), before any changes to the reader.
-test("TP-1: commands and stored files match 0.14.0 without Devin", async (t) => {
+// Keep the 0.15.1 hashes except where the price rule changes the reply or snapshot.
+test("commands and stored files without Devin match the pinned hashes", async (t) => {
+  const expected: unknown = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "contract", "no-devin.json"), "utf8"));
   await t.test("Subswitch parent is absent", async (sub) => {
-    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), false), false);
+    assert.deepEqual(await noDevinHashes(makeSandbox(sub), false), expected);
   });
   await t.test("Subswitch parent is unsafe", async (sub) => {
-    assertGolden("no-devin", await noDevinHashes(makeSandbox(sub), true), false);
+    assert.deepEqual(await noDevinHashes(makeSandbox(sub), true), expected);
   });
 });

@@ -76,7 +76,8 @@ export function spanText(spanMs: number): string {
 // 842, 1.5k, 123k, 45.6M, 5.5B.
 export function tokensText(count: number): string {
   if (count > SHOWN_MAX_TOKENS) return ">999B";
-  const unit = TOKEN_UNITS.find(([, size]) => count >= size);
+  // Use the next unit when the lower unit rounds to 1000.
+  const unit = TOKEN_UNITS.find(([, size]) => count >= size * 0.9995);
   if (unit === undefined) return String(Math.round(count));
   const scaled = count / unit[1];
   return `${scaled >= 100 ? Math.round(scaled) : Number(scaled.toFixed(1))}${unit[0]}`;

@@ -41,7 +41,6 @@ import {
   SCAN_BUDGET_MS,
   SLOT_MS,
   STATUS_OUTPUT_MAX_BYTES,
-  weighted,
   windowId,
 } from "../src/core.ts";
 import { loadBucketRows, readAnalysis } from "../src/analysis.ts";
@@ -428,14 +427,14 @@ test("claude fixture: a repeated message counts once with its largest output", (
   });
 });
 
-test("claude fixture: the 1 hour cache write sits in its own column and weighs 2", (t) => {
+test("claude fixture: analysis prices both cache write columns at the model rates", (t) => {
   const w = makeWorld(t);
   put(claudeFile(w, "sess-a"), fixtureText("claude-basic.jsonl"));
   passOk(w);
-  const row = totals(w)[OPUS_BETA] as readonly number[];
-  const [input = 0, cw5m = 0, cw1h = 0, cacheRead = 0, output = 0] = row;
-  assert.equal(cw1h, 600);
-  assert.equal(weighted({ input, cacheWrite5m: cw5m, cacheWrite1h: cw1h, cacheRead, output }), 12 + 650 + 1200 + 5 + 145);
+  const rows = must(loadBucketRows(w.data, NOW, DEPS));
+  const analysis = readAnalysis(w.data, NOW, HISTORY_ZONE, "ok", rows, DEPS);
+  const opus = analysis.models.find(({ name }) => name === "claude-opus-4-5");
+  assert.equal(opus?.tokens.today.weighted, 2515);
 });
 
 test("claude: one subscription and model sum five columns across files", (t) => {
@@ -1105,6 +1104,8 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     "status.json": "{}",
     "tasks.jsonl": "",
     "tasks-archive.jsonl": "",
+    "tasks-old-prices.jsonl": "",
+    "tasks-archive-old-prices.jsonl": "",
     "windows.json": "{}",
     "collect.lock": "",
     "quota-latest.lock": "",
@@ -1125,7 +1126,7 @@ test("TP-26: the ten-year data folder fits the name cap and opens", (t) => {
     writeFileSync(join(w.data, bucketsFileName(month)), '{"version":2,"rows":{}}');
   }
 
-  assert.equal(readdirSync(w.data).length, 347);
+  assert.equal(readdirSync(w.data).length, 349);
   assert.ok(openTestStore(w).needsBackfill);
 });
 

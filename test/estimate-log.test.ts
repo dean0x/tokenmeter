@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { totalsOf } from "../src/analysis.ts";
+import { flatTotals } from "../src/prices.ts";
 import * as providerLog from "../src/estimate-log.ts";
 import { FEATURE_NAME_MAX, MAX_FEATURES, SYNC_MAX_OPEN_ITEMS } from "../src/core.ts";
 import {
@@ -689,19 +689,19 @@ function thirtyFinished(): FinishedTask[] {
     label: `K${i}`,
     start: Date.UTC(2026, 9, 20),
     end: Date.UTC(2026, 10, 1 + i),
-    totals: { claude: totalsOf([200, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) },
+    totals: { claude: flatTotals([200, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) },
   }));
 }
 
 function octoberLines(): EstimateLogLine[] {
-  return thirtyFinished().map((task) => logged(task.label, Date.UTC(2026, 9, 15)));
+  return thirtyFinished().map((task) => logged(task.label, Date.UTC(2026, 9, 15), { estimator: ESTIMATOR_VERSION }));
 }
 
 test("TP-45: a long-open item keeps its month file, so its last line is still read when the item finishes", (t) => {
   const { dir } = folder(t);
   const july = Date.UTC(2026, 6, 20);
   put(dir, "estimates-2026-05.jsonl", linesText(logged("STALE", Date.UTC(2026, 4, 3))));
-  put(dir, "estimates-2026-07.jsonl", linesText(logged("LONG", july)));
+  put(dir, "estimates-2026-07.jsonl", linesText(logged("LONG", july, { estimator: ESTIMATOR_VERSION })));
   put(dir, "estimates-2026-10.jsonl", linesText(...octoberLines()));
   const read = readEstimateLog(dir, NOW, DEPS);
   const keep = keepTime({ lines: read.lines, damaged: read.damaged > 0, finished: thirtyFinished(), openKeys: ["LONG"], windows: [] });
@@ -710,7 +710,7 @@ test("TP-45: a long-open item keeps its month file, so its last line is still re
   assert.deepEqual(names(dir), ["estimates-2026-07.jsonl", "estimates-2026-10.jsonl"]);
 
   // The item finishes: its window ends after the line, and the line is still there to score.
-  const totals = { claude: totalsOf([200, 0, 0, 0, 0]), codex: totalsOf([0, 0, 0, 0, 0]) };
+  const totals = { claude: flatTotals([200, 0, 0, 0, 0]), codex: flatTotals([0, 0, 0, 0, 0]) };
   const long: FinishedTask = { label: "LONG", start: Date.UTC(2026, 10, 2), end: Date.UTC(2026, 10, 3), totals };
   assert.equal(selfCheck(readEstimateLog(dir, NOW, DEPS).lines, [long]).scored, 1);
 });
@@ -718,13 +718,12 @@ test("TP-45: a long-open item keeps its month file, so its last line is still re
 test("an issue line in August and a plan line in October keep the August file, and the issue stage still scores after a prune", (t) => {
   const { dir } = folder(t);
   const finished = thirtyFinished();
-  const five = finished.slice(0, 5);
   const august = Date.UTC(2026, 7, 15);
-  const october = Date.UTC(2026, 9, 15);
-  put(dir, "estimates-2026-08.jsonl", linesText(...five.map((task) => logged(task.label, august, { stage: "issue" }))));
-  const planned = five.map((task) => logged(task.label, october, { stage: "plan" }));
-  const rest = finished.slice(5).map((task) => logged(task.label, october));
-  put(dir, "estimates-2026-10.jsonl", linesText(...planned, ...rest));
+  const current = octoberLines();
+  const issue = current.slice(0, 5).map((line) => ({ ...line, at: august, stage: "issue" }));
+  const planned = current.map((line, i) => i < issue.length ? { ...line, stage: "plan" } : line);
+  put(dir, "estimates-2026-08.jsonl", linesText(...issue));
+  put(dir, "estimates-2026-10.jsonl", linesText(...planned));
   const read = readEstimateLog(dir, NOW, DEPS);
   const keep = keepTime({ lines: read.lines, damaged: read.damaged > 0, finished, openKeys: [], windows: [] });
   assert.equal(keep, august);
@@ -734,6 +733,21 @@ test("an issue line in August and a plan line in October keep the August file, a
   assert.equal(after.stages.get("issue")?.scored, 5);
   assert.equal(after.stages.get("issue")?.hitRate, 1);
   assert.equal(after.stages.get("plan")?.scored, 5);
+});
+
+test("a newer line in the old unit does not let the prune remove a scored line", (t) => {
+  const { dir } = folder(t);
+  const finished = thirtyFinished();
+  const august = Date.UTC(2026, 7, 15);
+  const october = Date.UTC(2026, 9, 15);
+  const five = finished.slice(0, 5);
+  put(dir, fileOf(august), linesText(...five.map((task) => logged(task.label, august, { estimator: 5 }))));
+  put(dir, fileOf(october), linesText(...five.map((task) => logged(task.label, october, { estimator: 4 }))));
+  const read = readEstimateLog(dir, NOW, DEPS);
+  const keep = keepTime({ lines: read.lines, damaged: read.damaged > 0, finished, openKeys: [], windows: [] });
+  assert.equal(keep, august);
+  assert.deepEqual(pruneEstimateLog(dir, keep), { removed: 0, failed: 0 });
+  assert.equal(selfCheck(readEstimateLog(dir, NOW, DEPS).lines, finished).scored, 5);
 });
 
 test("TP-47: with fewer than thirty finished tasks no month file is deleted", (t) => {
@@ -751,7 +765,7 @@ test("TP-63: an item logged two months before its window starts keeps its month 
   const { dir } = folder(t);
   put(dir, "estimates-2026-05.jsonl", linesText(logged("STALE", Date.UTC(2026, 4, 3))));
   put(dir, "estimates-2026-06.jsonl", linesText(logged("STALE", Date.UTC(2026, 5, 3))));
-  put(dir, "estimates-2026-07.jsonl", linesText(logged("K12", Date.UTC(2026, 6, 20))));
+  put(dir, "estimates-2026-07.jsonl", linesText(logged("K12", Date.UTC(2026, 6, 20), { estimator: ESTIMATOR_VERSION })));
   put(dir, "estimates-2026-10.jsonl", linesText(...octoberLines().filter((l) => l.key !== "K12")));
   // K12 starts in September, two months after its line.
   const finished = thirtyFinished().map((task) => (task.label === "K12" ? { ...task, start: Date.UTC(2026, 8, 20) } : task));

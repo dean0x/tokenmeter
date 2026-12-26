@@ -10,6 +10,7 @@ import { runCli } from "../src/cli.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { LOCK_STALE_MS, SYNC_MAX_OPEN_ITEMS, SYNC_MAX_WINDOWS } from "../src/core.ts";
 import { acquireLock, defaultDeps, releaseLock, type Lock } from "../src/fsafe.ts";
+import { PRICE_RULE } from "../src/prices.ts";
 import { recordStatuslineQuota } from "../src/quota.ts";
 import { installSuiteGuard, makeSandbox, runGuardedBin, type Sandbox } from "./helpers.ts";
 
@@ -207,7 +208,7 @@ test("the total and source queues charge each open item only for its own source"
   const rows = [1_000, 2_000, 3_000, 10_000].map((cost, i) => JSON.stringify({
     type: "assistant", cwd: folders[i], requestId: `req_${i}`,
     timestamp: i === 3 ? "2026-11-03T11:50:00Z" : "2026-11-03T08:00:00Z",
-    message: { id: `msg_${i}`, model: "claude-sonnet-5-5", usage: {
+    message: { id: `msg_${i}`, model: "claude-opus-5-6", usage: {
       input_tokens: cost - 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1,
     } },
   }));
@@ -243,6 +244,21 @@ test("status omits invalid and repeated source queues but keeps the other queues
   assert.deepEqual(data.queue, queue);
   assert.deepEqual(data.queue_by_source, [{ ...queue, source: "valid" }]);
 });
+
+for (const rule of [undefined, PRICE_RULE + 1]) {
+  test(`collect with a minimum age refreshes a recent snapshot with ${rule === undefined ? "no" : "a different"} price rule`, async (t) => {
+    const box = makeSandbox(t);
+    assert.equal((await cli(box, ["collect"])).code, 0);
+    const path = join(box.dataDir, "status.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    saved.data.prices = rule === undefined ? undefined : { ...saved.data.prices, rule };
+    writeFileSync(path, JSON.stringify(saved));
+
+    const later = { ...DEPS, nowMs: () => NOW + 1_000 };
+    assert.equal((await cli(box, ["collect", ...AGE], undefined, later)).body.data.at, NOW + 1_000);
+    assert.deepEqual((await cli(box, ["collect", ...AGE], undefined, later)).body.data, { skipped: true });
+  });
+}
 
 test("collect with a minimum age runs only when due", async (t) => {
   const box = makeSandbox(t);

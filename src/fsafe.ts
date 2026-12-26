@@ -11,6 +11,7 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   opendirSync,
@@ -422,16 +423,29 @@ export function readStrictText(
   }
 }
 
-// Text with invalid UTF-8 replaced. A file over the cap is refused, not cut.
-function readText(path: string, capBytes: number, deps: FsDeps, privateOnly: boolean, exactMode?: number): Result<string, FsError> {
+interface FileBytes extends Pick<OpenedFile, "dev" | "ino" | "size" | "mtimeMs"> {
+  readonly bytes: Buffer;
+}
+
+function readBytes(path: string, capBytes: number, deps: FsDeps, privateOnly: boolean, exactMode?: number): Result<FileBytes, FsError> {
   if (!Number.isInteger(capBytes) || capBytes < 0) return err(BAD_INPUT);
   const opened = openRegularRead(path, deps, privateOnly, exactMode);
   if (!opened.ok) return opened;
-  const { fd, size } = opened.value;
+  const { fd, size, dev, ino, mtimeMs } = opened.value;
   const body: Result<Buffer, FsError> = size > capBytes ? err({ code: "too_large", sys: null }) : readAll(fd, size);
   closeFd(fd);
-  if (!body.ok) return body;
-  return ok(DECODER.decode(body.value));
+  return body.ok ? ok({ bytes: body.value, size, dev, ino, mtimeMs }) : body;
+}
+
+// Read bytes and their descriptor identity. A copy must not decode the source.
+export function safeReadBytes(path: string, capBytes: number, deps: FsDeps): Result<FileBytes, FsError> {
+  return readBytes(path, capBytes, deps, false);
+}
+
+// Text with invalid UTF-8 replaced. A file over the cap is refused, not cut.
+function readText(path: string, capBytes: number, deps: FsDeps, privateOnly: boolean, exactMode?: number): Result<string, FsError> {
+  const body = readBytes(path, capBytes, deps, privateOnly, exactMode);
+  return body.ok ? ok(DECODER.decode(body.value.bytes)) : body;
 }
 
 export function safeRead(path: string, capBytes: number, deps: FsDeps = defaultDeps()): Result<string, FsError> {
@@ -500,7 +514,7 @@ export function isTempNameOf(target: string, name: string): boolean {
 // Writes a unique 0600 temp file in the same folder and syncs it. The target is
 // not touched. The temp file is removed on any failure; on success the caller
 // owns it and returns its path.
-export function stageAtomic(path: string, text: string, deps: FsDeps = defaultDeps()): Result<string, FsError> {
+export function stageAtomic(path: string, text: string | Uint8Array, deps: FsDeps = defaultDeps()): Result<string, FsError> {
   if (!isValidFilePath(path)) return err(BAD_INPUT);
   const created = createTemp(path, deps);
   if (!created.ok) return created;
@@ -538,6 +552,12 @@ export function renameFile(from: string, to: string): Result<null, FsError> {
   if (!isValidFilePath(from) || !isValidFilePath(to)) return err(BAD_INPUT);
   const moved = attemptFs(() => renameSync(from, to));
   return moved.ok ? ok(null) : moved;
+}
+
+// Publish a staged file in the same folder. An existing name is never replaced.
+export function linkFileExclusive(from: string, to: string): Result<null, FsError> {
+  if (!isValidFilePath(from) || !isValidFilePath(to) || dirname(from) !== dirname(to)) return err(BAD_INPUT);
+  return attemptFs(() => { linkSync(from, to); return null; });
 }
 
 // Writes a unique 0600 temp file in the same folder, then renames it over the

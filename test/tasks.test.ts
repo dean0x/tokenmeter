@@ -9,9 +9,10 @@ import "./isolate.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs, { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import fs, { cpSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   FEATURE_NAME_MAX,
@@ -26,13 +27,13 @@ import {
   TASK_HISTORY_KEEP,
   TASK_HISTORY_MAX,
   TASK_HISTORY_TOTAL_MAX,
+  TOKEN_BUCKETS,
   type Result,
   type TokenRecord,
   errorRecord,
   isFeatureName,
   isLabel,
   sanitizeFeature,
-  weighted,
 } from "../src/core.ts";
 import {
   type BucketRow,
@@ -42,10 +43,14 @@ import {
   type PeriodName,
   type PeriodSlots,
   type SlotRange,
+  analyze,
   loadBucketRows,
 } from "../src/analysis.ts";
 import { type SignalEstimate, estimateFromSignals } from "../src/estimator.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
+import { SEPARATE_POOL } from "../src/pool.ts";
+import { flatTotals } from "../src/prices.ts";
+import { buildStatus } from "../src/status.ts";
 import { FILE_CAPS, type Provider, bucketKey, isCount, slotOf } from "../src/store.ts";
 import {
   type Features,
@@ -822,7 +827,7 @@ test("totals per subscription: five raw columns and the weighted value, summed o
   );
   assert.deepEqual(
     { ...usage.totals.claude },
-    { input: 100, cacheWrite5m: 0, cacheWrite1h: 4, cacheRead: 20, output: 10, weighted: 100 + 8 + 2 + 50 },
+    { input: 100, cacheWrite5m: 0, cacheWrite1h: 4, cacheRead: 20, output: 10, weighted: 100 + 8 + 1 + 50 },
   );
   assert.equal(usage.totals.codex.weighted, 3 + 10);
 });
@@ -959,6 +964,14 @@ test("period tokens: a row counts in a period when its slot is inside the range,
   assert.equal(usage.totals.claude.weighted, 1110, "the total since the start stays");
 });
 
+test("period costs use only the model counts inside that period", () => {
+  const rows = [row(T8, "-a-b", { input: 80 }, "claude", "claude-haiku-5-5"),
+    row(T8 + SLOT_MS, "-a-b", { input: 80 }, "claude", "claude-fable-5-2")];
+  const slots = slotsOf({ claude: { today: span(T8, T8 + SLOT_MS), week: span(T8, T8 + HOUR) } });
+  const usage = only(attribute([window()], rows, slots));
+  assert.deepEqual(usage.periods.claude, { today: 2, week: 162, month: 0 });
+});
+
 test("period tokens: a row outside the window counts in no period, also when the period holds it", () => {
   const rows = [row(T8, "-a-b", { input: 10 }), row(T8 + 2 * HOUR, "-a-b", { input: 100 })];
   const everything = span(T8 - HOUR, T8 + 4 * HOUR);
@@ -1039,6 +1052,52 @@ test("a frozen entry counts the split with a window that is still open", () => {
   assert.equal(entry.shared, true);
 });
 
+test("two models split the five saved columns of a shared slot without extra rounding", () => {
+  const windows = [window(), window({ label: "open", end: null })];
+  const columns = { input: 1, cacheWrite5m: 1, cacheWrite1h: 1, cacheRead: 1, output: 1 };
+  const rows = [row(T8, "-a-b", columns, "claude", "claude-fable-5-2"),
+    row(T8, "-a-b", { ...columns, input: 3 }, "claude", "claude-haiku-5-5")];
+  const entry = only(freezeDue({ windows, history: [], rows, nowMs: NOW }));
+  assert.deepEqual(entry.models?.claude, new Map([
+    ["claude-fable-5-2", [1, 1, 1, 1, 1]], ["claude-haiku-5-5", [1, 0, 0, 0, 0]],
+  ]));
+  assert.deepEqual(entry.totals.claude, { ...columns, input: 2, weighted: 18.575 });
+});
+
+test("large exact model counts do not round again when the route already adds up", () => {
+  const first = 3_787_000_000_000_000;
+  const second = 7_000_000_000_000_000 - first;
+  const rows = [row(T8, "-a-b", { input: first }, "claude", "claude-fable-5-2"),
+    row(T8, "-a-b", { input: second }, "claude", "claude-haiku-5-5")];
+  const entry = only(freezeDue({ windows: [window()], history: [], rows, nowMs: NOW }));
+  assert.deepEqual(entry.models?.claude?.get("claude-fable-5-2"), [first, 0, 0, 0, 0]);
+});
+
+test("a double date suffix is removed only once and the frozen cost survives a read", (t) => {
+  const dataDir = prepare(t);
+  const raw = `claude-haiku-5-5-${"a".repeat(37)}-2025-2026`;
+  const family = raw.slice(0, -5);
+  const rows = [row(T8, "-a-b", { input: 40 }, "claude", raw)];
+  const windows = [window()];
+  const preloaded = { windows: { windows, open: [], featuresRefused: 0 }, history: must(loadTaskHistory(dataDir)), rows };
+  const frozen = only(must(freezeTasks(dataDir, NOW, true, defaultDeps(), { preloaded })).history);
+  const read = only(must(loadTaskHistory(dataDir)).entries);
+  assert.deepEqual(read.models?.claude, new Map([[family, [40, 0, 0, 0, 0]]]));
+  assert.equal(frozen.totals.claude.weighted, 1);
+  assert.deepEqual(read, frozen);
+  const slots = slotsOf({ claude: { week: span(T8, T8 + HOUR) } });
+  assert.equal(only(attribute(windows, rows, slots)).periods.claude.week, 1);
+});
+
+test("a task with only other has an empty route entry after freeze and read", (t) => {
+  const dataDir = prepare(t);
+  seed(dataDir, input([win()]), [[T8, "claude", "-work-proj", [0, 0, 0, 100, 0], "other"]]);
+  must(freezeTasks(dataDir, NOW, true));
+  const entry = only(must(loadTaskHistory(dataDir)).entries);
+  assert.deepEqual(entry.models, { claude: new Map() });
+  assert.equal(entry.totals.claude.weighted, 5);
+});
+
 type SeedRow = readonly [number, BucketRow["provider"], string, readonly number[], string?];
 
 function seed(dataDir: string, windowsText: string, rows: readonly SeedRow[], version = 1): void {
@@ -1104,7 +1163,7 @@ test("freeze uses the preloaded rows and returns the final history and both refu
   assert.deepEqual(result.history.map(({ label, totals }) => [label, totals.claude.input]), [["saved", 0], ["fresh", 80]]);
 });
 
-// Keep this expectation independent of the current task reader and its limits.
+// The released reader checks the original fields and ignores extra keys.
 function assertHistoryFormat012(text: string): string[] {
   assert.ok(Buffer.byteLength(text, "utf8") <= 16 * 1024 * 1024);
   const lines = text.split("\n").filter((line) => line !== "");
@@ -1121,9 +1180,9 @@ function assertHistoryFormat012(text: string): string[] {
   return lines.map((line) => {
     const entry: unknown = JSON.parse(line);
     assert.ok(object(entry));
-    const expected = ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"];
-    if (Object.hasOwn(entry, "kimi")) expected.push("kimi");
-    assert.deepEqual(Object.keys(entry).sort(), expected.sort());
+    for (const key of ["claude", "codex", "end", "features", "label", "shared", "start", "tags", "version"]) {
+      assert.ok(Object.hasOwn(entry, key), key);
+    }
     assert.equal(entry.version, 2);
     assert.ok(typeof entry.label === "string" && label.test(entry.label));
     assert.ok(whole(entry.start) && entry.start >= Date.UTC(2020, 0, 1));
@@ -1166,12 +1225,15 @@ test("a late session in the same slot cannot reuse the cost of a frozen task", (
   const first = window({ label: "made:first", start, end: start + 1, tags: { made: "1" } });
   const late = window({ label: "made:late", start: start + 2, end: start + 3, tags: { made: "1" } });
   const other = window({ label: "made:other", start: start + HOUR, end: start + HOUR + 1, tags: { made: "1" } });
-  const rows = [row(start, "-a-b", { input: 100 }), row(start, "-a-b", { output: 60 }, "codex")];
+  const raw = { input: 100, cacheWrite5m: 200, cacheWrite1h: 300, cacheRead: 400, output: 500 };
+  const residual = { input: 10, cacheWrite5m: 20, cacheWrite1h: 30, cacheRead: 40, output: 50 };
+  const rows = [row(start, "-a-b", raw, "claude", "claude-opus-5-6"), row(start, "-a-b", { output: 60 }, "codex")];
   const history = freezeDue({ windows: [first], history: [], rows, nowMs: NOW });
   const next = freezeDue({ windows: [late, first, other], history, nowMs: NOW, attributionOnly: new Set([first]),
-    rows: [...rows, row(start, "-a-b", { input: 10 }), row(start + HOUR, "-a-b", { input: 20 })] });
-  assert.deepEqual([...history, ...next].map(({ totals }) => [totals.claude.input, totals.codex.output]),
-    [[100, 60], [10, 0], [20, 0]]);
+    rows: [...rows, row(start, "-a-b", residual, "claude", "claude-haiku-5-5"), row(start + HOUR, "-a-b", { input: 20 })] });
+  const entries = [...history, ...next];
+  assert.deepEqual(entries.map(({ totals: { claude: { weighted: _, ...raw } } }) => raw), [raw, residual, tokens({ input: 20 })]);
+  assert.deepEqual(entries.map(({ totals }) => totals.codex.output), [60, 0, 0]);
 });
 
 test("two made windows share the exact tokens of a subfolder slot", () => {
@@ -1280,6 +1342,14 @@ test("TP-20: freeze and reload preserve the five proxy columns without a version
   });
 });
 
+test("Kimi relay and Proxy task costs keep the flat weights through freeze and read", (t) => {
+  const dataDir = prepare(t);
+  seed(dataDir, input([win()]), [[T8, "proxy", "-work-proj", [10, 8, 5, 100, 2], "kimi-k3.1-pro"]], 2);
+  const frozen = only(must(freezeTasks(dataDir, NOW, true)).history);
+  assert.deepEqual([frozen.routes.proxy.weighted, frozen.routes.kimi?.weighted, frozen.models], [50, 50, undefined]);
+  assert.deepEqual(only(must(loadTaskHistory(dataDir)).entries), frozen);
+});
+
 test("TP-20: a v1 history line without proxy columns reads them as zero", (t) => {
   const dataDir = prepare(t);
   writeFileSync(join(dataDir, TASK_HISTORY_FILE), JSON.stringify({
@@ -1342,7 +1412,7 @@ test("the history holds no session id and no path", (t) => {
     assert.ok(!text.toLowerCase().includes(needle), `the history holds "${needle}"`);
   }
   const line = JSON.parse(text.trim()) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(line).sort(), ["claude", "codex", "end", "features", "label", "proxy", "shared", "start", "tags", "version"]);
+  assert.deepEqual(Object.keys(line).sort(), ["claude", "codex", "end", "features", "label", "models", "proxy", "shared", "start", "tags", "version"]);
 });
 
 test("task 5,001 rotates the older 1,001 tasks and leaves the recent file in the older format", (t) => {
@@ -1422,6 +1492,83 @@ function saveLines(dataDir: string, name: string, lines: readonly string[]): str
   writeFileSync(path, `${lines.join("\n")}\n`, { mode: 0o600 });
   return path;
 }
+
+test("the read prices saved names, keeps a valid empty route and treats an unknown source as a mark", (t) => {
+  const dataDir = prepare(t);
+  const lines = [savedLine("old", T8, { claude: [0, 0, 0, 100, 0] }), savedLine("named", T8, {
+    claude: [100, 0, 0, 0, 0], codex: [1, 0, 0, 0, 0],
+    models: { claude: { "claude-haiku-5-5": [40, 0, 0, 0, 0], "claude-haiku-5-6": [40, 0, 0, 0, 0], constructor: [10, 0, 0, 0, 0] }, codex: {} },
+    models_from: "new-source",
+  })];
+  const path = saveLines(dataDir, TASK_HISTORY_FILE, lines);
+  const entries = must(loadTaskHistory(dataDir)).entries;
+  assert.deepEqual(entries.map(({ totals }) => totals.claude.weighted), [5, 22]);
+  assert.equal(entries[0]?.models, undefined);
+  assert.deepEqual(entries[1]?.models?.codex, new Map());
+  assert.equal(entries[1]?.models_from, "days");
+  assert.ok(readFileSync(path, "utf8") === `${lines.join("\n")}\n`, "a read must not rewrite the history");
+});
+
+test("a saved unlisted model gets its list price without a rewrite when the table adds its name", async (t) => {
+  const sb = makeSandbox(t);
+  mkdirSync(sb.dataDir, { mode: 0o700 });
+  const model = "claude-haiku-5-5-qa";
+  const counts = [80, 0, 0, 0, 0];
+  const line = savedLine("repriced", T8, { claude: counts, models: { claude: { [model]: counts } } });
+  const path = saveLines(sb.dataDir, TASK_HISTORY_FILE, [line]);
+  const original = Buffer.from(`${line}\n`);
+  const statusInput = {
+    nowMs: NOW,
+    analysis: analyze({ nowMs: NOW, zone: { offsetMs: () => 0 }, rows: [], samples: [], observations: [], collectState: "ok" }),
+    collectState: "ok", progressPct: 100, roots: { claude: "scanned", codex: "scanned" },
+    usage: [], openItems: [], pool: SEPARATE_POOL, estimateLog: { lines: [], damaged: false },
+  } as const;
+  const assertPrice = (load: typeof loadTaskHistory, status: typeof buildStatus, weighted: number, mark: "guess" | "list") => {
+    const history = must(load(sb.dataDir)).entries;
+    assert.equal(history.length, 1);
+    assert.equal(history[0]?.totals.claude.weighted, weighted);
+    assert.equal(status({ ...statusInput, history }).data.tasks[0]?.price_from, mark);
+    assert.ok(readFileSync(path).equals(original), "the read changed the saved task bytes");
+  };
+
+  // The nearest row charges 0.10 per million input tokens. The new row charges 3.
+  assertPrice(loadTaskHistory, buildStatus, 2, "guess");
+  cpSync(new URL("../src/", import.meta.url), sb.path("src"), { recursive: true });
+  const table = sb.path("src", "prices.ts");
+  const before = readFileSync(table, "utf8");
+  const after = before.replace("  claude: [\n", `  claude: [\n    [${JSON.stringify(model)}, 3, 0.30, 15],\n`);
+  assert.ok(after !== before, "the copied price table did not change");
+  writeFileSync(table, after);
+
+  const updatedTasks: typeof import("../src/tasks.ts") = await import(pathToFileURL(sb.path("src", "tasks.ts")).href);
+  const updatedStatus: typeof import("../src/status.ts") = await import(pathToFileURL(sb.path("src", "status.ts")).href);
+  assertPrice(updatedTasks.loadTaskHistory, updatedStatus.buildStatus, 60, "list");
+});
+
+test("a bad model entry drops the whole key but leaves the route totals and file intact", (t) => {
+  const dataDir = prepare(t);
+  const counts = [1, 0, 0, 0, 0];
+  const bad: unknown[] = [null, "models", [], { claude: null }, { claude: [] }, { proxy: {} },
+    ...[null, "row", [1], [0, 0, 0, 0, 0], [0.5, 0, 0, 0, 0], [-1, 0, 0, 0, 0], [2 ** 53, 0, 0, 0, 0], [2, 0, 0, 0, 0]]
+      .map((value) => ({ claude: { "claude-fable-5-2": value }, codex: {} })),
+    ...["Claude", "other", "vendor/claude", "__proto__", "x".repeat(65)].map((key) => ({ claude: { [key]: counts } })),
+    { claude: { a: counts, b: counts } }, { codex: { a: counts } }];
+  const lines = bad.map((models, i) => savedLine(`bad-${i}`, T8, { models }));
+  lines.push(savedLine("oversize", T8, { models: { claude: { a: counts } }, pad: "x".repeat(2516) }));
+  const path = saveLines(dataDir, TASK_HISTORY_FILE, lines);
+  const entries = must(loadTaskHistory(dataDir)).entries;
+  assert.equal(entries.length, lines.length);
+  assert.ok(entries.every(({ models, totals }) => models === undefined && totals.claude.weighted === 1));
+  assert.ok(readFileSync(path, "utf8") === `${lines.join("\n")}\n`, "a read must not rewrite the history");
+});
+
+test("bad raw columns still refuse the file even with a valid model key", (t) => {
+  const dataDir = prepare(t);
+  const line = savedLine("bad-raw", T8, { claude: [2 ** 53, 0, 0, 0, 0], models: { claude: {} } });
+  const path = saveLines(dataDir, TASK_HISTORY_FILE, [line]);
+  assert.equal(code(loadTaskHistory(dataDir)), "store_corrupt");
+  assert.ok(readFileSync(path, "utf8") === `${line}\n`, "a refused read must not rewrite the history");
+});
 
 function costsOf(entries: readonly TaskEntry[]): ReadonlyArray<readonly [string, number]> {
   return entries.map(({ label, totals }) => [label, totals.claude.input]);
@@ -1508,6 +1655,17 @@ test("an exact copy matches before a changed copy, in any order of the file", (t
   ]);
   saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("B-1", T8, { claude: [9, 0, 0, 0, 0], end: T8 + 5000 }), exact]);
   assert.deepEqual(costsOf(must(loadTaskHistory(dataDir)).entries), [["B-1", 3], ["B-1", 1], ["B-1", 9]]);
+});
+
+test("model rows and their source do not hide the other task of an equal-end pair", (t) => {
+  const dataDir = prepare(t);
+  const copy = { claude: [2, 0, 0, 0, 0] };
+  saveLines(dataDir, TASK_ARCHIVE_FILE, [savedLine("pair", T8), savedLine("pair", T8, copy)]);
+  saveLines(dataDir, TASK_HISTORY_FILE, [savedLine("pair", T8, {
+    ...copy, models: { claude: { "claude-fable-5-2": copy.claude } }, models_from: "days",
+  })]);
+  const { entries } = must(loadTaskHistory(dataDir));
+  assert.deepEqual(entries.map(({ totals }) => totals.claude.weighted), [1, 4]);
 });
 
 test("a different order of tags and features does not hide the other task of an equal-end pair", (t) => {
@@ -2398,7 +2556,34 @@ function worstLine(label: string, start: number): string {
 
 // Every line has the same size, so the file is the line size times the line cap.
 const WORST_LINE_BYTES = Buffer.byteLength(worstLine(worstLabel(0), 10 ** (WORST_TIME_DIGITS - 1)), "utf8") + 1;
-const WORST_FILE_BYTES = TASK_HISTORY_MAX * WORST_LINE_BYTES;
+const TASK_LINE_MAX_BYTES = 2516;
+
+test("a maximal task line keeps the highest cost model, with ties by name", (t) => {
+  const model = (suffix: string) => `claude-opus-4-1-${suffix}`.padEnd(64, "x");
+  const high = 10 ** 15;
+  const low = 10 ** 14;
+  const counts = (count: number) => Array<number>(5).fill(count);
+  const cheaper = Array.from({ length: 18 }, (_, i): SeedRow => [T8, "claude", "-work-w0", counts(low), model(`a${i}`)]);
+  for (const tie of [false, true]) {
+    const dataDir = prepare(t);
+    const runnerUp = tie ? high : low;
+    seed(dataDir, input([worstWindows()[0]]), [
+      [T8, "claude", "-work-w0", counts(high), model("z")],
+      [T8, "claude", "-work-w0", counts(runnerUp), model("y")],
+      ...cheaper,
+      [T8, "claude", "-work-w0", counts(WORST_COUNT - high - runnerUp - cheaper.length * low), "other"],
+      [T8, "codex", "-work-w0", counts(high), "ordinary-".padEnd(64, "x")],
+      [T8, "codex", "-work-w0", counts(WORST_COUNT - high), "other"],
+      [T8, "proxy", "-work-w0", WORST_COLUMNS, "kimi-k3.1-pro"],
+    ]);
+    const frozen = only(must(freezeTasks(dataDir, NOW, true)).history);
+    const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
+    assert.ok(Buffer.byteLength(text) <= TASK_LINE_MAX_BYTES);
+    assert.deepEqual(assertHistoryFormat012(text), [worstLabel(10_000)]);
+    assert.deepEqual(frozen.models, { claude: new Map([[model(tie ? "y" : "z"), counts(high)]]), codex: new Map() });
+    assert.deepEqual(only(must(loadTaskHistory(dataDir)).entries), frozen);
+  }
+});
 
 // The longest time text that the sync input takes: nine decimals and an offset.
 function longestTime(ms: number): string {
@@ -2448,7 +2633,7 @@ test("rotation keeps both files private and within their caps with maximal saved
   assert.equal(loaded.archiveError, null);
   assert.equal(loaded.archive.entries.length, TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_KEEP);
   assert.equal(loaded.recent.entries.length, TASK_HISTORY_KEEP);
-  assert.ok(WORST_LINE_BYTES * TASK_HISTORY_TOTAL_MAX <= FILE_CAPS.tasksArchive);
+  assert.ok(TASK_LINE_MAX_BYTES * TASK_HISTORY_TOTAL_MAX <= FILE_CAPS.tasksArchive);
   const recentStat = statSync(recent);
   const archiveStat = statSync(archive);
   assert.equal(archiveStat.size, (TASK_HISTORY_TOTAL_MAX - TASK_HISTORY_KEEP) * WORST_LINE_BYTES);
@@ -2476,12 +2661,12 @@ test("a worst-case history at 5000 lines stays under the byte cap and reads back
 
   const size = statSync(path).size;
   assert.ok(size <= FILE_CAPS.tasks, `the file has ${size} bytes`);
-  assert.equal(size, WORST_FILE_BYTES);
+  assert.ok(size > TASK_HISTORY_MAX * WORST_LINE_BYTES, "the new rows take more bytes");
   const text = readFileSync(path, "utf8");
   assert.equal(assertHistoryFormat012(text).length, 5_000);
   const written = text.split("\n").filter((line) => line !== "");
-  assert.equal(written.findIndex((line) => Buffer.byteLength(line, "utf8") + 1 !== WORST_LINE_BYTES), -1,
-    "index of the first line with a different byte count");
+  assert.equal(written.findIndex((line) => Buffer.byteLength(line, "utf8") + 1 > TASK_LINE_MAX_BYTES), -1,
+    "index of the first line above the byte cap");
 
   const loadStart = performance.now();
   const history = must(loadTaskHistory(dataDir));
@@ -2540,11 +2725,7 @@ function ready(perPctWeighted: number): Calibration {
 const NOT_READY: Calibration = { ready: false, label: NOT_READY_LABEL };
 
 function totalsOf(claudeWeighted: number, codexWeighted: number): Record<Provider, TokenRecord & { weighted: number }> {
-  const make = (value: number): TokenRecord & { weighted: number } => {
-    const record = tokens({ input: value });
-    return { ...record, weighted: weighted(record) };
-  };
-  return { claude: make(claudeWeighted), codex: make(codexWeighted) };
+  return { claude: flatTotals([claudeWeighted]), codex: flatTotals([codexWeighted]) };
 }
 
 test("TP-6: a finished task gets a share on each subscription it used, from that calibration", () => {
@@ -2593,7 +2774,7 @@ test("equal weighted tokens: claude is the main share", () => {
 function totalsFrom(claude: Partial<TokenRecord>, codex: Partial<TokenRecord> = {}): Record<Provider, TokenRecord & { weighted: number }> {
   const make = (part: Partial<TokenRecord>): TokenRecord & { weighted: number } => {
     const record = tokens(part);
-    return { ...record, weighted: weighted(record) };
+    return flatTotals(TOKEN_BUCKETS.map((bucket) => record[bucket]));
   };
   return { claude: make(claude), codex: make(codex) };
 }
