@@ -896,7 +896,10 @@ Tasks outside the 400-day store, or without a usable day mix, keep the reference
 If `collect` can freeze tasks, a complete scan can convert any eligible task.
 If logs remain in the queue or the Claude or Codex log scan is incomplete, conversion has a date limit.
 Only tasks that end before the local day of the scan horizon can convert.
-If the pass cannot freeze tasks, no task converts. The `note` in `collect` shows why and how many tasks wait for a price update.
+If the pass cannot freeze tasks, no task converts.
+While tasks wait because the scan is incomplete, the `note` in `collect` shows why and how many wait for a price update.
+A damaged `made-tasks.json` also stops the conversion if tokenmeter makes the tasks from sessions. A complete scan then gives no `note`,
+but `made_store_refused` is above 0. For the repair, see [Error and empty states](#error-and-empty-states).
 An unreadable archive stays unchanged.
 
 Before conversion writes either history file, `collect` makes a mode 0600 copy of each existing history file it will write.
