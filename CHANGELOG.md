@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+- `tokenmeter --help` shows all commands and flags. `-h` and `help` do the same. `tokenmeter <command> --help` shows the flags of one command.
+- `tokenmeter --version` and `-v` print the version.
+- Help and version do not open, create or read the data folder.
+- The error for an unknown command or flag now names `tokenmeter --help`. The error code and the exit code stay the same.
+
 ## 0.16.0
 
-- Task shares and estimates are now right when you mix models. Before, a token of each Claude model had the same price, and so did a token of each Codex model.
-  Tokenmeter now uses the official price of each model. For example, a Haiku task no longer takes as much of the week as an Opus task with the same tokens.
+- Task shares and estimates now count each model at its official price. Before, a token of each Claude model had the same price, and so did a token of each Codex model.
+  For example, a Haiku task no longer takes as much of the week as an Opus task with the same tokens. Shares and estimates stay estimates.
 - Run `collect` once after the update. Until then, `estimate` can show the basis `none`.
 - Claude weighted counts fall by about a third in our data. The latest Opus cache reads cost half the old weight, and Sonnet and Haiku cost less than Opus.
   The change depends on which models you use. Raw counts stay the same, but finished tasks can show a different percent of the week.

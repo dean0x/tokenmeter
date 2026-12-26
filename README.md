@@ -79,6 +79,11 @@ The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi
 
 ## Commands
 
+Run `tokenmeter --help` to see all commands and flags. `-h` and `help` do the same.
+Run `tokenmeter <command> --help` to see the flags of one command.
+Run `tokenmeter --version` or `tokenmeter -v` to see the version.
+Help and version print plain text and exit with code 0. They do not open, create or read the data folder.
+
 Except for `record`, `statusline` and `sessions --format table`, every public command prints one line of JSON:
 
 ```json
@@ -105,7 +110,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini` and `kimi`. It can start one detached refresh. |
 | `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits`, `kimi_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
 
-The table lists public commands. `refresh` is an internal command with no output.
+The table lists public commands. `refresh` is an internal command with no output. The help shows it as internal.
 With no `config.json`, `app_server` and `repo_tags` are on by default. The other switches are off.
 If a valid file omits `repo_tags`, it is on. All other omitted switches are off.
 If the file is invalid, all switches are off.
@@ -123,7 +128,7 @@ See [Cursor through subswitch](#cursor-through-subswitch) for the Cursor root ru
 The Devin root has no flag. See [Devin through Subswitch](#devin-through-subswitch).
 Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
 `status` and `usage` also take `--week-start`. See "Days, weeks and months".
-An unknown command or flag gives `usage_error`.
+An unknown command or flag gives `usage_error`. Its hint names `tokenmeter --help`.
 A task sync can also write one warning line to stderr for a folder collision. See "The folder match".
 
 Use `collect --min-age <seconds>` to skip a recent collect. Specify a nonnegative whole number of seconds.
@@ -502,7 +507,7 @@ Use distinct task labels and item keys across sources so that estimates and task
 
 Labels, keys, source names, tag names and tag values use 1 to 64 ASCII letters, digits or `. _ : -`.
 Do not use these flag names as source names: `--data-dir`, `--claude-root`, `--codex-root`, `--cursor-root`,
-`--week-start`, `--backfill-ms`, `--min-age` and `--format`.
+`--week-start`, `--backfill-ms`, `--min-age` and `--format`. `--help` and `-h` print the help there.
 A plain sync counts refused entries and stores the rest. A named sync refuses the whole input if any entry or feature is refused.
 The combined store accepts at most 500 windows and 500 open items. A sync over a combined limit makes no change.
 Both sync commands use the same store lock as `collect`. If the lock is busy, they report `lock_held` and make no change.
