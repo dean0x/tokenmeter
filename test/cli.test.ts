@@ -18,6 +18,7 @@ import fs, {
   appendFileSync,
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -32,6 +33,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import { ACCOUNT_DAY_TOKENS_MAX, ACCOUNT_KEEP_DAYS, ACCOUNT_MAX_AGE_MS, ACCOUNT_READ_CAP_BYTES, ACCOUNT_USAGE_FILE, ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import type { AccountFile, AccountRow } from "../src/account-usage.ts";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, LOCK_STALE_MS, MADE_TASKS_FILE, MAX_ENTRIES_PER_FOLDER, PROVIDERS_REGISTRY, ROUTE_MAX_MODELS_PER_MONTH, SCHEMA_ID, STATUS_OUTPUT_MAX_BYTES, SYNC_MAX_BYTES, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_MAX, TASK_HISTORY_TOTAL_MAX, asRow, errorRecord, folderKey } from "../src/core.ts";
@@ -140,6 +142,7 @@ function makeWorld(t: TestContext): World {
 interface CliOptions {
   readonly stdin?: string;
   readonly io?: Partial<CliIo>;
+  readonly runCli?: typeof runCli;
 }
 
 async function cliText(sb: Sandbox, args: readonly string[], options: CliOptions = {}): Promise<TextRun> {
@@ -157,7 +160,7 @@ async function cliText(sb: Sandbox, args: readonly string[], options: CliOptions
     budget: DEFAULT_BUDGET,
     ...options.io,
   };
-  const code = await runCli(args, io);
+  const code = await (options.runCli ?? runCli)(args, io);
   return { code, text: out.join(""), stderr: errs.join("") };
 }
 
@@ -4552,6 +4555,38 @@ for (const rule of [undefined, 2]) {
     assert.deepEqual(fresh.estimates, (await dataOf(w, "estimate", options)).estimates);
   });
 }
+
+test("estimate waits for collect after a release adds a model price", async (t) => {
+  const w = makeWorld(t);
+  const items = [{ key: "queued", tags: {} }];
+  const model = "claude-haiku-5-5-qa";
+  await syncCostTasks(w, THREE_COSTS.map((task) => ({ ...task, model })), items);
+  assert.equal((await collectOk(w)).data.counters.tasks_frozen, 3);
+  const before = await dataOf(w, "status");
+  assert.equal(before.prices.snapshot_rule, 1);
+  assert.deepEqual(before.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [25.125, 50.125, 100.125]);
+
+  cpSync(new URL("../src/", import.meta.url), w.sb.path("src"), { recursive: true });
+  const table = w.sb.path("src", "prices.ts");
+  const updated = readFileSync(table, "utf8")
+    .replace("export const PRICE_RULE = 1;", "export const PRICE_RULE = 2;")
+    .replace("  claude: [\n", `  claude: [\n    [${JSON.stringify(model)}, 3, 0.30, 15],\n`);
+  writeFileSync(table, updated);
+  const release: typeof import("../src/cli.ts") = await import(pathToFileURL(w.sb.path("src", "cli.ts")).href);
+  const options = { runCli: release.runCli, stdin: JSON.stringify({ items }) };
+
+  assert.equal((await dataOf(w, "estimate", options)).estimates[0]?.basis, "none");
+  await collectOk(w, { runCli: release.runCli });
+  const fresh = await dataOf(w, "status", options);
+  assert.equal(fresh.prices.snapshot_rule, 2);
+  assert.equal(fresh.prices.rule, 2);
+  assert.deepEqual(fresh.tasks.map((task: StatusData["tasks"][number]) => task.shares[0]?.weighted), [753.75, 1503.75, 3003.75]);
+  const [estimate]: StatusData["estimates"] = fresh.estimates;
+  assert.equal(estimate?.basis, "wide");
+  assert.ok(estimate.typical_pct !== null);
+  near(estimate.typical_pct * fresh.subscriptions[0].calibration.per_pct_weighted, 1503.75, "typical cost at the new price");
+  assert.deepEqual(fresh.estimates, (await dataOf(w, "estimate", options)).estimates);
+});
 
 test("a new collect prices history again after a legacy writer drops model rows", async (t) => {
   const { w, items } = await conversionWorld(t);

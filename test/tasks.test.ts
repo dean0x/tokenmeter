@@ -2559,25 +2559,30 @@ const WORST_LINE_BYTES = Buffer.byteLength(worstLine(worstLabel(0), 10 ** (WORST
 const TASK_LINE_MAX_BYTES = 2516;
 
 test("a maximal task line keeps the highest cost model, with ties by name", (t) => {
-  const dataDir = prepare(t);
-  const model = (prefix: string, char: string) => prefix.padEnd(64, char);
-  const first = model("claude-opus-4-1-", "a");
-  const second = model("claude-opus-4-1-", "b");
-  const small = Array<number>(5).fill(10 ** 15);
-  const rest = Array<number>(5).fill(WORST_COUNT - 2 * 10 ** 15);
-  seed(dataDir, input([worstWindows()[0]]), [
-    [T8, "claude", "-work-w0", small, second], [T8, "claude", "-work-w0", small, first],
-    [T8, "claude", "-work-w0", rest, "other"],
-    [T8, "codex", "-work-w0", small, model("ordinary-", "x")],
-    [T8, "codex", "-work-w0", Array<number>(5).fill(WORST_COUNT - 10 ** 15), "other"],
-    [T8, "proxy", "-work-w0", WORST_COLUMNS, "kimi-k3.1-pro"],
-  ]);
-  const frozen = only(must(freezeTasks(dataDir, NOW, true)).history);
-  const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
-  assert.ok(Buffer.byteLength(text) <= TASK_LINE_MAX_BYTES);
-  assert.deepEqual(assertHistoryFormat012(text), [worstLabel(10_000)]);
-  assert.deepEqual(frozen.models, { claude: new Map([[first, small]]), codex: new Map() });
-  assert.deepEqual(only(must(loadTaskHistory(dataDir)).entries), frozen);
+  const model = (suffix: string) => `claude-opus-4-1-${suffix}`.padEnd(64, "x");
+  const high = 10 ** 15;
+  const low = 10 ** 14;
+  const counts = (count: number) => Array<number>(5).fill(count);
+  const cheaper = Array.from({ length: 18 }, (_, i): SeedRow => [T8, "claude", "-work-w0", counts(low), model(`a${i}`)]);
+  for (const tie of [false, true]) {
+    const dataDir = prepare(t);
+    const runnerUp = tie ? high : low;
+    seed(dataDir, input([worstWindows()[0]]), [
+      [T8, "claude", "-work-w0", counts(high), model("z")],
+      [T8, "claude", "-work-w0", counts(runnerUp), model("y")],
+      ...cheaper,
+      [T8, "claude", "-work-w0", counts(WORST_COUNT - high - runnerUp - cheaper.length * low), "other"],
+      [T8, "codex", "-work-w0", counts(high), "ordinary-".padEnd(64, "x")],
+      [T8, "codex", "-work-w0", counts(WORST_COUNT - high), "other"],
+      [T8, "proxy", "-work-w0", WORST_COLUMNS, "kimi-k3.1-pro"],
+    ]);
+    const frozen = only(must(freezeTasks(dataDir, NOW, true)).history);
+    const text = readFileSync(join(dataDir, TASK_HISTORY_FILE), "utf8");
+    assert.ok(Buffer.byteLength(text) <= TASK_LINE_MAX_BYTES);
+    assert.deepEqual(assertHistoryFormat012(text), [worstLabel(10_000)]);
+    assert.deepEqual(frozen.models, { claude: new Map([[model(tie ? "y" : "z"), counts(high)]]), codex: new Map() });
+    assert.deepEqual(only(must(loadTaskHistory(dataDir)).entries), frozen);
+  }
 });
 
 // The longest time text that the sync input takes: nine decimals and an offset.

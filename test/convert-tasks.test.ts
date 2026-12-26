@@ -377,13 +377,17 @@ test("a lock refresh error stops a conversion-only write", (t) => {
 
 test("a pass that cannot freeze leaves the reference price and makes no copy", (t) => {
   const f = fixture(t);
-  const text = seed(f, TASK_HISTORY_FILE, row("recent"));
-  const before = must(loadTaskHistory(f.dataDir)).entries[0]?.totals;
+  const recent = seed(f, TASK_HISTORY_FILE, row("recent"));
+  const archive = seed(f, TASK_ARCHIVE_FILE, row("archive", NOW - DAY - HOUR));
+  const before = must(loadTaskHistory(f.dataDir)).entries.map(({ totals }) => totals);
   days(f);
 
-  assert.deepEqual(must(freeze(f, false)).history[0]?.totals, before);
-  assert.equal(f.read(TASK_HISTORY_FILE), text);
+  assert.equal(before.length, 2);
+  assert.deepEqual(must(freeze(f, false)).history.map(({ totals }) => totals), before);
+  assert.equal(f.read(TASK_HISTORY_FILE), recent);
+  assert.equal(f.read(TASK_ARCHIVE_FILE), archive);
   assert.equal(f.exists(RECENT_COPY), false);
+  assert.equal(f.exists(ARCHIVE_COPY), false);
 });
 
 test("an unreadable archive is left alone and converts after the repair", (t) => {
@@ -400,15 +404,20 @@ test("an unreadable archive is left alone and converts after the repair", (t) =>
 
 test("unreadable days and days with no route leave the task for a later pass", (t) => {
   const f = fixture(t);
-  const text = seed(f, TASK_HISTORY_FILE, row("recent"));
+  const text = seed(f, TASK_HISTORY_FILE, { ...row("recent"), codex: ZERO });
   f.put(DAYS_FILE, "damaged\n");
   must(freeze(f));
   days(f, {});
   must(freeze(f));
   assert.equal(f.read(TASK_HISTORY_FILE), text);
+  days(f, { "2026-12-24": { routes: { codex: [8, 0, 0, 0, 0] }, models: { [`codex|${ASTRA}`]: [4, 0, 0, 0, 0] } } });
+  must(freeze(f));
+  assert.equal(f.read(TASK_HISTORY_FILE), text);
   assert.equal(f.exists(RECENT_COPY), false);
   days(f);
-  assert.equal(must(freeze(f)).history[0]?.models_from, "days");
+  const [entry] = must(freeze(f)).history;
+  assert.equal(entry?.models_from, "days");
+  assert.deepEqual(entry?.models?.claude?.get(HAIKU), [75, 0, 0, 5, 0]);
 });
 
 test("a day split never displaces saved rows of the other route", (t) => {
@@ -470,18 +479,27 @@ test("a route whose rows exceed a day total gets no split for that column", (t) 
 
 test("a long task stops at today, and a future start does not convert", (t) => {
   const f = fixture(t);
-  seed(f, TASK_HISTORY_FILE, row("long", Date.UTC(2020, 0, 1), Number.MAX_SAFE_INTEGER),
+  const start = Date.UTC(2020, 0, 1);
+  seed(f, TASK_HISTORY_FILE, row("long", start, Number.MAX_SAFE_INTEGER), row("long-to-now", start, NOW),
     row("future", NOW + HOUR), row("out-of-range", NOW - 401 * DAY));
   days(f);
+
+  const began = performance.now();
   const history = must(freeze(f)).history;
-  assert.deepEqual(history.map(({ models_from }) => models_from ?? null), ["days", null, null]);
+  assert.ok(performance.now() - began < 5_000, "the pass exceeds five seconds");
+  assert.deepEqual(Object.fromEntries(history.map(({ label, models_from }) => [label, models_from ?? null])),
+    { long: "days", "long-to-now": "days", future: null, "out-of-range": null });
 });
 
 for (const rotate of [false, true]) {
   test(`a refused copy still permits an ordinary freeze ${rotate ? "with" : "without"} rotation`, (t) => {
     const f = fixture(t);
-    const old = Array.from({ length: rotate ? TASK_HISTORY_MAX : 1 }, (_, index) => row(`old-${index}`));
-    seed(f, TASK_HISTORY_FILE, ...old);
+    const old = Array.from({ length: rotate ? TASK_HISTORY_MAX : 1 }, (_, index) => {
+      // Use the field order that the writer saves.
+      const { version, label, tags, ...rest } = row(`old-${index}`);
+      return { version, label, tags, ...rest };
+    });
+    const oldLines = seed(f, TASK_HISTORY_FILE, ...old).split("\n").slice(0, -1);
     f.put(RECENT_COPY, "open");
     fs.chmodSync(f.path(RECENT_COPY), 0o644);
     days(f);
@@ -492,6 +510,9 @@ for (const rotate of [false, true]) {
     assert.equal(pass.history.filter(({ models_from }) => models_from === "days").length, 0);
     assert.equal(pass.history.length, old.length + 1);
     assert.equal(f.exists(TASK_ARCHIVE_FILE), rotate);
+    const files = rotate ? [TASK_HISTORY_FILE, TASK_ARCHIVE_FILE] : [TASK_HISTORY_FILE];
+    const savedLines = new Set(files.flatMap((file) => f.read(file).split("\n")));
+    assert.ok(oldLines.every((line) => savedLines.has(line)), "an old task line changed or is missing");
   });
 }
 
