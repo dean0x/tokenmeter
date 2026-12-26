@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+- `status`, `usage` and `hud` show the week or month limit of Grok Build, with the used percent and the reset time.
+- Grok limits are on by default, also with an existing `config.json` and when `app_server` is off.
+  To turn them off, run `tokenmeter config grok_limits off`. An invalid `config.json` still sets all switches off.
+- The Grok limit needs a scheduled `tokenmeter hud`, with `grok` 2.0.0 or newer on its `PATH`.
+  tokenmeter runs `grok usage --json` at most once per hour per data folder. `grok` contacts its own service with its own sign-in.
+- The Grok row shows only with a current value. Without one, there is no row and no error. `doctor` gives the outcome of the last attempt.
+- tokenmeter does not count Grok tokens and makes no Grok task estimates.
+- The data folder can get three new files: `grok-start.json`, `grok-version.json` and `limits-grok-YYYY-MM.jsonl`.
+- Each provider limit is saved when its call finishes. A slow answer of one provider no longer delays the limits of the other providers.
+- For scripts: `config` shows `grok_limits`, and `doctor` shows `limits.grok`. `estimate` accepts the subscription `grok` and returns the basis `none`.
+
 ## 0.17.0 (2026-12-26)
 
 - `tokenmeter --help` shows all commands and flags. `-h` and `help` do the same. `tokenmeter <command> --help` shows the flags of one command.

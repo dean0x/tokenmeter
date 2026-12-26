@@ -46,7 +46,7 @@ Such an item has no estimate and writes no line to the log.
 `tokenmeter estimate` reads `{"items": [{"key": "I-1", "tags": {"type": "feature"}, "features": {"size": 150}}]}` from stdin.
 It uses the type and the features to find similar tasks. See [The estimate](#the-estimate).
 Set `subscription` to a provider ID to select it. The default is `claude`.
-The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `devin`, `together` and `proxy_other`.
+The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `devin`, `grok`, `together` and `proxy_other`.
 Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape in `estimates`.
 A provider with no estimate data returns `basis: "none"` and a reason.
 If `estimate` cannot read `tasks-archive.jsonl`, it uses only `tasks.jsonl` and adds a `note` to the result for any provider.
