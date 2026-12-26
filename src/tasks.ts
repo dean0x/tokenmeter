@@ -494,7 +494,7 @@ export function collisionWarning(collisions: Collisions): string | null {
   const count = collisions.keys === 1 ? "1 folder key comes" : `${collisions.keys} folder keys come`;
   return (
     `tokenmeter: warning: ${count} from 2 or more different paths (windows ${collisions.windows.join(", ")}). ` +
-    'Their rows merge. See "The folder match" in the README.\n'
+    'Their rows merge. See https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md#the-folder-match\n'
   );
 }
 
