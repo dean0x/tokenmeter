@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { DEFAULT_APP_SERVER, readAppServerSetting, writeAppServerSetting } from "../src/config.ts";
+import { DEFAULT_APP_SERVER, readAppServerSetting, readSwitch, writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { PROVIDERS_REGISTRY } from "../src/core.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
@@ -82,3 +82,31 @@ for (const kind of ["symlink", "0644"]) {
     assert.equal(existsSync(join(dir, "config.lock")), false);
   });
 }
+
+for (const [label, text, appServer] of [
+  ["no config file", null, DEFAULT_APP_SERVER],
+  ["a file with no switch", '{"version":1}', "off"],
+  ["a file with app_server off and no Grok key", '{"version":1,"app_server":"off"}', "off"],
+] as const) {
+  test(`${label} gives the Grok switch on and keeps the other limit switches`, (t) => {
+    const { dir, path } = setup(t);
+    if (text !== null) writeFileSync(path, text, { mode: 0o600 });
+    assert.equal(readSwitch(dir, "grok_limits", deps), "on");
+    assert.equal(readSwitch(dir, "app_server", deps), appServer);
+    for (const key of ["cursor_limits", "gemini_limits", "kimi_limits"] as const) assert.equal(readSwitch(dir, key, deps), "off", key);
+  });
+}
+
+test("a saved Grok off stays off, also after a write of another switch", (t) => {
+  const { dir } = setup(t);
+  assert.ok(writeSwitch(dir, "grok_limits", "off", deps).ok);
+  assert.equal(readSwitch(dir, "grok_limits", deps), "off");
+  assert.ok(writeSwitch(dir, "gemini_limits", "on", deps).ok);
+  assert.equal(readSwitch(dir, "grok_limits", deps), "off");
+});
+
+test("an invalid config gives the Grok switch off", (t) => {
+  const { dir, path } = setup(t);
+  writeFileSync(path, "{", { mode: 0o600 });
+  assert.equal(readSwitch(dir, "grok_limits", deps), "off");
+});

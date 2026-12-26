@@ -3,7 +3,7 @@ import "./isolate.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { RootState } from "../src/collect.ts";
-import { DAYS_MAX_MODELS, ROUTES, ok } from "../src/core.ts";
+import { DAYS_MAX_MODELS, ROUTES, err, ok } from "../src/core.ts";
 import { type DayMark, DayRows, type RouteTimes, shiftDate } from "../src/days.ts";
 import { defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type LimitOutcome, readProviderLimits, writeProviderLimits } from "../src/limits-store.ts";
@@ -533,4 +533,62 @@ test("TP-25: a limit before the first prompt gives the full Devin row, and no De
   const absent = { ...EMPTY_LIMITS, devin: { root: undefined, times: NO_TIMES } };
   assert.partialDeepStrictEqual(limitsOf([], QUOTAS, rolling(rows), absent), [{ id: "devin", root: "root_missing" }]);
   for (const usage of [rolling(new DayRows()), null]) assert.deepEqual(limitsOf([], QUOTAS, usage, absent), []);
+});
+
+const GROK_POINT = { pool: "main", window: "month", unit: "percent", over: false, pct: 20, at: NOW, resets_at: NOW + DAY_MS } as const;
+
+function grokLimits(outcome: LimitOutcome, at = NOW, goodAt = at) {
+  const point = { ...GROK_POINT, at: goodAt };
+  return {
+    ...EMPTY_LIMITS, nowMs: at, switches: { grok_limits: "on" } as const,
+    state: ok({ grok: { attempt_at: at, outcome, next_at: at + HOUR_MS } }),
+    good: ok({ grok: { good_at: goodAt, plan: "other", windows: [{ ...point, anchor: point, prev: null }] } } as const),
+  };
+}
+
+function grok(input: Parameters<typeof limitsOf>[3], usage: ReturnType<typeof rolling> | null = rolling(new DayRows())) {
+  return limitsOf(SUBS, QUOTAS, usage, input).find(({ id }) => id === "grok");
+}
+
+test("a known Grok value gives a limit row with no use", () => {
+  const row = {
+    id: "grok", has_limit: true, use_d30: null, state: "known", reason: null, last_good_at: NOW, plan: "other",
+    windows: [{ ...GROK_POINT, source: "provider", forecast: null, forecast_reason: "few_samples" }],
+  };
+  assert.deepEqual(grok(grokLimits("ok")), row);
+  assert.deepEqual(grok(grokLimits("ok"), null), row);
+});
+
+test("Grok has no limit row without a current value", () => {
+  const known = grokLimits("ok");
+  for (const [label, input] of [
+    ["no attempt", { ...known, state: ok({}), good: ok({}) }],
+    ["no program", { ...grokLimits("missing"), good: ok({}) }],
+    ["a failed call after a good one", grokLimits("error", NOW, NOW - HOUR_MS)],
+    ["a timeout", grokLimits("timeout")],
+    ["an old version", grokLimits("old")],
+    ["a team account", grokLimits("unsupported")],
+    ["a stale value", { ...known, nowMs: NOW + 2 * HOUR_MS }],
+    ["a damaged state file", { ...known, state: err("shape" as const) }],
+    ["an unsafe good file", { ...known, good: err("unsafe" as const) }],
+    ["a switch off", { ...known, switches: { grok_limits: "off" } }],
+  ] as const) {
+    assert.equal(grok(input), undefined, label);
+  }
+});
+
+test("a failed call takes the Grok row away, and the next good call brings it back", () => {
+  const later = NOW + HOUR_MS;
+  assert.deepEqual(
+    [grokLimits("ok"), grokLimits("error", later, NOW), grokLimits("ok", later + HOUR_MS)].map((input) => grok(input)?.id),
+    ["grok", undefined, "grok"],
+  );
+});
+
+test("no rolling window has a Grok entry, also when the Grok limit is known", () => {
+  const rows = new DayRows();
+  rows.add(TODAY, "proxy", "gemini-pro", [1, 0, 0, 0, 2], 1);
+  const usage = rolling(rows);
+  assert.equal(grok(grokLimits("ok"), usage)?.id, "grok");
+  for (const window of [usage.d1, usage.d7, usage.d30]) assert.deepEqual(window.providers.map(({ id }) => id), IDS);
 });

@@ -69,6 +69,8 @@ function providerRows(
     const limits = PROVIDERS_REGISTRY[id].limits;
     const setting = switches[limits.switchKey] ?? "off";
     const { state: availability, reason, last_good_at, windows } = judgeProvider(state, good, { id, setting }, now);
+    // Grok has a row only with a current value, so a user without Grok sees nothing.
+    if (id === "grok" && availability !== "known") return [];
     return [{
       id, state: availability, reason, last_good_at, stale_after_s: limits.staleAfterMs / 1_000,
       plan: good.ok ? good.value[id]?.plan ?? "other" : "other",

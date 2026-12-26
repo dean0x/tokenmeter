@@ -17,6 +17,7 @@ import {
 } from "../src/limits-store.ts";
 import { storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
+import { grokCanaryReply, writeFakeGrok } from "./fixtures/fake-agy.mjs";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -638,3 +639,90 @@ for (const [name, prior] of [
     assert.deepEqual(s.state(), { gemini: successAttempt(AT), ...(prior === undefined ? {} : { kimi: prior }) });
   });
 }
+
+const HOUR = 60 * MINUTE;
+const GROK_FAILS: ProviderAdapter = { ...DEFERRED, readLimits: async () => err("error") };
+
+test("the pass has 20 s, Grok has 15 s, and Cursor, Gemini and Kimi keep their limits", async (t) => {
+  const s = setup(t, true, "grok");
+  for (const key of ["cursor_limits", "gemini_limits", "kimi_limits"] as const) assert.ok(writeSwitch(s.box.dataDir, key, "on").ok);
+  const budgets: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => { budgets.push(ms); return new AbortController().signal; });
+  await refresh(s.box.dataDir, {
+    homeDir: s.box.home, env: { ...s.box.env, PATH: s.box.path("empty") },
+    adapters: { cursor: GROK_FAILS, gemini: GROK_FAILS, kimi: GROK_FAILS, grok: GROK_FAILS },
+  }, s.depsAt(AT));
+  assert.deepEqual(budgets, [20_000, 9_000, 6_000, 5_000, 15_000]);
+});
+
+const GROK_DELAYS: Record<LimitOutcome, number> = {
+  ok: HOUR, off: HOUR, timeout: HOUR, error: HOUR, missing: HOUR, rate: HOUR, auth: HOUR,
+  shape: DAY, old: DAY, bad_percent: DAY, bad_reset: HOUR, unsafe: HOUR, too_large: HOUR, bad_token: HOUR,
+  expired: HOUR, moved: HOUR, unsupported: DAY, zero_limit: HOUR, stale: HOUR,
+};
+const GROK_HOLDS: ReadonlySet<LimitOutcome> = new Set(["shape", "old", "bad_percent"]);
+for (const outcome of LIMIT_OUTCOMES) {
+  test(`the Grok ${outcome} outcome has its fixed wait`, async (t) => {
+    const s = setup(t, true, "grok");
+    await s.run({ holdKey: () => ok(KEY), readLimits: async (ctx) => outcome === "ok" ? ok(KIMI_READING(ctx.nowMs)) : err(outcome) });
+    // A held outcome looks for a new program file each hour.
+    assert.deepEqual(s.attempt(AT), GROK_HOLDS.has(outcome)
+      ? { attempt_at: AT, outcome, next_at: AT + HOUR, hold_until: AT + GROK_DELAYS[outcome], key: KEY }
+      : { attempt_at: AT, outcome, next_at: AT + GROK_DELAYS[outcome] });
+  });
+}
+
+for (const [name, elapsed, expectedStarts] of [
+  ["Grok does not start with 14,999 ms left and keeps its due time", 5_001, 0],
+  ["Grok starts with 15,000 ms left", 5_000, 1],
+] as const) {
+  test(name, async (t) => {
+    const s = setup(t, true, "grok");
+    const prior: LimitAttempt = { attempt_at: AT - HOUR, next_at: AT, outcome: "error" };
+    assert.ok(writeLimitsState(s.box.dataDir, { grok: prior }, s.depsAt(AT)).ok);
+    let clockCalls = 0;
+    let starts = 0;
+    await s.run({ ...DEFERRED, async readLimits() { starts += 1; return err("error"); } }, AT, s.depsAt(AT),
+      () => clockCalls++ === 0 ? 0 : elapsed);
+    assert.equal(starts, expectedStarts);
+    assert.deepEqual(s.attempt(AT), expectedStarts === 0 ? prior : { attempt_at: AT, next_at: AT + HOUR, outcome: "error" });
+  });
+}
+
+// The real readers run in one pass, with a fake grok as the only program on PATH.
+function grokPass(t: TestContext) {
+  const s = setup(t, false, "grok");
+  writeFakeGrok(s.box.path("grok-bin"));
+  const replies = { usage: JSON.stringify(grokCanaryReply(AT)), version: "grok 2.0.25\n", exitCode: 0, stderr: "" };
+  writeFileSync(s.path("grok-replies.json"), JSON.stringify(replies), { mode: 0o600 });
+  const pass = (path = s.box.path("grok-bin")) =>
+    refresh(s.box.dataDir, { homeDir: s.box.home, env: { ...s.box.env, PATH: path } }, s.depsAt(AT));
+  const started = () => ["grok-version-calls", "grok-usage-calls", "grok-start.json"].filter((name) => existsSync(s.path(name)));
+  return { ...s, pass, started };
+}
+const posix = { skip: process.platform === "win32" };
+
+test("with no config file, a pass starts grok and saves its limit", posix, async (t) => {
+  const s = grokPass(t);
+  assert.deepEqual(await s.pass(), ok(null));
+  assert.deepEqual(s.started(), ["grok-version-calls", "grok-usage-calls", "grok-start.json"]);
+  assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + HOUR, outcome: "ok" });
+  const good = readProviderLimits(s.box.dataDir, s.depsAt(AT));
+  assert.ok(good.ok);
+  assert.equal(good.value.grok?.windows[0]?.window, "month");
+});
+
+test("with a saved Grok off, a pass starts no grok and records nothing for it", posix, async (t) => {
+  const s = grokPass(t);
+  s.switchTo("off");
+  assert.deepEqual(await s.pass(), ok(null));
+  assert.deepEqual(s.started(), []);
+  assert.equal(s.attempt(AT), undefined);
+});
+
+test("with no grok on PATH, a pass records missing and waits one hour", posix, async (t) => {
+  const s = grokPass(t);
+  assert.deepEqual(await s.pass(s.box.path("empty")), ok(null));
+  assert.deepEqual(s.started(), []);
+  assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + HOUR, outcome: "missing" });
+});

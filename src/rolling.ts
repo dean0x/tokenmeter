@@ -100,7 +100,9 @@ export function rollingOf({ rows, zone, nowMs, collect, devinRoot, devinUnread =
   const cutThrough = rows.cutThrough;
   const { uncountedAt, cacheUnknownAt } = rows.timesOf("devin", nowMs);
   const devinFault = devinRoot === "unsafe" || devinUnread;
-  const ids = hasDevin(rows, dates, devinRoot) ? PROVIDER_IDS : PROVIDER_IDS.filter((id) => id !== "devin");
+  // Grok tokens are not counted, so no window has a Grok entry.
+  const devin = hasDevin(rows, dates, devinRoot);
+  const ids = PROVIDER_IDS.filter((id) => id !== "grok" && (devin || id !== "devin"));
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
     const holds = (at: number | null): boolean => at !== null && localDateOf(zone, at) >= start;
@@ -234,6 +236,8 @@ function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, 
   const { outcome, last_attempt_at: _attempt, windows, ...availability } = judgeProvider(input.state, input.good, { id, setting: "on" }, input.nowMs);
   // Omit an unused, absent tool unless it has a last-good window.
   if (!hasUse && availability.last_good_at === null && outcome === "missing") return null;
+  // Grok has a row only with a current value, so a user without Grok sees nothing.
+  if (id === "grok" && availability.state !== "known") return null;
   const saved = input.good.ok ? input.good.value[id] : undefined;
   return {
     id, has_limit: true, use_d30: use, ...availability, plan: saved?.plan ?? "other",

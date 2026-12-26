@@ -13,12 +13,14 @@ import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { ACCOUNT_USAGE_VERSION } from "../src/account-usage.ts";
 import { SCHEMA_ID, asRow, ok, parseJson } from "../src/core.ts";
 import { defaultDeps } from "../src/fsafe.ts";
+import { LIMIT_OUTCOMES, type LimitOutcome } from "../src/limits-store.ts";
 import { readRefreshState, writeRefreshState, type RefreshOutcome } from "../src/gate.ts";
 import { readHud } from "../src/hud.ts";
 import type { startRefresh } from "../src/spawn.ts";
 import { storeAppServerReading, storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
 import { resolveCodex } from "../src/spawn.ts";
+import { grokCanaryReply, writeFakeGrok } from "./fixtures/fake-agy.mjs";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { installSuiteGuard, makeSandbox, type Sandbox } from "./helpers.ts";
 import { observeStarts, probeStarts } from "./spawn-probe.ts";
@@ -546,4 +548,88 @@ test("doctor, status and hud emit envelopes from the installed tarball", POSIX, 
       assert.equal(starts.length, 0, "The installed HUD must not start a refresher");
     }
   }
+});
+
+const HOUR = 60 * MINUTE;
+const GROK_POINT = { pool: "main", window: "month", unit: "percent", pct: 40, over: false, at: NOW, resets_at: NOW + DAY };
+const OTHER_ROWS = [CODEX_EMPTY, CURSOR_EMPTY, GEMINI_EMPTY, KIMI_EMPTY];
+
+function grokFile(box: Sandbox, file: string, grok: object): void {
+  writeFileSync(join(box.dataDir, file), JSON.stringify({ version: 1, providers: { grok } }), { mode: 0o600 });
+}
+
+// Saves one attempt and the good reading of an attempt at `goodAt`.
+function saveGrok(box: Sandbox, outcome: LimitOutcome, at = NOW, goodAt = at): void {
+  grokFile(box, STATE, { attempt_at: at, outcome, next_at: at + HOUR });
+  grokFile(box, GOOD, { good_at: goodAt, windows: [{ ...GROK_POINT, at: goodAt }] });
+}
+
+function grokRow(env: NodeJS.ProcessEnv, now = NOW) {
+  return readInProcess(env, now).data.providers.find(({ id }) => id === "grok");
+}
+
+for (const [period, window] of [["monthly", "month"], ["weekly", "week"]] as const) {
+  test(`hud shows the Grok ${window} limit after a refresh with no config file`, POSIX, async (t) => {
+    const { box, env } = setup(t);
+    writeFakeGrok(box.path("grok-bin"));
+    const resetsAt = new Date(NOW + DAY);
+    resetsAt.setUTCMilliseconds(0);
+    const usage = JSON.stringify({ ...grokCanaryReply(NOW), period, resetsAt: resetsAt.toISOString().replace(".000Z", "Z") });
+    writeFileSync(join(box.dataDir, "grok-replies.json"),
+      JSON.stringify({ usage, version: "grok 2.0.25\n", exitCode: 0, stderr: "" }), { mode: 0o600 });
+    const refreshed = await refresh(box.dataDir, { homeDir: box.home, env: { ...env, PATH: box.path("grok-bin") } },
+      { ...defaultDeps(), nowMs: () => NOW });
+    assert.ok(refreshed.ok);
+    assert.partialDeepStrictEqual(grokRow(env), {
+      id: "grok", state: "known", reason: null, last_good_at: NOW, stale_after_s: 7200, plan: "other",
+      windows: [{ pool: "main", window, unit: "percent", pct: 41.09589041095891, resets_at: resetsAt.getTime(), at: NOW }],
+    });
+  });
+}
+
+test("with a saved Grok off, hud has no Grok row for a saved reading", (t) => {
+  const { box, env } = setup(t);
+  saveGrok(box, "ok");
+  assert.equal(grokRow(env)?.state, "known");
+  assert.ok(writeSwitch(box.dataDir, "grok_limits", "off").ok);
+  assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
+});
+
+test("hud has no Grok row before the first attempt", (t) => {
+  const { env } = setup(t);
+  assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
+});
+
+for (const outcome of LIMIT_OUTCOMES.filter((value) => value !== "ok")) {
+  test(`hud has no Grok row after the outcome ${outcome}`, (t) => {
+    const { box, env } = setup(t);
+    saveGrok(box, outcome);
+    assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
+  });
+}
+
+for (const [label, spoil] of [
+  ["a stale value", (box: Sandbox) => saveGrok(box, "ok", NOW - 2 * HOUR)],
+  ["a damaged state file", (box: Sandbox) => writeFileSync(join(box.dataDir, STATE), "{", { mode: 0o600 })],
+  ["a damaged good file", (box: Sandbox) => writeFileSync(join(box.dataDir, GOOD), "{", { mode: 0o600 })],
+  ["a state file with a wrong mode", (box: Sandbox) => chmodSync(join(box.dataDir, STATE), 0o644)],
+] as const) {
+  test(`hud has no Grok row with ${label}`, POSIX, (t) => {
+    const { box, env } = setup(t);
+    saveGrok(box, "ok");
+    spoil(box);
+    assert.equal(grokRow(env), undefined);
+  });
+}
+
+test("a failed call or a removed program takes the Grok row away, and the next good call brings it back", (t) => {
+  const { box, env } = setup(t);
+  saveGrok(box, "ok");
+  const seen = [grokRow(env)?.state];
+  for (const [index, outcome] of (["error", "missing", "ok"] as const).entries()) {
+    const at = NOW + (index + 1) * HOUR;
+    saveGrok(box, outcome, at, outcome === "ok" ? at : NOW);
+    seen.push(grokRow(env, at)?.state);
+  }
+  assert.deepEqual(seen, ["known", undefined, undefined, "known"]);
 });

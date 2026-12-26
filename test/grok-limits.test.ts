@@ -7,6 +7,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { PROVIDERS_REGISTRY } from "../src/core.ts";
 import { grokAdapter } from "../src/grok-limits.ts";
 import type { FetchCtx } from "../src/limits-store.ts";
 import { GROK_CANARY, grokCanaryReply, writeFakeGrok, type FakeAgyMode } from "./fixtures/fake-agy.mjs";
@@ -307,3 +308,11 @@ for (const [label, marker] of [["the version run", "grok-version-calls"], ["the 
     assert.equal(calls("usage"), "");
   });
 }
+
+test("the hour of the start record is the registry interval", posix, async (t) => {
+  const { ctx, at } = world(t);
+  const interval = PROVIDERS_REGISTRY.grok.limits.intervalMs;
+  assert.equal((await grokAdapter.readLimits(ctx)).ok, true);
+  assert.deepEqual(await grokAdapter.readLimits(at(NOW + interval - 1)), failure("rate"));
+  assert.equal((await grokAdapter.readLimits(at(NOW + interval))).ok, true);
+});

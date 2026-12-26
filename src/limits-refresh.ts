@@ -20,7 +20,7 @@ const WAIT_SIX_HOURS = { ms: 6 * HOUR } as const;
 const HOLD_SIX_HOURS = { ...WAIT_SIX_HOURS, hold: true } as const;
 const HOLD_DAY = { ms: DAY, hold: true } as const;
 
-type ProviderKind = "agy" | "https" | "cursor";
+type ProviderKind = "agy" | "https" | "cursor" | "grok";
 const POLICIES: Readonly<Record<ProviderKind, {
   readonly timeoutMs: number;
   readonly backoff: Readonly<Record<LimitOutcome, Backoff>>;
@@ -43,6 +43,12 @@ const POLICIES: Readonly<Record<ProviderKind, {
     too_large: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY,
     old: RETRY, stale: RETRY, zero_limit: WAIT_HOUR,
   } },
+  grok: { timeoutMs: 15_000, backoff: {
+    ok: WAIT_HOUR, off: WAIT_HOUR, timeout: WAIT_HOUR, error: WAIT_HOUR, missing: WAIT_HOUR, rate: WAIT_HOUR,
+    auth: WAIT_HOUR, shape: HOLD_DAY, old: HOLD_DAY, bad_percent: HOLD_DAY, bad_reset: WAIT_HOUR, unsupported: WAIT_DAY,
+    unsafe: WAIT_HOUR, too_large: WAIT_HOUR, bad_token: WAIT_HOUR, expired: WAIT_HOUR, moved: WAIT_HOUR,
+    zero_limit: WAIT_HOUR, stale: WAIT_HOUR,
+  } },
 };
 
 function providerKind(id: RefreshableId): ProviderKind | null {
@@ -50,6 +56,7 @@ function providerKind(id: RefreshableId): ProviderKind | null {
     case "cursor": return "cursor";
     case "gemini": return "agy";
     case "kimi": return "https";
+    case "grok": return "grok";
     default: id satisfies never; return null;
   }
 }

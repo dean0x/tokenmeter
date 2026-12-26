@@ -16,9 +16,10 @@ import { providerAdapters } from "./providers.ts";
 import { readCodexLatest, storeAppServerReading, storeCodexQuota } from "./quota.ts";
 import { resolveCodex, type ResolvedCodex } from "./spawn.ts";
 
-// The 15 s deadline covers the async work. Bounded synchronous reads cannot be preempted.
+// The 20 s deadline covers the async work and leaves room for the longest provider budget, 15 s.
+// Bounded synchronous reads cannot be preempted.
 // A stuck pass delays refreshes for at most LOCK_STALE_MS, by the stale break of refresh.lock.
-const DEADLINE_MS = 15_000;
+const DEADLINE_MS = 20_000;
 
 type RefreshError = FsError | LimitsStoreFailure;
 

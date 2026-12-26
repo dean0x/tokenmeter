@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
 import { cursorAdapter } from "../src/cursor-limits.ts";
+import { grokAdapter } from "../src/grok-limits.ts";
 import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
 import { providerAdapters } from "../src/providers.ts";
 import { PROVIDER_IDS } from "../src/rolling.ts";
@@ -166,4 +167,29 @@ test("a lock conflict hint applies to all commands", () => {
 test("core has no module dependencies", () => {
   const source = readFileSync(new URL("../src/core.ts", import.meta.url), "utf8");
   assert.equal(/\b(?:import|require)\b|\bexport\s*(?:\*|\{)/.test(source), false, "core declares a module dependency");
+});
+
+test("Grok sits after Devin and before Together, with a limit entry and no estimate basis", () => {
+  const ids = Object.keys(registry);
+  assert.deepEqual(ids.slice(ids.indexOf("devin"), ids.indexOf("together") + 1), ["devin", "grok", "together"]);
+  assert.deepEqual(registry.grok, {
+    label: "Grok",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: {
+      source: "provider", switchKey: "grok_limits", intervalMs: 3_600_000, staleAfterMs: 7_200_000,
+      pools: [{ id: "main", windows: [
+        { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" },
+        { key: "month", maxAheadMs: 31 * 24 * 60 * 60_000 + 300_000, unit: "percent" },
+      ] }],
+      poolWindow: { pool: "main", window: "week" },
+    },
+    estimateBasis: "none",
+  });
+});
+
+test("Grok is the last limit provider, has its switch and has its reader", () => {
+  assert.equal(core.limitIds.at(-1), "grok");
+  assert.equal(core.refreshableIds.at(-1), "grok");
+  assert.equal(core.switchKeys.at(-1), "grok_limits");
+  assert.equal(providerAdapters.grok, grokAdapter);
 });
