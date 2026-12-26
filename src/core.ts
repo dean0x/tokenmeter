@@ -633,7 +633,7 @@ export function fitsFiveHour(at: number, resetsAt: number): boolean {
 }
 
 // A reset time in epoch seconds or milliseconds, as epoch milliseconds.
-export function epochMs(value: unknown): number | null {
+function epochMs(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
   return Math.round(value >= MILLISECOND_EPOCH_FLOOR ? value : value * MS_PER_SECOND);
 }

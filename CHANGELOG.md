@@ -15,7 +15,7 @@
 
 ### Removed
 
-- Cursor limits: `status` and `usage` show only the Cursor use through Subswitch, `config cursor_limits` gives a usage error, and an existing `config.json` stays valid.
+- Cursor limits: `status` and `usage` show Cursor use through Subswitch with no limit, and `hud`, `doctor` and `config` have no Cursor limit entry. `config cursor_limits` gives a usage error. An existing `config.json` stays valid.
 
 ## 0.17.0 (2026-12-26)
 

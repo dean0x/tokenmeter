@@ -347,12 +347,12 @@ for (const outcome of LIMIT_OUTCOMES) {
   test(`the Gemini ${outcome} outcome has a bounded delay`, async (t) => {
     const s = setup(t);
     const called: string[] = [];
-    await s.run({ holdKey: () => ok(KEY), async readLimits(ctx) {
+    await s.run({ holdKey() { called.push("key"); return ok(KEY); }, async readLimits(ctx) {
       called.push("read");
       return outcome === "ok" ? SUCCESS.readLimits(ctx) : err(outcome);
     } });
-    assert.deepEqual(called, ["read"]);
     const hold = GEMINI_DELAYS[outcome] === PROBE;
+    assert.deepEqual(called, hold ? ["read", "key"] : ["read"]);
     assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + GEMINI_DELAYS[outcome], outcome,
       ...(hold ? { hold_until: AT + DAY, key: KEY } : {}) });
   });

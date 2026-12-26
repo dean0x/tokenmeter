@@ -248,6 +248,17 @@ test("TP-38: known Grok limits supply no estimate range, self-check or task delt
   assert.deepEqual(data.tasks.flatMap(({ pool_deltas }) => pool_deltas ?? []), []);
 });
 
+test("Cursor has an estimate row and a queue row with no basis", () => {
+  const { data } = buildStatus(input(Array.from({ length: 5 }, (_, i) => task(i)), []));
+  assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "cursor"), {
+    unit: "pct", basis: "none", reason: "no_limits", low: null, typical: null, high: null, n: 0,
+  });
+  assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "cursor"), {
+    unit: "pct_window", reason: "no_limits", expected: null,
+  });
+  assert.equal(data.self_check_by_provider?.some(({ subscription }) => subscription === "cursor"), false);
+});
+
 test("TP-38: task estimates do not load samples from a known Grok month", (t) => {
   const box = makeSandbox(t);
   const deps = { ...defaultDeps(), nowMs: () => NOW };
