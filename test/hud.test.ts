@@ -41,10 +41,18 @@ function preload(source: string): string {
 
 const CLOCK = preload(`Date.now = () => ${NOW};`);
 
-function setup(t: TestContext) {
+// With no config file the Grok switch is on.
+function setupGrok(t: TestContext) {
   const box = makeSandbox(t);
   mkdirSync(box.dataDir, { mode: 0o700 });
   return { box, env: { ...box.env, PATH: box.path("bin") } };
+}
+
+// Grok is on by default and due at once, so a test that is not about Grok stores it as off.
+function setup(t: TestContext) {
+  const s = setupGrok(t);
+  assert.ok(writeSwitch(s.box.dataDir, "grok_limits", "off").ok);
+  return s;
 }
 
 function envelope(stdout: string): Record<string, unknown> {
@@ -570,7 +578,7 @@ function grokRow(env: NodeJS.ProcessEnv, now = NOW) {
 
 for (const [period, window] of [["monthly", "month"], ["weekly", "week"]] as const) {
   test(`hud shows the Grok ${window} limit after a refresh with no config file`, POSIX, async (t) => {
-    const { box, env } = setup(t);
+    const { box, env } = setupGrok(t);
     writeFakeGrok(box.path("grok-bin"));
     const resetsAt = new Date(NOW + DAY);
     resetsAt.setUTCMilliseconds(0);
@@ -588,7 +596,7 @@ for (const [period, window] of [["monthly", "month"], ["weekly", "week"]] as con
 }
 
 test("with a saved Grok off, hud has no Grok row for a saved reading", (t) => {
-  const { box, env } = setup(t);
+  const { box, env } = setupGrok(t);
   saveGrok(box, "ok");
   assert.equal(grokRow(env)?.state, "known");
   assert.ok(writeSwitch(box.dataDir, "grok_limits", "off").ok);
@@ -596,13 +604,13 @@ test("with a saved Grok off, hud has no Grok row for a saved reading", (t) => {
 });
 
 test("hud has no Grok row before the first attempt", (t) => {
-  const { env } = setup(t);
+  const { env } = setupGrok(t);
   assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
 });
 
 for (const outcome of LIMIT_OUTCOMES.filter((value) => value !== "ok")) {
   test(`hud has no Grok row after the outcome ${outcome}`, (t) => {
-    const { box, env } = setup(t);
+    const { box, env } = setupGrok(t);
     saveGrok(box, outcome);
     assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
   });
@@ -615,7 +623,7 @@ for (const [label, spoil] of [
   ["a state file with a wrong mode", (box: Sandbox) => chmodSync(join(box.dataDir, STATE), 0o644)],
 ] as const) {
   test(`hud has no Grok row with ${label}`, POSIX, (t) => {
-    const { box, env } = setup(t);
+    const { box, env } = setupGrok(t);
     saveGrok(box, "ok");
     spoil(box);
     assert.equal(grokRow(env), undefined);
@@ -623,7 +631,7 @@ for (const [label, spoil] of [
 }
 
 test("a failed call or a removed program takes the Grok row away, and the next good call brings it back", (t) => {
-  const { box, env } = setup(t);
+  const { box, env } = setupGrok(t);
   saveGrok(box, "ok");
   const seen = [grokRow(env)?.state];
   for (const [index, outcome] of (["error", "missing", "ok"] as const).entries()) {

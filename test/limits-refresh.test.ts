@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync
 import { Readable } from "node:stream";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readSwitches, writeSwitch } from "../src/config.ts";
+import { DEFAULT_APP_SERVER, readSwitches, writeSwitch } from "../src/config.ts";
 import { PROVIDERS_REGISTRY, err, ok, type RefreshableId } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
 import type { HttpsRequest } from "../src/https.ts";
@@ -58,13 +58,17 @@ function setup(t: TestContext, enabled = true, id: RefreshableId = "gemini") {
     homeDir: box.home, env: { ...box.env, PATH: box.path("empty") }, adapters: { [id]: adapter }, monotonicNow, signal,
   }, deps);
   const switchTo = (value: "on" | "off") => assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY[id].limits.switchKey, value).ok);
+  // Grok is on by default. A test of another provider stores it as off and leaves the other switches out.
+  if (id !== "grok") {
+    writeFileSync(path("config.json"), JSON.stringify({ version: 1, app_server: DEFAULT_APP_SERVER, grok_limits: "off" }), { mode: 0o600 });
+  }
   if (enabled) switchTo("on");
   return { box, depsAt, path, attempt, run, switchTo };
 }
 
 function setupCursor(t: TestContext) {
   const s = setup(t, false, "cursor");
-  writeFileSync(s.path("config.json"), JSON.stringify({ version: 1, cursor_limits: "on" }), { mode: 0o600 });
+  writeFileSync(s.path("config.json"), JSON.stringify({ version: 1, cursor_limits: "on", grok_limits: "off" }), { mode: 0o600 });
   return s;
 }
 
@@ -275,7 +279,7 @@ test("simultaneous refreshes share one reservation and one good result", async (
   assert.deepEqual(s.attempt(AT), successAttempt(AT));
 });
 
-test("no config starts no adapter and gives reason off", async (t) => {
+test("a config without the provider switch starts no adapter and gives reason off", async (t) => {
   const s = setup(t, false);
   let starts = 0;
   await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return SUCCESS.readLimits(ctx); } });
@@ -473,14 +477,14 @@ test("a provider budget that does not fit leaves the due time and starts nothing
   let clockCalls = 0;
   let starts = 0;
   await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return SUCCESS.readLimits(ctx); } }, AT, s.depsAt(AT),
-    () => clockCalls++ === 0 ? 0 : 9_001);
+    () => clockCalls++ === 0 ? 0 : 14_001);
   assert.equal(starts, 0);
   assert.deepEqual(s.attempt(AT), prior);
 });
 
 for (const [name, elapsed, expectedStarts] of [
-  ["Cursor skips the read with 8,999 ms left", 6_001, 0],
-  ["Cursor starts the read with 9,000 ms left", 6_000, 1],
+  ["Cursor skips the read with 8,999 ms left", 11_001, 0],
+  ["Cursor starts the read with 9,000 ms left", 11_000, 1],
 ] as const) {
   test(name, async (t) => {
     const s = setupCursor(t);
@@ -512,7 +516,7 @@ for (const [id, budget, start, success] of [
       assert.equal(ctx.mayContinue(), false);
       return success.readLimits(ctx);
     } });
-    assert.deepEqual(elapsed, [15_000, budget]);
+    assert.deepEqual(elapsed, [20_000, budget]);
     assert.equal(pass.signal.aborted, false);
     assert.equal(existsSync(s.path("provider-limits.json")), false);
     assert.equal(s.attempt(AT)?.outcome, "timeout");

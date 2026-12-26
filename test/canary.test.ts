@@ -1434,6 +1434,8 @@ for (const [state, setting, deferred, expected] of [
     assert.ok(writeRefreshState(box.dataDir, {
       lastAttemptAt: NOW, nextRefreshAt, nextAppServerAt: nextRefreshAt, outcome: "missing", binKey: null, codexFound: false,
     }, DEPS).ok);
+    // Grok is on by default and due at once, which would start a refresh in each case.
+    assert.ok(writeSwitch(box.dataDir, "grok_limits", "off", DEPS).ok);
     assert.ok(writeSwitch(box.dataDir, CURSOR_SWITCH, setting, DEPS).ok);
     const attempts = deferred ? { cursor: {
       attempt_at: NOW, next_at: NOW + PROVIDERS_REGISTRY.cursor.limits.intervalMs, outcome: "missing",

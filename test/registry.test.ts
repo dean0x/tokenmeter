@@ -21,7 +21,7 @@ test("registry role lists keep the route, subscription, scan and view order", ()
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
   assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin"]);
   assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi", "devin"]);
-  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "together", "proxy_other"]);
+  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "grok", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
 });
@@ -54,7 +54,7 @@ test("registry labels cover all routes and views", () => {
   const labels = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.label]));
   assert.deepEqual(labels, {
     claude: "Claude", codex: "Codex", proxy: "Proxy", cursor: "Cursor",
-    gemini: "Gemini", kimi: "Kimi", devin: "Devin", together: "Together", proxy_other: "Other proxy",
+    gemini: "Gemini", kimi: "Kimi", devin: "Devin", grok: "Grok", together: "Together", proxy_other: "Other proxy",
   });
 });
 
@@ -72,9 +72,9 @@ test("the scan policy requires a flag for Cursor and Devin", () => {
 });
 
 test("Cursor joins the limit registry before Gemini and Kimi", () => {
-  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi"]);
-  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits"]);
-  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi"]);
+  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi", "grok"]);
+  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits", "grok_limits"]);
+  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi", "grok"]);
 });
 
 test("Cursor limits offer included percent and monthly spend windows", () => {
@@ -141,7 +141,7 @@ test("estimate policy keeps transcript tokens and Kimi relay tokens separate fro
   const bases = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.estimateBasis]));
   assert.deepEqual(bases, {
     claude: "tokens", codex: "tokens", proxy: "none", cursor: "none",
-    gemini: "pct_delta", kimi: "tokens", devin: "none", together: "none", proxy_other: "none",
+    gemini: "pct_delta", kimi: "tokens", devin: "none", grok: "none", together: "none", proxy_other: "none",
   });
 });
 

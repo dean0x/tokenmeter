@@ -522,6 +522,8 @@ for (const badCodex of [false, true]) {
 for (const enabled of [false, true]) {
   test(`bad provider state does not block Codex when the provider is ${enabled ? "on" : "off"}`, posix, async (t) => {
     const { box, env } = setup(t);
+    // Grok is on by default, and a provider that is on repairs the state file.
+    assert.ok(writeSwitch(box.dataDir, "grok_limits", "off").ok);
     if (enabled) assert.ok(writeSwitch(box.dataDir, "gemini_limits", "on").ok);
     const file = join(box.dataDir, "limits-state.json");
     writeFileSync(file, "{", { mode: 0o600 });
