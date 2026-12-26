@@ -1,13 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## 0.17.0 (2026-12-26)
 
-- The README is shorter. The full manual is in the [docs pages](docs/setup.md).
-- The warning for a folder collision links to the page that explains it.
 - `tokenmeter --help` shows all commands and flags. `-h` and `help` do the same. `tokenmeter <command> --help` shows the flags of one command.
 - `tokenmeter --version` and `-v` print the version.
 - Help and version do not open, create or read the data folder.
 - The error for an unknown command or flag now names `tokenmeter --help`. The error code and the exit code stay the same.
+- The README is shorter. The full manual is in the [docs pages](docs/setup.md).
+- The warning for a folder collision links to the page that explains it.
 
 ## 0.16.0
 

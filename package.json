@@ -1,7 +1,7 @@
 {
   "name": "@dean0x/tokenmeter",
-  "version": "0.16.0",
-  "description": "Count Claude Code and Codex tokens on your own machine, with weekly limit forecasts",
+  "version": "0.17.0",
+  "description": "Token analytics for coding agents: know what a job costs before your agent starts it",
   "keywords": [
     "claude-code",
     "codex",
