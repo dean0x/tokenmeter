@@ -608,6 +608,20 @@ test("hud has no Grok row before the first attempt", (t) => {
   assert.deepEqual(readInProcess(env).data.providers, OTHER_ROWS);
 });
 
+// The Codex reading is fresh, so only Grok can be due.
+for (const [label, count, arrange] of [
+  ["with no config file and no attempt", 1, () => {}],
+  ["after an attempt less than one hour ago", 0, (box: Sandbox) => saveGrok(box, "ok", NOW - HOUR + MINUTE)],
+  ["with a saved Grok off", 0, (box: Sandbox) => assert.ok(writeSwitch(box.dataDir, "grok_limits", "off").ok)],
+] as const) {
+  test(`hud starts ${count} refresh for Grok alone ${label}`, (t) => {
+    const { box, env } = setupGrok(t);
+    storeRollout(box, NOW);
+    arrange(box);
+    assert.deepEqual(readInProcess(env).starts, count === 0 ? [] : [[BIN, box.dataDir, env, true]]);
+  });
+}
+
 for (const outcome of LIMIT_OUTCOMES.filter((value) => value !== "ok")) {
   test(`hud has no Grok row after the outcome ${outcome}`, (t) => {
     const { box, env } = setupGrok(t);
