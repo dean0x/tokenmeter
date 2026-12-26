@@ -41,6 +41,7 @@ Version 0.13.0 reads `tasks.jsonl` but ignores the archive.
 
 Before a price conversion, `collect` can save `tasks-old-prices.jsonl` and `tasks-archive-old-prices.jsonl` with mode 0600.
 Tokenmeter does not read the contents of these copies or replace them. They can contain saved repo and model names.
+These copies hold saved task labels, tags and times and stay until you remove them, even after the 400-day limit.
 To remove saved repo names from the data folder, follow [the README steps](README.md#the-saved-repo-folder-name).
 
 Model prices come only from the package. No command fetches prices or sends model names to look them up.
