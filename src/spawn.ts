@@ -2,7 +2,7 @@ import { spawn, type ChildProcessByStdio, type SpawnOptionsWithStdioTuple } from
 import type { Readable, Writable } from "node:stream";
 import { createHash } from "node:crypto";
 import { accessSync, constants, lstatSync, realpathSync, statSync, type Stats } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { err, ok, type Result } from "./core.ts";
 import { defaultDeps, readOwnFile, writeOwnFile } from "./fsafe.ts";
 
@@ -24,7 +24,11 @@ export interface ResolvedAgy extends ResolvedTool {
   readonly tool: "agy";
 }
 
-type Tool = "codex" | "agy";
+export interface ResolvedGrok extends ResolvedTool {
+  readonly tool: "grok";
+}
+
+type Tool = "codex" | "agy" | "grok";
 
 interface PathDeps {
   readonly uid: number;
@@ -44,8 +48,58 @@ function privateFolder(path: string, deps: PathDeps): boolean {
   }
 }
 
+const BASE_ENV_KEYS = [
+  "HOME", "TMPDIR", "LANG", "LC_ALL",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "SSL_CERT_FILE", "SSL_CERT_DIR",
+] as const;
+
+interface RunLimits {
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+}
+
+interface ToolRule {
+  // Only these variables of the caller reach the child. The fixed ones are set after them.
+  readonly envKeys: readonly string[];
+  readonly fixedEnv: Readonly<Record<string, string>>;
+  // "lines" gives each line of stdout to the exchange. "text" gives all of stdout once.
+  readonly reader: "lines" | "text";
+  readonly version: RunLimits;
+  readonly run: RunLimits;
+  // True for a PATH folder that must not supply the tool or be in its child PATH.
+  readonly skips: ((folder: string) => boolean) | null;
+}
+
+const PACKAGE_BIN = `${sep}node_modules${sep}.bin`;
+
+// A package can put a program of any name in its bin folder. Check the written path and the real path.
+function inPackageBin(folder: string): boolean {
+  try {
+    return [resolve(folder), realpathSync.native(folder)].some((path) => path.endsWith(PACKAGE_BIN));
+  } catch {
+    return true;
+  }
+}
+
+const TOOL_RULES = {
+  codex: {
+    envKeys: [...BASE_ENV_KEYS, "CODEX_HOME"], fixedEnv: {}, reader: "lines",
+    version: { timeoutMs: 2_000, maxBytes: 4 * 1024 }, run: { timeoutMs: 5_000, maxBytes: 256 * 1024 }, skips: null,
+  },
+  agy: {
+    envKeys: BASE_ENV_KEYS, fixedEnv: {}, reader: "text",
+    version: { timeoutMs: 5_000, maxBytes: 256 * 1024 }, run: { timeoutMs: 5_000, maxBytes: 256 * 1024 }, skips: null,
+  },
+  grok: {
+    envKeys: BASE_ENV_KEYS, fixedEnv: { GROK_DISABLE_AUTOUPDATER: "1" }, reader: "text",
+    version: { timeoutMs: 5_000, maxBytes: 4 * 1024 }, run: { timeoutMs: 15_000, maxBytes: 16 * 1024 }, skips: inPackageBin,
+  },
+} as const satisfies Record<Tool, ToolRule>;
+
 function pathFolders(
-  path: string, deps: PathDeps, mayContinue?: () => boolean,
+  path: string, deps: PathDeps, mayContinue?: () => boolean, skips: ToolRule["skips"] = null,
 ): Result<readonly string[], "aborted"> {
   if (path.length > MAX_PATH_BYTES || Buffer.byteLength(path) > MAX_PATH_BYTES) return ok([]);
   const parts = path.split(delimiter);
@@ -53,7 +107,12 @@ function pathFolders(
   const folders: string[] = [];
   for (const part of new Set(parts.filter(isAbsolute))) {
     if (mayContinue?.() === false) return err("aborted");
-    if (privateFolder(part, deps)) folders.push(part);
+    if (!privateFolder(part, deps)) continue;
+    if (skips !== null) {
+      if (mayContinue?.() === false) return err("aborted");
+      if (skips(part)) continue;
+    }
+    folders.push(part);
   }
   return ok(folders);
 }
@@ -62,7 +121,7 @@ function resolveTool(
   name: Tool, env: NodeJS.ProcessEnv, platform: NodeJS.Platform, deps: PathDeps, mayContinue?: () => boolean,
 ): Result<ResolvedTool, "missing" | "aborted"> {
   if (platform === "win32") return err("missing");
-  const folders = pathFolders(env["PATH"] ?? "", deps, mayContinue);
+  const folders = pathFolders(env["PATH"] ?? "", deps, mayContinue, TOOL_RULES[name].skips);
   if (!folders.ok) return folders;
   const searchPath = folders.value.join(delimiter);
   for (const folder of folders.value) {
@@ -94,43 +153,43 @@ export function resolveCodex(
   return result.ok ? result : err("missing");
 }
 
-interface AgyPathOptions {
+interface ToolPathOptions {
   readonly platform?: NodeJS.Platform;
   readonly deps?: PathDeps;
   readonly mayContinue?: () => boolean;
 }
 
-export function resolveAgy(
-  env: NodeJS.ProcessEnv,
-  { platform = process.platform, deps = defaultDeps(), mayContinue }: AgyPathOptions = {},
-): Result<ResolvedAgy, "missing" | "aborted"> {
-  const result = resolveTool("agy", env, platform, deps, mayContinue);
-  return result.ok ? ok({ ...result.value, tool: "agy" }) : result;
+function resolveMarked<T extends "agy" | "grok">(
+  tool: T, env: NodeJS.ProcessEnv, { platform = process.platform, deps = defaultDeps(), mayContinue }: ToolPathOptions,
+): Result<ResolvedTool & { readonly tool: T }, "missing" | "aborted"> {
+  const result = resolveTool(tool, env, platform, deps, mayContinue);
+  return result.ok ? ok({ ...result.value, tool }) : result;
 }
 
-const AGY_ENV_KEYS = [
-  "HOME", "TMPDIR", "LANG", "LC_ALL",
-  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-  "SSL_CERT_FILE", "SSL_CERT_DIR",
-] as const;
+export function resolveAgy(env: NodeJS.ProcessEnv, options: ToolPathOptions = {}): Result<ResolvedAgy, "missing" | "aborted"> {
+  return resolveMarked("agy", env, options);
+}
 
-const ENV_KEYS = [...AGY_ENV_KEYS, "CODEX_HOME"] as const;
+export function resolveGrok(env: NodeJS.ProcessEnv, options: ToolPathOptions = {}): Result<ResolvedGrok, "missing" | "aborted"> {
+  return resolveMarked("grok", env, options);
+}
 
 const CODEX_APP_ARGS = ["app-server"] as const;
 const CODEX_VERSION_ARGS = ["--version"] as const;
 export const AGY_USAGE_ARGS = Object.freeze(["usage", "--json"] as const);
 export const AGY_VERSION_ARGS = Object.freeze(["--version"] as const);
+export const GROK_USAGE_ARGS = Object.freeze(["usage", "--json"] as const);
+export const GROK_VERSION_ARGS = Object.freeze(["--version"] as const);
 
 type CodexArgs = typeof CODEX_APP_ARGS | typeof CODEX_VERSION_ARGS;
 type AgyArgs = typeof AGY_USAGE_ARGS | typeof AGY_VERSION_ARGS;
-type ToolCommand = { readonly tool: "codex"; readonly args: CodexArgs } | { readonly tool: "agy"; readonly args: AgyArgs };
+type GrokArgs = typeof GROK_USAGE_ARGS | typeof GROK_VERSION_ARGS;
+type ToolCommand =
+  | { readonly tool: "codex"; readonly args: CodexArgs }
+  | { readonly tool: "agy"; readonly args: AgyArgs }
+  | { readonly tool: "grok"; readonly args: GrokArgs };
 
-const APP_TIMEOUT_MS = 5_000;
-const APP_OUTPUT_BYTES = 256 * 1024;
 const LINE_BYTES = 64 * 1024;
-const VERSION_TIMEOUT_MS = 2_000;
-const VERSION_OUTPUT_BYTES = 4 * 1024;
 const KILL_GRACE_MS = 500;
 const INPUT_BYTES = 64 * 1024;
 
@@ -145,6 +204,7 @@ interface ToolRunOptions {
 
 export type CodexRunOptions = ToolRunOptions;
 export type AgyRunOptions = ToolRunOptions;
+export type GrokRunOptions = ToolRunOptions;
 
 type Send = (text: string) => boolean;
 
@@ -159,14 +219,16 @@ export interface CodexExchange<T, E> {
 type ToolRunError = "missing" | "timeout" | "output_limit" | "aborted" | "error";
 export type CodexRunError = ToolRunError;
 export type AgyRunError = ToolRunError;
+export type GrokRunError = ToolRunError;
 
 function childEnv(searchPath: string, source: NodeJS.ProcessEnv, tool: Tool): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: searchPath };
-  for (const key of tool === "agy" ? AGY_ENV_KEYS : ENV_KEYS) {
+  const rule = TOOL_RULES[tool];
+  for (const key of rule.envKeys) {
     const value = source[key];
     if (value) env[key] = value;
   }
-  return env;
+  return { ...env, ...rule.fixedEnv };
 }
 
 // Submit a refresh without pipes or a reference that keeps the caller alive.
@@ -255,11 +317,10 @@ async function runTool<T, E>(
 ): Promise<Result<T, E | ToolRunError>> {
   if (process.platform === "win32") return err("missing");
   if (options.signal?.aborted) return err("aborted");
-  const version = tool === "codex" && args[0] === "--version";
-  const maxTimeout = version ? VERSION_TIMEOUT_MS : APP_TIMEOUT_MS;
+  const rule = TOOL_RULES[tool];
+  const { timeoutMs: maxTimeout, maxBytes } = args[0] === "--version" ? rule.version : rule.run;
   const timeout = options.timeoutMs ?? maxTimeout;
   if (!Number.isInteger(timeout) || timeout <= 0 || timeout > maxTimeout || !isAbsolute(options.cwd)) return err("error");
-  const maxBytes = version ? VERSION_OUTPUT_BYTES : APP_OUTPUT_BYTES;
 
   return new Promise((resolve) => {
     let child: ChildProcessByStdio<Writable, Readable, null>;
@@ -324,7 +385,7 @@ async function runTool<T, E>(
       const result = exchange.onLine(text, send);
       if (result !== undefined) settle(result);
     };
-    const output = tool === "agy" ? textReceiver(maxBytes, accept) : lineReceiver(maxBytes, accept, () => settled);
+    const output = rule.reader === "text" ? textReceiver(maxBytes, accept) : lineReceiver(maxBytes, accept, () => settled);
 
     child.stdout.on("data", (chunk: Buffer) => {
       try {
@@ -365,15 +426,26 @@ export function runCodex<T, E>(
   return runTool(codex, { tool: "codex", args }, options, exchange);
 }
 
+// An exit with code 0 gives all of stdout to onLine, so the exchange ends there.
+const TEXT_EXCHANGE: CodexExchange<string, "error"> = {
+  onLine: (text) => ok(text),
+  onExit: () => err("error"),
+};
+
 export async function runAgy(agy: ResolvedAgy, args: AgyArgs, options: AgyRunOptions): Promise<Result<string, AgyRunError>> {
   let fixed: AgyArgs;
   if (args.length === 1 && args[0] === "--version") fixed = AGY_VERSION_ARGS;
   else if (args.length === 2 && args[0] === "usage" && args[1] === "--json") fixed = AGY_USAGE_ARGS;
   else return err("error");
-  return runTool(agy, { tool: "agy", args: fixed }, options, {
-    onLine: (text) => ok(text),
-    onExit: () => err("error"),
-  });
+  return runTool(agy, { tool: "agy", args: fixed }, options, TEXT_EXCHANGE);
+}
+
+export async function runGrok(grok: ResolvedGrok, args: GrokArgs, options: GrokRunOptions): Promise<Result<string, GrokRunError>> {
+  let fixed: GrokArgs;
+  if (args.length === 1 && args[0] === "--version") fixed = GROK_VERSION_ARGS;
+  else if (args.length === 2 && args[0] === "usage" && args[1] === "--json") fixed = GROK_USAGE_ARGS;
+  else return err("error");
+  return runTool(grok, { tool: "grok", args: fixed }, options, TEXT_EXCHANGE);
 }
 
 const SYSTEM_BIN = "/usr/bin";

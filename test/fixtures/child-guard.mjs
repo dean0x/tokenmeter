@@ -26,7 +26,7 @@ export function installChildGuard(onAttempt = () => {}) {
         throw new Error(MESSAGE);
       }
       const toolFixture = name === "spawn" && options?.shell === false && options.detached === true &&
-        typeof fileName === "string" && ["codex", "agy"].includes(win32.basename(fileName)) &&
+        typeof fileName === "string" && ["codex", "agy", "grok"].includes(win32.basename(fileName)) &&
         isSandboxPath(fileName) && isSandboxPath(options.cwd);
       assertChildEnv(options?.env, {}, toolFixture);
       const isBin = (value) => typeof value === "string" && /[/\\]bin[/\\]tokenmeter\.js$/.test(value);

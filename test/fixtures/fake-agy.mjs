@@ -1,4 +1,4 @@
-// Test-only agy stand-in. The wrapper never looks up Node on PATH.
+// Test-only agy and grok stand-in. The wrapper never looks up Node on PATH.
 import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,40 +29,64 @@ export const AGY_CANARY_REPLY = {
   },
 };
 
-export function writeFakeAgy(folder, mode = "reply", repliesScope = "cwd") {
+export const GROK_CANARY = "fake-grok-canary";
+const RESET_AFTER_MS = 12 * 24 * 60 * 60 * 1000;
+
+// The seven fields of a good reply. All values are invented.
+export function grokCanaryReply(nowMs) {
+  return {
+    status: "ok",
+    plan: GROK_CANARY,
+    period: "monthly",
+    usedPercent: 41.09589041095891,
+    resetsAt: new Date(nowMs + RESET_AFTER_MS).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    payAsYouGo: { mode: GROK_CANARY, usedCents: 137 },
+    partialFailure: null,
+  };
+}
+
+function writeFake(name, folder, mode, repliesScope) {
   mkdirSync(folder, { mode: 0o700 });
-  const bin = join(folder, "agy");
-  const command = [process.execPath, script, mode, repliesScope].map(quote).join(" ");
+  const bin = join(folder, name);
+  const command = [process.execPath, script, name, mode, repliesScope].map(quote).join(" ");
   writeFileSync(bin, `#!/bin/sh\nexec ${command} "$@"\n`, { mode: 0o700, flag: "wx" });
   return bin;
 }
 
-function descendant() {
+export function writeFakeAgy(folder, mode = "reply", repliesScope = "cwd") {
+  return writeFake("agy", folder, mode, repliesScope);
+}
+
+export function writeFakeGrok(folder, mode = "reply", repliesScope = "cwd") {
+  return writeFake("grok", folder, mode, repliesScope);
+}
+
+function descendant(name) {
   const deadline = setTimeout(() => { process.exitCode = 1; }, 7_000);
   process.once("SIGTERM", () => {
     clearTimeout(deadline);
-    writeFileSync("agy-term", "");
-    setTimeout(() => writeFileSync("agy-survivor", ""), 750);
+    writeFileSync(`${name}-term`, "");
+    setTimeout(() => writeFileSync(`${name}-survivor`, ""), 750);
   });
 }
 
-function main(mode, repliesScope, args) {
-  if (mode === "descendant") { descendant(); return; }
+function main(name, mode, repliesScope, args) {
+  if (mode === "descendant") { descendant(name); return; }
   const isVersion = args.length === 1 && args[0] === "--version";
   const isUsage = args.length === 2 && args[0] === "usage" && args[1] === "--json";
   if (!isVersion && !isUsage) { process.exitCode = 1; return; }
   const command = isVersion ? "version" : "usage";
-  appendFileSync(`agy-${command}-calls`, JSON.stringify(args) + "\n", { mode: 0o600 });
+  appendFileSync(`${name}-${command}-calls`, JSON.stringify(args) + "\n", { mode: 0o600 });
   process.stdin.once("end", () => {
     if (mode === "env") {
       process.stdout.write(JSON.stringify({ env: process.env, cwd: process.cwd() }));
     } else if (mode === "hang") {
       const env = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, TOKENMETER_DATA_DIR: process.cwd() };
       assertChildEnv(env);
-      const child = spawn(process.execPath, [script, "descendant", repliesScope], { env, stdio: ["ignore", "inherit", "ignore"] });
+      const child = spawn(process.execPath, [script, name, "descendant", repliesScope], { env, stdio: ["ignore", "inherit", "ignore"] });
       child.once("close", (code) => { process.exitCode = code ?? 1; });
     } else {
-      const path = repliesScope === "parent" ? "../agy-replies.json" : "agy-replies.json";
+      const path = `${repliesScope === "parent" ? "../" : ""}${name}-replies.json`;
       const replies = JSON.parse(readFileSync(path, "utf8"));
       process.stdout.write(replies[command] ?? "");
       process.stderr.write(replies.stderr ?? "");
@@ -72,4 +96,8 @@ function main(mode, repliesScope, args) {
   process.stdin.resume();
 }
 
-if (process.argv[1] === script) main(process.argv[2], process.argv[3], process.argv.slice(4));
+// The name goes into file names, so it is one of two fixed words.
+if (process.argv[1] === script) {
+  const name = process.argv[2] === "grok" ? "grok" : "agy";
+  main(name, process.argv[3], process.argv[4], process.argv.slice(5));
+}
