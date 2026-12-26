@@ -189,6 +189,7 @@ export interface MadeCollectReport {
 
 export interface CollectReport {
   readonly made?: MadeCollectReport;
+  readonly sessionListingIncomplete: boolean;
   readonly stoppedBy: "none" | "bytes" | "time";
   readonly roots: RootStates;
   // Files inside the horizon.
@@ -1597,6 +1598,7 @@ function runPass(
   const { tally } = pass;
   return ok({
     ...(madeReport === undefined ? {} : { made: madeReport }),
+    sessionListingIncomplete: listingIncomplete,
     // A budget cut in the last file leaves backlog without a next file to stop at.
     stoppedBy: stoppedBy === "none" && backlogBytes > 0 ? "bytes" : stoppedBy,
     roots: devinState === "unsafe" ? { ...found.roots, devin: devinState } : found.roots,

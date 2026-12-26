@@ -893,7 +893,11 @@ When the scan permits conversion, `collect` uses the mix of models from the loca
 It updates a Claude or Codex route only if it lacks a valid split and the saved days give a named model.
 It adds `models_from: "days"` to that task. The day mix is an estimate, not the models known to have run for the task.
 Tasks outside the 400-day store, or without a usable day mix, keep the reference rates until a split is available.
-A pass with a scan backlog or an incomplete session scan does not convert history. An unreadable archive stays unchanged.
+If `collect` can freeze tasks, a complete scan can convert any eligible task.
+If logs remain in the queue or the Claude or Codex log scan is incomplete, conversion has a date limit.
+Only tasks that end before the local day of the scan horizon can convert.
+If the pass cannot freeze tasks, no task converts. The `note` in `collect` shows why and how many tasks wait for a price update.
+An unreadable archive stays unchanged.
 
 Before conversion writes either history file, `collect` makes a mode 0600 copy of each existing history file it will write.
 It does not replace a copy. The data folder must support hard links.

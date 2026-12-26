@@ -56,7 +56,7 @@ import {
 } from "../src/quota.ts";
 import { writeProviderLimits } from "../src/limits-store.ts";
 import { loadMadeRecords, madeTasksText } from "../src/made-tasks.ts";
-import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, loadDayRows, slotOf } from "../src/store.ts";
+import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, horizonStartMs, loadDayRows, slotOf } from "../src/store.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
@@ -4526,6 +4526,123 @@ test("a partial scan saves the current price rule without a history conversion",
   assert.equal(existsSync(join(dir, "tasks-old-prices.jsonl")), false);
   assert.ok(readFileSync(path, "utf8") === before, "the task file changed");
 });
+
+const HORIZON_ZONE: Zone = { offsetMs: () => -5 * HOUR_MS };
+const BACKLOG_PRICE_NOTE = "1 old task still needs a price update because log files are still in the queue.";
+const REFUSED_PRICE_NOTE = "1 old task still needs a price update because tokenmeter could not read all Claude and Codex log files.";
+const LISTING_PRICE_NOTE = "1 old task still needs a price update because the Claude and Codex log listing did not finish.";
+
+async function seedHorizonHistory(w: World, { made = false, edge = false, prime = false } = {}) {
+  const horizon = horizonStartMs(NOW);
+  const settled = horizon - DAY_MS - HOUR_MS;
+  const newer = edge ? horizon - HOUR_MS : NOW - 3 * HOUR_MS;
+  const expired = NOW - (DAYS_HORIZON_DAYS + 2) * DAY_MS;
+  const tags: Readonly<Record<string, string>> = made ? { made: "1" } : {};
+  const labelOf = (at: number, name: string) => made ? `made:${at.toString(36)}` : name;
+  const labels = { settled: labelOf(settled, "settled"), newer: labelOf(newer, "newer"), expired: labelOf(expired, "expired") };
+  const recent = join(dataDir(w), TASK_HISTORY_FILE);
+  const archive = join(dataDir(w), TASK_ARCHIVE_FILE);
+  const newerPath = made ? archive : recent;
+  const settledPath = made ? recent : archive;
+  const line = (label: string, at: number) => claudeLine({ id: label, at: new Date(at).toISOString(),
+    model: "claude-haiku-4-5", cwd: "", input: 400_000, output: 0 });
+  put(claudeFile(w, "settled"), line("settled", settled), settled);
+  put(claudeFile(w, "newer"), line("newer", newer));
+  if (prime) await collectOk(w, { io: { zone: HORIZON_ZONE } });
+  seedMadeHistory(w, [savedMadeTask(labels.newer, newer, 200_000, tags), savedMadeTask(labels.expired, expired, 200_000, tags)], basename(newerPath));
+  seedMadeHistory(w, [savedMadeTask(labels.settled, settled, 200_000, tags)], basename(settledPath));
+  return { labels, newerPath, settledPath };
+}
+
+async function assertHorizonPrices(w: World, { labels, newerPath, settledPath }: Awaited<ReturnType<typeof seedHorizonHistory>>,
+  settled: "guess" | "days", newer: "guess" | "days"): Promise<void> {
+  const { tasks, prices } = await dataOf(w, "status", { io: { zone: HORIZON_ZONE } });
+  assert.equal(prices.converted_tasks, Number(settled === "days") + Number(newer === "days"));
+  assert.deepEqual(Object.fromEntries(tasks.map(({ label, price_from }: StatusData["tasks"][number]) => [label, price_from])),
+    { [labels.settled]: settled, [labels.newer]: newer, [labels.expired]: "guess" });
+  const saved = (path: string, label: string): unknown => readFileSync(path, "utf8").trimEnd().split("\n")
+    .map((line) => JSON.parse(line)).find((row) => row.label === label)?.models_from;
+  assert.equal(saved(settledPath, labels.settled), settled === "days" ? "days" : undefined);
+  assert.equal(saved(newerPath, labels.newer), newer === "days" ? "days" : undefined);
+  assert.equal(saved(newerPath, labels.expired), undefined);
+}
+
+for (const state of ["synced refused log", "session refused log", "session Cursor backlog",
+  "synced listing cut", "local horizon day", "synced backlog"] as const) {
+  test(`old task price scan gate: ${state}`, async (t) => {
+    const w = makeWorld(t);
+    const made = state.startsWith("session");
+    const listing = state === "synced listing cut";
+    const blocked = state === "synced backlog";
+    const backlog = state === "session Cursor backlog" || blocked;
+    const seed = await seedHorizonHistory(w, { made, edge: state === "local horizon day", prime: backlog || listing });
+    const io = { zone: HORIZON_ZONE };
+    const cursor = w.sb.path("cursor", "12345", "cursor-usage.jsonl");
+    const refused = claudeFile(w, "refused");
+    const first = codexFile(w, "first");
+    const later = join(w.codex, "2026", "11", "02", "rollout-later.jsonl");
+    let cut = false;
+    const collect = async (repair = false) => {
+      const args = backlog ? [...collectArgs(w), "--cursor-root", w.sb.path("cursor")] : collectArgs(w);
+      const run = await cli(w, args, { io: { ...io,
+        ...(backlog && !repair ? { budget: { ...DEFAULT_BUDGET, bytes: 1 } } : {}),
+        ...(listing && !repair ? { deps: { ...DEPS, nowMs: () => cut ? NOW + DEFAULT_BUDGET.ms : NOW } } : {}),
+      } });
+      assert.equal(run.code, 0, run.text);
+      return run.env.data;
+    };
+    if (backlog) {
+      put(cursor, "{}\n", NOW);
+      chmodSync(cursor, 0o600);
+    } else if (listing) {
+      put(first, "");
+      put(later, "");
+    } else {
+      put(refused, "{}\n");
+      chmodSync(refused, 0o000);
+    }
+    const lstat = fs.lstatSync;
+    const clock = listing ? t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+      const info = lstat(...args);
+      if (args[0] === first) cut = true;
+      return info;
+    }) : null;
+    syncBuiltinESMExports();
+    let pass: Envelope["data"];
+    try {
+      pass = await collect();
+    } finally {
+      clock?.mock.restore();
+      syncBuiltinESMExports();
+    }
+    let note = REFUSED_PRICE_NOTE;
+    if (listing) note = LISTING_PRICE_NOTE;
+    if (backlog) note = BACKLOG_PRICE_NOTE;
+    if (blocked) note = "2 old tasks still need a price update because log files are still in the queue.";
+    assert.equal(pass.counters.backlog_bytes > 0, backlog);
+    assert.equal(pass.counters.unreadable > 0, !listing && !backlog);
+    assert.equal(pass.counters.tasks_unpriced, blocked ? 3 : 2);
+    assert.equal(pass.note, made && !backlog ? `${SESSION_LOG_NOTE} ${note}` : note);
+    await assertHorizonPrices(w, seed, blocked ? "guess" : "days", "guess");
+    if (state === "synced refused log") {
+      assert.partialDeepStrictEqual(pass.days_backfill, { ran: true, cut: true });
+      const days = loadDayRows(dataDir(w), DEPS);
+      assert.ok(days.ok);
+      for (const route of ["claude", "codex"]) assert.equal(days.value.hasMark(route), true);
+      const files = [seed.newerPath, seed.settledPath];
+      const before = files.map((path) => [lstatSync(path).ino, readFileSync(path, "utf8")]);
+      const next = await collect();
+      assert.equal(next.note, note);
+      assert.equal(next.counters.tasks_unpriced, 2);
+      assert.deepEqual(files.map((path) => [lstatSync(path).ino, readFileSync(path, "utf8")]), before);
+    }
+    if (!listing && !backlog) chmodSync(refused, 0o600);
+    const repaired = await collect(true);
+    assert.equal(repaired.counters.tasks_unpriced, 1);
+    assert.equal(Object.hasOwn(repaired, "note"), false);
+    await assertHorizonPrices(w, seed, "days", "days");
+  });
+}
 
 for (const rule of [undefined, 2]) {
   test(`estimate waits for collect when the snapshot price rule is ${String(rule)}`, async (t) => {

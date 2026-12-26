@@ -279,6 +279,8 @@ export interface FreezeReport {
 export interface FreezeOptions {
   readonly lock?: Lock;
   readonly conversionZone?: Zone;
+  // An incomplete scan permits conversion only before this local day.
+  readonly conversionBefore?: string;
   readonly extraWindows?: readonly TaskWindow[];
   // These windows still split rows but cannot freeze again.
   readonly attributionOnly?: ReadonlySet<TaskWindow>;
@@ -294,6 +296,7 @@ export interface FreezeOptions {
 export interface FreezeResult extends FreezeReport {
   readonly history: readonly TaskEntry[];
   readonly conversionNote?: string;
+  readonly conversionWaiting?: number;
   // Refusals in the files that the pass did not write.
   readonly featuresRefused: { readonly windows: number; readonly history: number };
 }
@@ -1553,15 +1556,39 @@ interface HistoryConversion {
   readonly changed: ReadonlyMap<TaskEntry, string>;
 }
 
-function convertHistory(dataDir: string, history: TaskHistory, nowMs: number, deps: FsDeps, zone: Zone): HistoryConversion | null {
+type WaitCheck = (entry: TaskEntry) => boolean;
+
+function waitReport(recent: readonly TaskEntry[], archive: readonly TaskEntry[], waits: WaitCheck | undefined) {
+  if (waits === undefined) return {};
+  const count = [...recent, ...withoutCopies(archive, recent)].filter(waits).length;
+  return count === 0 ? {} : { conversionWaiting: count };
+}
+
+function conversionRanges(history: TaskHistory, nowMs: number, zone: Zone, canFreeze: boolean, before: string | undefined) {
   const bounds = taskDayBounds(zone, nowMs);
   if (bounds === null) return null;
-  const ranges = new Map<TaskEntry, NonNullable<ReturnType<typeof bounds.rangeOf>>>();
+  type Range = NonNullable<ReturnType<typeof bounds.rangeOf>>;
+  const ranges = new Map<TaskEntry, Range>();
+  const permits = (range: Range) => canFreeze && (before === undefined || range[1] < before);
+  const waiting = new Set<string>();
   for (const entry of [...history.recent.entries, ...history.archive.entries]) {
     const range = bounds.rangeOf(entry);
-    if (range !== null) ranges.set(entry, range);
+    if (range === null) continue;
+    if (permits(range)) ranges.set(entry, range);
+    else waiting.add(entryId(entry));
   }
-  if (ranges.size === 0) return null;
+  // Use task IDs so a reload can still check a task. Do not count fresh tasks.
+  const waits: WaitCheck | undefined = waiting.size === 0 ? undefined : (entry) => {
+    if (!waiting.has(entryId(entry))) return false;
+    const range = bounds.rangeOf(entry);
+    return range !== null && !permits(range);
+  };
+  return { bounds, ranges, waits };
+}
+
+function convertHistory(dataDir: string, history: TaskHistory, deps: FsDeps, candidates: ReturnType<typeof conversionRanges>): HistoryConversion | null {
+  if (candidates === null || candidates.ranges.size === 0) return null;
+  const { bounds, ranges } = candidates;
   const days = loadDayRows(dataDir, deps);
   if (!days.ok) return null;
   const mix = taskDayMix(days.value, bounds, modelSplitter);
@@ -1597,15 +1624,17 @@ function conversionPlan(plan: HistoryPlan, conversion: HistoryConversion): Histo
 
 function saveHistory(
   dataDir: string, nowMs: number, history: TaskHistory, fresh: readonly TaskEntry[], windowsRefused: number,
-  conversion: HistoryConversion | null, deps: FsDeps, lock: Lock | undefined,
+  conversion: HistoryConversion | null, deps: FsDeps, lock: Lock | undefined, waits: WaitCheck | undefined,
 ): Result<FreezeResult, CollectError> {
   const { recent, archive, archiveError, identities } = history;
-  const report = (frozen: number, saved: readonly TaskEntry[], refused: number, note?: string): Result<FreezeResult, CollectError> =>
+  const report = (frozen: number, saved: readonly TaskEntry[], refused: number,
+    savedRecent: readonly TaskEntry[], savedArchive: readonly TaskEntry[], note?: string): Result<FreezeResult, CollectError> =>
     ok({ frozen, total: saved.length, history: saved, featuresRefused: { windows: windowsRefused, history: refused },
-      ...(note === undefined ? {} : { conversionNote: note }) });
+      ...waitReport(savedRecent, savedArchive, waits), ...(note === undefined ? {} : { conversionNote: note }) });
   const written = (plan: HistoryPlan, note?: string) => {
-    const merged = mergeHistory(plan.writeArchive ? plan.archive : archive.entries, plan.recent);
-    return report(plan.frozen, merged, plan.writeArchive ? 0 : archive.featuresRefused, note);
+    const savedArchive = plan.writeArchive ? plan.archive : archive.entries;
+    return report(plan.frozen, mergeHistory(savedArchive, plan.recent), plan.writeArchive ? 0 : archive.featuresRefused,
+      plan.recent, savedArchive, note);
   };
   const planFor = (recent: readonly TaskEntry[], archive: readonly TaskEntry[]) =>
     planHistory({ recent, archive: withoutCopies(archive, recent), fresh, nowMs, archiveReadable: archiveError === null });
@@ -1621,13 +1650,14 @@ function saveHistory(
       if (plan.writeRecent || wrote.error.code !== "internal_error" || wrote.error.file === null) return wrote;
       const reloaded = loadTaskHistory(dataDir, deps);
       if (!reloaded.ok) return reloaded;
-      return report(0, reloaded.value.entries, reloaded.value.featuresRefused, CONVERSION_WRITE_NOTE);
+      return report(0, reloaded.value.entries, reloaded.value.featuresRefused,
+        reloaded.value.recent.entries, reloaded.value.archive.entries, CONVERSION_WRITE_NOTE);
     }
     if (wrote.value) return written(converted);
     plan = planFor(recent.entries, archive.entries);
     note = COPY_NOTE;
   }
-  if (!plan.writeRecent) return report(0, history.entries, history.featuresRefused, note);
+  if (!plan.writeRecent) return report(0, history.entries, history.featuresRefused, recent.entries, archive.entries, note);
   const wrote = writeHistory(dataDir, plan, identities, deps, lock);
   return wrote.ok ? written(plan, note) : wrote;
 }
@@ -1640,17 +1670,20 @@ export function freezeTasks(
   deps: FsDeps = defaultDeps(),
   options: FreezeOptions = {},
 ): Result<FreezeResult, CollectError> {
-  const { lock, conversionZone, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
+  const { lock, conversionZone, conversionBefore, extraWindows, attributionOnly, madeIncomplete, preloaded } = options;
   const stored = preloaded === undefined ? loadTaskWindows(dataDir, deps) : ok(preloaded.windows);
   if (!stored.ok) return stored;
   const history = preloaded === undefined ? loadTaskHistory(dataDir, deps) : ok(preloaded.history);
   if (!history.ok) return history;
   const { entries, recent, archive } = history.value;
+  const candidates = lock === undefined || conversionZone === undefined || (!canFreeze && conversionBefore === undefined) ? null
+    : conversionRanges(history.value, nowMs, conversionZone, canFreeze, conversionBefore);
+  const waits = candidates?.waits;
   if (!canFreeze) return ok({ frozen: 0, total: entries.length, history: entries,
+    ...waitReport(recent.entries, archive.entries, waits),
     featuresRefused: { windows: stored.value.featuresRefused, history: history.value.featuresRefused } });
 
-  const conversion = lock === undefined || conversionZone === undefined ? null
-    : convertHistory(dataDir, history.value, nowMs, deps, conversionZone);
+  const conversion = convertHistory(dataDir, history.value, deps, candidates);
   const windows = extraWindows === undefined ? stored.value.windows : [...stored.value.windows, ...extraWindows];
   const made = attributionOnly !== undefined && (attributionOnly.size > 0 || (extraWindows?.length ?? 0) > 0);
   // A task in a line of either file is not due, also if it is too old to count.
@@ -1662,7 +1695,7 @@ export function freezeTasks(
     if (!rows.ok) return rows;
     fresh = freezeDue({ ...input, rows: rows.value });
   }
-  return saveHistory(dataDir, nowMs, history.value, fresh, stored.value.featuresRefused, conversion, deps, lock);
+  return saveHistory(dataDir, nowMs, history.value, fresh, stored.value.featuresRefused, conversion, deps, lock, waits);
 }
 
 // ---------------------------------------------------------------------------

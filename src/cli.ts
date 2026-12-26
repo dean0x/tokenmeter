@@ -63,7 +63,7 @@ import {
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
-import { NO_ROUTE_TIMES } from "./days.ts";
+import { NO_ROUTE_TIMES, localDateOf } from "./days.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -122,6 +122,7 @@ import {
   type StoreError,
   crossDayClaudeKeys,
   fileKeyOf,
+  horizonStartMs,
   loadDayRows,
   openVersioned,
   readJson,
@@ -470,7 +471,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   return ok({
     ...update.value.built.data.collect,
     ...noteField(madeIds !== null && scanned.value.made?.logsUnavailable ? SESSION_LOG_NOTE : null,
-      archiveNote(history.value), update.value.conversionNote ?? null),
+      archiveNote(history.value), update.value.conversionNote ?? null, update.value.conversionWaitNote),
     counters: update.value.counters,
     ...published.value,
     days_backfill: scanned.value.backfill,
@@ -495,6 +496,14 @@ function folderDigests(rows: readonly BucketRow[]): ReadonlyMap<string, string> 
   return folders;
 }
 
+function conversionWaitNote(count: number, report: CollectReport): string | null {
+  if (count === 0) return null;
+  const tasks = count === 1 ? "1 old task still needs" : `${count} old tasks still need`;
+  if (report.backlogBytes > 0) return `${tasks} a price update because log files are still in the queue.`;
+  if (report.made?.logsUnavailable) return `${tasks} a price update because tokenmeter could not read all Claude and Codex log files.`;
+  return `${tasks} a price update because the Claude and Codex log listing did not finish.`;
+}
+
 function buildPublication(
   ctx: Ctx, dataDir: string, report: CollectReport, { tasks, history, quota, madeIds, lock, scanMs, nowMs }: PublicationInput,
 ): Result<Publication, ErrorRecord> {
@@ -511,10 +520,11 @@ function buildPublication(
   const madeCanFreeze = saved?.state === "ready" && report.made?.backlogBytes === 0;
   const madeIncomplete = madeCanFreeze && report.made?.complete === false;
   const canFreeze = madeIds === null ? complete : madeCanFreeze;
-  // A made task can freeze with partial logs. That does not permit a day split.
-  const convert = complete && !madeIncomplete && report.made?.logsUnavailable !== true;
+  // Collect flushes the one-time Claude and Codex backfill before this call, even if it was cut.
+  const convert = complete && !report.sessionListingIncomplete && report.made?.logsUnavailable !== true;
   const frozen = freezeTasks(dataDir, scanMs, canFreeze, deps, {
-    lock, ...(convert ? { conversionZone: zone } : {}), extraWindows, attributionOnly, madeIncomplete,
+    lock, conversionZone: zone, ...(convert ? {} : { conversionBefore: localDateOf(zone, horizonStartMs(scanMs)) }),
+    extraWindows, attributionOnly, madeIncomplete,
     preloaded: { windows: tasks, history, rows: rows.value },
   });
   if (!frozen.ok) return err(stopOn(dataDir, frozen.error, deps));
@@ -551,6 +561,7 @@ function buildPublication(
     madeIncomplete: madeIncomplete ? frozen.value.frozen : 0, archiveRefused: history.archiveError !== null });
   const { conversionNote } = frozen.value;
   return ok({ built, counters, log, providerLog, finished: frozen.value.history, tasks,
+    conversionWaitNote: conversionWaitNote(frozen.value.conversionWaiting ?? 0, report),
     ...(conversionNote === undefined ? {} : { conversionNote }) });
 }
 
@@ -592,6 +603,7 @@ interface Publication {
   readonly built: BuiltStatus;
   readonly counters: Counters;
   readonly conversionNote?: string;
+  readonly conversionWaitNote: string | null;
   // The read of the estimate log that the status was built with.
   readonly log: EstimateLogRead;
   readonly providerLog: EstimateLogRead<ProviderLogLine>;
