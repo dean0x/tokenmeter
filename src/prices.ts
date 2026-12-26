@@ -6,8 +6,8 @@ export const PRICE_UNITS = { claude: 4, codex: 50 } as const;
 export type PriceRoute = keyof typeof PRICE_UNITS;
 
 export const PRICE_SOURCES = {
-  claude: { url: "https://platform.claude.com/docs/en/about-claude/pricing", readOn: "2026-12-25" },
-  codex: { url: "https://learn.chatgpt.com/docs/pricing", readOn: "2026-12-25" },
+  claude: { url: "https://platform.claude.com/docs/en/about-claude/pricing", readOn: "2026-12-26" },
+  codex: { url: "https://learn.chatgpt.com/docs/pricing", readOn: "2026-12-26" },
 } as const;
 
 type PriceRow = readonly [model: string, input: number, cacheRead: number, output: number];
