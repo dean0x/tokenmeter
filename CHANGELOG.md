@@ -2,15 +2,24 @@
 
 ## [Unreleased]
 
+## 0.16.0
+
+- Task shares and estimates are now right when you mix models. Before, a token of each Claude model had the same price, and so did a token of each Codex model.
+  Tokenmeter now uses the official price of each model. For example, a Haiku task no longer takes as much of the week as an Opus task with the same tokens.
+- Run `collect` once after the update. Until then, `estimate` can show the basis `none`.
 - Claude weighted counts fall by about a third in our data. The latest Opus cache reads cost half the old weight, and Sonnet and Haiku cost less than Opus.
-  Tokenmeter now uses model prices for Claude and Codex. Raw counts stay the same, but finished tasks can show a different percent of the week.
-  The change depends on which models you use. The Codex rate card is not proven to match the week limit.
-- Separately, in our own measurements, 1% of the Claude week holds about twice as much use since about 2026-12-21.
-- `collect` estimates the model mix of older tasks from their days and saves private copies of the history before conversion.
-  The `prices` fields show the rule, unlisted models and conversion count. Finished tasks show `price_from` as `list`, `guess` or `days`.
-  Only ranges in the new unit count in the Claude and Codex self-checks.
+  The change depends on which models you use. Raw counts stay the same, but finished tasks can show a different percent of the week.
+- Old tasks are estimates. They have no saved model list, so `collect` estimates their model mix from the days when they ran.
+  A converted Codex task can be wrong by a factor of 2. New tasks save their tokens for each model.
+- The Codex prices come from the official rate card. They are not proven to match the week limit.
+- The Claude and Codex self-checks start again at zero, because only ranges in the new unit count.
+- If you go back to 0.15.1, run `collect` before you use `estimate`. Before that pass, the old estimate can mix old and new units.
+  `collect` saves private copies of the history before the conversion.
   See [How to use an older tokenmeter](README.md#how-to-use-an-older-tokenmeter) for downgrade and restore steps.
+- Separately, in our own measurements, 1% of the Claude week holds about twice as much use since about 2026-12-21.
 - The status line shows `1M` instead of `1000k` when the token count rounds up. The same rule applies at `1k` and `1B`.
+- For scripts: the weighted fields keep their names but have a new unit. The new `prices` fields show the rule, unlisted models and conversion count.
+  Finished tasks show `price_from` as `list`, `guess` or `days`.
 
 ## 0.15.1
 
