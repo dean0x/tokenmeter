@@ -375,7 +375,8 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
   return hashes;
 }
 
-// Keep the 0.15.1 hashes except where the price rule changes the reply or snapshot.
+// Keep the 0.15.1 hashes, with two exceptions. The price rule changes the reply or snapshot.
+// The Grok switch adds an entry to config, config.json, doctor and the attempt file.
 test("commands and stored files without Devin match the pinned hashes", async (t) => {
   const expected: unknown = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "contract", "no-devin.json"), "utf8"));
   await t.test("Subswitch parent is absent", async (sub) => {
