@@ -935,7 +935,7 @@ test("limits omit values from a malformed good file or unsafe attempt file witho
 function grokFolder(w: World, replies: object | null): string {
   const folder = w.sb.path("grok-bin");
   if (replies !== null) {
-    writeFakeGrok(folder);
+    writeFakeGrok(folder, dataDir(w));
     writeFileSync(join(dataDir(w), "grok-replies.json"), JSON.stringify(replies), { mode: 0o600 });
   }
   return folder;

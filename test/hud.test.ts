@@ -579,7 +579,7 @@ function grokRow(env: NodeJS.ProcessEnv, now = NOW) {
 for (const [period, window] of [["monthly", "month"], ["weekly", "week"]] as const) {
   test(`hud shows the Grok ${window} limit after a refresh with no config file`, POSIX, async (t) => {
     const { box, env } = setupGrok(t);
-    writeFakeGrok(box.path("grok-bin"));
+    writeFakeGrok(box.path("grok-bin"), box.dataDir);
     const resetsAt = new Date(NOW + DAY);
     resetsAt.setUTCMilliseconds(0);
     const usage = JSON.stringify({ ...grokCanaryReply(NOW), period, resetsAt: resetsAt.toISOString().replace(".000Z", "Z") });

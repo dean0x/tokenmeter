@@ -36,4 +36,6 @@ export function grokCanaryReply(nowMs: number): {
   readonly payAsYouGo: { readonly mode: string; readonly usedCents: number };
   readonly partialFailure: null;
 };
-export function writeFakeGrok(folder: string, mode?: FakeAgyMode, repliesScope?: "cwd" | "parent"): string;
+export function writeFakeGrok(
+  folder: string, runFolder: string, mode?: FakeAgyMode, repliesScope?: "cwd" | "parent",
+): string;

@@ -204,7 +204,7 @@ interface ToolRunOptions {
 
 export type CodexRunOptions = ToolRunOptions;
 export type AgyRunOptions = ToolRunOptions;
-export type GrokRunOptions = ToolRunOptions;
+export type GrokRunOptions = Omit<ToolRunOptions, "cwd">;
 
 type Send = (text: string) => boolean;
 
@@ -440,12 +440,15 @@ export async function runAgy(agy: ResolvedAgy, args: AgyArgs, options: AgyRunOpt
   return runTool(agy, { tool: "agy", args: fixed }, options, TEXT_EXCHANGE);
 }
 
+// grok always starts in the root folder, so it does not start in a repo with its own settings.
+const GROK_CWD = "/";
+
 export async function runGrok(grok: ResolvedGrok, args: GrokArgs, options: GrokRunOptions): Promise<Result<string, GrokRunError>> {
   let fixed: GrokArgs;
   if (args.length === 1 && args[0] === "--version") fixed = GROK_VERSION_ARGS;
   else if (args.length === 2 && args[0] === "usage" && args[1] === "--json") fixed = GROK_USAGE_ARGS;
   else return err("error");
-  return runTool(grok, { tool: "grok", args: fixed }, options, TEXT_EXCHANGE);
+  return runTool(grok, { tool: "grok", args: fixed }, { ...options, cwd: GROK_CWD }, TEXT_EXCHANGE);
 }
 
 const SYSTEM_BIN = "/usr/bin";

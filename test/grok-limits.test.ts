@@ -2,7 +2,7 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import {
-  chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,11 +29,11 @@ const VERSION_CALL = '["--version"]\n';
 
 const reply = (fields: Readonly<Record<string, unknown>> = {}) => JSON.stringify({ ...grokCanaryReply(NOW), ...fields });
 
-function world(t: TestContext, mode?: FakeAgyMode) {
-  const dataDir = mkdtempSync(join(tmpdir(), "tokenmeter-grok-"));
+function world(t: TestContext, mode?: FakeAgyMode, parent = tmpdir()) {
+  const dataDir = mkdtempSync(join(parent, "tokenmeter-grok-"));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const path = (name: string) => join(dataDir, name);
-  const bin = writeFakeGrok(path("bin"), mode);
+  const bin = writeFakeGrok(path("bin"), dataDir, mode);
   const ctx: FetchCtx = { dataDir, homeDir: dataDir, env: { PATH: path("bin"), HOME: dataDir, TMPDIR: tmpdir() },
     nowMs: NOW, signal: new AbortController().signal, mayContinue: () => true };
   const setReplies = (usage = reply(), version = VERSION_LINE, exitCode = 0) =>
@@ -150,6 +150,18 @@ test("a reset time with a fraction of a second is accepted to the whole second",
   const { ctx, setReplies } = world(t);
   setReplies(reply({ resetsAt: MONTH_RESET.replace("Z", ".123456789Z"), partialFailure: undefined }));
   assert.deepEqual(await grokAdapter.readLimits(ctx), reading("month", MONTH_RESET));
+});
+
+test("both grok runs start in / when the data folder is in a repo with Grok settings", posix, async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "tokenmeter-repo-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(join(repo, ".git"));
+  mkdirSync(join(repo, ".grok"));
+  writeFileSync(join(repo, ".grok", "config.toml"), "");
+  const { ctx, path, calls } = world(t, undefined, repo);
+  assert.deepEqual(await grokAdapter.readLimits(ctx), reading("month", MONTH_RESET));
+  assert.equal(calls("version") + calls("usage"), VERSION_CALL + USAGE_CALL);
+  assert.equal(readFileSync(path("grok-cwds"), "utf8"), "/\n/\n");
 });
 
 test("a usage run that ends with an error gives error", posix, async (t) => {

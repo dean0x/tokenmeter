@@ -684,12 +684,12 @@ function fakeGrok(t: TestContext, mode?: FakeAgyMode) {
   const box = makeSandbox(t);
   mkdirSync(box.dataDir, { mode: 0o700 });
   const folder = box.path("fake grok ' ; bin");
-  const path = writeFakeGrok(folder, mode);
+  const path = writeFakeGrok(folder, box.dataDir, mode);
   const env = { ...box.env, PATH: folder };
   const resolved = resolveGrok(env);
   assert.ok(resolved.ok, "the runner resolves the sandbox executable");
   assert.equal(resolved.value.path, path);
-  return { box, folder, path, env, grok: resolved.value, cwd: box.dataDir };
+  return { box, folder, path, env, grok: resolved.value };
 }
 
 // The caller creates the .bin folder or link itself.
@@ -709,17 +709,34 @@ test("the child guard refuses a grok outside the test sandbox", (t) => {
   );
 });
 
+test("the child guard lets only a sandbox grok start in /", (t) => {
+  const box = makeSandbox(t);
+  // No file is at these paths, so nothing can run here even without the guard.
+  const env = { PATH: box.root, HOME: box.home };
+  const outside = join(SANDBOX_BASE, "..", "no-such-folder", "grok");
+  for (const [file, cwd] of [
+    [box.path("none", "agy"), "/"], [box.path("none", "codex"), "/"], [outside, "/"],
+    [box.path("none", "grok"), "//"], [box.path("none", "grok"), join(SANDBOX_BASE, "..")],
+  ] as const) {
+    assert.throws(
+      () => spawn(file, ["--version"], { shell: false, detached: true, cwd, env }),
+      /TOKENMETER_DATA_DIR must point inside the test sandbox/,
+      `${file} in ${cwd}`,
+    );
+  }
+});
+
 test("grok in a node_modules/.bin folder is skipped, also through a trailing slash or a link", posix, (t) => {
   const box = makeSandbox(t);
   const skipped = packageBin(box, "project");
-  writeFakeGrok(skipped);
+  writeFakeGrok(skipped, box.dataDir);
   const later = box.path("later");
-  const expected = writeFakeGrok(later);
+  const expected = writeFakeGrok(later, box.dataDir);
   const linkToSkipped = box.path("link-to-package");
   symlinkSync(skipped, linkToSkipped);
   // This one has the name of a package folder, but the folder behind the link does not.
   const plain = box.path("plain");
-  writeFakeGrok(plain);
+  writeFakeGrok(plain, box.dataDir);
   const skippedName = packageBin(box, "other");
   symlinkSync(plain, skippedName);
   for (const folder of [skipped, `${skipped}/`, linkToSkipped, skippedName]) {
@@ -757,8 +774,8 @@ test("the codex and agy lookups still use a node_modules/.bin folder", posix, (t
   assert.ok(resolveCodex({ PATH: codexFolder }).ok);
 });
 
-test("grok gets only its allowed environment in the data folder and EOF on stdin", posix, async (t) => {
-  const { box, folder, env, cwd } = fakeGrok(t, "env");
+test("grok gets only its allowed environment, starts in / and gets EOF on stdin", posix, async (t) => {
+  const { box, folder, env } = fakeGrok(t, "env");
   const skipped = packageBin(box, "project");
   mkdirSync(skipped, { mode: 0o700 });
   const resolved = resolveGrok({ ...env, PATH: [skipped, folder].join(delimiter) });
@@ -771,7 +788,6 @@ test("grok gets only its allowed environment in the data folder and EOF on stdin
   };
   // The fake answers only after the end of stdin.
   const result = await runGrok(resolved.value, GROK_USAGE_ARGS, {
-    cwd,
     env: {
       ...copied, PATH: skipped, NODE_OPTIONS: "ignored", CODEX_HOME: box.home,
       GROK_HOME: box.home, GROK_API_KEY: GROK_CANARY, GROK_BASE_URL: "http://base.invalid", GROK_DISABLE_AUTOUPDATER: "0",
@@ -779,34 +795,34 @@ test("grok gets only its allowed environment in the data folder and EOF on stdin
     },
   });
   assert.ok(result.ok);
-  assertChildEnv(result.value, { ...copied, PATH: folder, GROK_DISABLE_AUTOUPDATER: "1" }, cwd);
+  assertChildEnv(result.value, { ...copied, PATH: folder, GROK_DISABLE_AUTOUPDATER: "1" }, "/");
   assert.equal(readFileSync(box.path("data", "grok-usage-calls"), "utf8"), '["usage","--json"]\n');
 });
 
 test("grok returns only stdout on success", posix, async (t) => {
-  const { box, grok, env, cwd } = fakeGrok(t);
+  const { box, grok, env } = fakeGrok(t);
   const usage = JSON.stringify(grokCanaryReply(Date.parse("2026-12-08T13:20:00Z"))) + "\n";
   writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ usage, stderr: GROK_CANARY + "-stderr" }));
-  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, cwd }), ok(usage));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env }), ok(usage));
 });
 
 test("grok starts only with the two fixed argument lists", posix, async (t) => {
-  const { box, grok, env, cwd } = fakeGrok(t);
+  const { box, grok, env } = fakeGrok(t);
   for (const args of [["usage"], ["usage", "--json", "--extra"], ["--help"], ["login"], ["--version", "--json"]]) {
-    const refused = await runGrok(grok, args as unknown as typeof GROK_USAGE_ARGS, { env, cwd });
+    const refused = await runGrok(grok, args as unknown as typeof GROK_USAGE_ARGS, { env });
     assert.deepEqual(refused, err("error"), args.join(" "));
   }
   assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
   assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
   writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ version: "grok 9.8.7\n" }));
-  assert.deepEqual(await runGrok(grok, ["--version"], { env, cwd }), ok("grok 9.8.7\n"));
+  assert.deepEqual(await runGrok(grok, ["--version"], { env }), ok("grok 9.8.7\n"));
 });
 
 test("grok does not start after a refusal or a pre-abort", posix, async (t) => {
-  const { box, grok, env, cwd } = fakeGrok(t);
+  const { box, grok, env } = fakeGrok(t);
   for (const args of [GROK_USAGE_ARGS, GROK_VERSION_ARGS]) {
-    assert.deepEqual(await runGrok(grok, args, { env, cwd, mayStart: () => false }), err("aborted"));
-    assert.deepEqual(await runGrok(grok, args, { env, cwd, signal: AbortSignal.abort() }), err("aborted"));
+    assert.deepEqual(await runGrok(grok, args, { env, mayStart: () => false }), err("aborted"));
+    assert.deepEqual(await runGrok(grok, args, { env, signal: AbortSignal.abort() }), err("aborted"));
   }
   assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
   assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
@@ -816,35 +832,45 @@ for (const [command, args, cap] of [
   ["usage", GROK_USAGE_ARGS, 16 * 1024], ["version", GROK_VERSION_ARGS, 4 * 1024],
 ] as const) {
   test(`grok accepts ${cap} bytes of ${command} stdout and refuses one extra byte`, posix, async (t) => {
-    const { box, grok, env, cwd } = fakeGrok(t);
+    const { box, grok, env } = fakeGrok(t);
     const capped = "é".repeat(cap / 2);
     const replies = box.path("data", "grok-replies.json");
     writeFileSync(replies, JSON.stringify({ [command]: capped }));
-    const passed = await runGrok(grok, args, { env, cwd });
+    const passed = await runGrok(grok, args, { env });
     assert.ok(passed.ok && passed.value === capped, "the answer at the cap passes");
     writeFileSync(replies, JSON.stringify({ [command]: capped + "x" }));
-    assert.deepEqual(await runGrok(grok, args, { env, cwd }), err("output_limit"));
+    assert.deepEqual(await runGrok(grok, args, { env }), err("output_limit"));
   });
 }
 
 test("grok refuses a time limit above 15 s for usage and above 5 s for the version", posix, async (t) => {
-  const { box, grok, env, cwd } = fakeGrok(t);
+  const { box, grok, env } = fakeGrok(t);
   writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ usage: "u", version: "v" }));
-  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, cwd, timeoutMs: 15_001 }), err("error"));
-  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, cwd, timeoutMs: 5_001 }), err("error"));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 15_001 }), err("error"));
+  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, timeoutMs: 5_001 }), err("error"));
   assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
   assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
-  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, cwd, timeoutMs: 15_000 }), ok("u"));
-  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, cwd, timeoutMs: 5_000 }), ok("v"));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 15_000 }), ok("u"));
+  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, timeoutMs: 5_000 }), ok("v"));
 });
 
 test("a hanging grok call gives timeout and is stopped with its descendants", posix, async (t) => {
-  const { box, grok, env, cwd } = fakeGrok(t, "hang");
+  const { box, grok, env } = fakeGrok(t, "hang");
   // Two Node processes must start before the limit, also on a loaded machine.
-  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, cwd, timeoutMs: 2_000 }), err("timeout"));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 2_000 }), err("timeout"));
   assert.equal(existsSync(box.path("data", "grok-term")), true);
   await wait(350);
   assert.equal(existsSync(box.path("data", "grok-survivor")), false);
+});
+
+test("no caller can choose the folder of a grok run", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t, "env");
+  const withFolder = { env, cwd: box.dataDir };
+  for (const args of [GROK_VERSION_ARGS, GROK_USAGE_ARGS]) {
+    const result = await runGrok(grok, args, withFolder);
+    assert.ok(result.ok);
+    assert.equal(asRow(JSON.parse(result.value))?.["cwd"], "/", args.join(" "));
+  }
 });
 
 test("agy keeps 5 s and 256 KiB for its version run", posix, async (t) => {

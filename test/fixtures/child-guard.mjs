@@ -25,9 +25,11 @@ export function installChildGuard(onAttempt = () => {}) {
         onAttempt();
         throw new Error(MESSAGE);
       }
+      const tool = typeof fileName === "string" ? win32.basename(fileName) : "";
+      // Only grok starts in the root folder.
       const toolFixture = name === "spawn" && options?.shell === false && options.detached === true &&
-        typeof fileName === "string" && ["codex", "agy", "grok"].includes(win32.basename(fileName)) &&
-        isSandboxPath(fileName) && isSandboxPath(options.cwd);
+        ["codex", "agy", "grok"].includes(tool) && isSandboxPath(fileName) &&
+        (isSandboxPath(options.cwd) || (tool === "grok" && options.cwd === "/"));
       assertChildEnv(options?.env, {}, toolFixture);
       const isBin = (value) => typeof value === "string" && /[/\\]bin[/\\]tokenmeter\.js$/.test(value);
       const binIndex = args.findIndex(isBin);

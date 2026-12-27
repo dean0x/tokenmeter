@@ -249,7 +249,7 @@ test("TP-47: refresh is silent and exits with 0 with no Grok program or a failed
   assert.equal(grokOutcome(absent.box), "missing");
 
   const failed = setup(t);
-  writeFakeGrok(failed.env.PATH);
+  writeFakeGrok(failed.env.PATH, failed.box.dataDir);
   const binary = resolveGrok(failed.env);
   assert.ok(binary.ok);
   // The version of this file is already accepted, so the usage call is the one that fails.

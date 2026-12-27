@@ -696,7 +696,7 @@ for (const [name, elapsed, expectedStarts] of [
 // The real readers run in one pass, with a fake grok as the only program on PATH.
 function grokPass(t: TestContext) {
   const s = setup(t, false, "grok");
-  writeFakeGrok(s.box.path("grok-bin"));
+  writeFakeGrok(s.box.path("grok-bin"), s.box.dataDir);
   const replies = { usage: JSON.stringify(grokCanaryReply(AT)), version: "grok 2.0.25\n", exitCode: 0, stderr: "" };
   writeFileSync(s.path("grok-replies.json"), JSON.stringify(replies), { mode: 0o600 });
   const pass = (path = s.box.path("grok-bin")) =>

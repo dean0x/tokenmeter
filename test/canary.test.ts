@@ -948,7 +948,7 @@ for (const inChild of [false, true]) {
         const { sb: box } = w;
         const env = { ...box.env, PATH: box.path("bin") };
         const replies = box.path("grok-replies.json");
-        const program = writeFakeGrok(env.PATH, "reply", "parent");
+        const program = writeFakeGrok(env.PATH, box.dataDir, "reply", "parent");
         const step = async (args: readonly string[], at: number): Promise<Output> =>
           inChild ? runChild(args, env, "", [clockAt(at)])
             : runHere(w, { name: args.join(" "), args, stdin: "" }, { ...DEPS, nowMs: () => at }, env);

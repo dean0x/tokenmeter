@@ -17,7 +17,7 @@ Each enabled folder has its own schedule, so two folders can make twice as many 
 It attempts `grok usage --json` at most once per hour per data folder.
 `grok` contacts its own service with its own sign-in. tokenmeter opens no file in `~/.grok`.
 Each data folder has its own hourly schedule, so two folders can make twice as many `grok` calls.
-`grok` runs with the data folder as its working folder. Do not put a data folder in a repo.
+`grok` runs with `/` as its working folder, so tokenmeter does not start it in a repo.
 tokenmeter does not give `GROK_HOME` to `grok`, so `grok` reads only its default home.
 
 `kimi_limits` is off by default. Only `refresh` reads a Kimi credential file when you turn it on.
