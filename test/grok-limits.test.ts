@@ -169,7 +169,10 @@ test("the attempt time is saved before the first program start", posix, async (t
   assert.equal(calls("version"), "");
 });
 
-test("a start record that cannot be saved starts no program", posix, async (t) => {
+// Root ignores the mode of the folder.
+test("a start record that cannot be saved starts no program", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async (t) => {
   const { ctx, path, calls } = world(t);
   // The file exists, so a program that starts in the read-only folder can still add its call.
   writeFileSync(path("grok-version-calls"), "", { mode: 0o600 });
