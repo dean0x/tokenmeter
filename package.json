@@ -1,6 +1,6 @@
 {
   "name": "@dean0x/tokenmeter",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Token analytics for coding agents: know what a job costs before your agent starts it",
   "keywords": [
     "claude-code",
