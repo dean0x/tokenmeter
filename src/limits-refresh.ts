@@ -16,11 +16,10 @@ const FLOOR = { ms: 5 * MINUTE } as const;
 const RETRY = { ms: 15 * MINUTE } as const;
 const WAIT_HOUR = { ms: HOUR } as const;
 const WAIT_DAY = { ms: DAY } as const;
-const WAIT_SIX_HOURS = { ms: 6 * HOUR } as const;
-const HOLD_SIX_HOURS = { ...WAIT_SIX_HOURS, hold: true } as const;
+const HOLD_SIX_HOURS = { ms: 6 * HOUR, hold: true } as const;
 const HOLD_DAY = { ms: DAY, hold: true } as const;
 
-type ProviderKind = "agy" | "https" | "cursor" | "grok";
+type ProviderKind = "agy" | "https" | "grok";
 const POLICIES: Readonly<Record<ProviderKind, {
   readonly timeoutMs: number;
   readonly backoff: Readonly<Record<LimitOutcome, Backoff>>;
@@ -29,31 +28,24 @@ const POLICIES: Readonly<Record<ProviderKind, {
     ok: FLOOR, off: FLOOR, timeout: RETRY, error: RETRY, missing: WAIT_HOUR, rate: WAIT_HOUR,
     auth: { ms: 6 * HOUR }, shape: HOLD_DAY, old: HOLD_DAY, bad_percent: HOLD_DAY, bad_reset: HOLD_DAY,
     unsafe: RETRY, too_large: RETRY, bad_token: RETRY, expired: RETRY, moved: RETRY,
-    unsupported: RETRY, zero_limit: RETRY, stale: RETRY,
+    unsupported: RETRY, stale: RETRY,
   } },
   https: { timeoutMs: 5_000, backoff: {
-    ok: FLOOR, off: FLOOR, timeout: RETRY, error: RETRY, rate: WAIT_HOUR, missing: WAIT_HOUR, zero_limit: WAIT_HOUR,
+    ok: FLOOR, off: FLOOR, timeout: RETRY, error: RETRY, rate: WAIT_HOUR, missing: WAIT_HOUR,
     auth: HOLD_SIX_HOURS, expired: HOLD_SIX_HOURS, unsafe: HOLD_DAY, too_large: HOLD_DAY, bad_token: HOLD_DAY,
     shape: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY, unsupported: WAIT_DAY,
     old: RETRY, stale: RETRY,
-  } },
-  cursor: { timeoutMs: 9_000, backoff: {
-    ok: FLOOR, off: FLOOR, timeout: RETRY, error: WAIT_HOUR, missing: WAIT_HOUR, rate: WAIT_HOUR, expired: WAIT_HOUR,
-    auth: WAIT_SIX_HOURS, bad_token: WAIT_SIX_HOURS, shape: WAIT_DAY, unsupported: WAIT_DAY, unsafe: WAIT_DAY,
-    too_large: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY,
-    old: RETRY, stale: RETRY, zero_limit: WAIT_HOUR,
   } },
   grok: { timeoutMs: 15_000, backoff: {
     ok: WAIT_HOUR, off: WAIT_HOUR, timeout: WAIT_HOUR, error: WAIT_HOUR, missing: WAIT_HOUR, rate: WAIT_HOUR,
     auth: WAIT_HOUR, shape: HOLD_DAY, old: HOLD_DAY, bad_percent: HOLD_DAY, bad_reset: WAIT_HOUR, unsupported: WAIT_DAY,
     unsafe: WAIT_HOUR, too_large: WAIT_HOUR, bad_token: WAIT_HOUR, expired: WAIT_HOUR, moved: WAIT_HOUR,
-    zero_limit: WAIT_HOUR, stale: WAIT_HOUR,
+    stale: WAIT_HOUR,
   } },
 };
 
 function providerKind(id: RefreshableId): ProviderKind | null {
   switch (id) {
-    case "cursor": return "cursor";
     case "gemini": return "agy";
     case "kimi": return "https";
     case "grok": return "grok";

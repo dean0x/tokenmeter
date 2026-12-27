@@ -25,7 +25,7 @@ const KEY = /^[a-f0-9]{64}$/;
 
 export const LIMIT_OUTCOMES = [
   "ok", "off", "missing", "unsafe", "too_large", "bad_token", "expired", "auth", "rate", "timeout",
-  "moved", "shape", "old", "unsupported", "zero_limit", "bad_percent", "bad_reset", "error", "stale",
+  "moved", "shape", "old", "unsupported", "bad_percent", "bad_reset", "error", "stale",
 ] as const;
 export type LimitOutcome = (typeof LIMIT_OUTCOMES)[number];
 export type LimitFailure = Exclude<LimitOutcome, "ok">;
@@ -95,7 +95,6 @@ function parseAttempt(id: RefreshableId, input: unknown, now: number): Result<Li
   const hold_until = ownField(row, "hold_until");
   const outcome = ownField(row, "outcome");
   const key = ownField(row, "key");
-  if (id === "cursor" && (key !== undefined || hold_until !== undefined)) return err("shape");
   const interval = PROVIDERS_REGISTRY[id].limits.intervalMs;
   if (!isTime(attempt_at, now + FUTURE_SLACK_MS) || !isTime(next_at, now + DAY_MS) || next_at < attempt_at + interval ||
       (hold_until !== undefined && !isTime(hold_until, now + DAY_MS)) || !isOutcome(outcome) ||
@@ -133,20 +132,13 @@ export function sameLimitPeriod(earlier: LimitSample, later: LimitSample): boole
 }
 
 function sampleOf(point: LimitSample): LimitSample {
-  const { at, pct, resets_at } = point;
-  return point.unit === "usd"
-    ? { at, pct, resets_at, unit: point.unit, over: point.over, used_cents: point.used_cents, limit_cents: point.limit_cents }
-    : { at, pct, resets_at, unit: point.unit, over: point.over };
-}
-
-function sameSampleBasis(a: LimitSample, b: LimitSample): boolean {
-  if (a.unit === "usd" && b.unit === "usd") return a.limit_cents === b.limit_cents;
-  return a.unit === b.unit;
+  const { at, pct, resets_at, unit, over } = point;
+  return { at, pct, resets_at, unit, over };
 }
 
 function storedSample(window: LimitWindow, input: unknown, latest: LimitSample): LimitSample | null {
   const sample = parseSample(window, input, latest.at);
-  if (!sample.ok || !sameSampleBasis(sample.value, latest) || !sameLimitPeriod(sample.value, latest)) return null;
+  if (!sample.ok || !sameLimitPeriod(sample.value, latest)) return null;
   // The same key order as a new sample, so a read and a new write give the same bytes.
   return sampleOf(sample.value);
 }
@@ -262,7 +254,7 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
 
 function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
   const anchor = sampleOf(point);
-  if (before === undefined || !sameSampleBasis(before, point) || point.at < before.at) return { ...point, anchor, prev: null };
+  if (before === undefined || point.at < before.at) return { ...point, anchor, prev: null };
   if (!sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
   if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, anchor, prev: before.anchor };
   if (before.prev !== null) return { ...point, anchor: before.anchor, prev: before.prev };
@@ -299,8 +291,7 @@ export function readProviderSamples(
 }
 
 function sampleKey(point: ProviderWindow): string {
-  const cents = point.unit === "usd" ? [point.used_cents, point.limit_cents] : [];
-  return JSON.stringify([point.pool, point.window, point.unit, point.pct, point.resets_at, ...cents]);
+  return JSON.stringify([point.pool, point.window, point.unit, point.pct, point.resets_at]);
 }
 
 interface MonthAppend {

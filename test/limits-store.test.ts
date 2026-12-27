@@ -21,7 +21,7 @@ const STATE = "limits-state.json";
 const GOOD = "provider-limits.json";
 const LOG = "limits-gemini-2026-11.jsonl";
 const LOST = ["off", "missing", "unsafe", "too_large", "bad_token", "expired", "auth", "rate", "timeout",
-  "moved", "shape", "old", "unsupported", "zero_limit", "bad_percent", "bad_reset", "error", "stale"] as const;
+  "moved", "shape", "old", "unsupported", "bad_percent", "bad_reset", "error", "stale"] as const;
 
 function value<T, E>(result: Result<T, E>): T {
   assert.ok(result.ok, JSON.stringify(result));
@@ -76,15 +76,40 @@ test("TP-8: a failed attempt gives its fixed code without a write to the last go
 
 test("the good file has the registry order of providers for each order of the writes", (t) => {
   const { writeProviderLimits } = store;
-  const month = { pool: "included", window: "month", unit: "percent", over: false, pct: 35, at: NOW, resets_at: NOW + DAY };
-  const cursor = { cursor: { good_at: NOW, plan: "other", windows: [month] } };
+  const month = { pool: "main", window: "month", unit: "percent", over: false, pct: 35, at: NOW, resets_at: NOW + DAY };
+  const kimi = { kimi: { good_at: NOW, plan: "other", windows: [month] } };
   const bytesAfter = (...updates: readonly unknown[]) => {
     const { dataDir, deps, path } = world(t);
     for (const one of updates) value(writeProviderLimits(dataDir, one, deps));
     return readFileSync(path(GOOD), "utf8");
   };
 
-  assert.equal(bytesAfter(update(), cursor), bytesAfter(cursor, update()));
+  assert.equal(bytesAfter(update(), kimi), bytesAfter(kimi, update()));
+});
+
+test("a Cursor entry of an earlier version is ignored and goes away at the next write of each file", (t) => {
+  const { writeProviderLimits, writeLimitsState, readLimitsState, readProviderLimits } = store;
+  const { dataDir, deps, path } = world(t);
+  const month = { window: "month", over: false, at: NOW, resets_at: NOW + DAY };
+  const windows = [
+    { ...month, pool: "included", unit: "percent", pct: 35 },
+    { ...month, pool: "spend", unit: "usd", pct: 50, used_cents: 50, limit_cents: 100 },
+  ];
+  value(writeProviderLimits(dataDir, update(), deps));
+  value(writeLimitsState(dataDir, attempt(), deps));
+  const good = value(readProviderLimits(dataDir, deps));
+  const state = value(readLimitsState(dataDir, deps));
+  const [goodBytes, stateBytes] = [readFileSync(path(GOOD), "utf8"), readFileSync(path(STATE), "utf8")];
+  const cursor = { good_at: NOW, plan: "other", windows };
+  writeFileSync(path(GOOD), file({ cursor, ...good }), { mode: 0o600 });
+  writeFileSync(path(STATE), file({ cursor: { attempt_at: NOW, next_at: NOW + 5 * MIN, outcome: "zero_limit" }, ...state }), { mode: 0o600 });
+
+  assert.deepEqual(value(readProviderLimits(dataDir, deps)), good);
+  assert.deepEqual(value(readLimitsState(dataDir, deps)), state);
+  assert.deepEqual(value(writeProviderLimits(dataDir, update(), deps)), { gemini: "ok" });
+  value(writeLimitsState(dataDir, state, deps));
+  assert.equal(readFileSync(path(GOOD), "utf8"), goodBytes);
+  assert.equal(readFileSync(path(STATE), "utf8"), stateBytes);
 });
 
 test("TP-9 and TP-55: stamp mismatch, age and switch each make an ok attempt unknown", (t) => {
@@ -107,8 +132,7 @@ test("a malformed stored anchor, previous point or reset marker makes the provid
   const { writeLimitsState, readLimitsState, readProviderLimits, judgeProvider } = store;
   const { dataDir, deps, path } = world(t);
   const anchor = { at: NOW, pct: 12, resets_at: NOW + DAY, unit: "percent", over: false };
-  // Include valid cents so the unit case changes only the unit field.
-  const prev = { ...anchor, at: NOW - 10 * MIN, pct: 10, used_cents: 10, limit_cents: 100 };
+  const prev = { ...anchor, at: NOW - 10 * MIN, pct: 10 };
   const withPrev = { ...point(), anchor, prev };
   const withReset = { ...withPrev, pool: "claude_gpt", prev: null, reset_between: true };
   const save = (windows: readonly unknown[]) => writeFileSync(path(GOOD), file(update(NOW, windows)), { mode: 0o600 });
@@ -336,8 +360,6 @@ test("TP-56: the store copies fixed fields and refuses invalid points without re
 function largestWindows(id: RefreshableId, at: number) {
   return PROVIDERS_REGISTRY[id].limits.pools.flatMap((pool) => pool.windows.map(({ key, unit }) => ({
     pool: pool.id, window: key, unit, over: false, pct: 100 / 3, at, resets_at: NOW + 4 * 60 * MIN,
-    // 1e9 cents is the largest amount that the store accepts.
-    ...(unit === "usd" ? { used_cents: 333_333_333, limit_cents: 1_000_000_000 } : {}),
   })));
 }
 
@@ -351,10 +373,8 @@ test("TP-37: with each provider at its largest window set, both limit files stay
       assert.deepEqual(value(writeProviderLimits(dataDir, update, { ...deps, nowMs: () => at })), { [id]: "ok" });
     }
   }
-  const longest = { attempt_at: NOW, next_at: NOW + DAY, outcome: "unsupported" } as const;
-  const attempts = Object.fromEntries(refreshableIds.map((id) =>
-    // Cursor has no hold.
-    [id, id === "cursor" ? longest : { ...longest, hold_until: NOW + DAY, key: "f".repeat(64) }]));
+  const longest = { attempt_at: NOW, next_at: NOW + DAY, outcome: "unsupported", hold_until: NOW + DAY, key: "f".repeat(64) } as const;
+  const attempts = Object.fromEntries(refreshableIds.map((id) => [id, longest]));
   value(writeLimitsState(dataDir, attempts, deps));
 
   assert.ok(statSync(path(GOOD)).size <= 16 * 1024);
@@ -385,20 +405,26 @@ test("in a refresh pass, only the provider that takes the good file over its cap
   const seed = { pool: "main", window: "week", unit: "percent", over: false, pct: 7, at: earlier, resets_at: NOW + DAY };
   value(writeProviderLimits(box.dataDir, { grok: { good_at: earlier, plan: "other", windows: [seed] } }, deps));
   for (const id of refreshableIds) value(writeSwitch(box.dataDir, PROVIDERS_REGISTRY[id].limits.switchKey, "on"));
+  const readingOf = (names: readonly string[], at: number): store.ProviderReading => ({ plan: "other", windows: names.map((pool) =>
+    ({ pool, window: "month", unit: "percent", over: false, pct: 100 / 3, at, resets_at: NOW + DAY })) });
   const adapterOf = (id: RefreshableId, wait: () => Promise<unknown> = async () => null): store.ProviderAdapter => {
     const names = addWidePools(t, id);
+    if (id !== "grok") {
+      // An earlier reading gives each window a previous point.
+      const at = NOW - 10 * MIN;
+      value(writeProviderLimits(box.dataDir, { [id]: { good_at: at, ...readingOf(names, at) } }, deps));
+    }
     return {
       holdKey: () => assert.fail("unexpected key check"),
       readLimits: async ({ nowMs: at }) => {
         await wait();
-        return ok({ plan: "other", windows: names.map((pool) =>
-          ({ pool, window: "month", unit: "percent", over: false, pct: 20, at, resets_at: at + DAY })) });
+        return ok(readingOf(names, at));
       },
     };
   };
-  // Grok finishes last, after the three other providers are in the file.
+  // Grok finishes last, after the two other providers are in the file.
   const adapters = {
-    cursor: adapterOf("cursor"), gemini: adapterOf("gemini"), kimi: adapterOf("kimi"),
+    gemini: adapterOf("gemini"), kimi: adapterOf("kimi"),
     grok: adapterOf("grok", () => new Promise((resolve) => setImmediate(resolve))),
   };
 

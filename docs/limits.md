@@ -29,24 +29,6 @@ tokenmeter does not store, log or refresh the token. It does not read Kimi confi
 Kimi requests do not use `HTTPS_PROXY`. If Node network diagnostics are on, the refresh skips the request.
 The wallet balance does not appear in the output.
 
-`cursor_limits` is off by default and works only on macOS. Only `refresh` reads the Cursor keychain item.
-It runs the fixed command `/usr/bin/security find-generic-password -a cursor-user -s cursor-access-token -w`.
-It ignores `auth.json` and the file and memory stores. An old keychain item can still be read.
-The keychain read gives `missing` only when the item is absent.
-
-The token goes only in the `Authorization` header of JSON POSTs to `https://api2.cursor.sh`:
-
-- `/aiserver.v1.DashboardService/GetCurrentPeriodUsage`
-- `/aiserver.v1.DashboardService/GetPlanInfo`
-- `/aiserver.v1.DashboardService/GetHardLimit`
-
-These requests use no proxy and have no protobuf fallback.
-Node network diagnostics stop the requests, but not the local keychain read.
-tokenmeter does not store, log or refresh the token.
-While `hud` runs, a Cursor attempt can run every five minutes per enabled data folder.
-That is at most 288 keychain reads and 864 POSTs a day per folder.
-If macOS shows a keychain prompt, see the [prompt trust rule](../SECURITY.md#cursor-keychain-access).
-
 `status`, `usage`, `record`, `statusline` and `sessions` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](../SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
@@ -62,24 +44,13 @@ Read `data.hud` for the format version (1). `data.codex` keeps the same format a
 The `data.codex.windows` list can contain 300-minute and 10080-minute windows. Each window reports a used percent (`pct`), reset time, and reading time.
 Its `source` is `rollouts` for session logs or `appserver` for a Codex reply. The quota also reports the newest reading time and `limit_reached`.
 
-Read `data.providers` for the current Codex, Cursor, Gemini, Kimi and Grok limits, in that order.
+Read `data.providers` for the current Codex, Gemini, Kimi and Grok limits, in that order.
 This list excludes Claude and omits expired windows. If the HUD refuses the data folder, the list is empty.
 Each provider gives its `state`, `reason`, `last_good_at`, `stale_after_s`, `plan` and `windows`. The `stale_after_s` value is in seconds.
 Each window adds `window_minutes`. This value is `null` for a `month` window.
 Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast` field.
-`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.cursor`, `data.limits.gemini`, `data.limits.kimi` and `data.limits.grok`.
+`doctor` gives `switch`, `last_attempt_at`, `outcome` and `state` in `data.limits.gemini`, `data.limits.kimi` and `data.limits.grok`.
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
-
-Cursor limits have two pools:
-
-- `included` shows the used percent. It has a `month` window that resets at the end of the billing cycle. For a weekly plan it has a `week` window with the included usage reset.
-- `spend` shows an individual on-demand spend limit. It has a `month` window with `unit: "usd"`, `used_cents`, `limit_cents`, `pct` and `over`. `pct` stops at 100. `over` is true only above the limit.
-
-No `spend` window means the spend limit is unknown. It does not mean on-demand spend is off.
-For example, the window can be absent when spend is off, unlimited or part of a team pool.
-Cursor reports `plan: "other"` and has no `five_hour` window. Accounts with no plan usage give `unsupported`.
-Cursor limits do not supply task estimates or a weight in the combined pool.
-When `cursor_limits` is off, its HUD row has `reason: "off"` and no windows. `last_good_at` keeps the last valid snapshot time, if one exists.
 
 Grok has one pool, `main`, with a `week` or `month` window. Grok limits do not supply task estimates or a weight in the combined pool.
 tokenmeter counts no Grok tokens.
@@ -92,8 +63,7 @@ After `shape`, `old`, `bad_percent` or `unsupported`, the next attempt can take 
 
 If the newest Codex sample is absent or at least 60 seconds old, `hud` can start a detached `refresh`.
 The first refresh creates the data folder if necessary. The Codex log read uses only the tails of recent session logs.
-If a Cursor, Gemini, Kimi or Grok attempt is due and its switch is on, `hud` can also start a refresh.
-After a Cursor `auth` or `bad_token` outcome, the next attempt waits six hours. A new sign-in does not end the wait.
+If a Gemini, Kimi or Grok attempt is due and its switch is on, `hud` can also start a refresh.
 Gemini needs `agy` 1.5.22 or later on `PATH`. It has no prompt mode fallback.
 If the version check fails, the Gemini outcome is `old`. A failed attempt does not replace the last valid windows.
 Grok needs `grok` 2.0.0 or newer on `PATH`. An older version gives `old`, and a version text of another form gives `shape`.
@@ -119,7 +89,6 @@ An account request can fail without a change to the limits result.
 ```sh
 tokenmeter config
 tokenmeter config app_server off
-tokenmeter config cursor_limits on
 tokenmeter config gemini_limits on
 tokenmeter config kimi_limits on
 tokenmeter config grok_limits off
@@ -128,7 +97,6 @@ tokenmeter config grok_limits off
 `app_server off` prevents new Codex processes. The refresh still reads local Codex logs.
 Saved account totals stay available until they expire.
 Run `tokenmeter config app_server on` to enable both account requests again.
-Run `tokenmeter config cursor_limits off` to stop new Cursor attempts.
 Run `tokenmeter config gemini_limits off` to stop new Gemini attempts.
 Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
 Run `tokenmeter config grok_limits off` to stop new Grok attempts.

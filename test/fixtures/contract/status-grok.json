@@ -868,46 +868,6 @@
         ]
       },
       {
-        "id": "cursor",
-        "has_limit": true,
-        "use_d30": {
-          "in": 0,
-          "out": 0
-        },
-        "last_good_at": 1793707200000,
-        "state": "known",
-        "reason": null,
-        "plan": "other",
-        "windows": [
-          {
-            "pool": "included",
-            "window": "month",
-            "pct": 42.5,
-            "resets_at": 1795435200000,
-            "at": 1793707200000,
-            "source": "provider",
-            "forecast": null,
-            "forecast_reason": "few_samples",
-            "unit": "percent",
-            "over": false
-          },
-          {
-            "pool": "spend",
-            "window": "month",
-            "pct": 24.68,
-            "resets_at": 1795435200000,
-            "at": 1793707200000,
-            "source": "provider",
-            "forecast": null,
-            "forecast_reason": "few_samples",
-            "unit": "usd",
-            "over": false,
-            "used_cents": 1234,
-            "limit_cents": 5000
-          }
-        ]
-      },
-      {
         "id": "gemini",
         "has_limit": true,
         "use_d30": {

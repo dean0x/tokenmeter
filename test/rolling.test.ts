@@ -264,6 +264,13 @@ test("limits with no day rows result keep known subscriptions with null use", ()
   assert.deepEqual(limitsOf(SUBS, QUOTAS, null, EMPTY_LIMITS), [{ ...CODEX_LIMIT, use_d30: null }]);
 });
 
+test("Cursor shows its use with no limit, and no row without use", () => {
+  const rows = new DayRows();
+  rows.add(TODAY, "cursor", "model", [4, 0, 0, 0, 5], 1);
+  assert.deepEqual(limitsOf([], QUOTAS, rolling(rows), EMPTY_LIMITS), [{ id: "cursor", has_limit: false, use_d30: inOut(4, 5) }]);
+  assert.deepEqual(limitsOf([], QUOTAS, rolling(new DayRows()), EMPTY_LIMITS), []);
+});
+
 const MIN = 60_000;
 const STEP = 5 * MIN;
 const GEMINI_POINT = { pool: "gemini", window: "week", unit: "percent", over: false, pct: 20, at: NOW, resets_at: NOW + HOUR_MS } as const;

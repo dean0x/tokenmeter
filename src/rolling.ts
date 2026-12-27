@@ -225,11 +225,8 @@ function deltaForecast(point: StoredProviderWindow): DeltaForecastJson {
 }
 
 function providerWindow(point: StoredProviderWindow): ProviderWindowJson {
-  const { pool, window, pct, resets_at, at } = point;
-  const base = { pool, window, pct, resets_at, at, source: "provider", ...deltaForecast(point) } as const;
-  return point.unit === "usd"
-    ? { ...base, unit: point.unit, over: point.over, used_cents: point.used_cents, limit_cents: point.limit_cents }
-    : { ...base, unit: point.unit, over: point.over };
+  const { pool, window, pct, resets_at, at, unit, over } = point;
+  return { pool, window, pct, resets_at, at, source: "provider", ...deltaForecast(point), unit, over };
 }
 
 function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, input: ProviderLimitInput): ProviderLimitJson | null {

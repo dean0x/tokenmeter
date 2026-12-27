@@ -4,14 +4,12 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { DEFAULT_APP_SERVER, readAppServerSetting, readSwitch, writeAppServerSetting, writeSwitch } from "../src/config.ts";
-import { PROVIDERS_REGISTRY } from "../src/core.ts";
+import { DEFAULT_APP_SERVER, readAppServerSetting, readSwitch, readSwitches, writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { acquireLock, defaultDeps, releaseLock } from "../src/fsafe.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 const deps = defaultDeps();
-const CURSOR_CONFIG_OFF = { [PROVIDERS_REGISTRY.cursor.limits.switchKey]: "off" } as const;
 
 function setup(t: TestContext) {
   const box = makeSandbox(t);
@@ -29,7 +27,7 @@ test("the setter writes the schema at mode 0600 and can repair malformed private
   writeFileSync(path, "{", { mode: 0o600 });
   assert.equal(writeAppServerSetting(dir, "on", deps).ok, true);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "off", kimi_limits: "off", grok_limits: "off", repo_tags: "off", ...CURSOR_CONFIG_OFF });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "off", kimi_limits: "off", grok_limits: "off", repo_tags: "off" });
   assert.equal(readAppServerSetting(dir, deps), "on");
 });
 
@@ -42,7 +40,7 @@ test("the setter keeps another switch and only bounded, valid unknown settings",
     ...future, overflow: "on",
   }), { mode: 0o600 });
   assert.ok(writeAppServerSetting(dir, "on", deps).ok);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "on", kimi_limits: "off", grok_limits: "on", repo_tags: "on", ...CURSOR_CONFIG_OFF, ...future });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, app_server: "on", gemini_limits: "on", kimi_limits: "off", grok_limits: "on", repo_tags: "on", ...future });
 });
 
 test("the setter refuses a held lock and leaves the config intact", (t) => {
@@ -93,7 +91,7 @@ for (const [label, text, appServer] of [
     if (text !== null) writeFileSync(path, text, { mode: 0o600 });
     assert.equal(readSwitch(dir, "grok_limits", deps), "on");
     assert.equal(readSwitch(dir, "app_server", deps), appServer);
-    for (const key of ["cursor_limits", "gemini_limits", "kimi_limits"] as const) assert.equal(readSwitch(dir, key, deps), "off", key);
+    for (const key of ["gemini_limits", "kimi_limits"] as const) assert.equal(readSwitch(dir, key, deps), "off", key);
   });
 }
 
@@ -110,3 +108,13 @@ test("an invalid config gives the Grok switch off", (t) => {
   writeFileSync(path, "{", { mode: 0o600 });
   assert.equal(readSwitch(dir, "grok_limits", deps), "off");
 });
+
+for (const value of ["on", "off", true]) {
+  test(`a config of an earlier version loads with cursor_limits ${JSON.stringify(value)}`, (t) => {
+    const { dir, path } = setup(t);
+    writeFileSync(path, JSON.stringify({ version: 1, app_server: "on", cursor_limits: value, gemini_limits: "on", grok_limits: "off" }), { mode: 0o600 });
+    assert.deepEqual(readSwitches(dir, deps), { app_server: "on", gemini_limits: "on", kimi_limits: "off", grok_limits: "off", repo_tags: "on" });
+    assert.ok(writeSwitch(dir, "kimi_limits", "on", deps).ok);
+    assert.deepEqual(readSwitches(dir, deps), { app_server: "on", gemini_limits: "on", kimi_limits: "on", grok_limits: "off", repo_tags: "on" });
+  });
+}

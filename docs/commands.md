@@ -18,18 +18,18 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.cursor`, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
-| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini`, `kimi` and `grok`. The list has `grok` only with a current value. It can start one detached refresh. |
-| `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits`, `kimi_limits`, `grok_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
+| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `gemini`, `kimi` and `grok`. The list has `grok` only with a current value. It can start one detached refresh. |
+| `tokenmeter config` | Prints the effective `app_server`, `gemini_limits`, `kimi_limits`, `grok_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 The table lists public commands. `refresh` is an internal command with no output. The help shows it as internal.
 With no `config.json`, `app_server`, `grok_limits` and `repo_tags` are on by default. The other switches are off.

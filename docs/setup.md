@@ -87,7 +87,7 @@ The Claude quota should show an age of a few minutes.
 
 The status line commands do not run `collect`.
 Run `collect` every 5 minutes. It reads the logs.
-Run `hud` every 5 minutes too. It starts the refresh of the Codex account data and of the Cursor, Gemini, Kimi and Grok limits that are on.
+Run `hud` every 5 minutes too. It starts the refresh of the Codex account data and of the Gemini, Kimi and Grok limits that are on.
 This is a line for `crontab -e`:
 
 ```

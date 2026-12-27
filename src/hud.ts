@@ -39,10 +39,7 @@ interface HudProvider {
 
 function hudWindow(point: ProviderWindow): HudWindow {
   const { pool, window, unit, pct, over, resets_at, at } = point;
-  const base = { pool, window, window_minutes: WINDOW_MINUTES[window], pct, resets_at, at };
-  return unit === "usd"
-    ? { ...base, unit, used_cents: point.used_cents, limit_cents: point.limit_cents, over }
-    : { ...base, unit, over };
+  return { pool, window, window_minutes: WINDOW_MINUTES[window], pct, resets_at, at, unit, over };
 }
 
 function codexProvider(samples: readonly CodexLatestWindow[], at: number | null, now: number): HudProvider {
