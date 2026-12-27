@@ -18,22 +18,22 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | Command | What it does |
 |---|---|
 | `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini and Kimi when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Cursor, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.cursor`, `limits.gemini` and `limits.kimi`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.cursor`, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
-| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini` and `kimi`. It can start one detached refresh. |
-| `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits`, `kimi_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
+| `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `cursor`, `gemini`, `kimi` and `grok`. The list has `grok` only with a current value. It can start one detached refresh. |
+| `tokenmeter config` | Prints the effective `app_server`, `cursor_limits`, `gemini_limits`, `kimi_limits`, `grok_limits` and `repo_tags` values. Use `tokenmeter config <key> on\|off` to set one. |
 
 The table lists public commands. `refresh` is an internal command with no output. The help shows it as internal.
-With no `config.json`, `app_server` and `repo_tags` are on by default. The other switches are off.
-If a valid file omits `repo_tags`, it is on. All other omitted switches are off.
+With no `config.json`, `app_server`, `grok_limits` and `repo_tags` are on by default. The other switches are off.
+If a valid file omits `grok_limits` or `repo_tags`, that switch is on. All other omitted switches are off.
 If the file is invalid, all switches are off.
 A config write keeps the other switch values. It keeps the first 16 unknown keys that meet both conditions:
 
@@ -104,7 +104,7 @@ It does not read or write the data folder. It starts no process and makes no net
 | Other damaged store file | `store_corrupt` | `collect` stops. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
 | Store newer than the program, except the archive | `store_newer` | A newer tokenmeter wrote the data. Update tokenmeter. If `windows.json` or `tasks.jsonl` is newer, `collect` can save tokens and session spans first. |
 | Store file too large | `store_too_large` | A store file would pass its size limit. `collect` stops and writes nothing. Move the data folder away and run `collect` again. The counts come back from the logs. The task history does not. |
-| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window. With `gemini_limits` on, it also keeps Gemini, unless the last outcome is `missing` and there is no saved value. These rows have `use_d30: null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](json-output.md#the-periods-of-status-and-usage). |
+| Damaged, newer or oversize days file | ok, `periods: null`, `rolling: null` | `periods_error` and `rolling_error` show the same code. `limits` keeps subscriptions with a known quota window. With `gemini_limits` on, it also keeps Gemini, unless the last outcome is `missing` and there is no saved value. It keeps Grok only with a current value. These rows have `use_d30: null`. The other fields stay. `collect` stops with the same code. Delete `days.json` to clear it. See [The periods of status and usage](json-output.md#the-periods-of-status-and-usage). |
 | Data folder unsafe | `data_dir_unsafe` | The folder is refused. See [The data folder](data.md#the-data-folder). |
 | No usable Claude quota | ok, `quota.source: none` | Neither saved window has a usable value. Run `record` or `statusline` from the Claude Code status line. |
 | No usable Codex quota window | ok, `quota.unknown` | The window is `null`. `missing` means no saved window. `bad_shape` means invalid data. A window whose reset time has passed is `stale`. An invalid time or percent gives `out_of_range`. |

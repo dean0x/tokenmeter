@@ -20,7 +20,7 @@ const WAIT_SIX_HOURS = { ms: 6 * HOUR } as const;
 const HOLD_SIX_HOURS = { ...WAIT_SIX_HOURS, hold: true } as const;
 const HOLD_DAY = { ms: DAY, hold: true } as const;
 
-type ProviderKind = "agy" | "https" | "cursor";
+type ProviderKind = "agy" | "https" | "cursor" | "grok";
 const POLICIES: Readonly<Record<ProviderKind, {
   readonly timeoutMs: number;
   readonly backoff: Readonly<Record<LimitOutcome, Backoff>>;
@@ -43,6 +43,12 @@ const POLICIES: Readonly<Record<ProviderKind, {
     too_large: WAIT_DAY, moved: WAIT_DAY, bad_percent: WAIT_DAY, bad_reset: WAIT_DAY,
     old: RETRY, stale: RETRY, zero_limit: WAIT_HOUR,
   } },
+  grok: { timeoutMs: 15_000, backoff: {
+    ok: WAIT_HOUR, off: WAIT_HOUR, timeout: WAIT_HOUR, error: WAIT_HOUR, missing: WAIT_HOUR, rate: WAIT_HOUR,
+    auth: WAIT_HOUR, shape: HOLD_DAY, old: HOLD_DAY, bad_percent: HOLD_DAY, bad_reset: WAIT_HOUR, unsupported: WAIT_DAY,
+    unsafe: WAIT_HOUR, too_large: WAIT_HOUR, bad_token: WAIT_HOUR, expired: WAIT_HOUR, moved: WAIT_HOUR,
+    zero_limit: WAIT_HOUR, stale: WAIT_HOUR,
+  } },
 };
 
 function providerKind(id: RefreshableId): ProviderKind | null {
@@ -50,6 +56,7 @@ function providerKind(id: RefreshableId): ProviderKind | null {
     case "cursor": return "cursor";
     case "gemini": return "agy";
     case "kimi": return "https";
+    case "grok": return "grok";
     default: id satisfies never; return null;
   }
 }
@@ -165,31 +172,40 @@ function goodOutcome(saved: ReturnType<typeof writeProviderLimits>, id: Refresha
   return outcome === undefined || outcome === "unsafe" ? "error" : outcome;
 }
 
-async function runReserved(pass: Pass, steps: readonly ReadStep[], at: number, prior: Attempts): Promise<Result<null, LimitsStoreFailure>> {
-  const completed = await Promise.all(steps.map(async (step) => ({ step, result: await runStep(pass, step, at) })));
-  const attempts = { ...prior };
-  const good: Partial<Record<RefreshableId, ProviderReading & { readonly good_at: number }>> = {};
-  for (const { step, result } of completed) {
-    if (result === null) continue;
-    const stopped = refusal(pass, step.id);
-    const { reading, key } = result;
-    if (stopped === "timeout") {
-      attempts[step.id] = reservation(step.id, at);
-    } else if (stopped === null && reading.ok) {
-      good[step.id] = { ...reading.value, good_at: at };
-    } else {
-      const outcome = stopped ?? (reading.ok ? "error" : reading.error);
-      attempts[step.id] = finishedAttempt(step, at, outcome, key);
-    }
-  }
-  if (Object.keys(good).length > 0) {
+// No await here, so the writes of two providers can not interleave.
+function judgeStep(pass: Pass, step: ReadStep, at: number, { reading, key }: StepResult): LimitAttempt {
+  const stopped = refusal(pass, step.id);
+  if (stopped === "timeout") return reservation(step.id, at);
+  if (stopped === null && reading.ok) {
+    const good = { [step.id]: { ...reading.value, good_at: at } };
     const saved = writeProviderLimits(pass.dataDir, good, pass.deps, (id) => refusal(pass, id));
-    for (const step of steps) {
-      if (good[step.id] === undefined) continue;
-      attempts[step.id] = finishedAttempt(step, at, goodOutcome(saved, step.id));
-    }
+    return finishedAttempt(step, at, goodOutcome(saved, step.id));
   }
-  return writeLimitsState(pass.dataDir, attempts, pass.deps);
+  return finishedAttempt(step, at, stopped ?? (reading.ok ? "error" : reading.error), key);
+}
+
+// Each provider is saved when it finishes, so a slow one does not delay or change the others.
+async function runReserved(
+  pass: Pass, steps: readonly ReadStep[], at: number, prior: Attempts, reserved: Attempts,
+): Promise<Result<null, LimitsStoreFailure>> {
+  const attempts = { ...prior, ...reserved };
+  const save = (step: ReadStep, result: StepResult | null) => {
+    // With no result the read never ran, so the provider does not wait for it.
+    const before = prior[step.id];
+    if (result !== null) attempts[step.id] = judgeStep(pass, step, at, result);
+    else if (before !== undefined) attempts[step.id] = before;
+    else delete attempts[step.id];
+    return writeLimitsState(pass.dataDir, attempts, pass.deps);
+  };
+  // No callback rejects. An early end would release the refresh lock while others still write.
+  const saved = await Promise.all(steps.map(async (step) => {
+    try {
+      return save(step, await runStep(pass, step, at));
+    } catch {
+      return err("error" as const);
+    }
+  }));
+  return saved.find((result) => !result.ok) ?? ok(null);
 }
 
 // Call only under refresh.lock. This branch owns the attempt map and the good writes.
@@ -222,5 +238,5 @@ export async function refreshLimits(pass: Pass): Promise<Result<null, LimitsStor
   }
   if (steps.length === 0) return updated ? writeLimitsState(pass.dataDir, prior, pass.deps) : ok(null);
   const saved = writeLimitsState(pass.dataDir, { ...prior, ...reserved }, pass.deps);
-  return saved.ok ? runReserved(pass, steps, at, prior) : saved;
+  return saved.ok ? runReserved(pass, steps, at, prior, reserved) : saved;
 }

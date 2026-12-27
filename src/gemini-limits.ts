@@ -1,12 +1,10 @@
-import { isAbsolute, join } from "node:path";
+import { checkVersion, mayContinue, resetMs, resolveBinary, runFailure, runOptions, stopped, type VersionCheck } from "./cli-limits.ts";
 import { PERCENT_MAX, asRow, checkWindowPoint, err, ok, ownField, parseJson, type Result } from "./core.ts";
-import { defaultDeps, readOwnFile, writeOwnFile } from "./fsafe.ts";
-import { MAX_PROVIDER_WINDOWS, type FetchCtx, type LimitFailure, type ProviderAdapter, type ProviderReading, type ProviderWindow } from "./limits-store.ts";
-import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, resolveAgy, runAgy, type AgyRunError, type ResolvedAgy } from "./spawn.ts";
+import { MAX_PROVIDER_WINDOWS, type LimitFailure, type ProviderAdapter, type ProviderReading, type ProviderWindow } from "./limits-store.ts";
+import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, resolveAgy, runAgy, type ResolvedAgy } from "./spawn.ts";
 
 type Pool = "gemini" | "claude_gpt" | "other";
 const MAX_LABEL = 64;
-const RESET_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const SIGN_IN_PROMPT = "Please sign in to continue.";
 const TOKEN_FIELDS = ["input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"] as const;
 
@@ -16,13 +14,6 @@ function poolOf(name: string): Pool {
     if (name === "Claude/GPT Models") return "claude_gpt";
   }
   return "other";
-}
-
-function resetMs(value: unknown): number | null {
-  if (typeof value !== "string" || value.length !== 20 || !RESET_TIME.test(value)) return null;
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== `${value.slice(0, -1)}.000Z`) return null;
-  return ms;
 }
 
 function parseBucket(input: unknown, pool: Pool, at: number): Result<ProviderWindow, LimitFailure> {
@@ -77,9 +68,6 @@ function parseUsage(text: string, at: number): Result<ProviderReading, LimitFail
   return windows.length === 0 ? err("shape") : ok({ plan: "other", windows });
 }
 
-const VERSION_CACHE = "agy-version.json";
-const CACHE_BYTES = 66; // A 64-digit digest in JSON quotes.
-const CACHE_MODE = 0o600;
 const MIN_VERSION = [1, 5, 22] as const;
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -101,69 +89,26 @@ function supportsUsage(text: string): boolean {
   return version[4] === undefined;
 }
 
-function mayContinue(ctx: FetchCtx): boolean {
-  return !ctx.signal.aborted && ctx.mayContinue();
-}
-
-function stopped(ctx: FetchCtx): Result<never, "timeout" | "off"> {
-  return err(ctx.signal.aborted ? "timeout" : "off");
-}
-
-function resolveBinary(ctx: FetchCtx): Result<ResolvedAgy, LimitFailure> {
-  if (!mayContinue(ctx)) return stopped(ctx);
-  const bin = resolveAgy(ctx.env, { mayContinue: () => mayContinue(ctx) });
-  if (!bin.ok) return bin.error === "aborted" ? stopped(ctx) : err(bin.error);
-  return bin;
-}
-
-function runOptions(ctx: FetchCtx) {
-  return { cwd: ctx.dataDir, env: ctx.env, signal: ctx.signal, mayStart: () => mayContinue(ctx) };
-}
-
-async function checkVersion(bin: ResolvedAgy, ctx: FetchCtx): Promise<Result<null, LimitFailure>> {
-  if (!mayContinue(ctx)) return stopped(ctx);
-  if (!isAbsolute(ctx.dataDir)) return err("error");
-  const path = join(ctx.dataDir, VERSION_CACHE);
-  const deps = defaultDeps();
-  if (!mayContinue(ctx)) return stopped(ctx);
-  const saved = readOwnFile(path, CACHE_BYTES, deps, CACHE_MODE);
-  if (!saved.ok && saved.error !== "missing") return saved;
-  const digest = JSON.stringify(bin.binKey);
-  if (saved.ok && saved.value === digest) return ok(null);
-
-  const version = await runAgy(bin, AGY_VERSION_ARGS, runOptions(ctx));
-  if ((!version.ok && version.error === "aborted") || !mayContinue(ctx)) return stopped(ctx);
-  if (!version.ok || !supportsUsage(version.value)) return err("old");
-  if (!mayContinue(ctx)) return stopped(ctx);
-  const wrote = writeOwnFile(path, digest, deps);
-  if (!wrote.ok) return err(wrote.error.code === "unsafe_file" ? "unsafe" : "error");
-  return wrote;
-}
-
-function usageFailure(error: AgyRunError, ctx: FetchCtx): Result<never, LimitFailure> {
-  switch (error) {
-    case "aborted": return stopped(ctx);
-    case "output_limit": return err("too_large");
-    case "missing":
-    case "timeout":
-    case "error": return err(error);
-    default: error satisfies never; return err("error");
-  }
-}
+const VERSION_CHECK: VersionCheck<ResolvedAgy> = {
+  cacheFile: "agy-version.json",
+  run: (bin, options) => runAgy(bin, AGY_VERSION_ARGS, options),
+  textRefusal: (text) => supportsUsage(text) ? null : "old",
+  runRefusal: () => "old",
+};
 
 export const geminiAdapter: ProviderAdapter = {
   holdKey(ctx) {
-    const bin = resolveBinary(ctx);
+    const bin = resolveBinary(ctx, resolveAgy);
     return bin.ok ? ok(bin.value.binKey) : bin;
   },
   async readLimits(ctx) {
-    const bin = resolveBinary(ctx);
+    const bin = resolveBinary(ctx, resolveAgy);
     if (!bin.ok) return bin;
-    const version = await checkVersion(bin.value, ctx);
+    const version = await checkVersion(bin.value, ctx, VERSION_CHECK);
     if (!version.ok) return version;
     if (!mayContinue(ctx)) return stopped(ctx);
     const usage = await runAgy(bin.value, AGY_USAGE_ARGS, runOptions(ctx));
-    if (!usage.ok) return usageFailure(usage.error, ctx);
+    if (!usage.ok) return runFailure(usage.error, ctx);
     if (!mayContinue(ctx)) return stopped(ctx);
     return parseUsage(usage.value, ctx.nowMs);
   },

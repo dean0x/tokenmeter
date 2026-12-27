@@ -15,7 +15,7 @@ import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
 import type { HttpsRequest } from "../src/https.ts";
 import { readHud } from "../src/hud.ts";
 import { createKimiAdapter } from "../src/kimi-limits.ts";
-import type { ProviderWindow } from "../src/limits-store.ts";
+import type { ProviderAdapter, ProviderWindow } from "../src/limits-store.ts";
 import { parseStatusline, recordStatuslineQuota, storeAppServerReading } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
 import { writeFakeAgy } from "./fixtures/fake-agy.mjs";
@@ -176,7 +176,14 @@ const cursorTransport: HttpsRequest = (options, respond) => ({
   },
 });
 
-async function seedProviderContract(box: Sandbox, cursorOn: boolean) {
+const GROK_ADAPTER: ProviderAdapter = {
+  holdKey: () => assert.fail("A first refresh has no hold"),
+  readLimits: async () => ok({ plan: "other", windows: [{
+    pool: "main", window: "month", unit: "percent", pct: 41.5, over: false, at: NOW, resets_at: NOW + 12 * 24 * HOUR,
+  }] }),
+};
+
+async function seedProviderContract(box: Sandbox, cursorOn: boolean, grok?: ProviderAdapter) {
   const env = { ...box.env, PATH: box.path("no-bin") };
   mkdirSync(box.dataDir, { mode: 0o700 });
   seedKimiSignIn(box);
@@ -192,7 +199,7 @@ async function seedProviderContract(box: Sandbox, cursorOn: boolean) {
   }, cursor: createCursorAdapter({
     platform: "darwin", transport: cursorTransport,
     keychain: async () => cursorOn ? ok(`test-only.${payload}.not-a-signature`) : assert.fail("Cursor is off"),
-  }) };
+  }), ...(grok === undefined ? {} : { grok }) };
   assert.ok((await refresh(box.dataDir, { homeDir: box.home, env, adapters }, DEPS)).ok);
   seedLegacy(box.dataDir);
   return env;
@@ -294,6 +301,25 @@ test("TP-29 and TP-30: Cursor month windows match the status and HUD fixtures", 
   await t.test("HUD matches the enabled Cursor fixture", () => assertGolden("hud-cursor", hudReply));
 });
 
+test("a known Grok limit is the last row and matches the status and HUD fixtures", async (t) => {
+  const box = makeSandbox(t);
+  const env = await seedProviderContract(box, true, GROK_ADAPTER);
+  const hudReply = hud(env);
+  assert.deepEqual(hudReply.data.providers.map(({ id }) => id), ["codex", "cursor", "gemini", "kimi", "grok"]);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(hudReply)}\n`) < 8 * 1024);
+
+  // The commands get the same empty PATH as the refresh, so they can find no real program.
+  const noPrograms = { ...box, env };
+  await run(noPrograms, ["collect"]);
+  const status = await run(noPrograms, ["status", "--week-start", "mon"]);
+  const limits = asRow(asRow(status)?.data)?.limits;
+  assert.ok(Array.isArray(limits));
+  assert.deepEqual(limits.map((row: unknown) => asRow(row)?.id), ["claude", "codex", "cursor", "gemini", "kimi", "grok"]);
+
+  await t.test("status matches the Grok fixture", () => assertGolden("status-grok", status));
+  await t.test("HUD matches the Grok fixture", () => assertGolden("hud-grok", hudReply));
+});
+
 function seedUsage(box: Sandbox, cursorRoot: string): readonly string[] {
   const stamp = (minutes: number) => NOW - minutes * 60_000;
   const iso = (minutes: number) => new Date(stamp(minutes)).toISOString();
@@ -375,7 +401,8 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
   return hashes;
 }
 
-// Keep the 0.15.1 hashes except where the price rule changes the reply or snapshot.
+// Keep the 0.15.1 hashes, with two exceptions. The price rule changes the reply or snapshot.
+// The Grok switch adds an entry to config, config.json, doctor and the attempt file.
 test("commands and stored files without Devin match the pinned hashes", async (t) => {
   const expected: unknown = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "contract", "no-devin.json"), "utf8"));
   await t.test("Subswitch parent is absent", async (sub) => {

@@ -247,6 +247,7 @@ const PERCENT_WINDOWS = [FIVE_HOUR_WINDOW, WEEK_WINDOW] as const;
 const MAIN_WEEK = { pool: "main", window: "week" } as const;
 const CURSOR_INTERVAL_MS = 5 * MINUTE_MS;
 const GEMINI_INTERVAL_MS = 5 * MINUTE_MS;
+const GROK_INTERVAL_MS = 60 * MINUTE_MS;
 const KIMI_INTERVAL_MS = 5 * MINUTE_MS;
 const MONTH_WINDOW = { key: "month", maxAheadMs: MONTH_MAX_AHEAD_MS, unit: "percent" } as const;
 
@@ -316,6 +317,16 @@ export const PROVIDERS_REGISTRY = {
     label: "Devin",
     roles: { route: true, transcript: false, view: true, scan: true },
     limits: null,
+    estimateBasis: "none",
+  },
+  grok: {
+    label: "Grok",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: {
+      source: "provider", switchKey: "grok_limits", intervalMs: GROK_INTERVAL_MS, staleAfterMs: 2 * GROK_INTERVAL_MS,
+      pools: [{ id: "main", windows: [WEEK_WINDOW, MONTH_WINDOW] }],
+      poolWindow: MAIN_WEEK,
+    },
     estimateBasis: "none",
   },
   together: {

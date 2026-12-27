@@ -51,7 +51,7 @@ function settingOf(config: Config, key: ConfigKey): SwitchSetting {
   if (!config.ok && config.error === "invalid") return "off";
   if (!config.ok && key === "app_server") return DEFAULT_APP_SERVER;
   const saved = config.ok ? config.value.get(key) : undefined;
-  return saved ?? (key === "repo_tags" ? "on" : "off");
+  return saved ?? (key === "repo_tags" || key === "grok_limits" ? "on" : "off");
 }
 
 export function readSwitch(dataDir: string, key: ConfigKey, deps: FsDeps = defaultDeps()): SwitchSetting {

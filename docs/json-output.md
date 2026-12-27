@@ -152,6 +152,7 @@ The `kimi` provider row adds direct Kimi use and Kimi relay use. The total count
 - `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
   If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
+  tokenmeter does not count Grok tokens, so `rolling` has no `grok` entry.
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
 - `models` lists up to 16 families by weighted tokens, largest first. Claude and Codex use model prices for this order. Ties go in name order.
   Each row has `model` (the family name), `raw`, `in` and `out`. `models_other.count` counts the available families that did not fit.
@@ -174,6 +175,7 @@ For Devin, it is also `null` if a counted record in the window does not give its
 If a proxy reports cache reads as input, those reads do not count toward the hit rate.
 
 `limits` lists providers in the same order as `providers`. `use_d30` is the provider's `{in, out}` from `d30`, or `null` if `rolling` is `null`.
+`grok` is not in `providers`. In `limits`, it comes after `kimi` and `devin`, and before `together`.
 
 - Claude and Codex have `has_limit: true`. They appear if they have nonzero `d30` use or at least one known quota window.
   Each known window (`five_hour` or `seven_day`) has `pct`, `resets_at`, `at` and `source` (`record`, `rollouts` or `appserver`).
@@ -190,13 +192,18 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   If a Kimi five-hour or week ratio is 0, tokenmeter reads the count fields of the same reset period.
   Each window has `pool`, `window`, `unit`, `pct` from 0 to 100, `over`, `resets_at`, `at`, `source: "provider"` and `forecast`.
   A `percent` window has `over: false`. For Cursor's `usd` window, see below.
-  The last attempt must succeed and match the saved value. A value at least ten minutes old is stale.
+  The last attempt must succeed and match the saved value.
+  A value is stale after two refresh intervals: ten minutes, or two hours for Grok.
   `windows` omits expired windows. If the last attempt failed, the list is empty.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"negative"` if the used percent falls in the same reset period.
 - Devin appears if tokenmeter knows a Devin folder or Devin use. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
   It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
   See [Devin through Subswitch](limits.md#devin-through-subswitch).
+- Grok appears only with a current value. Its switch `grok_limits` is on by default.
+  Its row has `has_limit: true`, `use_d30: null`, `state: "known"`, `reason: null`, `last_good_at`, `plan` and `windows`.
+  It has one pool, `main`, with a `week` or `month` window. The window fields and forecasts are those of the other provider windows.
+  See [Provider limits and refresh](limits.md#provider-limits-and-refresh).
 - Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
   Their entries have only `id`, `has_limit: false` and `use_d30`.
 

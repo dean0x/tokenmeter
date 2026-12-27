@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs, { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
-import { readSwitch, writeSwitch } from "../src/config.ts";
+import { DEFAULT_APP_SERVER, readSwitch, writeSwitch } from "../src/config.ts";
 import { ok } from "../src/core.ts";
 import { writeLimitsState } from "../src/limits-store.ts";
 import { defaultDeps, releaseLock } from "../src/fsafe.ts";
@@ -26,20 +26,25 @@ function state(fields: Partial<RefreshState> = {}): RefreshState {
     outcome: "ok", binKey: KEY, codexFound: true, ...fields };
 }
 
+// Grok is on by default and would open the refresh gate, so these configs store it as off.
+function writeConfig(dir: string, appServer: "on" | "off"): void {
+  writeFileSync(`${dir}/config.json`, JSON.stringify({ version: 1, app_server: appServer, grok_limits: "off" }), { mode: 0o600 });
+}
+
 function setup(t: TestContext) {
   const box = makeSandbox(t);
   mkdirSync(box.dataDir, { mode: 0o700 });
+  writeConfig(box.dataDir, DEFAULT_APP_SERVER);
   return { box, dir: box.dataDir };
 }
 
 function enableAppServer(dir: string): void {
-  writeFileSync(`${dir}/config.json`, '{"version":1,"app_server":"on"}', { mode: 0o600 });
+  writeConfig(dir, "on");
 }
 
 test("the refresh gate waits for the reading and refresh time but ignores config and app-server backoff", (t) => {
   const { box, dir } = setup(t);
-  const config = box.path("data", "config.json");
-  writeFileSync(config, '{"version":1,"app_server":"off"}', { mode: 0o600 });
+  writeConfig(dir, "off");
   const stored = ok(state({ nextAppServerAt: AT + DAY, outcome: "auth" }));
   assert.equal(refreshGate(dir, null, stored, NO_BINARY_CHECK, depsAt(AT + MINUTE - 1)), false);
   assert.equal(refreshGate(dir, AT + 1, stored, NO_BINARY_CHECK, depsAt(AT + MINUTE)), false);

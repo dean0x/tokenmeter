@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync
 import { Readable } from "node:stream";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { readSwitches, writeSwitch } from "../src/config.ts";
+import { DEFAULT_APP_SERVER, readSwitches, writeSwitch } from "../src/config.ts";
 import { PROVIDERS_REGISTRY, err, ok, type RefreshableId } from "../src/core.ts";
 import { defaultDeps, type FsDeps } from "../src/fsafe.ts";
 import type { HttpsRequest } from "../src/https.ts";
@@ -17,6 +17,7 @@ import {
 } from "../src/limits-store.ts";
 import { storeCodexQuota } from "../src/quota.ts";
 import { refresh } from "../src/refresh.ts";
+import { grokCanaryReply, writeFakeGrok } from "./fixtures/fake-agy.mjs";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -57,13 +58,17 @@ function setup(t: TestContext, enabled = true, id: RefreshableId = "gemini") {
     homeDir: box.home, env: { ...box.env, PATH: box.path("empty") }, adapters: { [id]: adapter }, monotonicNow, signal,
   }, deps);
   const switchTo = (value: "on" | "off") => assert.ok(writeSwitch(box.dataDir, PROVIDERS_REGISTRY[id].limits.switchKey, value).ok);
+  // Grok is on by default. A test of another provider stores it as off and leaves the other switches out.
+  if (id !== "grok") {
+    writeFileSync(path("config.json"), JSON.stringify({ version: 1, app_server: DEFAULT_APP_SERVER, grok_limits: "off" }), { mode: 0o600 });
+  }
   if (enabled) switchTo("on");
   return { box, depsAt, path, attempt, run, switchTo };
 }
 
 function setupCursor(t: TestContext) {
   const s = setup(t, false, "cursor");
-  writeFileSync(s.path("config.json"), JSON.stringify({ version: 1, cursor_limits: "on" }), { mode: 0o600 });
+  writeFileSync(s.path("config.json"), JSON.stringify({ version: 1, cursor_limits: "on", grok_limits: "off" }), { mode: 0o600 });
   return s;
 }
 
@@ -274,7 +279,7 @@ test("simultaneous refreshes share one reservation and one good result", async (
   assert.deepEqual(s.attempt(AT), successAttempt(AT));
 });
 
-test("no config starts no adapter and gives reason off", async (t) => {
+test("a config without the provider switch starts no adapter and gives reason off", async (t) => {
   const s = setup(t, false);
   let starts = 0;
   await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return SUCCESS.readLimits(ctx); } });
@@ -472,14 +477,14 @@ test("a provider budget that does not fit leaves the due time and starts nothing
   let clockCalls = 0;
   let starts = 0;
   await s.run({ ...DEFERRED, async readLimits(ctx) { starts += 1; return SUCCESS.readLimits(ctx); } }, AT, s.depsAt(AT),
-    () => clockCalls++ === 0 ? 0 : 9_001);
+    () => clockCalls++ === 0 ? 0 : 14_001);
   assert.equal(starts, 0);
   assert.deepEqual(s.attempt(AT), prior);
 });
 
 for (const [name, elapsed, expectedStarts] of [
-  ["Cursor skips the read with 8,999 ms left", 6_001, 0],
-  ["Cursor starts the read with 9,000 ms left", 6_000, 1],
+  ["Cursor skips the read with 8,999 ms left", 11_001, 0],
+  ["Cursor starts the read with 9,000 ms left", 11_000, 1],
 ] as const) {
   test(name, async (t) => {
     const s = setupCursor(t);
@@ -511,7 +516,7 @@ for (const [id, budget, start, success] of [
       assert.equal(ctx.mayContinue(), false);
       return success.readLimits(ctx);
     } });
-    assert.deepEqual(elapsed, [15_000, budget]);
+    assert.deepEqual(elapsed, [20_000, budget]);
     assert.equal(pass.signal.aborted, false);
     assert.equal(existsSync(s.path("provider-limits.json")), false);
     assert.equal(s.attempt(AT)?.outcome, "timeout");
@@ -528,4 +533,200 @@ test("a provider writes one good file per pass", async (t) => {
   } });
   assert.deepEqual(counts, [1]);
   assert.deepEqual(s.attempt(AT), successAttempt(AT));
+});
+
+const KIMI_INTERVAL = PROVIDERS_REGISTRY.kimi.limits.intervalMs;
+const KIMI_READING = (at: number): ProviderReading => ({ plan: "other", windows: [
+  { pool: "main", window: "week", unit: "percent", pct: 30, over: false, resets_at: at + DAY, at },
+] });
+const kimiAttempt = (at: number, outcome: LimitOutcome): LimitAttempt =>
+  ({ attempt_at: at, next_at: at + KIMI_INTERVAL, outcome });
+
+// Gemini and Kimi run in one pass.
+function setupPair(t: TestContext) {
+  const s = setup(t);
+  assert.ok(writeSwitch(s.box.dataDir, "kimi_limits", "on").ok);
+  const run = (gemini: ProviderAdapter, kimi: ProviderAdapter, deps: FsDeps = s.depsAt(AT), signal?: AbortSignal) =>
+    refresh(s.box.dataDir, {
+      homeDir: s.box.home, env: { ...s.box.env, PATH: s.box.path("empty") }, adapters: { gemini, kimi }, signal,
+    }, deps);
+  const state = () => {
+    const stored = readLimitsState(s.box.dataDir, s.depsAt(AT));
+    assert.ok(stored.ok);
+    return stored.value;
+  };
+  const good = () => {
+    const stored = readProviderLimits(s.box.dataDir, s.depsAt(AT));
+    assert.ok(stored.ok);
+    return Object.fromEntries(Object.entries(stored.value).map(([id, row]) => [id, row.windows[0]?.pct]));
+  };
+  return { ...s, run, state, good };
+}
+
+// A Kimi read that ends after every other read of the pass is saved.
+function slowKimi(during: () => void): ProviderAdapter {
+  return { ...DEFERRED, async readLimits(ctx) {
+    await new Promise((done) => setImmediate(done));
+    during();
+    return ok(KIMI_READING(ctx.nowMs));
+  } };
+}
+
+test("a finished provider is on disk while another provider still runs", async (t) => {
+  const s = setupPair(t);
+  let seen: unknown;
+  assert.deepEqual(await s.run(SUCCESS, slowKimi(() => { seen = { good: s.good(), state: s.state() }; })), ok(null));
+  assert.deepEqual(seen, { good: { gemini: 20 }, state: { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "error") } });
+  assert.deepEqual(s.good(), { gemini: 20, kimi: 30 });
+  assert.deepEqual(s.state(), { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "ok") });
+});
+
+test("a pass that ends during a read keeps the finished provider and the reservation of the other", async (t) => {
+  const s = setupPair(t);
+  const pass = new AbortController();
+  await s.run(SUCCESS, slowKimi(() => pass.abort()), s.depsAt(AT), pass.signal);
+  assert.deepEqual(s.good(), { gemini: 20 });
+  assert.deepEqual(s.state(), { gemini: successAttempt(AT), kimi: kimiAttempt(AT, "error") });
+});
+
+for (const failure of ["throws", "fails"] as const) {
+  test(`a state write that ${failure} for one provider keeps the lock until the others end`, async (t) => {
+    const s = setupPair(t);
+    const deps = s.depsAt(AT);
+    let armed = false;
+    let lockHeld: boolean | undefined;
+    const gemini: ProviderAdapter = { ...SUCCESS, async readLimits(ctx) {
+      armed = true;
+      return SUCCESS.readLimits(ctx);
+    } };
+    // The first write after the good file is the state write of the same provider.
+    const suffix = () => {
+      if (!armed || !existsSync(s.path("provider-limits.json"))) return deps.suffix();
+      armed = false;
+      if (failure === "throws") throw new Error("broken write");
+      return "";
+    };
+    const kimi = slowKimi(() => { lockHeld = existsSync(s.path("refresh.lock")); });
+    assert.deepEqual(await s.run(gemini, kimi, { ...deps, suffix }), err("error"));
+    assert.equal(lockHeld, true);
+    assert.deepEqual(s.good(), { gemini: 20, kimi: 30 });
+    assert.deepEqual(s.state().kimi, kimiAttempt(AT, "ok"));
+  });
+}
+
+test("a pass that ends after the reservation and before the reads puts the earlier entries back", async (t) => {
+  const s = setupPair(t);
+  const prior = successAttempt(AT - FLOOR);
+  assert.ok(writeLimitsState(s.box.dataDir, { gemini: prior }, s.depsAt(AT)).ok);
+  const pass = new AbortController();
+  // The Gemini time budget starts after the reservation write and before the read.
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms === 6_000) pass.abort();
+    return new AbortController().signal;
+  });
+  await s.run(DEFERRED, DEFERRED, s.depsAt(AT), pass.signal);
+  assert.equal(pass.signal.aborted, true);
+  assert.deepEqual(s.state(), { gemini: prior });
+});
+
+for (const [name, prior] of [
+  ["its earlier entry returns", kimiAttempt(AT - KIMI_INTERVAL, "ok")],
+  ["no entry stays", undefined],
+] as const) {
+  test(`when one provider stops before its read, ${name} and the other keeps its result`, async (t) => {
+    const s = setupPair(t);
+    if (prior !== undefined) assert.ok(writeLimitsState(s.box.dataDir, { kimi: prior }, s.depsAt(AT)).ok);
+    // The Kimi time budget is over before its read starts.
+    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? AbortSignal.abort() : new AbortController().signal);
+    await s.run(SUCCESS, DEFERRED);
+    assert.deepEqual(s.good(), { gemini: 20 });
+    assert.deepEqual(s.state(), { gemini: successAttempt(AT), ...(prior === undefined ? {} : { kimi: prior }) });
+  });
+}
+
+const HOUR = 60 * MINUTE;
+const GROK_FAILS: ProviderAdapter = { ...DEFERRED, readLimits: async () => err("error") };
+
+test("the pass has 20 s, Grok has 15 s, and Cursor, Gemini and Kimi keep their limits", async (t) => {
+  const s = setup(t, true, "grok");
+  for (const key of ["cursor_limits", "gemini_limits", "kimi_limits"] as const) assert.ok(writeSwitch(s.box.dataDir, key, "on").ok);
+  const budgets: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => { budgets.push(ms); return new AbortController().signal; });
+  await refresh(s.box.dataDir, {
+    homeDir: s.box.home, env: { ...s.box.env, PATH: s.box.path("empty") },
+    adapters: { cursor: GROK_FAILS, gemini: GROK_FAILS, kimi: GROK_FAILS, grok: GROK_FAILS },
+  }, s.depsAt(AT));
+  assert.deepEqual(budgets, [20_000, 9_000, 6_000, 5_000, 15_000]);
+});
+
+const GROK_DELAYS: Record<LimitOutcome, number> = {
+  ok: HOUR, off: HOUR, timeout: HOUR, error: HOUR, missing: HOUR, rate: HOUR, auth: HOUR,
+  shape: DAY, old: DAY, bad_percent: DAY, bad_reset: HOUR, unsafe: HOUR, too_large: HOUR, bad_token: HOUR,
+  expired: HOUR, moved: HOUR, unsupported: DAY, zero_limit: HOUR, stale: HOUR,
+};
+const GROK_HOLDS: ReadonlySet<LimitOutcome> = new Set(["shape", "old", "bad_percent"]);
+for (const outcome of LIMIT_OUTCOMES) {
+  test(`the Grok ${outcome} outcome has its fixed wait`, async (t) => {
+    const s = setup(t, true, "grok");
+    await s.run({ holdKey: () => ok(KEY), readLimits: async (ctx) => outcome === "ok" ? ok(KIMI_READING(ctx.nowMs)) : err(outcome) });
+    // A held outcome looks for a new program file each hour.
+    assert.deepEqual(s.attempt(AT), GROK_HOLDS.has(outcome)
+      ? { attempt_at: AT, outcome, next_at: AT + HOUR, hold_until: AT + GROK_DELAYS[outcome], key: KEY }
+      : { attempt_at: AT, outcome, next_at: AT + GROK_DELAYS[outcome] });
+  });
+}
+
+for (const [name, elapsed, expectedStarts] of [
+  ["Grok does not start with 14,999 ms left and keeps its due time", 5_001, 0],
+  ["Grok starts with 15,000 ms left", 5_000, 1],
+] as const) {
+  test(name, async (t) => {
+    const s = setup(t, true, "grok");
+    const prior: LimitAttempt = { attempt_at: AT - HOUR, next_at: AT, outcome: "error" };
+    assert.ok(writeLimitsState(s.box.dataDir, { grok: prior }, s.depsAt(AT)).ok);
+    let clockCalls = 0;
+    let starts = 0;
+    await s.run({ ...DEFERRED, async readLimits() { starts += 1; return err("error"); } }, AT, s.depsAt(AT),
+      () => clockCalls++ === 0 ? 0 : elapsed);
+    assert.equal(starts, expectedStarts);
+    assert.deepEqual(s.attempt(AT), expectedStarts === 0 ? prior : { attempt_at: AT, next_at: AT + HOUR, outcome: "error" });
+  });
+}
+
+// The real readers run in one pass, with a fake grok as the only program on PATH.
+function grokPass(t: TestContext) {
+  const s = setup(t, false, "grok");
+  writeFakeGrok(s.box.path("grok-bin"), s.box.dataDir);
+  const replies = { usage: JSON.stringify(grokCanaryReply(AT)), version: "grok 2.0.25\n", exitCode: 0, stderr: "" };
+  writeFileSync(s.path("grok-replies.json"), JSON.stringify(replies), { mode: 0o600 });
+  const pass = (path = s.box.path("grok-bin")) =>
+    refresh(s.box.dataDir, { homeDir: s.box.home, env: { ...s.box.env, PATH: path } }, s.depsAt(AT));
+  const started = () => ["grok-version-calls", "grok-usage-calls", "grok-start.json"].filter((name) => existsSync(s.path(name)));
+  return { ...s, pass, started };
+}
+const posix = { skip: process.platform === "win32" };
+
+test("with no config file, a pass starts grok and saves its limit", posix, async (t) => {
+  const s = grokPass(t);
+  assert.deepEqual(await s.pass(), ok(null));
+  assert.deepEqual(s.started(), ["grok-version-calls", "grok-usage-calls", "grok-start.json"]);
+  assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + HOUR, outcome: "ok" });
+  const good = readProviderLimits(s.box.dataDir, s.depsAt(AT));
+  assert.ok(good.ok);
+  assert.equal(good.value.grok?.windows[0]?.window, "month");
+});
+
+test("with a saved Grok off, a pass starts no grok and records nothing for it", posix, async (t) => {
+  const s = grokPass(t);
+  s.switchTo("off");
+  assert.deepEqual(await s.pass(), ok(null));
+  assert.deepEqual(s.started(), []);
+  assert.equal(s.attempt(AT), undefined);
+});
+
+test("with no grok on PATH, a pass records missing and waits one hour", posix, async (t) => {
+  const s = grokPass(t);
+  assert.deepEqual(await s.pass(s.box.path("empty")), ok(null));
+  assert.deepEqual(s.started(), []);
+  assert.deepEqual(s.attempt(AT), { attempt_at: AT, next_at: AT + HOUR, outcome: "missing" });
 });

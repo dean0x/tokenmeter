@@ -87,14 +87,14 @@ The Claude quota should show an age of a few minutes.
 
 The status line commands do not run `collect`.
 Run `collect` every 5 minutes. It reads the logs.
-Run `hud` every 5 minutes too. It starts the refresh of the Codex account data and of the Cursor, Gemini and Kimi limits that you turned on.
+Run `hud` every 5 minutes too. It starts the refresh of the Codex account data and of the Cursor, Gemini, Kimi and Grok limits that are on.
 This is a line for `crontab -e`:
 
 ```
 */5 * * * * export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin; tokenmeter collect >/dev/null 2>&1; tokenmeter hud >/dev/null 2>&1
 ```
 
-`PATH` must have the folders of `node` and `tokenmeter`. For the refresh, it must also have the folders of `codex` and `agy`, if you use them. The refresh uses these two only from folders that your group and other users cannot write to. It skips `/opt/homebrew/bin` if the group can write there, which is the Homebrew default.
+`PATH` must have the folders of `node` and `tokenmeter`. For the refresh, it must also have the folders of `codex`, `agy` and `grok`, if you use them. The refresh uses these three only from folders that your group and other users cannot write to. It skips `/opt/homebrew/bin` if the group can write there, which is the Homebrew default.
 On macOS you can use a launchd job with `StartInterval` set to 300 instead.
 
 ## Time zone

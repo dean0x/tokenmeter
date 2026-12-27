@@ -3,18 +3,20 @@ import "./isolate.ts";
 import assert from "node:assert/strict";
 import { ChildProcess, exec, execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { delimiter, relative } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate as afterIo, setTimeout as wait } from "node:timers/promises";
 import { asRow, err, ok } from "../src/core.ts";
 import {
-  AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS, checkCodexVersion, readCursorKeychain,
-  resolveAgy, resolveCodex, runAgy, runCodex, startRefresh,
+  AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS, GROK_USAGE_ARGS, GROK_VERSION_ARGS,
+  checkCodexVersion, readCursorKeychain, resolveAgy, resolveCodex, resolveGrok, runAgy, runCodex, runGrok, startRefresh,
 } from "../src/spawn.ts";
 import { writeFakeCodex, type FakeMode } from "./fixtures/fake-codex.mjs";
-import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy, type FakeAgyMode } from "./fixtures/fake-agy.mjs";
-import { installSuiteGuard, makeSandbox, runGuardedBin, type Sandbox } from "./helpers.ts";
+import {
+  AGY_CANARY, AGY_CANARY_REPLY, GROK_CANARY, grokCanaryReply, writeFakeAgy, writeFakeGrok, type FakeAgyMode,
+} from "./fixtures/fake-agy.mjs";
+import { installSuiteGuard, makeSandbox, runGuardedBin, SANDBOX_BASE, type Sandbox } from "./helpers.ts";
 
 const verifyGuard = installSuiteGuard();
 const posix = { skip: process.platform === "win32" };
@@ -676,4 +678,215 @@ test("the default agy timeout stops descendants that ignore SIGTERM", posix, asy
   assert.equal(existsSync(box.path("data", "agy-term")), true);
   await wait(350);
   assert.equal(existsSync(box.path("data", "agy-survivor")), false);
+});
+
+function fakeGrok(t: TestContext, mode?: FakeAgyMode) {
+  const box = makeSandbox(t);
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  const folder = box.path("fake grok ' ; bin");
+  const path = writeFakeGrok(folder, box.dataDir, mode);
+  const env = { ...box.env, PATH: folder };
+  const resolved = resolveGrok(env);
+  assert.ok(resolved.ok, "the runner resolves the sandbox executable");
+  assert.equal(resolved.value.path, path);
+  return { box, folder, path, env, grok: resolved.value };
+}
+
+// The caller creates the .bin folder or link itself.
+function packageBin(box: Sandbox, project: string): string {
+  mkdirSync(box.path(project, "node_modules"), { recursive: true, mode: 0o700 });
+  return box.path(project, "node_modules", ".bin");
+}
+
+test("the child guard refuses a grok outside the test sandbox", (t) => {
+  const box = makeSandbox(t);
+  // No file is at this path, so nothing can run here even without the guard.
+  const outside = join(SANDBOX_BASE, "..", "no-such-folder", "grok");
+  const env = { PATH: box.root, HOME: box.home, GROK_DISABLE_AUTOUPDATER: "1" };
+  assert.throws(
+    () => spawn(outside, GROK_VERSION_ARGS, { shell: false, detached: true, cwd: box.root, env }),
+    /TOKENMETER_DATA_DIR must point inside the test sandbox/,
+  );
+});
+
+test("the child guard lets only a sandbox grok start in /", (t) => {
+  const box = makeSandbox(t);
+  // No file is at these paths, so nothing can run here even without the guard.
+  const env = { PATH: box.root, HOME: box.home };
+  const outside = join(SANDBOX_BASE, "..", "no-such-folder", "grok");
+  for (const [file, cwd] of [
+    [box.path("none", "agy"), "/"], [box.path("none", "codex"), "/"], [outside, "/"],
+    [box.path("none", "grok"), "//"], [box.path("none", "grok"), join(SANDBOX_BASE, "..")],
+  ] as const) {
+    assert.throws(
+      () => spawn(file, ["--version"], { shell: false, detached: true, cwd, env }),
+      /TOKENMETER_DATA_DIR must point inside the test sandbox/,
+      `${file} in ${cwd}`,
+    );
+  }
+});
+
+test("grok in a node_modules/.bin folder is skipped, also through a trailing slash or a link", posix, (t) => {
+  const box = makeSandbox(t);
+  const skipped = packageBin(box, "project");
+  writeFakeGrok(skipped, box.dataDir);
+  const later = box.path("later");
+  const expected = writeFakeGrok(later, box.dataDir);
+  const linkToSkipped = box.path("link-to-package");
+  symlinkSync(skipped, linkToSkipped);
+  // This one has the name of a package folder, but the folder behind the link does not.
+  const plain = box.path("plain");
+  writeFakeGrok(plain, box.dataDir);
+  const skippedName = packageBin(box, "other");
+  symlinkSync(plain, skippedName);
+  for (const folder of [skipped, `${skipped}/`, linkToSkipped, skippedName]) {
+    assert.deepEqual(resolveGrok({ PATH: folder }), err("missing"), folder);
+    const resolved = resolveGrok({ PATH: [folder, later].join(delimiter) });
+    assert.ok(resolved.ok, folder);
+    assert.deepEqual([resolved.value.path, resolved.value.searchPath], [expected, later], folder);
+  }
+});
+
+test("grok lookup skips a PATH folder that cannot be resolved", posix, (t) => {
+  const { box, folder } = fakeGrok(t);
+  const gone = box.path("gone");
+  const deps = { uid: statSync(folder).uid, stat: (name: string) => statSync(name === gone ? folder : name) };
+  const resolved = resolveGrok({ PATH: [gone, folder].join(delimiter) }, { deps });
+  assert.ok(resolved.ok);
+  assert.equal(resolved.value.searchPath, folder);
+});
+
+test("grok lookup makes no further probe after permission changes", posix, (t) => {
+  const { folder, env } = fakeGrok(t);
+  const probes: string[] = [];
+  const stat = (path: string) => { probes.push(path); return statSync(path); };
+  const result = resolveGrok(env, { deps: { stat, uid: statSync(folder).uid }, mayContinue: () => probes.length === 0 });
+  assert.deepEqual({ result, probes }, { result: err("aborted"), probes: [folder] });
+});
+
+test("the codex and agy lookups still use a node_modules/.bin folder", posix, (t) => {
+  const box = makeSandbox(t);
+  const agyFolder = packageBin(box, "agy-project");
+  const codexFolder = packageBin(box, "codex-project");
+  writeFakeAgy(agyFolder);
+  writeFakeCodex(codexFolder);
+  assert.ok(resolveAgy({ PATH: agyFolder }).ok);
+  assert.ok(resolveCodex({ PATH: codexFolder }).ok);
+});
+
+test("grok gets only its allowed environment, starts in / and gets EOF on stdin", posix, async (t) => {
+  const { box, folder, env } = fakeGrok(t, "env");
+  const skipped = packageBin(box, "project");
+  mkdirSync(skipped, { mode: 0o700 });
+  const resolved = resolveGrok({ ...env, PATH: [skipped, folder].join(delimiter) });
+  assert.ok(resolved.ok);
+  const copied = {
+    HOME: box.home, TMPDIR: box.tmp, LANG: "C", LC_ALL: "C",
+    HTTP_PROXY: "http://proxy.invalid", HTTPS_PROXY: "http://proxy.invalid", NO_PROXY: "localhost",
+    ALL_PROXY: "http://proxy.invalid", http_proxy: "http://proxy.invalid", https_proxy: "http://proxy.invalid",
+    no_proxy: "localhost", all_proxy: "http://proxy.invalid", SSL_CERT_FILE: box.path("ca"), SSL_CERT_DIR: box.root,
+  };
+  // The fake answers only after the end of stdin.
+  const result = await runGrok(resolved.value, GROK_USAGE_ARGS, {
+    env: {
+      ...copied, PATH: skipped, NODE_OPTIONS: "ignored", CODEX_HOME: box.home,
+      GROK_HOME: box.home, GROK_API_KEY: GROK_CANARY, GROK_BASE_URL: "http://base.invalid", GROK_DISABLE_AUTOUPDATER: "0",
+      XAI_API_KEY: GROK_CANARY, XAI_BASE_URL: "http://base.invalid", OPENAI_BASE_URL: "http://base.invalid",
+    },
+  });
+  assert.ok(result.ok);
+  assertChildEnv(result.value, { ...copied, PATH: folder, GROK_DISABLE_AUTOUPDATER: "1" }, "/");
+  assert.equal(readFileSync(box.path("data", "grok-usage-calls"), "utf8"), '["usage","--json"]\n');
+});
+
+test("grok returns only stdout on success", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t);
+  const usage = JSON.stringify(grokCanaryReply(Date.parse("2026-12-08T13:20:00Z"))) + "\n";
+  writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ usage, stderr: GROK_CANARY + "-stderr" }));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env }), ok(usage));
+});
+
+test("grok starts only with the two fixed argument lists", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t);
+  for (const args of [["usage"], ["usage", "--json", "--extra"], ["--help"], ["login"], ["--version", "--json"]]) {
+    const refused = await runGrok(grok, args as unknown as typeof GROK_USAGE_ARGS, { env });
+    assert.deepEqual(refused, err("error"), args.join(" "));
+  }
+  assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
+  assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
+  writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ version: "grok 9.8.7\n" }));
+  assert.deepEqual(await runGrok(grok, ["--version"], { env }), ok("grok 9.8.7\n"));
+});
+
+test("grok does not start after a refusal or a pre-abort", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t);
+  for (const args of [GROK_USAGE_ARGS, GROK_VERSION_ARGS]) {
+    assert.deepEqual(await runGrok(grok, args, { env, mayStart: () => false }), err("aborted"));
+    assert.deepEqual(await runGrok(grok, args, { env, signal: AbortSignal.abort() }), err("aborted"));
+  }
+  assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
+  assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
+});
+
+for (const [command, args, cap] of [
+  ["usage", GROK_USAGE_ARGS, 16 * 1024], ["version", GROK_VERSION_ARGS, 4 * 1024],
+] as const) {
+  test(`grok accepts ${cap} bytes of ${command} stdout and refuses one extra byte`, posix, async (t) => {
+    const { box, grok, env } = fakeGrok(t);
+    const capped = "é".repeat(cap / 2);
+    const replies = box.path("data", "grok-replies.json");
+    writeFileSync(replies, JSON.stringify({ [command]: capped }));
+    const passed = await runGrok(grok, args, { env });
+    assert.ok(passed.ok && passed.value === capped, "the answer at the cap passes");
+    writeFileSync(replies, JSON.stringify({ [command]: capped + "x" }));
+    assert.deepEqual(await runGrok(grok, args, { env }), err("output_limit"));
+  });
+}
+
+test("grok refuses a time limit above 15 s for usage and above 5 s for the version", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t);
+  writeFileSync(box.path("data", "grok-replies.json"), JSON.stringify({ usage: "u", version: "v" }));
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 15_001 }), err("error"));
+  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, timeoutMs: 5_001 }), err("error"));
+  assert.equal(existsSync(box.path("data", "grok-usage-calls")), false);
+  assert.equal(existsSync(box.path("data", "grok-version-calls")), false);
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 15_000 }), ok("u"));
+  assert.deepEqual(await runGrok(grok, GROK_VERSION_ARGS, { env, timeoutMs: 5_000 }), ok("v"));
+});
+
+test("a hanging grok call gives timeout and is stopped with its descendants", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t, "hang");
+  // Two Node processes must start before the limit, also on a loaded machine.
+  assert.deepEqual(await runGrok(grok, GROK_USAGE_ARGS, { env, timeoutMs: 2_000 }), err("timeout"));
+  assert.equal(existsSync(box.path("data", "grok-term")), true);
+  await wait(350);
+  assert.equal(existsSync(box.path("data", "grok-survivor")), false);
+});
+
+test("no caller can choose the folder of a grok run", posix, async (t) => {
+  const { box, grok, env } = fakeGrok(t, "env");
+  const withFolder = { env, cwd: box.dataDir };
+  for (const args of [GROK_VERSION_ARGS, GROK_USAGE_ARGS]) {
+    const result = await runGrok(grok, args, withFolder);
+    assert.ok(result.ok);
+    assert.equal(asRow(JSON.parse(result.value))?.["cwd"], "/", args.join(" "));
+  }
+});
+
+test("agy keeps 5 s and 256 KiB for its version run", posix, async (t) => {
+  const { box, agy, env, cwd } = fakeAgy(t);
+  const version = "v".repeat(4 * 1024 + 1);
+  writeFileSync(box.path("data", "agy-replies.json"), JSON.stringify({ version }));
+  assert.deepEqual(await runAgy(agy, AGY_VERSION_ARGS, { env, cwd, timeoutMs: 5_001 }), err("error"));
+  const passed = await runAgy(agy, AGY_VERSION_ARGS, { env, cwd, timeoutMs: 5_000 });
+  assert.ok(passed.ok && passed.value === version, "a version answer above 4 KiB passes");
+});
+
+test("codex refuses a version time limit above 2 s", posix, async (t) => {
+  const { box, codex, env, cwd } = fake(t);
+  const result = await runCodex(codex, ["--version"], { cwd, env, timeoutMs: 2_001 }, {
+    onLine: () => undefined, onExit: () => ok(undefined),
+  });
+  assert.deepEqual(result, err("error"));
+  assert.equal(existsSync(box.path("data", "version-calls")), false);
 });

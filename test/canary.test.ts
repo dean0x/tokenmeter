@@ -31,8 +31,10 @@ import type { HttpsRequest } from "../src/https.ts";
 import { createKimiAdapter } from "../src/kimi-limits.ts";
 import { readLimitsState, writeLimitsState } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
-import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS } from "../src/spawn.ts";
-import { AGY_CANARY, AGY_CANARY_REPLY, writeFakeAgy } from "./fixtures/fake-agy.mjs";
+import { AGY_USAGE_ARGS, AGY_VERSION_ARGS, CURSOR_KEYCHAIN_ARGS, GROK_USAGE_ARGS, GROK_VERSION_ARGS } from "../src/spawn.ts";
+import {
+  AGY_CANARY, AGY_CANARY_REPLY, GROK_CANARY, grokCanaryReply, writeFakeAgy, writeFakeGrok,
+} from "./fixtures/fake-agy.mjs";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
@@ -297,7 +299,7 @@ function assertBadLinesWereRead(collectStdout: string): void {
 }
 
 function assertCleanText(text: string, where: string): void {
-  assert.doesNotMatch(text, /fake-agy-canary|canary-7f3e|conversation_id/i, `${where}: unexpected reply text`);
+  assert.doesNotMatch(text, /fake-agy-canary|fake-grok-canary|canary-7f3e|conversation_id/i, `${where}: unexpected reply text`);
 }
 
 function assertNoCanaryStored(step: string, dataDir: string): void {
@@ -914,6 +916,85 @@ for (const inChild of [false, true]) {
   }
 }
 
+// The marker is in each text field of this good reply, and in a field that tokenmeter does not know.
+const GROK_GOOD = { ...grokCanaryReply(NOW), [GROK_CANARY]: GROK_CANARY };
+const GROK_VERSION_LINE = `grok 2.0.25 ${GROK_CANARY}\n`;
+const grokText = (fields: Readonly<Record<string, unknown>> = {}) => JSON.stringify({ ...GROK_GOOD, ...fields });
+
+// `changed` gives the program file a new time, so the version check runs again. The counts are the runs of two passes.
+const GROK_LEAK_CASES = [
+  { label: "a good reply", usage: grokText(), outcome: "ok" },
+  { label: "a status with other text", usage: grokText({ status: GROK_CANARY }), outcome: "shape" },
+  { label: "a status with no limit", usage: grokText({ status: "apiKey" }), outcome: "unsupported" },
+  { label: "a period with other text", usage: grokText({ period: GROK_CANARY }), outcome: "shape" },
+  { label: "a percent with text", usage: grokText({ usedPercent: GROK_CANARY }), outcome: "bad_percent" },
+  { label: "a reset time with text", usage: grokText({ resetsAt: GROK_CANARY }), outcome: "bad_reset" },
+  { label: "a partial failure", usage: grokText({ partialFailure: GROK_CANARY }), outcome: "error" },
+  { label: "text that is not JSON", usage: GROK_CANARY, outcome: "shape" },
+  { label: "a failed usage run", usage: grokText(), exitCode: 1, changed: false, versionRuns: 1, outcome: "error" },
+  { label: "a failed version run", usage: grokText(), exitCode: 1, usageRuns: 1, outcome: "error" },
+  { label: "a refused version line", usage: grokText(), version: `${GROK_CANARY} 2.0.25\n`, usageRuns: 1, outcome: "shape" },
+  { label: "an old version", usage: grokText(), version: `grok 1.9.9 ${GROK_CANARY}\n`, usageRuns: 1, outcome: "old" },
+] as const;
+
+for (const inChild of [false, true]) {
+  for (const leak of GROK_LEAK_CASES) {
+    const { label, usage, outcome, version = GROK_VERSION_LINE, exitCode = 0, changed = true,
+      versionRuns = 2, usageRuns = 2 } = { version: undefined, exitCode: undefined, changed: undefined,
+      versionRuns: undefined, usageRuns: undefined, ...leak };
+    test(`TP-20: ${label} never exposes Grok reply text (${inChild ? "child" : "in process"})`,
+      { skip: process.platform === "win32" }, async (t) => {
+        const w = makeWorld(t);
+        const { sb: box } = w;
+        const env = { ...box.env, PATH: box.path("bin") };
+        const replies = box.path("grok-replies.json");
+        const program = writeFakeGrok(env.PATH, box.dataDir, "reply", "parent");
+        const step = async (args: readonly string[], at: number): Promise<Output> =>
+          inChild ? runChild(args, env, "", [clockAt(at)])
+            : runHere(w, { name: args.join(" "), args, stdin: "" }, { ...DEPS, nowMs: () => at }, env);
+        assert.equal((await step(["collect", "--claude-root", w.claude, "--codex-root", w.codex], NOW)).code, 0);
+        assert.ok(writeAppServerSetting(box.dataDir, "off").ok);
+
+        // The second pass is one hour later, the shortest time between two Grok attempts.
+        for (const [at, body, line, code, expected] of [
+          [NOW, grokText(), GROK_VERSION_LINE, 0, "ok"], [NOW + HOUR_MS, usage, version, exitCode, outcome],
+        ] as const) {
+          const deps = { ...DEPS, nowMs: () => at };
+          plant(replies, JSON.stringify({ version: line, usage: body, stderr: GROK_CANARY, exitCode: code }), at);
+          if (at !== NOW && changed) utimesSync(program, at / 1000, at / 1000);
+          if (inChild) {
+            assert.deepEqual(await step(["refresh"], at), { code: 0, stdout: "", stderr: "" });
+          } else {
+            assert.ok((await refresh(box.dataDir, { homeDir: box.home, env }, deps)).ok);
+          }
+          const state = readLimitsState(box.dataDir, deps);
+          assert.ok(state.ok);
+          assert.equal(state.value.grok?.outcome, expected);
+          const current = jsonObject(readFileSync(box.path("data", "provider-limits.json"), "utf8"));
+          assert.equal(asRow(asRow(current.providers)?.grok)?.good_at, expected === "ok" ? at : NOW);
+          for (const name of ["status", "usage", "doctor"]) {
+            const out = await step([name], at);
+            assert.equal(out.code, 0, name);
+            assertCleanText(out.stdout + out.stderr, name);
+          }
+          const hud = readHud(BIN, () => ok(null), { env, deps });
+          // Without a current value there is no Grok row.
+          assert.equal(hud.providers.find(({ id }) => id === "grok")?.state, expected === "ok" ? "known" : undefined);
+          assertCleanText(JSON.stringify(hud), "hud");
+          const statusline = runChild(["statusline"], env, "", [clockAt(at)]);
+          assert.equal(statusline.code, 0);
+          assertCleanText(statusline.stdout + statusline.stderr, "statusline");
+          assertNoCanaryStored(label, box.dataDir);
+        }
+        // The counts show that each text of the fake program was read.
+        const runs = (command: string) => readFileSync(box.path("data", `grok-${command}-calls`), "utf8").trim().split("\n").length;
+        assert.deepEqual([runs("version"), runs("usage")], [versionRuns, usageRuns]);
+        for (const file of ["grok-start.json", "grok-version.json", "config.json", "limits-state.json",
+          "limits-grok-2026-11.jsonl"]) assert.ok(existsSync(box.path("data", file)), file);
+      });
+  }
+}
+
 // Two windows whose paths give one key, with the canary in both paths and so in the key.
 function collisionBody(date: string): string {
   return JSON.stringify({
@@ -1225,6 +1306,27 @@ test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetc
   }
 });
 
+// A Grok credential file or folder, its home variable, an API key variable or a service host.
+const GROK_PRIVATE_NAMES = /GROK_HOME|(?:XAI|GROK)(?:_[A-Z]+)*_API_KEY|(?<![\w-])(?:[\w-]+\.)*(?:x\.ai|grok\.com)\b|["'`/\\~]\.grok\b|auth\.json/i;
+
+test("TP-21: no source file names a Grok credential file, home variable, key variable or service host", () => {
+  for (const name of ["~/.grok/auth.json", 'join(home, ".grok")', "GROK_HOME", "XAI_API_KEY", "GROK_API_KEY",
+    "GROK_CODE_XAI_API_KEY", "https://x.ai/", "api.x.ai", "cli-chat-proxy.grok.com"]) {
+    assert.match(name, GROK_PRIVATE_NAMES);
+  }
+  for (const code of ["PROVIDERS_REGISTRY.grok.limits", 'import "./grok-limits.ts";', "GROK_DISABLE_AUTOUPDATER", "max.air"]) {
+    assert.doesNotMatch(code, GROK_PRIVATE_NAMES);
+  }
+  assert.deepEqual(GROK_VERSION_ARGS, ["--version"]);
+  assert.deepEqual(GROK_USAGE_ARGS, ["usage", "--json"]);
+  const files = readAll(sourceFiles());
+  assert.ok(files.some(([name]) => name === join("src", "grok-limits.ts")), "the Grok reader is found");
+  for (const [name, text] of files) {
+    assert.doesNotMatch(text, GROK_PRIVATE_NAMES, name);
+    if (name.endsWith("grok-limits.ts")) assert.doesNotMatch(text, /["'](?:--prompt(?:-mode)?|-p)["']/, name);
+  }
+});
+
 const READ_ONLY_ENTRIES = {
   status: "cli", usage: "cli", sessions: "cli", hud: "hud", statusline: "statusline", record: "record",
 } as const;
@@ -1234,7 +1336,7 @@ test("TP-57 and sessions TP-33: read commands do not import refresh, network or 
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
-  const forbidden = /(?:^|\/)(?:limits-refresh|providers|gemini-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
+  const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|grok-limits|https|credfile|kimi-limits|cursor-limits|refresh|appserver)\.js$/;
   for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {
     const pending = new Set([join(dist, `${entry}.js`)]);
     const seen = new Set<string>();
@@ -1263,7 +1365,7 @@ test("static: network and process modules do not reach task data", () => {
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
-  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "gemini-limits", "appserver", "limits-refresh", "refresh"];
+  const entries = ["https", "spawn", "kimi-limits", "cursor-limits", "cli-limits", "gemini-limits", "grok-limits", "appserver", "limits-refresh", "refresh"];
   const taskData = new Set(["tasks", "made-tasks", "repo", "status", "estimate-log", "provider-estimates", "estimator", "store", "collect"]
     .map((name) => join(dist, `${name}.js`)));
   // The Codex limits read shares the log discovery of collect, and nothing else.
@@ -1434,6 +1536,8 @@ for (const [state, setting, deferred, expected] of [
     assert.ok(writeRefreshState(box.dataDir, {
       lastAttemptAt: NOW, nextRefreshAt, nextAppServerAt: nextRefreshAt, outcome: "missing", binKey: null, codexFound: false,
     }, DEPS).ok);
+    // Grok is on by default and due at once, which would start a refresh in each case.
+    assert.ok(writeSwitch(box.dataDir, "grok_limits", "off", DEPS).ok);
     assert.ok(writeSwitch(box.dataDir, CURSOR_SWITCH, setting, DEPS).ok);
     const attempts = deferred ? { cursor: {
       attempt_at: NOW, next_at: NOW + PROVIDERS_REGISTRY.cursor.limits.intervalMs, outcome: "missing",

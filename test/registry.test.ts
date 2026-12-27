@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/core.ts";
 import { cursorAdapter } from "../src/cursor-limits.ts";
+import { grokAdapter } from "../src/grok-limits.ts";
 import { READ_ROUTES, TRANSCRIPT_READ_ROUTES } from "../src/days.ts";
 import { providerAdapters } from "../src/providers.ts";
 import { PROVIDER_IDS } from "../src/rolling.ts";
@@ -20,7 +21,7 @@ test("registry role lists keep the route, subscription, scan and view order", ()
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
   assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin"]);
   assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi", "devin"]);
-  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "together", "proxy_other"]);
+  assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "grok", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
 });
@@ -53,7 +54,7 @@ test("registry labels cover all routes and views", () => {
   const labels = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.label]));
   assert.deepEqual(labels, {
     claude: "Claude", codex: "Codex", proxy: "Proxy", cursor: "Cursor",
-    gemini: "Gemini", kimi: "Kimi", devin: "Devin", together: "Together", proxy_other: "Other proxy",
+    gemini: "Gemini", kimi: "Kimi", devin: "Devin", grok: "Grok", together: "Together", proxy_other: "Other proxy",
   });
 });
 
@@ -71,9 +72,9 @@ test("the scan policy requires a flag for Cursor and Devin", () => {
 });
 
 test("Cursor joins the limit registry before Gemini and Kimi", () => {
-  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi"]);
-  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits"]);
-  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi"]);
+  assert.deepEqual(core.limitIds, ["claude", "codex", "cursor", "gemini", "kimi", "grok"]);
+  assert.deepEqual(core.switchKeys, ["app_server", "cursor_limits", "gemini_limits", "kimi_limits", "grok_limits"]);
+  assert.deepEqual(core.refreshableIds, ["cursor", "gemini", "kimi", "grok"]);
 });
 
 test("Cursor limits offer included percent and monthly spend windows", () => {
@@ -140,7 +141,7 @@ test("estimate policy keeps transcript tokens and Kimi relay tokens separate fro
   const bases = Object.fromEntries(Object.entries(registry).map(([id, entry]) => [id, entry.estimateBasis]));
   assert.deepEqual(bases, {
     claude: "tokens", codex: "tokens", proxy: "none", cursor: "none",
-    gemini: "pct_delta", kimi: "tokens", devin: "none", together: "none", proxy_other: "none",
+    gemini: "pct_delta", kimi: "tokens", devin: "none", grok: "none", together: "none", proxy_other: "none",
   });
 });
 
@@ -166,4 +167,29 @@ test("a lock conflict hint applies to all commands", () => {
 test("core has no module dependencies", () => {
   const source = readFileSync(new URL("../src/core.ts", import.meta.url), "utf8");
   assert.equal(/\b(?:import|require)\b|\bexport\s*(?:\*|\{)/.test(source), false, "core declares a module dependency");
+});
+
+test("Grok sits after Devin and before Together, with a limit entry and no estimate basis", () => {
+  const ids = Object.keys(registry);
+  assert.deepEqual(ids.slice(ids.indexOf("devin"), ids.indexOf("together") + 1), ["devin", "grok", "together"]);
+  assert.deepEqual(registry.grok, {
+    label: "Grok",
+    roles: { route: false, transcript: false, view: true, scan: false },
+    limits: {
+      source: "provider", switchKey: "grok_limits", intervalMs: 3_600_000, staleAfterMs: 7_200_000,
+      pools: [{ id: "main", windows: [
+        { key: "week", maxAheadMs: 8 * 24 * 60 * 60_000, unit: "percent" },
+        { key: "month", maxAheadMs: 31 * 24 * 60 * 60_000 + 300_000, unit: "percent" },
+      ] }],
+      poolWindow: { pool: "main", window: "week" },
+    },
+    estimateBasis: "none",
+  });
+});
+
+test("Grok is the last limit provider, has its switch and has its reader", () => {
+  assert.equal(core.limitIds.at(-1), "grok");
+  assert.equal(core.refreshableIds.at(-1), "grok");
+  assert.equal(core.switchKeys.at(-1), "grok_limits");
+  assert.equal(providerAdapters.grok, grokAdapter);
 });

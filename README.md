@@ -12,7 +12,7 @@ Start the big refactor today, or wait for the reset? Tokenmeter answers from you
 Claude wk 80% | 140% by reset, runs out in 24h | today 45.6M, 3m ago
 ```
 
-Claude and Codex, plus Cursor, Gemini and Kimi when you turn them on: one place shows how much is gone and where you'll land.
+Claude, Codex and Grok, plus Cursor, Gemini and Kimi when you turn them on: one place shows how much is gone and where you'll land.
 
 ```bash
 npm install -g @dean0x/tokenmeter
@@ -34,7 +34,7 @@ Already have a status line? [Keep it, and put Tokenmeter in front](#works-with-t
 
 ## Every limit you pay for, in one place
 
-You don't run one agent anymore. Tokenmeter reads Claude, Codex, Cursor, Gemini and Kimi, and gives you the same answer for each: how much is gone, and where you'll land.
+You don't run one agent anymore. Tokenmeter reads Claude, Codex, Cursor, Gemini, Kimi and Grok, and gives you the same answer for each: how much is gone, and where you'll land.
 
 ```console
 $ tokenmeter status | jq -r '.data.limits[] | select(.forecast.seven_day?)
@@ -53,8 +53,11 @@ Both have room to spare here. That's the moment to start something big.
 | **Cursor** | Included plan usage and on-demand spend in dollars, with forecasts (macOS) | Runs through [Subswitch](https://github.com/dean0x/subswitch) |
 | **Gemini** | Week and five-hour window, with forecasts | Runs through a local proxy |
 | **Kimi** | Week, five-hour and month windows, with forecasts | Kimi sessions, and runs through a local proxy |
+| **Grok** | Week or month limit, with forecasts | Not counted |
 
-Claude and Codex work from the start. Turn on the others with one command each. Tokenmeter uses the sign-in you already have, for Gemini through the `agy` CLI:
+Claude, Codex and Grok need no switch. The Grok limit needs a scheduled `tokenmeter hud`, with `grok` on its `PATH`. It runs `grok usage --json` at most once per hour per data folder. To turn it off, run `tokenmeter config grok_limits off`.
+
+Tokenmeter uses the sign-in you already have, for Gemini through the `agy` CLI and for Grok through the `grok` CLI. Turn on Cursor, Gemini and Kimi with one command each:
 
 ```bash
 tokenmeter config cursor_limits on
@@ -115,7 +118,7 @@ Building your own view? Every number is JSON, with a stable schema name to check
 |---|---|
 | `tokenmeter statusline` | Your week and its forecast, in one line |
 | `tokenmeter status` | Limits, forecasts, tokens, tasks and queue, in one reply |
-| `tokenmeter hud` | Codex, Cursor, Gemini and Kimi limits, refreshed in the background |
+| `tokenmeter hud` | Codex, Cursor, Gemini, Kimi and Grok limits, refreshed in the background |
 | `tokenmeter sessions` | Your recent agent sessions and the size of their context |
 | `tokenmeter tasks` | Your latest tasks and the share of the week each one used |
 | `tokenmeter estimate` | What the next piece of work will cost |
