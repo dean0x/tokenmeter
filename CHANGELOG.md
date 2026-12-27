@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.18.0 (2026-12-27)
 
 - `status`, `usage` and `hud` show the week or month limit of Grok Build, with the used percent and the reset time.
 - Grok limits are on by default, also with an existing `config.json` and when `app_server` is off.
@@ -12,10 +12,12 @@
 - The data folder can get three new files: `grok-start.json`, `grok-version.json` and `limits-grok-YYYY-MM.jsonl`.
 - Each provider limit is saved when its call finishes. A slow answer of one provider no longer delays the limits of the other providers.
 - For scripts: `config` shows `grok_limits`, and `doctor` shows `limits.grok`. `estimate` accepts the subscription `grok` and returns the basis `none`.
-
-### Removed
-
-- Cursor limits: `status` and `usage` show Cursor use through Subswitch with no limit, and `hud`, `doctor` and `config` have no Cursor limit entry. `config cursor_limits` gives a usage error. An existing `config.json` stays valid.
+- **Breaking:** the Cursor limits are gone. `tokenmeter config cursor_limits on` or `off` gives `usage_error` and exit code 2. Remove these calls from your scripts.
+- An existing `config.json` stays valid. A saved `cursor_limits` key has no effect, and the other switches do not change.
+- tokenmeter does not contact Cursor or read the Cursor sign-in. Cursor use through Subswitch still counts, and `status` and `usage` show it with no limit.
+- The files `limits-cursor-YYYY-MM.jsonl` stay in the data folder. You can delete them.
+- For scripts: `hud` has no Cursor row, `doctor` has no `limits.cursor`, and `config` does not show `cursor_limits`.
+  The `usd` limit window is gone, with its fields `used_cents` and `limit_cents`.
 
 ## 0.17.0 (2026-12-26)
 
