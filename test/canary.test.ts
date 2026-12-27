@@ -1129,7 +1129,7 @@ const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-cod
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
 const KEYCHAIN_SOURCE_WORDS = ["/usr/bin/security", "generic-password"];
 const SPAWN_SOURCE = join("src", "spawn.ts");
-const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "child_process", "cursor.sh",
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "oauth/token", "child_process", "cursor.sh",
   ...KEYCHAIN_SOURCE_WORDS, ...KIMI_SOURCE_WORDS];
 const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
   [join("src", "https.ts"), ["node:https", "node:tls"]],
