@@ -21,6 +21,8 @@ const FILE_CAP_BYTES = 64 * 1024;
 export const MAX_SESSIONS = 500;
 const MAX_ID_CHARS = 256;
 const KEY_CHARS = 16;
+// The entry of a session in a second terminal, with a lower API time than the first one.
+const LOWER = ".2";
 // A call with no change moves `seenAt` when it is this much later.
 const SEEN_STEP_MS = 60_000;
 
@@ -45,8 +47,8 @@ export type SessionUses = ReadonlyMap<string, Entry>;
 // What a percent of a statusline is worth.
 //   new      a response came after an earlier call. The percent is from `since` or later.
 //   repeat   the session showed it before, first at `since`
-//   doubt    no API time, the first call of a session (it can be a resume), an API time that
-//            went down, or another percent at the same API time
+//   doubt    no API time, the first call of a session (it can be a resume), an API time below
+//            each one that the session has, or another percent at the same API time
 export interface Reading {
   readonly kind: "new" | "repeat" | "doubt";
   readonly since: number;
@@ -81,11 +83,18 @@ export function readSessionUses(dataDir: string, deps: FsDeps): SessionUses {
   return uses;
 }
 
+// A session can be open in two terminals, and each one can count its own API time. A call
+// belongs to the highest entry that is not above it. Undefined: a first call, or the API
+// time went down.
+function entryKeyOf(uses: SessionUses, { key, apiMs }: SessionUse): string | undefined {
+  return [key, key + LOWER].find((own) => (uses.get(own)?.apiMs ?? Infinity) <= apiMs);
+}
+
 export function readingOf(
   uses: SessionUses, use: SessionUse | null, window: QuotaWindow, percent: number | null, nowMs: number,
 ): Reading {
-  const before = use === null ? undefined : uses.get(use.key);
-  if (use === null || before === undefined || use.apiMs < before.apiMs) return { kind: "doubt", since: nowMs };
+  const before = use === null ? undefined : uses.get(entryKeyOf(uses, use) ?? "");
+  if (use === null || before === undefined) return { kind: "doubt", since: nowMs };
   if (use.apiMs > before.apiMs) {
     // The response can have ended long before this call, but not before the earlier one. A
     // long one can have started before that. The percents of one session come in order.
@@ -95,11 +104,19 @@ export function readingOf(
   return before[window] === percent ? { kind: "repeat", since: before.at } : { kind: "doubt", since: nowMs };
 }
 
-export function withUse(uses: SessionUses, { key, apiMs }: SessionUse, percents: Percents, nowMs: number): SessionUses {
-  const before = uses.get(key);
-  const same = before?.apiMs === apiMs && before.five_hour === percents.five_hour && before.week === percents.week;
+export function withUse(uses: SessionUses, use: SessionUse, percents: Percents, nowMs: number): SessionUses {
+  const { key, apiMs } = use;
+  const own = entryKeyOf(uses, use) ?? (uses.has(key) ? key + LOWER : key);
+  const last = uses.get(own);
+  const before = last?.apiMs === apiMs ? last : undefined;
+  // A window that ended has no percent. The other window is still a repeat.
+  const kept: Percents = { five_hour: percents.five_hour ?? before?.five_hour ?? null, week: percents.week ?? before?.week ?? null };
+  const same = before !== undefined && before.five_hour === kept.five_hour && before.week === kept.week;
   if (same && nowMs >= before.seenAt && nowMs - before.seenAt < SEEN_STEP_MS) return uses;
-  return new Map([...uses, [key, { apiMs, at: same ? before.at : nowMs, seenAt: nowMs, ...percents }]]);
+  const next = new Map([...uses, [own, { apiMs, at: same ? before.at : nowMs, seenAt: nowMs, ...kept }]]);
+  // When the highest API time goes up, it can come from either terminal. So the lower entry goes out.
+  if (own === key && before === undefined) next.delete(key + LOWER);
+  return next;
 }
 
 export function writeSessionUses(dataDir: string, uses: SessionUses, deps: FsDeps): Result<null, FsError> {

@@ -796,6 +796,36 @@ test("writer: after a reset, an old higher percent of an unknown session waits t
   assert.deepEqual(weekAfter(w, draws), [60, 60, 5, 5, 55, 5, 6, 6]);
 });
 
+test("writer: a session that is open in two terminals shows no old percent and no reset", (t) => {
+  const w = makeWorld(t);
+  const draws: Draw[] = [
+    [-900, "s", 500_000, 30], [-899, "s", 0, 59], [-898, "s", 2000, 60], [-897, "s", 500_000, 30], [-700, "s", 4000, 61], [-600, "s", 500_000, 30], [0, "s", 6000, 62],
+  ];
+  assert.deepEqual(weekAfter(w, draws), [30, 59, 60, 60, 61, 61, 62]);
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.equal(week.known && week.start, undefined);
+  assert.deepEqual(weekAfter(w, [[1, "s", 501_000, 63], [2, "s", 7000, 64], [3, "s", 8000, 65]]), [63, 64, 65], "both terminals work");
+});
+
+test("writer: the old terminal of a session stays old when the other one passes its API time", (t) => {
+  const w = makeWorld(t);
+  const draws: Draw[] = [[0, "s", 5000, 30], [1, "s", 0, 59], [2, "s", 4000, 60], [3, "s", 6000, 61], [4, "s", 5000, 30], [5, "s", 7000, 62], [6, "s", 5000, 30]];
+  assert.deepEqual(weekAfter(w, draws), [30, 59, 60, 61, 61, 62, 62]);
+});
+
+test("writer: the week percent of an idle session stays old when its five-hour window ends", (t) => {
+  const w = makeWorld(t);
+  const draw = (minutes: number, five: ReturnType<typeof rawPoint> | null): void => {
+    const quota = { ...quotaOf(five, rawPoint(30, WEEK_RESET_MS)), session: { key: "idle", apiMs: 900 } };
+    must(recordStatuslineQuota(w.dir, quota, NOW + minutes * MINUTE_MS, BASE_DEPS));
+  };
+  draw(0, rawPoint(40, NOW + 60 * MINUTE_MS));
+  weekAfter(w, [[1, "live", 0, 59], [2, "live", 900, 60]]);
+  for (const minutes of [61, 75, 90]) draw(minutes, null);
+  const { week } = readLatestQuota(w.dir, NOW + 90 * MINUTE_MS, BASE_DEPS);
+  assert.equal(week.known && week.usedPercent, 60);
+});
+
 test("writer: another percent at the same API time is in doubt, not a repeat", (t) => {
   const w = makeWorld(t);
   assert.deepEqual(weekAfter(w, [[0, "a", 0, 50], [1, "a", 900, 50], [90, "a", 900, 3]]), [50, 50, 3]);
