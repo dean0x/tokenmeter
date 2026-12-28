@@ -1169,9 +1169,14 @@ test("status reports a Claude week drop and updates the forecast without a new c
 
   const claude = (await dataOf(w, "status")).subscriptions[0];
   assert.deepEqual(claude.quota.seven_day, { pct: 36, resets_at: WEEK_RESET, at: NOW });
-  assert.equal(claude.forecast.at, NOW);
-  assert.equal(claude.forecast.at_reset_pct, 63);
-  assert.equal(claude.forecast.runs_out_at, null);
+  assert.equal(claude.forecast, null, "too few samples after the drop");
+
+  const later = NOW + 10 * HOUR_MS;
+  recordQuota(w, quota(46), later);
+  const next = (await dataOf(w, "status", { io: { deps: { ...DEPS, nowMs: () => later } } })).subscriptions[0];
+  assert.equal(next.forecast.at, later);
+  assert.equal(next.forecast.burn_pct_per_h, 1);
+  assert.equal(next.forecast.at_reset_pct, 46 + (WEEK_RESET - later) / HOUR_MS);
 });
 
 test("the forecast of each subscription says the time of the reading that it used", async (t) => {
@@ -5558,6 +5563,14 @@ test("statusline line: no forecast in the first 3 percent of the week", () => {
   assert.equal(renderStatusline({ nowMs: NOW, week, today: null }), "Claude wk 2%");
 });
 
+test("statusline line: after a reset inside the week the forecast counts from it, or is not known yet", () => {
+  const week = (hours: number): QuotaReading => ({
+    known: true, usedPercent: 10, resetsAt: NOW + 3 * DAY_MS, at: NOW, start: { at: NOW - hours * HOUR_MS, usedPercent: 0 },
+  });
+  assert.equal(renderStatusline({ nowMs: NOW, week: week(2), today: AGE_3M }), "Claude wk 10% | forecast not known yet | today 2.7k, 3m ago");
+  assert.equal(renderStatusline({ nowMs: NOW, week: week(8), today: null }), "Claude wk 10% | 100% by reset, runs out in 3d");
+});
+
 test("statusline line: a window with a reason code shows unknown, whatever the reason", () => {
   const reasons = ["missing", "unsafe", "too_large", "bad_shape", "out_of_range", "stale", "absent", "bad_percent", "bad_reset"] as const;
   for (const reason of reasons) {
@@ -5718,6 +5731,15 @@ test("statusline: one line and one newline, the output is ended, and the week an
   const printed = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   assert.equal(printed.text, "Claude wk 40% | 70% by reset\n");
   assert.equal(printed.ended, true);
+});
+
+test("statusline: a reset inside the week starts the forecast again", async (t) => {
+  const w = makeWorld(t);
+  await statuslineWith(w, fullStatusline(80, WEEK_RESET_SECONDS), NOW - 11 * HOUR_MS);
+  const dropped = await statuslineWith(w, fullStatusline(0, WEEK_RESET_SECONDS), NOW - 10 * HOUR_MS);
+  assert.equal(dropped.text, "Claude wk 0% | forecast not known yet\n");
+  const printed = await statuslineWith(w, fullStatusline(20, WEEK_RESET_SECONDS));
+  assert.equal(printed.text, "Claude wk 20% | 164% by reset, runs out in 40h\n");
 });
 
 test("statusline: the rate limits are stored exactly as record stores them", async (t) => {

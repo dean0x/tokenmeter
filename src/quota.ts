@@ -28,15 +28,21 @@
 //
 // Within the newest reset period, Claude takes the latest sample. Codex takes
 // the highest percent to ignore restamped copies. See pickLatestSample.
+//
+// A provider can set the percent back before the reset time. The month files then give
+// the start of the count for the forecast. See withStart.
 
 import { join } from "node:path";
 import {
   EARLIEST_TIME_MS,
+  FIVE_HOUR_MS,
   FUTURE_SLACK_MS,
   QUOTA_MAX_AHEAD_MS,
   type QuotaPoint,
+  RESET_TOLERANCE_MS,
   type Result,
   type TranscriptId,
+  WEEK_MS,
   asRow,
   checkQuotaPoint,
   err,
@@ -60,6 +66,7 @@ import {
   writeAtomic,
 } from "./fsafe.ts";
 import type { CodexQuotaSample, QuotaWindow } from "./sources.ts";
+import { type LimitReading, startAfterReset } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and types
@@ -173,7 +180,7 @@ function monthFile(month: string): string {
 
 // The file of a sample time: its UTC month. `atMs` is a finite epoch time.
 export function quotaMonthFile(atMs: number): string {
-  return monthFile(new Date(atMs).toISOString().slice(0, 7));
+  return monthFile(monthOf(atMs));
 }
 
 export function sampleLine(sample: QuotaSample): string {
@@ -219,6 +226,8 @@ export type UnknownReason =
 interface KnownQuotaReading extends QuotaPoint {
   readonly known: true;
   readonly at: number;
+  // The first reading after a reset inside the window. Absent: there was none.
+  readonly start?: LimitReading;
 }
 
 type UnknownReading = { readonly known: false; readonly reason: UnknownReason };
@@ -333,7 +342,31 @@ function judgeCodex(stored: StoredWindow, window: QuotaWindow, nowMs: number): C
   return { known: true, usedPercent, resetsAt, at, src: src ?? "rollouts" };
 }
 
+const WINDOW_MS: Readonly<Record<QuotaWindow, number>> = { five_hour: FIVE_HOUR_MS, week: WEEK_MS };
+
+// Adds the start of the count when the samples show a reset inside the window of `point`.
+export function withStart<T extends QuotaSample>(point: T, samples: readonly QuotaSample[]): T & { readonly start?: LimitReading } {
+  const { provider, window, at, resetsAt, usedPercent } = point;
+  const windowMs = WINDOW_MS[window];
+  const earlier = samples.filter((s) =>
+    s.provider === provider && s.window === window && s.at < at &&
+    s.at >= resetsAt - windowMs - RESET_TOLERANCE_MS && Math.abs(s.resetsAt - resetsAt) <= RESET_TOLERANCE_MS);
+  const readings = [...earlier].sort((a, b) => a.at - b.at).map((s) => ({ at: s.at, usedPercent: s.usedPercent }));
+  const start = startAfterReset([...readings, { at, usedPercent }], windowMs);
+  return start === null ? point : { ...point, start };
+}
+
+function monthOf(atMs: number): string {
+  return new Date(atMs).toISOString().slice(0, 7);
+}
+
+// The samples of every open window: the longest one is a week.
+function openWindowSamples(dataDir: string, nowMs: number, deps: FsDeps): readonly QuotaSample[] {
+  return readQuotaSamples(dataDir, [...new Set([nowMs - WEEK_MS, nowMs].map(monthOf))], nowMs, deps);
+}
+
 // One checked file read gives both providers' quotas. Each unknown window has a reason.
+// The month files give the start of the count of each known window.
 export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuotas {
   const stored = loadStored(dataDir, deps);
   if (!stored.ok) {
@@ -341,9 +374,21 @@ export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = 
     return { claude: section, codex: section };
   }
   const { claude, codex } = stored.value;
+  const samples = openWindowSamples(dataDir, nowMs, deps);
+  const started = <T extends QuotaReading>(reading: T, provider: QuotaProvider, window: QuotaWindow): T => {
+    if (!reading.known) return reading;
+    const { start } = withStart({ provider, window, ...reading }, samples);
+    return start === undefined ? reading : { ...reading, start };
+  };
   return {
-    claude: { five_hour: judgeClaude(claude.five_hour, nowMs), week: judgeClaude(claude.week, nowMs) },
-    codex: { five_hour: judgeCodex(codex.five_hour, "five_hour", nowMs), week: judgeCodex(codex.week, "week", nowMs) },
+    claude: {
+      five_hour: started(judgeClaude(claude.five_hour, nowMs), "claude", "five_hour"),
+      week: started(judgeClaude(claude.week, nowMs), "claude", "week"),
+    },
+    codex: {
+      five_hour: started(judgeCodex(codex.five_hour, "five_hour", nowMs), "codex", "five_hour"),
+      week: started(judgeCodex(codex.week, "week", nowMs), "codex", "week"),
+    },
   };
 }
 
@@ -608,17 +653,25 @@ function sampleKey(provider: unknown, window: unknown, usedPercent: unknown, res
   return JSON.stringify([provider, window, usedPercent, resetsAt]);
 }
 
-// The keys of the samples in a month file. A line that does not parse gives no key.
-function storedKeys(path: string, deps: FsDeps): Set<string> {
-  const keys = new Set<string>();
+interface StoredMonth {
+  readonly keys: Set<string>;
+  // The percent of the last Codex line of each window.
+  readonly lastPercent: Map<unknown, unknown>;
+}
+
+// The samples in a month file. A line that does not parse gives nothing.
+function storedMonth(path: string, deps: FsDeps): StoredMonth {
+  const month: StoredMonth = { keys: new Set(), lastPercent: new Map() };
   const text = readOwnFile(path, QUOTA_MONTH_READ_CAP_BYTES, deps);
-  if (!text.ok) return keys;
+  if (!text.ok) return month;
   for (const line of text.value.split("\n")) {
     const parsed = parseJson(line);
     const row = parsed.ok ? asRow(parsed.value) : null;
-    if (row !== null) keys.add(sampleKey(row["p"], row["w"], row["pct"], row["reset"]));
+    if (row === null) continue;
+    month.keys.add(sampleKey(row["p"], row["w"], row["pct"], row["reset"]));
+    if (row["p"] === "codex") month.lastPercent.set(row["w"], row["pct"]);
   }
-  return keys;
+  return month;
 }
 
 // Compare sources by time. The app-server wins a tie. Only two rollout points
@@ -699,7 +752,7 @@ function missedCodexSamples(dataDir: string, deps: FsDeps): readonly QuotaSample
   const nowMs = deps.nowMs();
   const old = valuesOf(stored.ok ? stored.value.codex : EMPTY_STORED);
   // An older sample has no open window.
-  const months = [...new Set([nowMs - QUOTA_MAX_AHEAD_MS, nowMs].map((at) => new Date(at).toISOString().slice(0, 7)))];
+  const months = [...new Set([nowMs - QUOTA_MAX_AHEAD_MS, nowMs].map(monthOf))];
   const missed = readQuotaSamples(dataDir, months, nowMs, deps).filter(({ provider, window, at }) => {
     const point = old[window];
     return provider === "codex" && (point === null || isStoredReason(point) || at > point.at);
@@ -708,27 +761,31 @@ function missedCodexSamples(dataDir: string, deps: FsDeps): readonly QuotaSample
 }
 
 // Both sources share the monthly dedupe keys. Repeats can update the latest file
-// without an extra line in the month file.
+// without an extra line in the month file. An app-server reading is never a copy. So a
+// known percent that differs from the last line is a new line: it shows a drop and the
+// use after it.
 function storeCodexSamples(
   dataDir: string,
   samples: readonly RolloutQuotaSample[],
   src: CodexSource,
   deps: FsDeps,
 ): Result<QuotaWriteReport, FsError> {
-  const keysByPath = new Map<string, Set<string>>();
+  const months = new Map<string, StoredMonth>();
   const fresh: QuotaSample[] = [];
   const seen = samples.slice(0, MAX_STORE_SAMPLES);
   for (const { window, at, usedPercent, resetsAt } of seen) {
     const sample: QuotaSample = { provider: "codex", window, at, usedPercent, resetsAt };
     const path = join(dataDir, quotaMonthFile(sample.at));
     const key = sampleKey(sample.provider, sample.window, sample.usedPercent, sample.resetsAt);
-    let keys = keysByPath.get(path);
-    if (keys === undefined) {
-      keys = storedKeys(path, deps);
-      keysByPath.set(path, keys);
+    let month = months.get(path);
+    if (month === undefined) {
+      month = storedMonth(path, deps);
+      months.set(path, month);
     }
-    if (keys.has(key)) continue;
-    keys.add(key);
+    const changed = src === "appserver" && month.lastPercent.get(window) !== usedPercent;
+    if (month.keys.has(key) && !changed) continue;
+    month.keys.add(key);
+    month.lastPercent.set(window, usedPercent);
     fresh.push(sample);
   }
   const appended = appendSamples(dataDir, fresh, deps);

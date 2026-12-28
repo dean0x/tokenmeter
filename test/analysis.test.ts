@@ -546,11 +546,46 @@ test("the Claude forecast uses the later lower sample of the open week", () => {
     sample("claude", START + 80 * HOUR_MS, 100),
     lower,
   ];
-  const forecast = sub(run({ samples }), "claude").forecast;
+  assert.equal(sub(run({ samples }), "claude").forecast, null, "too few samples after the reset");
+  const later = sample("claude", START + 94 * HOUR_MS, 46);
+  const forecast = sub(run({ samples: [...samples, later] }), "claude").forecast;
   assert.ok(forecast !== null);
-  assert.equal(forecast.at, lower.at);
-  near(forecast.burnPctPerHour, 36 / (84 + 1000 / HOUR_MS));
-  assert.equal(forecast.runsOutAt, null);
+  assert.equal(forecast.at, later.at);
+  near(forecast.burnPctPerHour, 1);
+  near(forecast.atResetPct, 46 + 74);
+  assert.equal(forecast.runsOutAt, later.at + 54 * HOUR_MS);
+});
+
+test("a forecast after a reset counts the time and the use since the reset", () => {
+  // 98 percent on day 3, a reset to 0, then 88 percent in 78 hours: about 27 percent a day.
+  const drop = START + 73 * HOUR_MS;
+  const samples = [
+    sample("claude", START + 24 * HOUR_MS, 40),
+    sample("claude", drop - HOUR_MS, 98),
+    sample("claude", drop, 0),
+    sample("claude", drop + 30 * HOUR_MS, 34),
+    sample("claude", drop + 78 * HOUR_MS, 88),
+  ];
+  const forecast = sub(run({ nowMs: drop + 78 * HOUR_MS, samples }), "claude").forecast;
+  assert.ok(forecast !== null);
+  near(forecast.burnPctPerHour, 88 / 78);
+  assert.ok(forecast.runsOutAt !== null && forecast.runsOutAt < RESET, "the week ends before its reset");
+});
+
+test("a normal reset at its time counts from the new window start", () => {
+  const samples = [sample("claude", START - HOUR_MS, 90, START), sample("claude", START + 24 * HOUR_MS, 24)];
+  near(sub(run({ samples }), "claude").forecast?.burnPctPerHour ?? Number.NaN, 1);
+});
+
+test("the forecast after a reset starts after 3 percent of the window", () => {
+  const start = { at: START + 48 * HOUR_MS, usedPercent: 2 };
+  const edge = 18_144_000; // 3 percent of 7 days
+  const point = { usedPercent: 12, resetsAt: RESET, start };
+  assert.equal(forecastFrom({ ...point, at: start.at + edge - 1 }), null);
+  near(forecastFrom({ ...point, at: start.at + edge })?.burnPctPerHour ?? Number.NaN, 10 / 5.04);
+  const lower = forecastFrom({ ...point, usedPercent: 1, at: start.at + edge });
+  assert.equal(lower?.burnPctPerHour, 0, "a point of noise gives no negative burn");
+  assert.equal(lower?.runsOutAt, null);
 });
 
 test("the Codex forecast ignores a restamped older percent", () => {

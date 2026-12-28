@@ -8,6 +8,7 @@ import {
 import {
   appendLine, checkOwnFileReplacement, defaultDeps, existingDataDir, lstatEntry, readOwnFile, writeOwnFile, type FsDeps, type FsError,
 } from "./fsafe.ts";
+import { isDrop } from "./window-start.ts";
 
 const VERSION = 1;
 const STATE_FILE = "limits-state.json";
@@ -255,7 +256,9 @@ export function writeLimitsState(dataDir: string, input: unknown, deps: FsDeps =
 function withAnchor(point: ProviderWindow, before: StoredProviderWindow | undefined): StoredProviderWindow {
   const anchor = sampleOf(point);
   if (before === undefined || point.at < before.at) return { ...point, anchor, prev: null };
-  if (!sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
+  // The provider can also set the percent back before the reset time.
+  const dropped = isDrop(Math.max(before.pct, before.anchor.pct), point.pct);
+  if (dropped || !sameLimitPeriod(before.anchor, point)) return { ...point, anchor, prev: null, reset_between: true };
   if (point.at - before.anchor.at >= ANCHOR_STEP_MS) return { ...point, anchor, prev: before.anchor };
   if (before.prev !== null) return { ...point, anchor: before.anchor, prev: before.prev };
   return { ...point, anchor: before.anchor, prev: null, ...(before.reset_between ? { reset_between: true } : {}) };

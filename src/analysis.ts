@@ -38,7 +38,7 @@ import {
   weekPeriod,
 } from "./periods.ts";
 import { familyCost, flatTotals, tokensFromColumns } from "./prices.ts";
-import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples } from "./quota.ts";
+import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples, withStart } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
   DAY_MS,
@@ -53,6 +53,7 @@ import {
   parseBucketKey,
   slotOf,
 } from "./store.ts";
+import { type LimitReading, MIN_SPAN_FRACTION } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -107,6 +108,8 @@ export interface ForecastPoint {
   readonly usedPercent: number;
   readonly resetsAt: number;
   readonly at: number;
+  // The first reading after a reset inside the window. Absent: count from the window start.
+  readonly start?: LimitReading;
 }
 
 export interface Forecast {
@@ -156,8 +159,6 @@ export interface AnalysisInput {
 // Constants (section 4)
 // ---------------------------------------------------------------------------
 
-// No burn in the first 3 percent of the week.
-const BURN_FREE_FRACTION = 0.03;
 // Two reset times this close are the same reset period.
 export { RESET_TOLERANCE_MS } from "./core.ts";
 
@@ -325,12 +326,15 @@ function modelUsage(name: string, family: FamilyAcc, subscriptions: Record<Provi
 // Forecast
 // ---------------------------------------------------------------------------
 
-// Burn is percent per hour from the window start to the sample.
-// No burn in the first 3 percent of the window.
+// Burn is percent per hour from the start of the count to the sample. The start is the
+// window start, or the first reading after a reset inside the window.
+// No burn while the count is shorter than 3 percent of the window.
 export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast | null {
-  const elapsedMs = point.at - (point.resetsAt - windowMs);
-  if (!(elapsedMs >= BURN_FREE_FRACTION * windowMs)) return null;
-  return projectForecast(point, point.usedPercent / (elapsedMs / HOUR_MS), "latest sample");
+  const start = point.start ?? { at: point.resetsAt - windowMs, usedPercent: 0 };
+  const elapsedMs = point.at - start.at;
+  if (!(elapsedMs >= MIN_SPAN_FRACTION * windowMs)) return null;
+  const used = Math.max(0, point.usedPercent - start.usedPercent);
+  return projectForecast(point, used / (elapsedMs / HOUR_MS), "latest sample");
 }
 
 export function projectForecast(point: ForecastPoint, burn: number, basis: Forecast["basis"]): Forecast {
@@ -628,7 +632,7 @@ export function analyze(input: AnalysisInput): Analysis {
         five_hour: lastSeenOrNull(pickLatestSample(samples, provider, "five_hour", nowMs), observations),
         week: lastSeenOrNull(pickLatestSample(samples, provider, "week", nowMs), observations),
       },
-      forecast: latest === null ? null : forecastFrom(lastSeen(latest, observations)),
+      forecast: latest === null ? null : forecastFrom(withStart(lastSeen(latest, observations), samples)),
       calibration,
     };
   });

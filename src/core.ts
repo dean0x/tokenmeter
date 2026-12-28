@@ -207,6 +207,7 @@ export const HORIZON_DAYS = 7;
 // ---------------------------------------------------------------------------
 
 export const FIVE_HOUR_MS = 5 * HOUR_MS;
+export const WEEK_MS = 7 * 24 * HOUR_MS;
 export const RESET_SLACK_MS = 5 * MINUTE_MS;
 export const QUOTA_MAX_AHEAD_MS = 8 * 24 * HOUR_MS;
 export const MONTH_MAX_AHEAD_MS = 31 * 24 * HOUR_MS + RESET_SLACK_MS;

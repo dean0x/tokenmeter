@@ -651,7 +651,7 @@ test("writer: a lower week percent at 10 minutes replaces the stored point and a
 
   assert.deepEqual(report, { appended: 1, skipped: 0, full: 0, latestWritten: true });
   assert.deepEqual(readLatestQuota(w.dir, later, BASE_DEPS).week, {
-    known: true, usedPercent: 36, resetsAt: WEEK_RESET_MS, at: later,
+    known: true, usedPercent: 36, resetsAt: WEEK_RESET_MS, at: later, start: { at: later, usedPercent: 36 },
   });
   assert.deepEqual(linesOf(join(w.dir, "quota-2026-11.jsonl")).map((line) => JSON.parse(line) as unknown), [
     { p: "claude", w: "week", at: NOW, pct: 100, reset: WEEK_RESET_MS },
@@ -1550,6 +1550,61 @@ test("codex latest: app-server wins at equal times, and only a later rollout can
   const later = { ...log, at: copy.at, usedPercent: 70 };
   assert.equal(must(storeCodexQuota(w.dir, [later], BASE_DEPS)).latestWritten, true);
   assert.deepEqual(readCodexLatest(w.dir, later.at, BASE_DEPS), [{ ...later, src: "rollouts" }]);
+});
+
+test("codex: an app-server reading that comes back after a drop is a new line, a plain repeat is not", (t) => {
+  const w = makeWorld(t);
+  const store = (hours: number, usedPercent: number): number => must(storeAppServerReading(w.dir, [
+    { window: "week", at: NOW + hours * HOUR_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false },
+  ], BASE_DEPS)).appended;
+  // The percents 0 and 10 are in the file from before the drop.
+  assert.deepEqual([store(0, 0), store(1, 10), store(2, 10), store(3, 60)], [1, 1, 0, 1]);
+  assert.deepEqual([store(4, 0), store(5, 0), store(6, 10), store(7, 10)], [1, 0, 1, 0]);
+  assert.equal(linesOf(join(w.dir, quotaMonthFile(NOW))).length, 5);
+});
+
+test("latest quotas: a reading after a drop has the start of the count, for each provider and window", (t) => {
+  const w = makeWorld(t);
+  const deps = (nowMs: number): FsDeps => ({ ...BASE_DEPS, nowMs: () => nowMs });
+  const codex = (at: number, five: number, week: number): void => {
+    const windows = [["five_hour", five, FIVE_RESET_MS], ["week", week, WEEK_RESET_MS]] as const;
+    must(storeAppServerReading(w.dir, windows.map(([window, usedPercent, resetsAt]) => ({ window, at, usedPercent, resetsAt, reached: false })), deps(at)));
+  };
+  // In minutes before NOW: the week goes 50, 0, 6 and the five hours go 70, 0, 9.
+  const steps = [[170, 70, 50], [100, 0, 0], [20, 9, 6]] as const;
+  for (const [minutes, five, week] of steps) {
+    const at = NOW - minutes * MINUTE_MS;
+    must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(five, FIVE_RESET_MS), rawPoint(week, WEEK_RESET_MS)), at, deps(at)));
+    codex(at, five, week);
+  }
+  const start = { at: NOW - 100 * MINUTE_MS, usedPercent: 0 };
+  const quotas = readLatestQuotas(w.dir, NOW, BASE_DEPS);
+  for (const provider of ["claude", "codex"] as const) {
+    assert.partialDeepStrictEqual(quotas[provider], {
+      five_hour: { known: true, usedPercent: 9, start }, week: { known: true, usedPercent: 6, start },
+    }, provider);
+  }
+});
+
+test("latest quotas: with no drop, or only the drop of the normal reset, a reading has no start", (t) => {
+  const w = makeWorld(t);
+  const old = NOW - HOUR_MS;
+  for (const [at, pct, reset] of [[NOW - DAY_MS, 90, old], [NOW - 30 * MINUTE_MS, 2, old + 7 * DAY_MS], [NOW, 1, old + 7 * DAY_MS]] as const) {
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, reset)), at, BASE_DEPS));
+  }
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.deepEqual(week, { known: true, usedPercent: 1, resetsAt: old + 7 * DAY_MS, at: NOW });
+});
+
+test("latest quotas: a drop that crosses a month end is found", (t) => {
+  const w = makeWorld(t);
+  const monthEnd = Date.parse("2026-11-01T00:00:00Z");
+  const at = [monthEnd - 5 * HOUR_MS, monthEnd - HOUR_MS, monthEnd + 9 * HOUR_MS] as const;
+  [70, 1, 21].forEach((pct, i) => {
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at[i] ?? 0, BASE_DEPS));
+  });
+  const { week } = readLatestQuota(w.dir, monthEnd + 9 * HOUR_MS, BASE_DEPS);
+  assert.deepEqual(week.known && week.start, { at: at[1], usedPercent: 1 });
 });
 
 for (const [source, store] of [["appserver", storeAppServerReading], ["rollouts", storeCodexQuota]] as const) {
