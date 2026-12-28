@@ -23,7 +23,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
-| `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. |
+| `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. It shows at most the 8 newest finished tasks and the 20 newest running tasks. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
 | `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.devin` if the Devin folder exists, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
