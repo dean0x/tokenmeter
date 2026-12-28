@@ -38,7 +38,7 @@ import {
   weekPeriod,
 } from "./periods.ts";
 import { familyCost, flatTotals, tokensFromColumns } from "./prices.ts";
-import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples, withStart } from "./quota.ts";
+import { type QuotaSample, countsFromReset, pickLatestSample, readObservations, readQuotaSamples, withStart } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
   DAY_MS,
@@ -53,7 +53,7 @@ import {
   parseBucketKey,
   slotOf,
 } from "./store.ts";
-import { type LimitReading, MIN_SPAN_FRACTION, splitAtResets, startAfterReset } from "./window-start.ts";
+import { type LimitReading, MIN_SPAN_FRACTION, splitAtResets } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -514,20 +514,13 @@ interface CalibrationInput {
   readonly collectState: CollectState;
 }
 
-interface WeekCount {
-  // The first sample after the last reset inside the week. Null: there was none.
-  readonly start: LimitReading | null;
-  // The samples of the week, in one part for each reset.
-  readonly parts: readonly (readonly LimitReading[])[];
-}
-
-// Only the samples up to the latest one count. For Codex, that is the highest percent: a
-// later, lower one is a copy, or comes after a reset that the use did not pass yet.
-function countOf({ inPeriod, latest }: CalibrationInput): WeekCount {
-  const readings = latest === null ? [] : inPeriod.filter((s) => s.at <= latest.at)
-    .sort((a, b) => a.at - b.at || a.usedPercent - b.usedPercent);
-  const start = startAfterReset(readings, WEEK_MS);
-  return { start, parts: splitAtResets(readings, WEEK_MS) };
+// The samples of the week in time order, in one part for each reset. Only the samples up to
+// the latest one count. For Codex, that is the highest percent: a later, lower one is a
+// copy, or comes after a reset that the use did not pass yet.
+function partsOf({ inPeriod, latest }: CalibrationInput): readonly (readonly QuotaSample[])[] {
+  if (latest === null) return [];
+  const samples = inPeriod.filter((s) => s.at <= latest.at).sort((a, b) => a.at - b.at || a.usedPercent - b.usedPercent);
+  return countsFromReset(latest) ? splitAtResets(samples) : [samples];
 }
 
 // The interval method from two intervals on: the median, with a confidence from
@@ -551,7 +544,7 @@ function calibrate(input: CalibrationInput): Calibration {
       order satisfies never;
       return NOT_READY;
   }
-  const { start, parts } = countOf(input);
+  const parts = partsOf(input);
   const levels = parts.map(levelsOf);
   const values = levels.flatMap((part) => intervalValues(part, input.sums));
   if (values.length >= MIN_INTERVALS) {
@@ -561,7 +554,8 @@ function calibrate(input: CalibrationInput): Calibration {
     return ready(median, confidenceOf(sorted.length, spread), sorted.length);
   }
   const { latest, week, sums, collectState } = input;
-  const { at: fromMs, usedPercent: fromPercent } = start ?? { at: week.start, usedPercent: 0 };
+  const first = parts.length > 1 ? parts.at(-1)?.[0] : undefined;
+  const { at: fromMs, usedPercent: fromPercent } = first ?? { at: week.start, usedPercent: 0 };
   if (latest === null || collectState !== "ok" || latest.usedPercent - fromPercent < MIN_ROUGH_PERCENT) return NOT_READY;
   const high = levels.at(-1)?.at(-1);
   if (high !== undefined && latest.usedPercent < high.percent) return NOT_READY;

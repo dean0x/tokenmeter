@@ -423,10 +423,13 @@ function point(pct: number, resetsAt: number): { usedPercent: number; resetsAt: 
 }
 
 // The record side: the same call that `record` makes, at the fixed clock.
-function recordQuota(w: World, quota: StatuslineQuota, nowMs: number = NOW): void {
+// Each call has a new API response of one session.
+let apiMs = 0;
+function recordQuota(w: World, quota: Omit<StatuslineQuota, "session">, nowMs: number = NOW): void {
   const dir = prepareDataDir(dataDir(w), DEPS);
   assert.ok(dir.ok);
-  const stored = recordStatuslineQuota(dir.value, quota, nowMs, DEPS);
+  apiMs += 1000;
+  const stored = recordStatuslineQuota(dir.value, { ...quota, session: { key: "live", apiMs } }, nowMs, DEPS);
   assert.ok(stored.ok);
 }
 
@@ -1160,7 +1163,7 @@ test("the Claude forecast is worked out again from the latest reading, with no n
 
 test("status reports a Claude week drop and updates the forecast without a new collect", async (t) => {
   const w = makeWorld(t);
-  const quota = (pct: number): StatuslineQuota => ({ five_hour: { reason: "absent" }, week: point(pct, WEEK_RESET) });
+  const quota = (pct: number): Omit<StatuslineQuota, "session"> => ({ five_hour: { reason: "absent" }, week: point(pct, WEEK_RESET) });
   for (const [minutesAgo, pct] of [[180, 98], [120, 99], [20, 100]] as const) {
     recordQuota(w, quota(pct), NOW - minutesAgo * MINUTE_MS);
   }
@@ -5664,7 +5667,7 @@ function fullStatusline(weekPct: number, weekResetSeconds: number, fiveResetSeco
     workspace: { current_dir: `/w/${CANARY}`, project_dir: `/p/${CANARY}` },
     version: `1.${CANARY}`,
     output_style: { name: `style ${CANARY}` },
-    cost: { total_cost_usd: 1.25, note: CANARY },
+    cost: { total_cost_usd: 1.25, total_api_duration_ms: (apiMs += 1000), note: CANARY },
     rate_limits: {
       plan_label: CANARY,
       five_hour: { used_percentage: 10, resets_at: fiveResetSeconds, note: CANARY },
@@ -5735,6 +5738,7 @@ test("statusline: one line and one newline, the output is ended, and the week an
 
 test("statusline: a reset inside the week starts the forecast again", async (t) => {
   const w = makeWorld(t);
+  await statuslineWith(w, fullStatusline(80, WEEK_RESET_SECONDS), NOW - 12 * HOUR_MS);
   await statuslineWith(w, fullStatusline(80, WEEK_RESET_SECONDS), NOW - 11 * HOUR_MS);
   const dropped = await statuslineWith(w, fullStatusline(0, WEEK_RESET_SECONDS), NOW - 10 * HOUR_MS);
   assert.equal(dropped.text, "Claude wk 0% | forecast not known yet\n");

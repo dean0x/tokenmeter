@@ -111,7 +111,12 @@ function sample(
   resetsAt = RESET,
   window: QuotaSample["window"] = "week",
 ): QuotaSample {
-  return { provider, window, at, usedPercent, resetsAt };
+  return { provider, window, at, usedPercent, resetsAt, fresh: true };
+}
+
+// A repeat of an idle session, or a copy in a Codex log.
+function notFresh({ fresh: _, ...rest }: QuotaSample): QuotaSample {
+  return rest;
 }
 
 function run(over: Partial<AnalysisInput>): Analysis {
@@ -850,12 +855,30 @@ test("a Codex calibration does not mix the use before and after a reset", () => 
   near(readyOf(sub(run({ rows: STEADY("codex"), samples }), "codex").calibration).perPctWeighted, 4000);
 });
 
+test("lower readings that are not fresh change neither the forecast nor the calibration", () => {
+  for (const provider of ["claude", "codex"] as const) {
+    const samples = hourly(provider, [[10, 10], [20, 20], [30, 30], [60, 60]]);
+    const old = hourly(provider, [[40, 12], [41, 13], [42, 14], [43, 15]]).map(notFresh);
+    const of = (all: readonly QuotaSample[]): unknown => {
+      const { forecast, calibration } = sub(run({ rows: STEADY(provider), samples: all }), provider);
+      return { forecast, calibration };
+    };
+    assert.deepEqual(of([...samples, ...old]), of(samples), provider);
+  }
+});
+
+test("a Codex log percent after a reset counts from the week start, as it can be a copy", () => {
+  const samples = [...hourly("codex", [[60, 60], [71, 10]]), notFresh(sample("codex", START + 75 * HOUR_MS, 80))];
+  near(sub(run({ samples }), "codex").forecast?.burnPctPerHour ?? Number.NaN, 80 / 75);
+});
+
 test("no calibration interval crosses a reset or starts at an old reading", () => {
+  const old = notFresh(sample("claude", START + 21.5 * HOUR_MS, 19));
   const samples = hourly("claude", [
-    [10, 10], [20, 20], [21, 0], [21.5, 19], [22, 1], [23, 2], [24, 3], [31, 10], [46, 25],
+    [10, 10], [20, 20], [21, 0], [22, 1], [23, 2], [24, 3], [31, 10], [46, 25],
     [47, 0], [48, 1], [49, 2], [57, 10], [77, 30],
   ]);
-  const calibration = readyOf(claudeCalibration({ samples }));
+  const calibration = readyOf(claudeCalibration({ samples: [...samples, old] }));
   near(calibration.perPctWeighted, 4000);
   assert.equal(calibration.intervals, 5);
 });
@@ -1103,6 +1126,7 @@ test("readAnalysis: two Codex passes with the same percent give the latest sampl
 const CLAUDE_QUOTA: StatuslineQuota = {
   five_hour: { reason: "absent" },
   week: { usedPercent: 40, resetsAt: RESET },
+  session: null,
 };
 
 test("the forecast says the time of the reading that it used", () => {

@@ -12,7 +12,6 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -39,6 +38,7 @@ import {
   QUOTA_LATEST_REFRESH_MS,
   QUOTA_MONTH_CAP_BYTES,
   QUOTA_MONTH_READ_CAP_BYTES,
+  type QuotaReading,
   type QuotaSample,
   type StatuslineQuota,
   parseStatusline,
@@ -55,6 +55,7 @@ import {
   storeCodexQuota,
 } from "../src/quota.ts";
 import { RECORD_COPY_CAP_BYTES, RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
+import { MAX_SESSIONS, SESSION_USE_FILE, type SessionUse } from "../src/session-use.ts";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
 
@@ -130,7 +131,19 @@ const ABSENT = { reason: "absent" } as const;
 
 // A null point stands for a window that the statusline did not carry.
 function quotaOf(five: ReturnType<typeof rawPoint> | null, week: ReturnType<typeof rawPoint> | null): StatuslineQuota {
-  return { five_hour: five ?? ABSENT, week: week ?? ABSENT };
+  return { five_hour: five ?? ABSENT, week: week ?? ABSENT, session: nextResponse() };
+}
+
+// One live session: its API time goes up with each reading.
+let liveApiMs = 0;
+function nextResponse(): SessionUse {
+  liveApiMs += 1000;
+  return { key: "live", apiMs: liveApiMs };
+}
+
+// After its first call, each reading of the live session is a fresh one.
+function startSession(dir: string, nowMs: number = NOW): void {
+  must(recordStatuslineQuota(dir, quotaOf(null, null), nowMs, BASE_DEPS));
 }
 
 interface World {
@@ -295,7 +308,7 @@ function patternBytes(length: number): Buffer {
 
 test("parse: reads the five hour and seven day limits, seconds or milliseconds", () => {
   const seconds = must(parseStatusline(statusJson(), NOW));
-  assert.deepEqual(seconds, quotaOf(rawPoint(12.5, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)));
+  assert.deepEqual(seconds, { five_hour: rawPoint(12.5, FIVE_RESET_MS), week: rawPoint(40, WEEK_RESET_MS), session: null });
   const millis = must(
     parseStatusline(statusJson({ five: { pct: 12.5, reset: FIVE_RESET_MS }, week: { pct: 40, reset: WEEK_RESET_MS } }), NOW),
   );
@@ -304,7 +317,7 @@ test("parse: reads the five hour and seven day limits, seconds or milliseconds",
 
 test("parse: copies only the two fields of each limit", () => {
   const parsed = must(parseStatusline(statusJson(), NOW));
-  assert.deepEqual(Object.keys(parsed).sort(), ["five_hour", "week"]);
+  assert.deepEqual(Object.keys(parsed).sort(), ["five_hour", "session", "week"]);
   assert.deepEqual(Object.keys(parsed.five_hour ?? {}).sort(), ["resetsAt", "usedPercent"]);
   assert.equal(JSON.stringify(parsed).includes(CANARY), false);
 });
@@ -314,9 +327,9 @@ test("parse: a missing limit has the reason absent and the other one stays", () 
   assert.deepEqual(onlyWeek.five_hour, ABSENT);
   assert.deepEqual(onlyWeek.week, rawPoint(40, WEEK_RESET_MS));
   const neither = must(parseStatusline(statusJson({ five: null, week: null }), NOW));
-  assert.deepEqual(neither, quotaOf(null, null));
+  assert.deepEqual(neither, { five_hour: ABSENT, week: ABSENT, session: null });
   const noLimits = must(parseStatusline(JSON.stringify({ model: { id: "x" } }), NOW));
-  assert.deepEqual(noLimits, quotaOf(null, null));
+  assert.deepEqual(noLimits, neither);
 });
 
 test("parse: a percent outside 0 to 100 or not a number gives bad_percent for that limit", () => {
@@ -488,6 +501,7 @@ test("writer: no change at 60 s age refreshes the latest time and still writes n
 
 test("writer: a change in one limit writes one sample and updates the latest file", (t) => {
   const w = makeWorld(t);
+  startSession(w.dir);
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(12.5, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
   const t1 = NOW + 10_000;
   const report = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(13, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), t1, BASE_DEPS));
@@ -521,6 +535,7 @@ test("writer: a sample goes to the file of its own UTC month", (t) => {
   const endOfNov = Date.parse("2026-11-30T23:59:30Z");
   const startOfDec = Date.parse("2026-12-01T00:00:30Z");
   const reset = startOfDec + 2 * HOUR_MS;
+  startSession(w.dir, endOfNov);
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(10, reset), rawPoint(20, reset + DAY_MS)), endOfNov, BASE_DEPS));
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(11, reset), rawPoint(20, reset + DAY_MS)), startOfDec, BASE_DEPS));
   assert.deepEqual(sampleFiles(w.dir), ["quota-2026-11.jsonl", "quota-2026-12.jsonl"]);
@@ -601,167 +616,21 @@ test("writer: a damaged or foreign latest file is replaced, not trusted", (t) =>
   assert.equal(modeOf(path), 0o600);
 });
 
-test("writer: a lower percent with the same reset time keeps the stored value and writes no sample", (t) => {
+test("writer: a lower week percent from a new response replaces the stored point at once and adds a sample", (t) => {
   const w = makeWorld(t);
-  const month = join(w.dir, "quota-2026-11.jsonl");
-  must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(6, FIVE_RESET_MS), null), NOW, BASE_DEPS));
-  const low = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(4, FIVE_RESET_MS), null), NOW + 2000, BASE_DEPS));
-  assert.deepEqual(low, { appended: 0, skipped: 0, full: 0, latestWritten: false });
-  const again = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(6, FIVE_RESET_MS), null), NOW + 7000, BASE_DEPS));
-  assert.equal(again.appended, 0);
-  const view = readLatestQuota(w.dir, NOW + 7000, BASE_DEPS);
-  assert.deepEqual(view.five_hour, { known: true, usedPercent: 6, resetsAt: FIVE_RESET_MS, at: NOW });
-  assert.equal(linesOf(month).filter((line) => line.includes('"five_hour"')).length, 1);
-});
-
-test("writer: a lower week percent just before 10 minutes leaves the latest file and samples alone", (t) => {
-  const w = makeWorld(t);
-  const later = NOW + 10 * MINUTE_MS - 1;
+  const later = NOW + 5000;
   must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(100, WEEK_RESET_MS)), NOW, BASE_DEPS));
 
   const report = must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(36, WEEK_RESET_MS)), later, BASE_DEPS));
 
-  assert.deepEqual(report, { appended: 0, skipped: 0, full: 0, latestWritten: false });
-  assert.deepEqual(readLatestQuota(w.dir, later, BASE_DEPS).week, {
-    known: true, usedPercent: 100, resetsAt: WEEK_RESET_MS, at: NOW,
-  });
-  assert.equal(linesOf(join(w.dir, "quota-2026-11.jsonl")).length, 1);
-});
-
-test("writer: a change in the 5 hour window does not confirm a held week percent", (t) => {
-  const w = makeWorld(t);
-  const later = NOW + 5 * MINUTE_MS;
-  must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(10, FIVE_RESET_MS), rawPoint(100, WEEK_RESET_MS)), NOW, BASE_DEPS));
-
-  const report = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(11, FIVE_RESET_MS), rawPoint(36, WEEK_RESET_MS)), later, BASE_DEPS));
-
   assert.deepEqual(report, { appended: 1, skipped: 0, full: 0, latestWritten: true });
   assert.deepEqual(readLatestQuota(w.dir, later, BASE_DEPS).week, {
-    known: true, usedPercent: 100, resetsAt: WEEK_RESET_MS, at: NOW,
-  });
-});
-
-test("writer: a lower week percent at 10 minutes replaces the stored point and adds a sample", (t) => {
-  const w = makeWorld(t);
-  const lower = quotaOf(null, rawPoint(36, WEEK_RESET_MS));
-  const later = NOW + 10 * MINUTE_MS;
-  must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(100, WEEK_RESET_MS)), NOW, BASE_DEPS));
-  must(recordStatuslineQuota(w.dir, lower, later - 1, BASE_DEPS));
-
-  const report = must(recordStatuslineQuota(w.dir, lower, later, BASE_DEPS));
-
-  assert.deepEqual(report, { appended: 1, skipped: 0, full: 0, latestWritten: true });
-  assert.deepEqual(readLatestQuota(w.dir, later, BASE_DEPS).week, {
-    known: true, usedPercent: 36, resetsAt: WEEK_RESET_MS, at: later, start: { at: later, usedPercent: 36 },
+    known: true, usedPercent: 36, resetsAt: WEEK_RESET_MS, at: later,
   });
   assert.deepEqual(linesOf(join(w.dir, "quota-2026-11.jsonl")).map((line) => JSON.parse(line) as unknown), [
     { p: "claude", w: "week", at: NOW, pct: 100, reset: WEEK_RESET_MS },
-    { p: "claude", w: "week", at: later, pct: 36, reset: WEEK_RESET_MS },
+    { p: "claude", w: "week", at: later, pct: 36, reset: WEEK_RESET_MS, fresh: true },
   ]);
-});
-
-test("writer: after a reset, an old percent of an idle session does not replace the new one", (t) => {
-  const w = makeWorld(t);
-  const record = (minutes: number, percent: number): number => {
-    const at = NOW + minutes * MINUTE_MS;
-    must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(percent, FIVE_RESET_MS), rawPoint(percent, WEEK_RESET_MS)), at, BASE_DEPS));
-    const quota = readLatestQuota(w.dir, at, BASE_DEPS);
-    assert.ok(quota.week.known && quota.five_hour.known);
-    assert.equal(quota.week.usedPercent, quota.five_hour.usedPercent);
-    const newest = pickLatestSample(readQuotaSamples(w.dir, ["2026-11"], at, BASE_DEPS), "claude", "week", at);
-    assert.equal(newest?.usedPercent, quota.week.usedPercent, "the month file agrees");
-    return quota.week.usedPercent;
-  };
-  const steps = [[0, 98], [11, 0], [11.5, 1], [12, 93], [12.2, 97], [13, 98], [20, 2], [21, 96], [22, 3], [23, 99]] as const;
-  assert.deepEqual(steps.map(([minutes, percent]) => record(minutes, percent)), [98, 0, 1, 1, 1, 1, 2, 2, 3, 99]);
-});
-
-// The week percent after each [minute, percent, reset time] of the statusline.
-function weekAfter(w: World, steps: readonly (readonly [minutes: number, percent: number, resetsAt?: number])[]): readonly number[] {
-  return steps.map(([minutes, percent, resetsAt = WEEK_RESET_MS]) => {
-    const at = NOW + minutes * MINUTE_MS;
-    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(percent, resetsAt)), at, BASE_DEPS));
-    const { week } = readLatestQuota(w.dir, at, BASE_DEPS);
-    assert.ok(week.known);
-    return week.usedPercent;
-  });
-}
-
-test("writer: with no reset, the percent comes back at once after the lower readings of idle sessions", (t) => {
-  assert.deepEqual(weekAfter(makeWorld(t), [[0, 60], [11, 5], [12, 60]]), [60, 5, 60], "one reading");
-  assert.deepEqual(weekAfter(makeWorld(t), [[0, 40], [5, 45], [10, 50], [21, 40], [31, 40], [41, 40], [51, 40], [52, 50]]).at(-1), 50, "many repeats");
-  assert.deepEqual(weekAfter(makeWorld(t), [[0, 40], [5, 41], [10, 60], [21, 40], [21.5, 41], [22, 60]]).at(-1), 60, "two sessions");
-});
-
-// One reading of `percent` every five minutes.
-function every5(from: number, to: number, percent: number): readonly (readonly [number, number])[] {
-  return Array.from({ length: Math.floor((to - from) / 5) + 1 }, (_, index) => [from + index * 5, percent] as const);
-}
-
-test("writer: with no reset, the time that the percent stood does not make idle sessions a proof", (t) => {
-  const w = makeWorld(t);
-  assert.equal(weekAfter(w, [[0, 40], [5, 41], ...every5(10, 200, 60), [211, 40], [211.5, 41], [212, 60]]).at(-1), 60);
-  const saved = readQuotaSamples(w.dir, ["2026-11"], NOW + DAY_MS, BASE_DEPS).filter((s) => s.usedPercent === 60);
-  assert.deepEqual(saved.map((s) => (s.at - NOW) / MINUTE_MS), [10, 200, 212], "the last time before the drop is saved");
-});
-
-test("writer: with no reset, idle sessions that change turns do not hide the percent for more than some hours", (t) => {
-  const turns = Array.from({ length: 40 }, (_, index) => [240 + index * 11, 40 + (index % 2)] as const);
-  const shown = weekAfter(makeWorld(t), [[0, 40], [5, 41], [10, 60], ...turns, [680, 60]]);
-  assert.equal(shown.at(-1), 60);
-});
-
-test("writer: with no reset, three idle sessions in turns hide the percent for at most 5 hours", (t) => {
-  for (const [low, middle, high, every] of [[5, 6, 9, 23], [2, 3, 6, 15], [20, 21, 24, 65]] as const) {
-    const turns = [low, middle, high].flatMap((percent, session) =>
-      Array.from({ length: Math.floor(700 / every) }, (_, index) => [240 + session + index * every, percent] as const));
-    const real = Array.from({ length: 80 }, (_, index) => [243.5 + index * 7, 60] as const);
-    const steps = [[0, low], [1, middle], [3, high], [10, 60], ...turns, ...real].sort(([a = 0], [b = 0]) => a - b) as [number, number][];
-    const shown = weekAfter(makeWorld(t), steps);
-    const back = steps.find(([minutes], index) => minutes > 240 && shown[index] === 60);
-    assert.ok(back !== undefined && back[0] <= 240 + 303, `${low}, ${middle} and ${high}: ${back?.[0]}`);
-  }
-});
-
-test("writer: the line with the last time of a percent does not make a reset for the forecast", (t) => {
-  const w = makeWorld(t);
-  const steps = [
-    [0, 10], [240, 20], [480, 30], [720, 45], [960, 60], [1050, 60], [1065, 20], [1230, 45], [1290, 45],
-    [1425, 10], [1440, 60], [1460, 61], [1500, 62],
-  ] as const;
-  weekAfter(w, steps.map(([minutes, percent]) => [minutes - 1500, percent] as const));
-  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
-  assert.ok(week.known);
-  assert.equal(week.start, undefined);
-});
-
-test("writer: with no reset, the percent comes back after two different lower readings", (t) => {
-  assert.equal(weekAfter(makeWorld(t), [[0, 20], [5, 40], [10, 60], [21, 40], [32, 20], [33, 60]]).at(-1), 60);
-});
-
-test("writer: after a reset, an old percent does not come back after a stray lower reading", (t) => {
-  const steps = [[0, 90], [11, 0], [12, 1], [40, 3], [60, 9], [90, 16], [110, 20], [121, 4], [122, 88], [123, 20], [124, 89]] as const;
-  assert.deepEqual(weekAfter(makeWorld(t), steps).slice(-4), [4, 4, 20, 20]);
-});
-
-test("writer: after a reset, the repeats of an idle session do not hide the real use", (t) => {
-  const real = new Map([[30.5, 5], [60.5, 9], [120.5, 15], [300.5, 40], [600.5, 70], [900.5, 89]]);
-  const repeats = Array.from({ length: 180 }, (_, index) => [15 + index * 5, 1] as const);
-  const steps = [[0, 90], [11, 0], [12, 1], ...repeats, ...real].sort(([a = 0], [b = 0]) => a - b) as [number, number][];
-  const shown = weekAfter(makeWorld(t), steps);
-  assert.deepEqual(steps.flatMap(([minutes], index) => (real.has(minutes) ? [shown[index]] : [])), [...real.values()]);
-});
-
-test("writer: after a reset, an old percent does not come back with a reset time one second later", (t) => {
-  const later = WEEK_RESET_MS + 1000;
-  assert.deepEqual(weekAfter(makeWorld(t), [[0, 80], [11, 0], [12, 1], [13, 80, later], [14, 1], [15, 80]]), [80, 0, 1, 1, 1, 1]);
-});
-
-test("writer: with a full month file, no reading is held as an old one", (t) => {
-  const w = makeWorld(t);
-  assert.deepEqual(weekAfter(w, [[0, 90], [11, 0], [12, 1]]), [90, 0, 1]);
-  appendFileSync(join(w.dir, "quota-2026-11.jsonl"), "\n".repeat(QUOTA_MONTH_CAP_BYTES));
-  assert.deepEqual(weekAfter(w, [[13, 2], [13.5, 6]]), [2, 6]);
 });
 
 test("writer: a lower week percent replaces a point from before a clock rollback", (t) => {
@@ -771,7 +640,7 @@ test("writer: a lower week percent replaces a point from before a clock rollback
   must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(36, WEEK_RESET_MS)), NOW, BASE_DEPS));
 
   const point = { usedPercent: 36, resetsAt: WEEK_RESET_MS, at: NOW };
-  assert.deepEqual(JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))).claude.week, point);
+  assert.deepEqual(JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))).claude.week, { ...point, freshAt: NOW });
   assert.deepEqual(readLatestQuota(w.dir, NOW, BASE_DEPS).week, { known: true, ...point });
 });
 
@@ -798,19 +667,6 @@ test("writer: a new reset time replaces the stored value, also at a lower percen
   });
 });
 
-test("writer: regular confirmations hold the week percent against lower inputs from an idle session", (t) => {
-  const w = makeWorld(t);
-  for (const [index, pct] of [100, 36, 100, 36, 100, 36].entries()) {
-    const at = NOW + index * 3 * MINUTE_MS;
-    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at, BASE_DEPS));
-  }
-
-  assert.equal(linesOf(join(w.dir, "quota-2026-11.jsonl")).length, 1);
-  assert.deepEqual(readLatestQuota(w.dir, NOW + 15 * MINUTE_MS, BASE_DEPS).week, {
-    known: true, usedPercent: 100, resetsAt: WEEK_RESET_MS, at: NOW + 12 * MINUTE_MS,
-  });
-});
-
 test("writer: a stored value that is out of range does not hold back the new one", (t) => {
   const w = makeWorld(t);
   writeLatest(w, latestBody(storedPoint(150, FIVE_RESET_MS, NOW - MINUTE_MS), null));
@@ -822,6 +678,128 @@ test("writer: a stored value that is out of range does not hold back the new one
 // ---------------------------------------------------------------------------
 // Reason codes for a window that is not usable
 // ---------------------------------------------------------------------------
+
+// The week percent after each [minute, session, API time, percent] of the statusline.
+type Draw = readonly [minutes: number, session: string, apiMs: number, percent: number];
+
+function weekAfter(w: World, draws: readonly Draw[]): readonly number[] {
+  return draws.map(([minutes, key, apiMs, percent]) => {
+    const at = NOW + minutes * MINUTE_MS;
+    const quota = { ...quotaOf(null, rawPoint(percent, WEEK_RESET_MS)), session: { key, apiMs } };
+    must(recordStatuslineQuota(w.dir, quota, at, BASE_DEPS));
+    const { week } = readLatestQuota(w.dir, at, BASE_DEPS);
+    assert.ok(week.known);
+    return week.usedPercent;
+  });
+}
+
+test("writer: with nothing stored, the first reading of a session shows, but it is not fresh", (t) => {
+  const w = makeWorld(t);
+  assert.deepEqual(weekAfter(w, [[0, "a", 9000, 60]]), [60]);
+  assert.deepEqual(readQuotaSamples(w.dir, ["2026-11"], NOW, BASE_DEPS).map((s) => s.fresh), [undefined]);
+});
+
+test("writer: only a session with a new API response changes the percent", (t) => {
+  const w = makeWorld(t);
+  const draws: Draw[] = [
+    [0, "live", 0, 60], [1, "live", 500, 60], [2, "idle", 7000, 98], [3, "idle", 7000, 98], [200, "idle", 7000, 30], [201, "live", 900, 61],
+  ];
+  assert.deepEqual(weekAfter(w, draws), [60, 60, 60, 60, 60, 61]);
+  assert.deepEqual(weekAfter(w, [[202, "idle", 7400, 62], [203, "live", 900, 61]]), [62, 62], "an idle session that works again counts");
+});
+
+test("writer: after a reset, the new percent shows at once and no idle session hides it", (t) => {
+  const w = makeWorld(t);
+  const idle = Array.from({ length: 300 }, (_, index): Draw => [2 + index, "idle", 7000, 98]);
+  const live: Draw[] = [[2.5, "live", 1500, 0], [50.5, "live", 2500, 3], [250.5, "live", 3500, 12]];
+  const draws = [[0, "idle", 7000, 98], [1, "live", 0, 98], [1.5, "live", 900, 98], ...idle, ...live].sort((a, b) => Number(a[0]) - Number(b[0])) as Draw[];
+  const shown = weekAfter(w, draws);
+  let real = 98;
+  draws.forEach(([minutes, key, , percent], index) => {
+    if (key === "live") real = percent;
+    assert.equal(shown[index], real, `minute ${minutes}`);
+  });
+});
+
+test("writer: with no reset, low percents of idle sessions change neither the percent nor the forecast", (t) => {
+  const w = makeWorld(t);
+  const steps: Draw[] = [
+    [-3000, "live", 0, 50], [-2000, "live", 1000, 60], [-900, "i1", 10, 30], [-840, "i2", 10, 31], [-780, "i3", 10, 32],
+    [-700, "i1", 10, 30], [-600, "live", 2000, 60], [0, "live", 3000, 61],
+  ];
+  assert.deepEqual(weekAfter(w, steps), [50, 60, 60, 60, 60, 60, 60, 61]);
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.equal(week.known && week.start, undefined);
+});
+
+test("writer: a session after a clear or a resume counts from its next response", (t) => {
+  const w = makeWorld(t);
+  assert.deepEqual(weekAfter(w, [[0, "a", 0, 60], [1, "a", 900, 60], [2, "b", 900, 61], [2.5, "b", 1500, 61]]), [60, 60, 60, 61]);
+  assert.deepEqual(weekAfter(w, [[90, "cleared", 0, 40], [91, "cleared", 700, 62]]), [61, 62], "a new session id with no API time");
+  assert.deepEqual(weekAfter(w, [[92, "a", 900, 60], [93, "a", 400, 60], [94, "a", 800, 63]]), [62, 62, 63], "an API time that starts lower");
+});
+
+test("writer: a long response that ends late does not set the percent back", (t) => {
+  const w = makeWorld(t);
+  const start: Draw[] = [[0, "slow", 0, 60], [0, "live", 0, 60], [1, "live", 1000, 60], [5, "live", 2000, 64]];
+  assert.deepEqual(weekAfter(w, [...start, [6, "slow", 5 * MINUTE_MS, 60]]).at(-1), 64, "it began before the last reading");
+  assert.deepEqual(weekAfter(w, [[9, "slow", 6 * MINUTE_MS, 2]]), [2], "it began after the last reading: a reset");
+});
+
+test("writer: a statusline with no session shows only while nothing open is stored", (t) => {
+  const w = makeWorld(t);
+  const record = (percent: number, at: number, resetsAt: number): QuotaReading => {
+    must(recordStatuslineQuota(w.dir, { ...quotaOf(null, rawPoint(percent, resetsAt)), session: null }, at, BASE_DEPS));
+    return readLatestQuota(w.dir, at, BASE_DEPS).week;
+  };
+  assert.partialDeepStrictEqual(record(40, NOW, WEEK_RESET_MS), { usedPercent: 40 });
+  assert.partialDeepStrictEqual(record(50, NOW + MINUTE_MS, WEEK_RESET_MS), { usedPercent: 40 });
+  assert.partialDeepStrictEqual(record(1, WEEK_RESET_MS + 1, WEEK_RESET_MS + 7 * DAY_MS), { usedPercent: 1 });
+});
+
+test("writer: a repeat of the stored percent confirms it and is not a fresh reading", (t) => {
+  const w = makeWorld(t);
+  weekAfter(w, [[0, "a", 0, 60], [1, "a", 900, 60], [30, "a", 900, 60]]);
+  const { week } = JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))).claude;
+  assert.deepEqual([week.at, week.freshAt], [NOW + 30 * MINUTE_MS, NOW + MINUTE_MS]);
+});
+
+test("session use: the file holds a hash and numbers, is bounded, and a repeat does not rewrite it", (t) => {
+  const w = makeWorld(t);
+  const path = join(w.dir, SESSION_USE_FILE);
+  const draw = (id: string, apiMs: number, at: number): void => {
+    const text = JSON.stringify({ session_id: id, cost: { total_api_duration_ms: apiMs }, rate_limits: { seven_day: { used_percentage: 40, resets_at: WEEK_RESET_MS / 1000 } } });
+    must(recordStatuslineQuota(w.dir, must(parseStatusline(text, at)), at, BASE_DEPS));
+  };
+  draw(CANARY, 5, NOW);
+  const first = readText(path);
+  assert.ok(!first.includes(CANARY));
+  assert.match(first, /^\{"version":1,"sessions":\{"[0-9a-f]{16}":\[5,\d+\]\}\}$/);
+  draw(CANARY, 5, NOW + 1000);
+  assert.equal(readText(path), first);
+  for (let index = 0; index < MAX_SESSIONS; index += 1) draw(`s${index}`, 1, NOW + 2000 + index);
+  const keys = Object.keys(JSON.parse(readText(path)).sessions);
+  assert.equal(keys.length, MAX_SESSIONS);
+  assert.ok(!keys.some((key) => first.includes(key)), "the oldest entry went out");
+  assert.equal(modeOf(path), 0o600);
+});
+
+test("session use: a damaged or foreign file starts each session again", (t) => {
+  const w = makeWorld(t);
+  weekAfter(w, [[0, "a", 0, 60], [1, "a", 900, 61]]);
+  for (const body of ["{not json", "[]", '{"version":2,"sessions":{"a":[1,1]}}', '{"version":1,"sessions":{"a":["x",1],"b":[-1,1],"c":3}}']) {
+    writeFileSync(join(w.dir, SESSION_USE_FILE), body, { mode: 0o600 });
+    assert.deepEqual(weekAfter(w, [[2, "a", 1000, 70]]), [61], body);
+  }
+  assert.deepEqual(weekAfter(w, [[3, "a", 1100, 62]]), [62]);
+});
+
+test("session use: an id or an API time that is not usable gives no session", () => {
+  const of = (session_id: unknown, ms: unknown) => must(parseStatusline(JSON.stringify({ session_id, cost: { total_api_duration_ms: ms } }), NOW)).session;
+  assert.equal(of("a", 5)?.apiMs, 5);
+  for (const [id, ms] of [["", 5], [7, 5], ["x".repeat(257), 5], ["a", -1], ["a", "5"], ["a", undefined]]) assert.equal(of(id, ms), null);
+  assert.equal(must(parseStatusline("{}", NOW)).session, null);
+});
 
 test("reasons: an absent window with nothing stored is stored with its reason", (t) => {
   const w = makeWorld(t);
@@ -835,7 +813,7 @@ test("reasons: an absent window with nothing stored is stored with its reason", 
 
 test("reasons: bad_percent and bad_reset are stored and read back", (t) => {
   const w = makeWorld(t);
-  const q: StatuslineQuota = { five_hour: { reason: "bad_percent" }, week: { reason: "bad_reset" } };
+  const q: StatuslineQuota = { five_hour: { reason: "bad_percent" }, week: { reason: "bad_reset" }, session: null };
   must(recordStatuslineQuota(w.dir, q, NOW, BASE_DEPS));
   assert.deepEqual(readLatestQuota(w.dir, NOW, BASE_DEPS), {
     five_hour: { known: false, reason: "bad_percent" },
@@ -858,7 +836,7 @@ test("reasons: an unusable window keeps a stored value whose period is still ope
   const w = makeWorld(t);
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(12.5, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
   const t1 = NOW + 5 * MINUTE_MS;
-  must(recordStatuslineQuota(w.dir, { five_hour: { reason: "bad_percent" }, week: rawPoint(41, WEEK_RESET_MS) }, t1, BASE_DEPS));
+  must(recordStatuslineQuota(w.dir, { five_hour: { reason: "bad_percent" }, week: rawPoint(41, WEEK_RESET_MS), session: null }, t1, BASE_DEPS));
   assert.deepEqual(readLatestQuota(w.dir, t1, BASE_DEPS).five_hour, {
     known: true,
     usedPercent: 12.5,
@@ -877,6 +855,7 @@ test("reasons: an unusable window replaces a stored value whose period has ended
 
 test("reasons: a usable window replaces a stored reason", (t) => {
   const w = makeWorld(t);
+  startSession(w.dir);
   must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(40, WEEK_RESET_MS)), NOW, BASE_DEPS));
   const report = must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(3, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), NOW + 1000, BASE_DEPS));
   assert.equal(report.appended, 1);
@@ -1287,6 +1266,63 @@ function latestJson(w: World): { readonly claude: unknown; readonly codex?: unkn
   return JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))) as { claude: unknown; codex?: unknown };
 }
 
+test("codex: an app-server reading that comes back after a drop is a new line, a plain repeat is not", (t) => {
+  const w = makeWorld(t);
+  const store = (hours: number, usedPercent: number): number => must(storeAppServerReading(w.dir, [
+    { window: "week", at: NOW + hours * HOUR_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false },
+  ], BASE_DEPS)).appended;
+  // The percents 0 and 10 are in the file from before the drop.
+  assert.deepEqual([store(0, 0), store(1, 10), store(2, 10), store(3, 60)], [1, 1, 0, 1]);
+  assert.deepEqual([store(4, 0), store(5, 0), store(6, 10), store(7, 10)], [1, 0, 1, 0]);
+  assert.equal(linesOf(join(w.dir, quotaMonthFile(NOW))).length, 5);
+});
+
+test("latest quotas: a reading after a drop has the start of the count, for each provider and window", (t) => {
+  const w = makeWorld(t);
+  startSession(w.dir, NOW - 3 * HOUR_MS);
+  const deps = (nowMs: number): FsDeps => ({ ...BASE_DEPS, nowMs: () => nowMs });
+  const codex = (at: number, five: number, week: number): void => {
+    const windows = [["five_hour", five, FIVE_RESET_MS], ["week", week, WEEK_RESET_MS]] as const;
+    must(storeAppServerReading(w.dir, windows.map(([window, usedPercent, resetsAt]) => ({ window, at, usedPercent, resetsAt, reached: false })), deps(at)));
+  };
+  // In minutes before NOW: the week goes 50, 0, 6 and the five hours go 70, 0, 9.
+  const steps = [[170, 70, 50], [100, 0, 0], [20, 9, 6]] as const;
+  for (const [minutes, five, week] of steps) {
+    const at = NOW - minutes * MINUTE_MS;
+    must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(five, FIVE_RESET_MS), rawPoint(week, WEEK_RESET_MS)), at, deps(at)));
+    codex(at, five, week);
+  }
+  const start = { at: NOW - 100 * MINUTE_MS, usedPercent: 0 };
+  const quotas = readLatestQuotas(w.dir, NOW, BASE_DEPS);
+  for (const provider of ["claude", "codex"] as const) {
+    assert.partialDeepStrictEqual(quotas[provider], {
+      five_hour: { known: true, usedPercent: 9, start }, week: { known: true, usedPercent: 6, start },
+    }, provider);
+  }
+});
+
+test("latest quotas: with no drop, or only the drop of the normal reset, a reading has no start", (t) => {
+  const w = makeWorld(t);
+  const old = NOW - HOUR_MS;
+  for (const [at, pct, reset] of [[NOW - DAY_MS, 90, old], [NOW - 30 * MINUTE_MS, 2, old + 7 * DAY_MS], [NOW, 1, old + 7 * DAY_MS]] as const) {
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, reset)), at, BASE_DEPS));
+  }
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.deepEqual(week, { known: true, usedPercent: 1, resetsAt: old + 7 * DAY_MS, at: NOW });
+});
+
+test("latest quotas: a drop that crosses a month end is found", (t) => {
+  const w = makeWorld(t);
+  const monthEnd = Date.parse("2026-11-01T00:00:00Z");
+  const at = [monthEnd - 5 * HOUR_MS, monthEnd - HOUR_MS, monthEnd + 9 * HOUR_MS] as const;
+  startSession(w.dir, at[0]);
+  [70, 1, 21].forEach((pct, i) => {
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at[i] ?? 0, BASE_DEPS));
+  });
+  const { week } = readLatestQuota(w.dir, monthEnd + 9 * HOUR_MS, BASE_DEPS);
+  assert.deepEqual(week.known && week.start, { at: at[1], usedPercent: 1 });
+});
+
 test("codex latest: the same numbers seen again move the time of the latest sample, and add no line", (t) => {
   const w = makeWorld(t);
   const month = join(w.dir, quotaMonthFile(NOW));
@@ -1482,6 +1518,7 @@ test("codex latest reader: a Codex window that is out of range, a reason or of a
 
 test("observations: the Claude windows of the latest file read as samples with the time they were last seen", (t) => {
   const w = makeWorld(t);
+  startSession(w.dir, NOW - HOUR_MS);
   const change = NOW - 30 * MINUTE_MS;
   must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(10, FIVE_RESET_MS), rawPoint(40, WEEK_RESET_MS)), change, BASE_DEPS));
   const lines = linesOf(join(w.dir, quotaMonthFile(change)));
@@ -1657,97 +1694,6 @@ test("codex latest: app-server wins at equal times, and only a later rollout can
   assert.deepEqual(readCodexLatest(w.dir, later.at, BASE_DEPS), [{ ...later, src: "rollouts" }]);
 });
 
-test("codex latest: after a reset, an old percent of a log copy does not replace the app-server reading", (t) => {
-  const w = makeWorld(t);
-  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + HOUR_MS };
-  const point = (minutes: number, usedPercent: number) =>
-    ({ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false }) as const;
-  for (const reading of [point(0, 80), point(20, 0), point(30, 1)]) must(storeAppServerReading(w.dir, [reading], deps));
-  const held = { ...point(30, 1), src: "appserver" };
-  assert.equal(must(storeCodexQuota(w.dir, [point(31, 80)], deps)).latestWritten, false);
-  assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [held]);
-  must(storeCodexQuota(w.dir, [point(32, 2)], deps));
-  assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [{ ...point(32, 2), src: "rollouts" }]);
-});
-
-test("codex latest: after a reset, log percents that the file held before do not hide the later use", (t) => {
-  const w = makeWorld(t);
-  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + 4 * HOUR_MS };
-  const point = (minutes: number, usedPercent: number) =>
-    ({ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false }) as const;
-  must(storeCodexQuota(w.dir, Array.from({ length: 80 }, (_, index) => point(index - 100, index + 1)), deps));
-  for (const reading of [point(0, 80), point(20, 0), point(30, 1)]) must(storeAppServerReading(w.dir, [reading], deps));
-  const shown = [32, 42, 52, 62, 72, 82, 92, 102].map((minutes) => [minutes, 2] as const);
-  for (const [minutes, percent] of [...shown, [103, 6], [106, 7], [113, 10], [130, 14], [150, 17]] as const) {
-    must(storeCodexQuota(w.dir, [point(minutes, percent), point(minutes + 0.1, 80)], deps));
-    assert.deepEqual(readCodexLatest(w.dir, NOW + 4 * HOUR_MS, BASE_DEPS).map((p) => p.usedPercent), [percent], `minute ${minutes}`);
-  }
-});
-
-test("codex latest: with only log samples, a copy with a moved reset time does not hide the use", (t) => {
-  const w = makeWorld(t);
-  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + 4 * HOUR_MS };
-  for (const [minutes, usedPercent, moved] of [[0, 60, 0], [60, 80, 0], [100, 10, 1000], [101, 11, 1000], [102, 80, 1000]] as const) {
-    must(storeCodexQuota(w.dir, [{ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS + moved, reached: false }], deps));
-  }
-  assert.equal(readCodexLatest(w.dir, NOW + 2 * HOUR_MS, BASE_DEPS)[0]?.usedPercent, 80);
-});
-
-test("codex: an app-server reading that comes back after a drop is a new line, a plain repeat is not", (t) => {
-  const w = makeWorld(t);
-  const store = (hours: number, usedPercent: number): number => must(storeAppServerReading(w.dir, [
-    { window: "week", at: NOW + hours * HOUR_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false },
-  ], BASE_DEPS)).appended;
-  // The percents 0 and 10 are in the file from before the drop.
-  assert.deepEqual([store(0, 0), store(1, 10), store(2, 10), store(3, 60)], [1, 1, 0, 1]);
-  assert.deepEqual([store(4, 0), store(5, 0), store(6, 10), store(7, 10)], [1, 0, 1, 0]);
-  assert.equal(linesOf(join(w.dir, quotaMonthFile(NOW))).length, 5);
-});
-
-test("latest quotas: a reading after a drop has the start of the count, for each provider and window", (t) => {
-  const w = makeWorld(t);
-  const deps = (nowMs: number): FsDeps => ({ ...BASE_DEPS, nowMs: () => nowMs });
-  const codex = (at: number, five: number, week: number): void => {
-    const windows = [["five_hour", five, FIVE_RESET_MS], ["week", week, WEEK_RESET_MS]] as const;
-    must(storeAppServerReading(w.dir, windows.map(([window, usedPercent, resetsAt]) => ({ window, at, usedPercent, resetsAt, reached: false })), deps(at)));
-  };
-  // In minutes before NOW: the week goes 50, 0, 6 and the five hours go 70, 0, 9.
-  const steps = [[170, 70, 50], [100, 0, 0], [20, 9, 6]] as const;
-  for (const [minutes, five, week] of steps) {
-    const at = NOW - minutes * MINUTE_MS;
-    must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(five, FIVE_RESET_MS), rawPoint(week, WEEK_RESET_MS)), at, deps(at)));
-    codex(at, five, week);
-  }
-  const start = { at: NOW - 100 * MINUTE_MS, usedPercent: 0 };
-  const quotas = readLatestQuotas(w.dir, NOW, BASE_DEPS);
-  for (const provider of ["claude", "codex"] as const) {
-    assert.partialDeepStrictEqual(quotas[provider], {
-      five_hour: { known: true, usedPercent: 9, start }, week: { known: true, usedPercent: 6, start },
-    }, provider);
-  }
-});
-
-test("latest quotas: with no drop, or only the drop of the normal reset, a reading has no start", (t) => {
-  const w = makeWorld(t);
-  const old = NOW - HOUR_MS;
-  for (const [at, pct, reset] of [[NOW - DAY_MS, 90, old], [NOW - 30 * MINUTE_MS, 2, old + 7 * DAY_MS], [NOW, 1, old + 7 * DAY_MS]] as const) {
-    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, reset)), at, BASE_DEPS));
-  }
-  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
-  assert.deepEqual(week, { known: true, usedPercent: 1, resetsAt: old + 7 * DAY_MS, at: NOW });
-});
-
-test("latest quotas: a drop that crosses a month end is found", (t) => {
-  const w = makeWorld(t);
-  const monthEnd = Date.parse("2026-11-01T00:00:00Z");
-  const at = [monthEnd - 5 * HOUR_MS, monthEnd - HOUR_MS, monthEnd + 9 * HOUR_MS] as const;
-  [70, 1, 21].forEach((pct, i) => {
-    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(pct, WEEK_RESET_MS)), at[i] ?? 0, BASE_DEPS));
-  });
-  const { week } = readLatestQuota(w.dir, monthEnd + 9 * HOUR_MS, BASE_DEPS);
-  assert.deepEqual(week.known && week.start, { at: at[1], usedPercent: 1 });
-});
-
 for (const [source, store] of [["appserver", storeAppServerReading], ["rollouts", storeCodexQuota]] as const) {
   test(`codex latest: ${source} replaces a reading from before a one-day clock rollback`, (t) => {
     const { dir } = makeWorld(t);
@@ -1777,7 +1723,7 @@ for (const first of ["record", "rollouts", "appserver"] as const) {
       return BASE_DEPS.suffix();
     } };
     assert.equal(write(overlappingDeps).latestWritten, true);
-    assert.deepEqual(attempts, [false], "the other writer must not report a write that the first writer overwrites");
+    assert.ok(attempts.length > 0 && attempts.every((written) => !written), "the other writer must not report a write that the first writer overwrites");
     assert.equal(overlap(BASE_DEPS).latestWritten, true);
     assert.deepEqual(readObservations(dir, NOW, BASE_DEPS).map(({ provider, usedPercent }) => [provider, usedPercent]),
       [["claude", 10], ["codex", 40]]);

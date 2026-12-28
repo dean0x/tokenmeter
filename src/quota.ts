@@ -2,13 +2,12 @@
 //
 //   quota-YYYY-MM.jsonl   one sample per line, in the UTC month of the sample
 //   quota-latest.json     { version, claude: { five_hour, week }, codex?: { five_hour, week } }
+//   quota-sessions.json   the API time of each Claude session (see session-use.ts)
 //
-// Before a drop of the Claude percent, the file also gets a line with the time when the
-// old percent was last seen.
-//
-// A sample line is {"p","w","at","pct","reset"}: provider, window, sample time,
-// used percent and reset time, the times in epoch milliseconds. Nothing else
-// from the statusline JSON or from a rollout is stored: only these numbers.
+// A sample line is {"p","w","at","pct","reset","fresh"?}: provider, window, sample time,
+// used percent and reset time, the times in epoch milliseconds. "fresh" marks a reading
+// from a new API response or from the Codex app-server. Nothing else from the statusline
+// JSON or from a rollout is stored in these two files.
 //
 // The Claude writer (record) appends a line on each accepted change. It rewrites
 // the latest file on a change or when a repeat is at least 60 s newer. Both Codex
@@ -20,12 +19,10 @@
 // Each writer keeps the other provider's section. The forecast uses the last
 // confirmed time (see readObservations).
 //
-// The Claude writer accepts a drop with the same reset time after about 10 minutes
-// without confirmation of the stored percent. This holds off stale readings
-// from idle sessions. A held drop does not confirm the stored percent.
-// After a reset inside the window, an old, higher percent does not replace the stored
-// one. This applies to Claude and to a Codex log copy after an app-server reading.
-// See isOldReading.
+// An idle session repeats the limits of its last API response. So the Claude writer takes
+// another percent or reset time only when the API time of the session went up since its
+// last call. While nothing open is stored, it takes any reading. A repeat of the stored
+// percent confirms it. See planWindow.
 // A missing or invalid window keeps its stored value while its period is open.
 // Otherwise it gets a reason code: absent, bad_percent or bad_reset.
 //
@@ -35,8 +32,8 @@
 // Within the newest reset period, Claude takes the latest sample. Codex takes
 // the highest percent to ignore restamped copies. See pickLatestSample.
 //
-// A provider can set the percent back before the reset time. The month files then give
-// the start of the count for the forecast. See withStart.
+// A provider can set the percent back before the reset time. The fresh lines of the month
+// files then give the start of the count for the forecast. See withStart.
 
 import { join } from "node:path";
 import {
@@ -71,8 +68,9 @@ import {
   releaseLock,
   writeAtomic,
 } from "./fsafe.ts";
+import { type SessionUse, isSavedUse, newApiMs, readSessionUses, sessionUseOf, writeSessionUse } from "./session-use.ts";
 import type { CodexQuotaSample, QuotaWindow } from "./sources.ts";
-import { type LimitReading, isDrop, isOldReading, startAfterReset } from "./window-start.ts";
+import { type LimitReading, startAfterReset } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and types
@@ -84,7 +82,9 @@ const QUOTA_VERSION = 1;
 export const QUOTA_LATEST_FILE = "quota-latest.json";
 const QUOTA_LATEST_LOCK = "quota-latest.lock";
 export const QUOTA_LATEST_REFRESH_MS = 60_000;
-const QUOTA_LOWER_HOLD_MS = 10 * 60_000;
+// The writer of record waits this often and this long for a busy lock.
+const RECORD_LOCK_TRIES = 10;
+const RECORD_LOCK_WAIT_MS = 20;
 export const QUOTA_LATEST_CAP_BYTES = 4 * KIB;
 export const QUOTA_MONTH_CAP_BYTES = KIB * KIB;
 // The writers check the size before they append, with no lock, so appenders that run at
@@ -112,6 +112,8 @@ export interface QuotaSample extends QuotaPoint {
   readonly window: QuotaWindow;
   // Sample time, epoch milliseconds.
   readonly at: number;
+  // From a new API response of a Claude session, or from the Codex app-server.
+  readonly fresh?: true;
 }
 
 export type WindowReason = "absent" | "bad_percent" | "bad_reset";
@@ -126,7 +128,10 @@ export type StatuslineWindow = QuotaPoint | UnusableWindow;
 
 // The two windows of one statusline JSON. A window that was absent or invalid
 // holds its reason.
-export type StatuslineQuota = { readonly [W in QuotaWindow]: StatuslineWindow };
+export type StatuslineQuota = { readonly [W in QuotaWindow]: StatuslineWindow } & {
+  // The session that sent the statusline. Null: its id or its API time is not usable.
+  readonly session: SessionUse | null;
+};
 
 function isReason(value: unknown): value is WindowReason {
   return WINDOW_REASONS.some((reason) => reason === value);
@@ -162,8 +167,8 @@ function windowOf(value: unknown, nowMs: number): StatuslineWindow {
 }
 
 // Copies `rate_limits.five_hour` and `rate_limits.seven_day`, two fields each,
-// or the reason why a window is not usable. The parsed object, and every other
-// field in it, is dropped.
+// or the reason why a window is not usable, and the use of the session. The parsed
+// object, and every other field in it, is dropped.
 export function parseStatusline(text: string, nowMs: number): Result<StatuslineQuota, "bad_json"> {
   const parsed = parseJson(text);
   if (!parsed.ok) return parsed;
@@ -173,6 +178,7 @@ export function parseStatusline(text: string, nowMs: number): Result<StatuslineQ
   return ok({
     five_hour: windowOf(limits?.["five_hour"], nowMs),
     week: windowOf(limits?.["seven_day"], nowMs),
+    session: sessionUseOf(root),
   });
 }
 
@@ -182,6 +188,10 @@ export function parseStatusline(text: string, nowMs: number): Result<StatuslineQ
 
 function monthFile(month: string): string {
   return `quota-${month}.jsonl`;
+}
+
+function monthOf(atMs: number): string {
+  return new Date(atMs).toISOString().slice(0, 7);
 }
 
 // The file of a sample time: its UTC month. `atMs` is a finite epoch time.
@@ -196,6 +206,7 @@ export function sampleLine(sample: QuotaSample): string {
     at: sample.at,
     pct: sample.usedPercent,
     reset: sample.resetsAt,
+    ...(sample.fresh === true ? { fresh: true } : {}),
   });
 }
 
@@ -213,7 +224,10 @@ function parseSampleLine(line: string, nowMs: number): QuotaSample | null {
   const reset = row["reset"];
   const point = checkQuotaPoint(row["pct"], typeof reset === "number" ? reset : null, at);
   if (!point.ok) return null;
-  return { provider, window, at, usedPercent: point.value.usedPercent, resetsAt: point.value.resetsAt };
+  return {
+    provider, window, at, usedPercent: point.value.usedPercent, resetsAt: point.value.resetsAt,
+    ...(row["fresh"] === true ? { fresh: true } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +265,8 @@ export interface LatestQuotas {
 interface StoredPoint extends QuotaPoint {
   // The last time the percent was confirmed, epoch milliseconds.
   readonly at: number;
+  // Claude only: the last time that a new API response gave the percent.
+  readonly freshAt?: number;
   readonly src?: CodexSource;
   readonly reached?: boolean;
 }
@@ -285,13 +301,15 @@ function storedWindow(value: unknown): StoredWindow {
   if (value === null || value === undefined) return ok(null);
   const row = asRow(value);
   if (row === null) return err("bad_shape");
-  const { usedPercent, resetsAt, at, reason, src, reached } = row;
+  const { usedPercent, resetsAt, at, reason, freshAt, src, reached } = row;
   if (reason !== undefined) return isReason(reason) && isNumber(at) ? ok({ reason, at }) : err("bad_shape");
   if (!isNumber(usedPercent) || !isNumber(resetsAt) || !isNumber(at)) return err("bad_shape");
   if (src !== undefined && src !== "appserver" && src !== "rollouts") return err("bad_shape");
   if (reached !== undefined && typeof reached !== "boolean") return err("bad_shape");
+  if (freshAt !== undefined && !isNumber(freshAt)) return err("bad_shape");
   return ok({
     usedPercent, resetsAt, at,
+    ...(freshAt === undefined ? {} : { freshAt }),
     ...(src === undefined ? {} : { src }),
     ...(reached === undefined ? {} : { reached }),
   });
@@ -350,55 +368,20 @@ function judgeCodex(stored: StoredWindow, window: QuotaWindow, nowMs: number): C
 
 const WINDOW_MS: Readonly<Record<QuotaWindow, number>> = { five_hour: FIVE_HOUR_MS, week: WEEK_MS };
 
-// The readings of the window of `point` in time order, up to `point` itself.
-function readingsUpTo({ provider, window, at, resetsAt, usedPercent }: QuotaSample, samples: readonly QuotaSample[]): readonly LimitReading[] {
-  const windowMs = WINDOW_MS[window];
-  const earlier = samples.filter((s) =>
-    s.provider === provider && s.window === window && s.at < at &&
-    s.at >= resetsAt - windowMs - RESET_TOLERANCE_MS && Math.abs(s.resetsAt - resetsAt) <= RESET_TOLERANCE_MS);
-  const readings = [...earlier].sort((a, b) => a.at - b.at).map((s) => ({ at: s.at, usedPercent: s.usedPercent }));
-  return [...readings, { at, usedPercent }];
+// A Codex log percent can be a copy from before a reset. So it counts from the window start.
+export function countsFromReset({ provider, fresh }: QuotaSample): boolean {
+  return provider === "claude" || fresh === true;
 }
 
 // Adds the start of the count when the samples show a reset inside the window of `point`.
 export function withStart<T extends QuotaSample>(point: T, samples: readonly QuotaSample[]): T & { readonly start?: LimitReading } {
-  const start = startAfterReset(readingsUpTo(point, samples), WINDOW_MS[point.window]);
+  if (!countsFromReset(point)) return point;
+  const { provider, window, at, resetsAt } = point;
+  const readings = samples.filter((s) =>
+    s.provider === provider && s.window === window && s.at <= at &&
+    s.at >= resetsAt - WINDOW_MS[window] - RESET_TOLERANCE_MS && Math.abs(s.resetsAt - resetsAt) <= RESET_TOLERANCE_MS);
+  const start = startAfterReset(readings.sort((a, b) => a.at - b.at));
   return start === null ? point : { ...point, start };
-}
-
-// The readings that show when the percent of `point` changed. None: the files do not show it.
-function savedReadings(point: QuotaSample, src: CodexSource | undefined, samples: readonly QuotaSample[]): readonly LimitReading[] {
-  // Codex log copies with a reset time some seconds later are no sign of a reset.
-  const own = src === undefined ? samples : samples.filter((s) => s.resetsAt === point.resetsAt);
-  const readings = readingsUpTo(point, own);
-  const { at, usedPercent } = point;
-  const before = readings.at(-2);
-  const isSaved = before?.usedPercent === usedPercent || own.some((s) =>
-    s.provider === point.provider && s.window === point.window && s.at === at && s.usedPercent === usedPercent);
-  if (isSaved) return readings;
-  // A log percent is left out of the file when the file held it before. It changed after
-  // the last saved reading. In other cases, the file is full.
-  return src === "rollouts" && before !== undefined ? [...readings.slice(0, -1), { at: before.at, usedPercent }] : [];
-}
-
-type OldCheck = (window: QuotaWindow, stored: StoredPoint, next: LimitReading & QuotaPoint) => boolean;
-
-// True when `next` repeats a percent from before a reset that `stored` comes after. Only
-// a rise in the same period can be one, so most calls read no month file.
-function oldCheck(provider: QuotaProvider, dataDir: string, nowMs: number, deps: FsDeps): OldCheck {
-  let samples: readonly QuotaSample[] | null = null;
-  // One pass can compare many log samples with the same point.
-  let last: { readonly stored: StoredPoint; readonly readings: readonly LimitReading[] } | null = null;
-  return (window, stored, next) => {
-    if (Math.abs(next.resetsAt - stored.resetsAt) > RESET_TOLERANCE_MS || !isDrop(next.usedPercent, stored.usedPercent)) return false;
-    samples ??= openWindowSamples(dataDir, nowMs, deps);
-    if (last?.stored !== stored) last = { stored, readings: savedReadings({ provider, window, ...stored }, stored.src, samples) };
-    return isOldReading(last.readings, next, WINDOW_MS[window]);
-  };
-}
-
-function monthOf(atMs: number): string {
-  return new Date(atMs).toISOString().slice(0, 7);
 }
 
 // The samples of every open window: the longest one is a week.
@@ -407,7 +390,7 @@ function openWindowSamples(dataDir: string, nowMs: number, deps: FsDeps): readon
 }
 
 // One checked file read gives both providers' quotas. Each unknown window has a reason.
-// The month files give the start of the count of each known window.
+// The month files give the start of the count.
 export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = defaultDeps()): LatestQuotas {
   const stored = loadStored(dataDir, deps);
   if (!stored.ok) {
@@ -416,9 +399,10 @@ export function readLatestQuotas(dataDir: string, nowMs: number, deps: FsDeps = 
   }
   const { claude, codex } = stored.value;
   const samples = openWindowSamples(dataDir, nowMs, deps);
-  const started = <T extends QuotaReading>(reading: T, provider: QuotaProvider, window: QuotaWindow): T => {
+  const started = <T extends QuotaReading | CodexQuotaReading>(reading: T, provider: QuotaProvider, window: QuotaWindow): T => {
     if (!reading.known) return reading;
-    const { start } = withStart({ provider, window, ...reading }, samples);
+    const isFresh = "src" in reading && reading.src === "appserver";
+    const { start } = withStart({ provider, window, ...reading, ...(isFresh ? { fresh: true } : {}) }, samples);
     return start === undefined ? reading : { ...reading, start };
   };
   return {
@@ -593,11 +577,21 @@ function valuesOf(section: StoredSection): LatestSection {
   return { five_hour: value(section.five_hour), week: value(section.week) };
 }
 
-// All writers use the same lock. A busy lock skips the update without a wait.
+function acquireLatestLock(dataDir: string, deps: FsDeps, tries: number): ReturnType<typeof acquireLock> {
+  const path = join(dataDir, QUOTA_LATEST_LOCK);
+  let lock = acquireLock(path, deps);
+  for (let tried = 1; tried < tries && !lock.ok && lock.error.code === "lock_held"; tried += 1) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RECORD_LOCK_WAIT_MS);
+    lock = acquireLock(path, deps);
+  }
+  return lock;
+}
+
+// All writers use the same lock. After `tries` with a busy lock, the update is skipped.
 function withLatestLock<T>(
-  dataDir: string, deps: FsDeps, skipped: T, update: (stored: StoredFile) => Result<T, FsError>,
+  dataDir: string, deps: FsDeps, tries: number, skipped: T, update: (stored: StoredFile) => Result<T, FsError>,
 ): Result<T, FsError> {
-  const lock = acquireLock(join(dataDir, QUOTA_LATEST_LOCK), deps);
+  const lock = acquireLatestLock(dataDir, deps, tries);
   if (!lock.ok) return lock.error.code === "lock_held" ? ok(skipped) : lock;
   try {
     const stored = loadStored(dataDir, deps);
@@ -619,53 +613,46 @@ interface WindowPlan {
   // What the latest file holds for the window afterwards.
   readonly next: StoredValue;
   // The point to append as a sample, or null when nothing changed.
-  readonly sample: QuotaPoint | null;
+  readonly sample: (QuotaPoint & { readonly fresh?: true }) | null;
   // The latest file needs a rewrite.
   readonly write: boolean;
 }
 
-function planWindow(
-  input: StatuslineWindow, old: StoredValue | null, nowMs: number, isOld: (stored: StoredPoint, next: StoredPoint) => boolean,
-): WindowPlan {
+// True when a newer response can have given the stored point: `sinceMs` is the earliest
+// start of the response of `next`. A long response can end after a later, shorter one.
+function isOvertaken(stored: StoredPoint, next: QuotaPoint, sinceMs: number): boolean {
+  if (stored.freshAt === undefined || sinceMs >= stored.freshAt) return false;
+  const later = next.resetsAt - stored.resetsAt;
+  return later < -RESET_TOLERANCE_MS || (later <= RESET_TOLERANCE_MS && next.usedPercent < stored.usedPercent);
+}
+
+// `apiMs` is the API time since the last call of the session, or null for a repeat.
+function planWindow(input: StatuslineWindow, old: StoredValue | null, nowMs: number, apiMs: number | null): WindowPlan {
   const oldPoint = old === null || isStoredReason(old) ? null : old;
   const oldSane = oldPoint !== null && checkQuotaPoint(oldPoint.usedPercent, oldPoint.resetsAt, oldPoint.at).ok;
+  const open = oldPoint !== null && oldSane && oldPoint.resetsAt > nowMs ? oldPoint : null;
 
   if ("reason" in input) {
-    if (oldPoint !== null && oldSane && oldPoint.resetsAt > nowMs) return { next: oldPoint, sample: null, write: false };
+    if (open !== null) return { next: open, sample: null, write: false };
     const same = old !== null && isStoredReason(old) && old.reason === input.reason;
     return { next: { reason: input.reason, at: nowMs }, sample: null, write: !same };
   }
 
-  const age = oldPoint === null ? 0 : nowMs - oldPoint.at;
-  if (oldPoint !== null && oldSane && oldPoint.at <= nowMs + FUTURE_SLACK_MS &&
-      oldPoint.resetsAt === input.resetsAt && oldPoint.usedPercent > input.usedPercent && age < QUOTA_LOWER_HOLD_MS) {
-    return { next: oldPoint, sample: null, write: false };
-  }
   const point: QuotaPoint = { usedPercent: input.usedPercent, resetsAt: input.resetsAt };
-  if (oldPoint !== null && oldSane && isOld(oldPoint, { ...point, at: nowMs })) return { next: oldPoint, sample: null, write: false };
   const changed = oldPoint === null || oldPoint.usedPercent !== point.usedPercent || oldPoint.resetsAt !== point.resetsAt;
-  // A confirmation also refreshes a stored time in the future.
+  // A stored time in the future does not hold back a reading.
+  if (changed && open !== null && open.at <= nowMs + FUTURE_SLACK_MS && (apiMs === null || isOvertaken(open, point, nowMs - apiMs))) {
+    return { next: open, sample: null, write: false };
+  }
+  const freshAt = apiMs === null ? (changed ? undefined : oldPoint.freshAt) : nowMs;
+  // The first fresh reading of a percent gets a line, so that a later drop shows.
+  const isNew = changed || (freshAt !== undefined && oldPoint.freshAt === undefined);
+  const isDue = (time: number | undefined): boolean => time !== undefined && (nowMs < time || nowMs - time >= QUOTA_LATEST_REFRESH_MS);
   return {
-    next: { ...point, at: nowMs },
-    sample: changed ? point : null,
-    write: changed || age < 0 || age >= QUOTA_LATEST_REFRESH_MS,
+    next: { ...point, at: nowMs, ...(freshAt === undefined ? {} : { freshAt }) },
+    sample: isNew ? { ...point, ...(freshAt === undefined ? {} : { fresh: true }) } : null,
+    write: isNew || isDue(oldPoint.at) || (apiMs !== null && isDue(oldPoint.freshAt)),
   };
-}
-
-// Before a drop, the month file gets the time when the old percent was last seen. That time
-// tells a reset from an old reading.
-function lastBeforeDrop(
-  old: StoredValue | null, next: QuotaPoint, nowMs: number,
-): (QuotaPoint & { readonly at: number }) | null {
-  if (old === null || isStoredReason(old) || Math.abs(old.resetsAt - next.resetsAt) > RESET_TOLERANCE_MS) return null;
-  const { usedPercent, resetsAt, at } = old;
-  if (at >= nowMs || !checkQuotaPoint(usedPercent, resetsAt, at).ok) return null;
-  return isDrop(usedPercent, next.usedPercent) ? { usedPercent, resetsAt, at } : null;
-}
-
-function isSavedSample(dataDir: string, sample: QuotaSample, nowMs: number, deps: FsDeps): boolean {
-  const line = sampleLine(sample);
-  return readQuotaSamples(dataDir, [monthOf(sample.at)], nowMs, deps).some((saved) => sampleLine(saved) === line);
 }
 
 const PASSING_ERRORS: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EIO", "EMFILE", "ENFILE", "EAGAIN", "EINTR"]);
@@ -684,19 +671,16 @@ export function recordStatuslineQuota(
   deps: FsDeps = defaultDeps(),
 ): Result<QuotaWriteReport, FsError> {
   const skipped = { appended: 0, skipped: 0, full: 0, latestWritten: false };
-  return withLatestLock(dataDir, deps, skipped, (stored) => {
+  return withLatestLock(dataDir, deps, RECORD_LOCK_TRIES, skipped, (stored) => {
     const before = valuesOf(stored.claude);
-    const isOld = oldCheck("claude", dataDir, nowMs, deps);
+    const uses = readSessionUses(dataDir, deps);
+    const apiMs = newApiMs(uses, quota.session);
     const fresh: QuotaSample[] = [];
     const next: LatestSection = { five_hour: null, week: null };
     let write = false;
     for (const window of QUOTA_WINDOWS) {
-      const plan = planWindow(quota[window], before[window], nowMs, (point, next) => isOld(window, point, next));
+      const plan = planWindow(quota[window], before[window], nowMs, apiMs);
       next[window] = plan.next;
-      const last = plan.sample === null ? null : lastBeforeDrop(before[window], plan.sample, nowMs);
-      if (last !== null && !isSavedSample(dataDir, { provider: "claude", window, ...last }, nowMs, deps)) {
-        fresh.push({ provider: "claude", window, ...last });
-      }
       if (plan.sample !== null) fresh.push({ provider: "claude", window, at: nowMs, ...plan.sample });
       if (plan.write) write = true;
     }
@@ -705,6 +689,10 @@ export function recordStatuslineQuota(
     // it stays, so that the next statusline tries again.
     const appended = appendSamples(dataDir, fresh, deps);
     if (!appended.ok && canPass(appended.error)) return appended;
+    // Before the latest file: a use that is not saved would make each repeat a new reading.
+    const { session } = quota;
+    const used = session === null || isSavedUse(uses, session) ? ok(null) : writeSessionUse(dataDir, uses, session, nowMs, deps);
+    if (!used.ok) return used;
     const latest = write ? writeLatest(dataDir, next, valuesOf(stored.codex), deps) : ok(null);
     if (!appended.ok) return appended;
     if (!latest.ok) return latest;
@@ -720,13 +708,13 @@ function sampleKey(provider: unknown, window: unknown, usedPercent: unknown, res
 
 interface StoredMonth {
   readonly keys: Set<string>;
-  // The percent of the last Codex line of each window.
-  readonly lastPercent: Map<unknown, unknown>;
+  // The percent of the last app-server line of each window.
+  readonly appServerPercent: Map<unknown, unknown>;
 }
 
 // The samples in a month file. A line that does not parse gives nothing.
 function storedMonth(path: string, deps: FsDeps): StoredMonth {
-  const month: StoredMonth = { keys: new Set(), lastPercent: new Map() };
+  const month: StoredMonth = { keys: new Set(), appServerPercent: new Map() };
   const text = readOwnFile(path, QUOTA_MONTH_READ_CAP_BYTES, deps);
   if (!text.ok) return month;
   for (const line of text.value.split("\n")) {
@@ -734,7 +722,7 @@ function storedMonth(path: string, deps: FsDeps): StoredMonth {
     const row = parsed.ok ? asRow(parsed.value) : null;
     if (row === null) continue;
     month.keys.add(sampleKey(row["p"], row["w"], row["pct"], row["reset"]));
-    if (row["p"] === "codex") month.lastPercent.set(row["w"], row["pct"]);
+    if (row["p"] === "codex" && row["fresh"] === true) month.appServerPercent.set(row["w"], row["pct"]);
   }
   return month;
 }
@@ -755,20 +743,20 @@ function latestCodexPoint(
   samples: readonly RolloutQuotaSample[],
   src: CodexSource,
   nowMs: number,
-  isOld: OldCheck,
 ): StoredPoint | null {
-  const oldPoint = old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok ? old : null;
-  let best: StoredPoint | null = null;
-  for (const { window: sampleWindow, usedPercent, resetsAt, at, reached = false } of [...samples].sort((a, b) => a.at - b.at)) {
-    if (sampleWindow !== window) continue;
-    if (window === "five_hour" && !fitsFiveHour(at, resetsAt)) continue;
-    const next: StoredPoint = { usedPercent, resetsAt, at, src, reached };
-    // A log copy can repeat a percent from before a reset. The check goes in time order, so
-    // that each real step is the base of the next one.
-    if (src === "rollouts" && oldPoint !== null && isOld(window, best ?? oldPoint, next)) continue;
-    if (best === null || src === "appserver" || beats(next, best)) best = next;
+  let best: RolloutQuotaSample | null = null;
+  for (const sample of samples) {
+    if (sample.window !== window) continue;
+    if (window === "five_hour" && !fitsFiveHour(sample.at, sample.resetsAt)) continue;
+    if (best === null || (src === "appserver" ? sample.at >= best.at : beats(sample, best))) best = sample;
   }
-  return best === null || (oldPoint !== null && !replacesCodexPoint(window, oldPoint, best, nowMs)) ? null : best;
+  if (best === null) return null;
+  const { usedPercent, resetsAt, at, reached = false } = best;
+  const next = { usedPercent, resetsAt, at, src, reached };
+  if (old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok) {
+    if (!replacesCodexPoint(window, old, next, nowMs)) return null;
+  }
+  return next;
 }
 
 function samePoint(a: StoredValue | null, b: StoredPoint): boolean {
@@ -779,12 +767,12 @@ function samePoint(a: StoredValue | null, b: StoredPoint): boolean {
 
 // The Codex section with the points that change, or null when no point changes.
 function planCodexLatest(
-  old: LatestSection, samples: readonly RolloutQuotaSample[], src: CodexSource, nowMs: number, isOld: OldCheck,
+  old: LatestSection, samples: readonly RolloutQuotaSample[], src: CodexSource, nowMs: number,
 ): LatestSection | null {
   const next: LatestSection = { five_hour: old.five_hour, week: old.week };
   let write = false;
   for (const window of QUOTA_WINDOWS) {
-    const point = latestCodexPoint(window, old[window], samples, src, nowMs, isOld);
+    const point = latestCodexPoint(window, old[window], samples, src, nowMs);
     if (point === null || samePoint(old[window], point)) continue;
     next[window] = point;
     write = true;
@@ -800,9 +788,8 @@ function refreshCodexLatest(
   deps: FsDeps,
 ): Result<boolean, FsError> {
   if (samples.length === 0) return ok(false);
-  return withLatestLock(dataDir, deps, false, (stored) => {
-    const nowMs = deps.nowMs();
-    const next = planCodexLatest(valuesOf(stored.codex), samples, src, nowMs, oldCheck("codex", dataDir, nowMs, deps));
+  return withLatestLock(dataDir, deps, 1, false, (stored) => {
+    const next = planCodexLatest(valuesOf(stored.codex), samples, src, deps.nowMs());
     if (next === null) return ok(false);
     const written = writeLatest(dataDir, valuesOf(stored.claude), next, deps);
     return written.ok ? ok(true) : written;
@@ -823,13 +810,12 @@ function missedCodexSamples(dataDir: string, deps: FsDeps): readonly QuotaSample
     const point = old[window];
     return provider === "codex" && (point === null || isStoredReason(point) || at > point.at);
   });
-  return planCodexLatest(old, missed, "rollouts", nowMs, oldCheck("codex", dataDir, nowMs, deps)) === null ? [] : missed;
+  return planCodexLatest(old, missed, "rollouts", nowMs) === null ? [] : missed;
 }
 
 // Both sources share the monthly dedupe keys. Repeats can update the latest file
-// without an extra line in the month file. An app-server reading is never a copy. So a
-// known percent that differs from the last line is a new line: it shows a drop and the
-// use after it.
+// without an extra line in the month file. An app-server reading is never a copy. So one
+// with another percent than the last is a new line: it shows a drop and the use after it.
 function storeCodexSamples(
   dataDir: string,
   samples: readonly RolloutQuotaSample[],
@@ -840,7 +826,9 @@ function storeCodexSamples(
   const fresh: QuotaSample[] = [];
   const seen = samples.slice(0, MAX_STORE_SAMPLES);
   for (const { window, at, usedPercent, resetsAt } of seen) {
-    const sample: QuotaSample = { provider: "codex", window, at, usedPercent, resetsAt };
+    const sample: QuotaSample = {
+      provider: "codex", window, at, usedPercent, resetsAt, ...(src === "appserver" ? { fresh: true } : {}),
+    };
     const path = join(dataDir, quotaMonthFile(sample.at));
     const key = sampleKey(sample.provider, sample.window, sample.usedPercent, sample.resetsAt);
     let month = months.get(path);
@@ -848,10 +836,10 @@ function storeCodexSamples(
       month = storedMonth(path, deps);
       months.set(path, month);
     }
-    const changed = src === "appserver" && month.lastPercent.get(window) !== usedPercent;
-    if (month.keys.has(key) && !changed) continue;
+    const isRepeat = src === "appserver" ? month.appServerPercent.get(window) === usedPercent : true;
+    if (month.keys.has(key) && isRepeat) continue;
     month.keys.add(key);
-    month.lastPercent.set(window, usedPercent);
+    if (src === "appserver") month.appServerPercent.set(window, usedPercent);
     fresh.push(sample);
   }
   const appended = appendSamples(dataDir, fresh, deps);

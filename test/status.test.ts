@@ -242,7 +242,7 @@ test("status and usage rank unlisted raw week use across all saved model splits"
 test("TP-94: collect and the live overlay agree on a pool without a Codex weight or reading", async (t) => {
   const w = quotaStatusWorld(t);
   assert.ok(recordStatuslineQuota(w.dataDir, {
-    five_hour: { reason: "absent" }, week: { usedPercent: 20, resetsAt: WEEK_END },
+    five_hour: { reason: "absent" }, week: { usedPercent: 20, resetsAt: WEEK_END }, session: null,
   }, QUOTA_NOW).ok);
   assert.ok(writeSwitch(w.dataDir, "gemini_limits", "on").ok);
   w.writeGeminiAttempt("ok");
