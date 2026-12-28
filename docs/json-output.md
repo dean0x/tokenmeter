@@ -16,18 +16,23 @@ Use `limits` for the source of each window.
 The subscription forecast uses the latest usable seven-day reading. `limits` also has a five-hour forecast for Codex, but not for Claude.
 `burn_pct_per_h` is the percent used, divided by the hours from the window start to the sample time.
 A provider can set the used percent back before the reset time. The burn then counts from the first sample after that drop. Earlier samples do not count.
-A drop of one or two points is not a reset. A lower sample that soon goes back to the old percent, for example from an idle session, is not a reset.
-After a reset, a sample that repeats an old, higher percent does not replace the newer one, unless the use can climb that far in the time since the newer percent first showed.
-tokenmeter accepts 100 points in 3 percent of the window: about 5 hours of a week. A rise that is faster than this shows some minutes later.
-An old percent can still come back in two cases: before the first small rise after a reset, and when the percent did not change for some hours.
-For Claude, the new percent then shows again after 10 minutes without the old one.
-For Codex, only app-server readings give this protection. It can end some hours after the last one, or when the reset time moves by a second.
-In rare cases, idle sessions with old, low percents look like a reset. The true percent then shows again when it rises to a new highest value, or after at most about 5 hours of a week.
-Two resets do not show: one from a used percent of 2 or less, and one with only one sample before the use passes the old percent again.
+A drop of one or two points is not a reset.
+
+For Claude, only a new sample can show a reset. A sample is new when the API time of its session went up since the last status line of that session.
+An idle session repeats the limits of its last response, also hours later. Such a repeat does not replace a newer percent. If it is higher and there was no reset, it shows.
+A sample is in doubt in these cases:
+
+- It comes with the first status line of a session, for example after `/clear`.
+- It has no session ID or no API time, or the API time went down.
+- Its response can have started before the last new sample.
+
+A sample in doubt can not show a reset. If it can be old, it replaces the percent only when nothing confirmed that percent for 10 minutes.
+After a reset on another device, the old percent shows until a session on this device gets a response, or until a sample in doubt replaces it.
+
+For Codex, only the app-server shows a drop with the same reset time. The session logs can hold copies of old samples, so tokenmeter keeps their highest percent.
 `runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
 `forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.
 If the sample is in the first 3 percent of the window, the forecast is `null`. After such a drop, it is `null` until the count covers 3 percent of the window: about 5 hours of a week, or 9 minutes of five hours.
-For Codex, only the app-server shows a drop with the same reset time. The session logs can hold copies of old samples, so tokenmeter keeps their highest percent.
 `runs_out_at` is `null` if the forecast does not reach the limit by the reset.
 
 A token count has five columns: input, cache write (5 minutes), cache write (1 hour), cache read and output.
