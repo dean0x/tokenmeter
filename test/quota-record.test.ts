@@ -643,7 +643,7 @@ test("writer: a lower week percent replaces a point from before a clock rollback
   must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(36, WEEK_RESET_MS)), NOW, BASE_DEPS));
 
   const point = { usedPercent: 36, resetsAt: WEEK_RESET_MS, at: NOW };
-  assert.deepEqual(JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))).claude.week, { ...point, lastNew: { usedPercent: 36, at: NOW, reset: false } });
+  assert.deepEqual(JSON.parse(readText(join(w.dir, QUOTA_LATEST_FILE))).claude.week, { ...point, lastNew: { usedPercent: 36, at: NOW, resetAt: null } });
   assert.deepEqual(readLatestQuota(w.dir, NOW, BASE_DEPS).week, { known: true, ...point });
 });
 
@@ -705,9 +705,9 @@ test("writer: with nothing stored, the first reading of a session shows, but it 
 test("writer: only a session with a new API response changes the percent", (t) => {
   const w = makeWorld(t);
   const draws: Draw[] = [
-    [0, "live", 0, 59], [1, "live", 500, 60], [2, "idle", 7000, 60], [200, "idle", 7000, 30], [300, "idle", 7000, 30], [301, "live", 900, 61],
+    [-1, "idle", 7000, 30], [0, "live", 0, 59], [1, "live", 500, 60], [200, "idle", 7000, 30], [300, "idle", 7000, 30], [301, "live", 900, 61],
   ];
-  assert.deepEqual(weekAfter(w, draws), [59, 60, 60, 60, 60, 61]);
+  assert.deepEqual(weekAfter(w, draws), [30, 59, 60, 60, 60, 61]);
   assert.deepEqual(weekAfter(w, [[302, "idle", 7400, 62], [303, "live", 900, 61]]), [62, 62], "an idle session that works again counts");
 });
 
@@ -792,8 +792,36 @@ test("writer: a lower percent in doubt shows when nothing confirmed the stored o
 
 test("writer: after a reset, an old higher percent of an unknown session waits ten minutes, and the new percent comes back", (t) => {
   const w = makeWorld(t);
-  const draws: Draw[] = [[0, "live", 0, 60], [1, "live", 900, 60], [2, "live", 1900, 5], [3, "old", 70, 55], [30, "old", 70, 55], [31, "live", 1900, 5], [32, "old", 70, 55]];
-  assert.deepEqual(weekAfter(w, draws), [60, 60, 5, 5, 55, 5, 5]);
+  const draws: Draw[] = [[0, "live", 0, 60], [1, "live", 900, 60], [2, "live", 1900, 5], [3, "old", 70, 55], [30, "old", 70, 55], [31, "live", 1900, 5], [32, "live", 2900, 6], [90, "old", 70, 55]];
+  assert.deepEqual(weekAfter(w, draws), [60, 60, 5, 5, 55, 5, 6, 6]);
+});
+
+test("writer: another percent at the same API time is in doubt, not a repeat", (t) => {
+  const w = makeWorld(t);
+  assert.deepEqual(weekAfter(w, [[0, "a", 0, 50], [1, "a", 900, 50], [90, "a", 900, 3]]), [50, 50, 3]);
+});
+
+test("writer: a response that ended long before its first call after it shows no reset", (t) => {
+  const w = makeWorld(t);
+  const draws: Draw[] = [[-900, "x", 0, 30], [-800, "y", 0, 40], [-700, "y", 9000, 60], [-600, "x", 9000, 30], [-595, "y", 9000, 60]];
+  assert.deepEqual(weekAfter(w, draws), [30, 40, 60, 30, 60]);
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.equal(week.known && week.start, undefined);
+});
+
+test("writer: a percent that came after the last new reading comes back after an old, higher one", (t) => {
+  const w = makeWorld(t);
+  const draws: Draw[] = [[0, "a", 0, 50], [1, "a", 900, 50], [60, "b", 0, 3], [70, "a", 900, 50], [75, "b", 0, 3], [80, "b", 0, 3]];
+  assert.deepEqual(weekAfter(w, draws), [50, 50, 3, 50, 50, 3]);
+});
+
+test("writer: when the process stops before the latest file, the percent shows after ten minutes", (t) => {
+  const w = makeWorld(t);
+  weekAfter(w, [[0, "a", 0, 50], [1, "a", 900, 50]]);
+  const latest = readText(join(w.dir, QUOTA_LATEST_FILE));
+  weekAfter(w, [[2, "a", 1900, 3]]);
+  writeFileSync(join(w.dir, QUOTA_LATEST_FILE), latest);
+  assert.deepEqual(weekAfter(w, [[3, "a", 1900, 3], [11, "a", 1900, 3]]), [50, 3]);
 });
 
 test("writer: when the API times can not be saved, a reading is in doubt but the percent still updates", (t) => {
@@ -813,7 +841,7 @@ test("session use: the file holds a hash and numbers, is bounded, and a repeat d
   draw(CANARY, 5, NOW);
   const first = readText(path);
   assert.ok(!first.includes(CANARY));
-  assert.match(first, /^\{"version":1,"sessions":\{"[0-9a-f]{16}":\[5,\d+\]\}\}$/);
+  assert.match(first, /^\{"version":1,"sessions":\{"[0-9a-f]{16}":\[5,\d+,\d+,null,40\]\}\}$/);
   draw(CANARY, 5, NOW + 1000);
   assert.equal(readText(path), first);
   for (let index = 0; index < MAX_SESSIONS; index += 1) draw(`s${index}`, 1, NOW + 2000 + index);
@@ -826,7 +854,7 @@ test("session use: the file holds a hash and numbers, is bounded, and a repeat d
 test("session use: a damaged or foreign file starts each session again", (t) => {
   const w = makeWorld(t);
   weekAfter(w, [[0, "a", 0, 60], [1, "a", 900, 61]]);
-  for (const body of ["{not json", "[]", '{"version":2,"sessions":{"a":[1,1]}}', '{"version":1,"sessions":{"a":["x",1],"b":[-1,1],"c":3}}', '{"version":1,"sessions":{"a":[1000,1,1]}}']) {
+  for (const body of ["{not json", "[]", '{"version":2,"sessions":{"a":[1,1]}}', '{"version":1,"sessions":{"a":["x",1],"b":[-1,1],"c":3}}', '{"version":1,"sessions":{"a":[1000,1]}}']) {
     writeFileSync(join(w.dir, SESSION_USE_FILE), body, { mode: 0o600 });
     assert.deepEqual(weekAfter(w, [[2, "a", 1000, 4]]), [61], body);
   }

@@ -22,7 +22,7 @@
 // An idle session repeats the limits of its last API response. So the Claude writer knows a
 // reading as new only when the API time of the session went up since its last call. Only a
 // new reading can show a reset. Another one still shows when it can not be old, or when it
-// is in doubt and nothing confirmed the stored percent for ten minutes. See planWindow.
+// is in doubt and waited long enough. See verdictOn.
 // A missing or invalid window keeps its stored value while its period is open.
 // Otherwise it gets a reason code: absent, bad_percent or bad_reset.
 //
@@ -68,7 +68,7 @@ import {
   releaseLock,
   writeAtomic,
 } from "./fsafe.ts";
-import { IN_DOUBT, type Reading, type SessionUse, readSessionUses, readingOf, sessionUseOf, withUse, writeSessionUses } from "./session-use.ts";
+import { type Percents, type Reading, type SessionUse, readSessionUses, readingOf, sessionUseOf, withUse, writeSessionUses } from "./session-use.ts";
 import type { CodexQuotaSample, QuotaWindow } from "./sources.ts";
 import { type LimitReading, isDrop, startAfterReset } from "./window-start.ts";
 
@@ -268,8 +268,8 @@ export interface LatestQuotas {
 interface NewReading {
   readonly usedPercent: number;
   readonly at: number;
-  // A new reading of this window was lower than the one before: the provider set it back.
-  readonly reset: boolean;
+  // The time of the last new reading that showed a reset inside this window, or null.
+  readonly resetAt: number | null;
 }
 
 interface StoredPoint extends QuotaPoint {
@@ -310,8 +310,8 @@ function isNumber(value: unknown): value is number {
 function storedNew(value: unknown): NewReading | null {
   const row = asRow(value);
   if (row === null) return null;
-  const { usedPercent, at, reset } = row;
-  return isNumber(usedPercent) && isNumber(at) && typeof reset === "boolean" ? { usedPercent, at, reset } : null;
+  const { usedPercent, at, resetAt } = row;
+  return isNumber(usedPercent) && isNumber(at) && (resetAt === null || isNumber(resetAt)) ? { usedPercent, at, resetAt } : null;
 }
 
 function storedWindow(value: unknown): StoredWindow {
@@ -634,8 +634,6 @@ interface WindowPlan {
   readonly sample: (QuotaPoint & { readonly fresh?: true }) | null;
   // The latest file needs a rewrite.
   readonly write: boolean;
-  // The reading is in doubt and did not count.
-  readonly held: boolean;
 }
 
 function isSameReset(a: QuotaPoint, b: QuotaPoint): boolean {
@@ -647,31 +645,39 @@ function orderOf(stored: QuotaPoint, next: QuotaPoint): number {
   return isSameReset(stored, next) ? next.usedPercent - stored.usedPercent : next.resetsAt - stored.resetsAt;
 }
 
-// The percent of a window only goes up, until a reset. So with no reset, a higher reading
-// is never old. After a reset it can be from before it, unless it repeats the last new one.
-function cannotBeOld(stored: StoredPoint, next: QuotaPoint): boolean {
+// True when no reading after `since` can be from before the stored point. The percent of a
+// window only goes up, until a reset. So a higher one must be from after the last reset,
+// and a lower one from after the last new reading.
+function isNewer(stored: StoredPoint, next: QuotaPoint, since: number): boolean {
   const { lastNew } = stored;
-  if (lastNew?.reset === true && isSameReset(stored, next)) {
-    return next.usedPercent === stored.usedPercent || next.usedPercent === lastNew.usedPercent;
-  }
-  return orderOf(stored, next) >= 0;
+  if (orderOf(stored, next) < 0) return since >= (lastNew?.at ?? stored.at);
+  return !isSameReset(stored, next) || since >= (lastNew?.resetAt ?? -Infinity);
 }
 
-// True when a newer response can have given the stored point: `sinceMs` is the earliest
-// start of the response of `next`. A long response can end after a later, shorter one.
-function isOvertaken(stored: StoredPoint, next: QuotaPoint, sinceMs: number): boolean {
-  return stored.lastNew !== undefined && sinceMs < stored.lastNew.at && orderOf(stored, next) < 0;
+// True when the reading waits. A lower percent waits while a call confirmed the stored one
+// in the last ten minutes. After a reset, a higher one waits at most ten minutes.
+function mustWait(stored: StoredPoint, next: QuotaPoint, since: number, nowMs: number): boolean {
+  if (stored.resetsAt === next.resetsAt && next.usedPercent < stored.usedPercent) return nowMs - stored.at < DOUBT_HOLD_MS;
+  const resetAt = stored.lastNew?.resetAt ?? null;
+  return resetAt !== null && isSameReset(stored, next) && next.usedPercent > stored.usedPercent &&
+    nowMs - Math.min(stored.at, since) < DOUBT_HOLD_MS;
 }
-
-type Verdict = "new" | "shown" | "held" | "old";
 
 // new: from a new response. shown: it replaces or confirms the stored point, but it proves
-// no reset. held: in doubt. old: a repeat from before the stored point.
-function verdictOn(stored: StoredPoint | null, next: QuotaPoint, reading: Reading, nowMs: number): Verdict {
-  if (reading.kind === "new" && (stored === null || !isOvertaken(stored, next, nowMs - reading.apiMs))) return "new";
-  if (stored === null || cannotBeOld(stored, next)) return "shown";
-  if (reading.kind === "repeat" && stored.lastNew !== undefined) return "old";
-  return nowMs - stored.at < DOUBT_HOLD_MS ? "held" : "shown";
+// no reset. ignored: it is old, or it waits.
+type Verdict = "new" | "shown" | "ignored";
+
+function verdictOn(stored: StoredPoint | null, next: QuotaPoint, { kind, since }: Reading, nowMs: number): Verdict {
+  if (kind === "new" && (stored === null || isNewer(stored, next, since))) return "new";
+  if (stored === null) return "shown";
+  const { lastNew } = stored;
+  const repeatsLastNew = lastNew !== undefined && isSameReset(stored, next) && next.usedPercent === lastNew.usedPercent;
+  // After a reset, the last new percent comes back at once.
+  if (repeatsLastNew && lastNew.resetAt !== null) return "shown";
+  const order = orderOf(stored, next);
+  if (order === 0 || (order > 0 && isNewer(stored, next, -Infinity))) return "shown";
+  if (kind === "repeat" && lastNew !== undefined && since < lastNew.at) return "ignored";
+  return mustWait(stored, next, since, nowMs) ? "ignored" : "shown";
 }
 
 function planWindow(input: StatuslineWindow, old: StoredValue | null, nowMs: number, reading: Reading): WindowPlan {
@@ -680,34 +686,30 @@ function planWindow(input: StatuslineWindow, old: StoredValue | null, nowMs: num
   const open = oldPoint !== null && oldSane && oldPoint.resetsAt > nowMs ? oldPoint : null;
 
   if ("reason" in input) {
-    if (open !== null) return { next: open, sample: null, write: false, held: false };
+    if (open !== null) return { next: open, sample: null, write: false };
     const same = old !== null && isStoredReason(old) && old.reason === input.reason;
-    return { next: { reason: input.reason, at: nowMs }, sample: null, write: !same, held: false };
+    return { next: { reason: input.reason, at: nowMs }, sample: null, write: !same };
   }
 
   const point: QuotaPoint = { usedPercent: input.usedPercent, resetsAt: input.resetsAt };
   // A stored time in the future does not hold back a reading.
   const stored = open !== null && open.at <= nowMs + FUTURE_SLACK_MS ? open : null;
   const verdict = verdictOn(stored, point, reading, nowMs);
-  if (stored !== null && (verdict === "held" || verdict === "old")) {
-    return { next: stored, sample: null, write: false, held: verdict === "held" };
-  }
+  if (stored !== null && verdict === "ignored") return { next: stored, sample: null, write: false };
 
   const isNew = verdict === "new";
   const before = stored !== null && isSameReset(stored, point) ? stored : null;
   const lastNew = before?.lastNew;
-  const wasReset = lastNew?.reset === true ||
-    (before !== null && isDrop(Math.max(before.usedPercent, lastNew?.usedPercent ?? 0), point.usedPercent));
+  const isReset = before !== null && isDrop(Math.max(before.usedPercent, lastNew?.usedPercent ?? 0), point.usedPercent);
   const changed = oldPoint === null || oldPoint.usedPercent !== point.usedPercent || oldPoint.resetsAt !== point.resetsAt;
   // The first new reading of a percent gets a line, so that a later drop shows.
   const isSample = changed || (isNew && lastNew?.usedPercent !== point.usedPercent);
   const isDue = (time: number): boolean => nowMs < time || nowMs - time >= QUOTA_LATEST_REFRESH_MS;
-  const nextNew = isNew ? { usedPercent: point.usedPercent, at: nowMs, reset: wasReset } : lastNew;
+  const nextNew = isNew ? { usedPercent: point.usedPercent, at: nowMs, resetAt: isReset ? nowMs : lastNew?.resetAt ?? null } : lastNew;
   return {
     next: { ...point, at: nowMs, ...(nextNew === undefined ? {} : { lastNew: nextNew }) },
     sample: isSample ? { ...point, ...(isNew ? { fresh: true } : {}) } : null,
     write: isSample || isDue(oldPoint.at) || (isNew && isDue(lastNew?.at ?? 0)),
-    held: false,
   };
 }
 
@@ -730,16 +732,18 @@ export function recordStatuslineQuota(
   return withLatestLock(dataDir, deps, RECORD_LOCK_TRIES, skipped, (stored) => {
     const before = valuesOf(stored.claude);
     const uses = readSessionUses(dataDir, deps);
-    const planWith = (reading: Reading): Record<QuotaWindow, WindowPlan> => ({
-      five_hour: planWindow(quota.five_hour, before.five_hour, nowMs, reading),
-      week: planWindow(quota.week, before.week, nowMs, reading),
-    });
-    let plans = planWith(readingOf(uses, quota.session));
-    const used = quota.session === null
-      ? uses
-      : withUse(uses, quota.session, QUOTA_WINDOWS.some((window) => plans[window].held), nowMs);
+    const { session } = quota;
+    const percentOf = (window: QuotaWindow): number | null => {
+      const entry = quota[window];
+      return "reason" in entry ? null : entry.usedPercent;
+    };
+    const percents: Percents = { five_hour: percentOf("five_hour"), week: percentOf("week") };
+    const used = session === null ? uses : withUse(uses, session, percents, nowMs);
     // A use that is not saved would make each repeat a new reading.
-    if (used !== uses && !writeSessionUses(dataDir, used, deps).ok) plans = planWith(IN_DOUBT);
+    const known = used === uses || writeSessionUses(dataDir, used, deps).ok ? session : null;
+    const planOf = (window: QuotaWindow): WindowPlan =>
+      planWindow(quota[window], before[window], nowMs, readingOf(uses, known, window, percents[window], nowMs));
+    const plans: Record<QuotaWindow, WindowPlan> = { five_hour: planOf("five_hour"), week: planOf("week") };
 
     const samples: QuotaSample[] = [];
     for (const window of QUOTA_WINDOWS) {

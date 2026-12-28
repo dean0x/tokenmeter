@@ -27,7 +27,7 @@ The data folder also supplies these tokenmeter files:
 - Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `cursor-`, `kimi-` and `devin-` dedupe files. For Devin, `days.json` also holds the number of prompts by day and model, and the times of the last limit, its retry, the last use that is possibly not in full in the counts and the last record without sure cache reads.
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
-- Claude sessions of the status line: `quota-sessions.json`, with a part of the SHA-256 digest of the session ID, the API time, the time of the entry and a mark. It holds at most 500 sessions, and not the session ID.
+- Claude sessions of the status line: `quota-sessions.json`, with a part of the SHA-256 digest of the session ID, the API time, the two used percents, and the times of the last change and the last status line. It holds at most 500 sessions, and not the session ID.
 - Codex account requests: `refresh-state.json`, `codex-version.json` and `account-usage.json`.
 - Gemini, Kimi and Grok: `limits-state.json`, `provider-limits.json`, `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl`.
 - Gemini executable check: `agy-version.json`.

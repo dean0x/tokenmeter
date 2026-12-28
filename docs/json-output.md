@@ -24,9 +24,11 @@ A sample is in doubt in these cases:
 
 - It comes with the first status line of a session, for example after `/clear`.
 - It has no session ID or no API time, or the API time went down.
-- Its response can have started before the last new sample.
+- The session showed another percent at the same API time.
+- Its response can be from before the last new sample or the last reset.
 
-A sample in doubt can not show a reset. If it can be old, it replaces the percent only when nothing confirmed that percent for 10 minutes.
+A sample in doubt can not show a reset. If it is lower, it replaces the percent only when nothing confirmed that percent for 10 minutes.
+If it is higher and there was a reset, it waits at most 10 minutes. So an old percent can show again for some time, until the next response or the next status line with the last new percent.
 After a reset on another device, the old percent shows until a session on this device gets a response, or until a sample in doubt replaces it.
 
 For Codex, only the app-server shows a drop with the same reset time. The session logs can hold copies of old samples, so tokenmeter keeps their highest percent.

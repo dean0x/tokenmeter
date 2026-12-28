@@ -7,7 +7,7 @@
 - In the first hours after such a point, the forecast is not known yet. The status line then shows `forecast not known yet`, and `status` gives `null`.
 - A drop of one or two points is not a reset. An old, lower percent from an idle Claude session is not a reset.
 - The old percent of an idle Claude session no longer replaces a newer one. tokenmeter uses the API time of each session to know if its limits are new. Without that time, the percent works as before.
-- The data folder has a new file, `quota-sessions.json`. It holds the API time of at most 500 sessions, with a digest and not the session ID.
+- The data folder has a new file, `quota-sessions.json`. It holds the API time and the used percents of at most 500 sessions, with a digest and not the session ID.
 - Shares and estimates are correct after such a point. The calibration counts the tokens and the percent from the same point. Before, the shares could be too low, by half in one test.
 - For scripts: no field is new. For Gemini, Kimi and Grok, a drop of more than two points gives the `forecast_reason` `reset_between`. Before, it gave `negative`.
 
