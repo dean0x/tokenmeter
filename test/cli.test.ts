@@ -423,10 +423,13 @@ function point(pct: number, resetsAt: number): { usedPercent: number; resetsAt: 
 }
 
 // The record side: the same call that `record` makes, at the fixed clock.
-function recordQuota(w: World, quota: StatuslineQuota, nowMs: number = NOW): void {
+// Each call has a new API response of one session.
+let apiMs = 0;
+function recordQuota(w: World, quota: Omit<StatuslineQuota, "session">, nowMs: number = NOW): void {
   const dir = prepareDataDir(dataDir(w), DEPS);
   assert.ok(dir.ok);
-  const stored = recordStatuslineQuota(dir.value, quota, nowMs, DEPS);
+  apiMs += 1000;
+  const stored = recordStatuslineQuota(dir.value, { ...quota, session: { key: "live", apiMs } }, nowMs, DEPS);
   assert.ok(stored.ok);
 }
 
@@ -1160,7 +1163,7 @@ test("the Claude forecast is worked out again from the latest reading, with no n
 
 test("status reports a Claude week drop and updates the forecast without a new collect", async (t) => {
   const w = makeWorld(t);
-  const quota = (pct: number): StatuslineQuota => ({ five_hour: { reason: "absent" }, week: point(pct, WEEK_RESET) });
+  const quota = (pct: number): Omit<StatuslineQuota, "session"> => ({ five_hour: { reason: "absent" }, week: point(pct, WEEK_RESET) });
   for (const [minutesAgo, pct] of [[180, 98], [120, 99], [20, 100]] as const) {
     recordQuota(w, quota(pct), NOW - minutesAgo * MINUTE_MS);
   }
@@ -1169,9 +1172,14 @@ test("status reports a Claude week drop and updates the forecast without a new c
 
   const claude = (await dataOf(w, "status")).subscriptions[0];
   assert.deepEqual(claude.quota.seven_day, { pct: 36, resets_at: WEEK_RESET, at: NOW });
-  assert.equal(claude.forecast.at, NOW);
-  assert.equal(claude.forecast.at_reset_pct, 63);
-  assert.equal(claude.forecast.runs_out_at, null);
+  assert.equal(claude.forecast, null, "too few samples after the drop");
+
+  const later = NOW + 10 * HOUR_MS;
+  recordQuota(w, quota(46), later);
+  const next = (await dataOf(w, "status", { io: { deps: { ...DEPS, nowMs: () => later } } })).subscriptions[0];
+  assert.equal(next.forecast.at, later);
+  assert.equal(next.forecast.burn_pct_per_h, 1);
+  assert.equal(next.forecast.at_reset_pct, 46 + (WEEK_RESET - later) / HOUR_MS);
 });
 
 test("the forecast of each subscription says the time of the reading that it used", async (t) => {
@@ -5558,6 +5566,14 @@ test("statusline line: no forecast in the first 3 percent of the week", () => {
   assert.equal(renderStatusline({ nowMs: NOW, week, today: null }), "Claude wk 2%");
 });
 
+test("statusline line: after a reset inside the week the forecast counts from it, or is not known yet", () => {
+  const week = (hours: number): QuotaReading => ({
+    known: true, usedPercent: 10, resetsAt: NOW + 3 * DAY_MS, at: NOW, start: { at: NOW - hours * HOUR_MS, usedPercent: 0 },
+  });
+  assert.equal(renderStatusline({ nowMs: NOW, week: week(2), today: AGE_3M }), "Claude wk 10% | forecast not known yet | today 2.7k, 3m ago");
+  assert.equal(renderStatusline({ nowMs: NOW, week: week(8), today: null }), "Claude wk 10% | 100% by reset, runs out in 3d");
+});
+
 test("statusline line: a window with a reason code shows unknown, whatever the reason", () => {
   const reasons = ["missing", "unsafe", "too_large", "bad_shape", "out_of_range", "stale", "absent", "bad_percent", "bad_reset"] as const;
   for (const reason of reasons) {
@@ -5651,7 +5667,7 @@ function fullStatusline(weekPct: number, weekResetSeconds: number, fiveResetSeco
     workspace: { current_dir: `/w/${CANARY}`, project_dir: `/p/${CANARY}` },
     version: `1.${CANARY}`,
     output_style: { name: `style ${CANARY}` },
-    cost: { total_cost_usd: 1.25, note: CANARY },
+    cost: { total_cost_usd: 1.25, total_api_duration_ms: (apiMs += 1000), note: CANARY },
     rate_limits: {
       plan_label: CANARY,
       five_hour: { used_percentage: 10, resets_at: fiveResetSeconds, note: CANARY },
@@ -5718,6 +5734,16 @@ test("statusline: one line and one newline, the output is ended, and the week an
   const printed = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   assert.equal(printed.text, "Claude wk 40% | 70% by reset\n");
   assert.equal(printed.ended, true);
+});
+
+test("statusline: a reset inside the week starts the forecast again", async (t) => {
+  const w = makeWorld(t);
+  await statuslineWith(w, fullStatusline(80, WEEK_RESET_SECONDS), NOW - 12 * HOUR_MS);
+  await statuslineWith(w, fullStatusline(80, WEEK_RESET_SECONDS), NOW - 11 * HOUR_MS);
+  const dropped = await statuslineWith(w, fullStatusline(0, WEEK_RESET_SECONDS), NOW - 10 * HOUR_MS);
+  assert.equal(dropped.text, "Claude wk 0% | forecast not known yet\n");
+  const printed = await statuslineWith(w, fullStatusline(20, WEEK_RESET_SECONDS));
+  assert.equal(printed.text, "Claude wk 20% | 164% by reset, runs out in 40h\n");
 });
 
 test("statusline: the rate limits are stored exactly as record stores them", async (t) => {
@@ -5826,7 +5852,7 @@ test("statusline: it does not collect, even when sources sit in the default root
   assert.equal(printed.text, "Claude wk 40% | 70% by reset\n");
   const names = readdirSync(dataDir(w));
   assert.ok(names.length > 0);
-  assert.ok(names.every((name) => name === QUOTA_LATEST_FILE || /^quota-\d{4}-\d{2}\.jsonl$/.test(name)), names.join(","));
+  assert.ok(names.every((name) => name === QUOTA_LATEST_FILE || name === "quota-sessions.json" || /^quota-\d{4}-\d{2}\.jsonl$/.test(name)), names.join(","));
 });
 
 test("statusline: input that is not JSON, empty or over 64 KiB still gives one line", async (t) => {
@@ -5991,6 +6017,7 @@ test("TP-54: statusline stays Claude only with every task provider in status", a
   const status = await cli(w, ["status"]);
   assert.equal(status.code, 0);
   assert.equal(status.env.data.provider_estimates.length, 10);
+  await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   const { text } = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   assert.match(text, /^Claude wk 40%/);
   assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);

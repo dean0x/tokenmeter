@@ -38,7 +38,7 @@ import {
   weekPeriod,
 } from "./periods.ts";
 import { familyCost, flatTotals, tokensFromColumns } from "./prices.ts";
-import { type QuotaSample, pickLatestSample, readObservations, readQuotaSamples } from "./quota.ts";
+import { type QuotaSample, countsFromReset, pickLatestSample, readObservations, readQuotaSamples, withStart } from "./quota.ts";
 import type { QuotaWindow } from "./sources.ts";
 import {
   DAY_MS,
@@ -53,6 +53,7 @@ import {
   parseBucketKey,
   slotOf,
 } from "./store.ts";
+import { type LimitReading, MIN_SPAN_FRACTION, splitAtResets } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -107,6 +108,8 @@ export interface ForecastPoint {
   readonly usedPercent: number;
   readonly resetsAt: number;
   readonly at: number;
+  // The first reading after a reset inside the window. Absent: count from the window start.
+  readonly start?: LimitReading;
 }
 
 export interface Forecast {
@@ -156,8 +159,6 @@ export interface AnalysisInput {
 // Constants (section 4)
 // ---------------------------------------------------------------------------
 
-// No burn in the first 3 percent of the week.
-const BURN_FREE_FRACTION = 0.03;
 // Two reset times this close are the same reset period.
 export { RESET_TOLERANCE_MS } from "./core.ts";
 
@@ -325,12 +326,15 @@ function modelUsage(name: string, family: FamilyAcc, subscriptions: Record<Provi
 // Forecast
 // ---------------------------------------------------------------------------
 
-// Burn is percent per hour from the window start to the sample.
-// No burn in the first 3 percent of the window.
+// Burn is percent per hour from the start of the count to the sample. The start is the
+// window start, or the first reading after a reset inside the window.
+// No burn while the count is shorter than 3 percent of the window.
 export function forecastFrom(point: ForecastPoint, windowMs = WEEK_MS): Forecast | null {
-  const elapsedMs = point.at - (point.resetsAt - windowMs);
-  if (!(elapsedMs >= BURN_FREE_FRACTION * windowMs)) return null;
-  return projectForecast(point, point.usedPercent / (elapsedMs / HOUR_MS), "latest sample");
+  const start = point.start ?? { at: point.resetsAt - windowMs, usedPercent: 0 };
+  const elapsedMs = point.at - start.at;
+  if (!(elapsedMs >= MIN_SPAN_FRACTION * windowMs)) return null;
+  const used = Math.max(0, point.usedPercent - start.usedPercent);
+  return projectForecast(point, used / (elapsedMs / HOUR_MS), "latest sample");
 }
 
 export function projectForecast(point: ForecastPoint, burn: number, basis: Forecast["basis"]): Forecast {
@@ -447,7 +451,7 @@ interface Level {
 }
 
 // Codex uses the first sample of each percent. A restamped copy does not move it.
-function codexLevels(samples: readonly QuotaSample[]): Level[] {
+function codexLevels(samples: readonly LimitReading[]): Level[] {
   const firstAt = new Map<number, number>();
   for (const sample of samples) {
     const seen = firstAt.get(sample.usedPercent);
@@ -457,7 +461,7 @@ function codexLevels(samples: readonly QuotaSample[]): Level[] {
 }
 
 // Claude keeps only new highs in time order. The higher percent wins a time tie.
-function claudeLevels(samples: readonly QuotaSample[]): Level[] {
+function claudeLevels(samples: readonly LimitReading[]): Level[] {
   let high = -Infinity;
   return samples.map(({ usedPercent, at }) => ({ percent: usedPercent, at }))
     .sort((a, b) => a.at - b.at || b.percent - a.percent)
@@ -510,25 +514,39 @@ interface CalibrationInput {
   readonly collectState: CollectState;
 }
 
+// The samples of the week in time order, in one part for each reset. Only the samples up to
+// the latest one count. For Codex, that is the highest percent: a later, lower one is a
+// copy, or comes after a reset that the use did not pass yet.
+function partsOf({ inPeriod, latest }: CalibrationInput): readonly (readonly QuotaSample[])[] {
+  if (latest === null) return [];
+  const samples = inPeriod.filter((s) => s.at <= latest.at).sort((a, b) => a.at - b.at || a.usedPercent - b.usedPercent);
+  return countsFromReset(latest) ? splitAtResets(samples) : [samples];
+}
+
 // The interval method from two intervals on: the median, with a confidence from
 // the count and the spread. Else the day-one rough value: the weighted tokens
 // from the week start to the latest sample, divided by its percent. It needs
 // 5 percent, a finished scan (no backlog), and a latest percent at the week high.
+//
+// After a reset inside the week, no interval crosses it. The rough value then takes the
+// tokens and the points from the first sample after it.
 function calibrate(input: CalibrationInput): Calibration {
   const order = sampleOrder[input.provider];
-  let levels: Level[];
+  let levelsOf: (readings: readonly LimitReading[]) => Level[];
   switch (order) {
     case "latest":
-      levels = claudeLevels(input.inPeriod);
+      levelsOf = claudeLevels;
       break;
     case "highest":
-      levels = codexLevels(input.inPeriod);
+      levelsOf = codexLevels;
       break;
     default:
       order satisfies never;
       return NOT_READY;
   }
-  const values = intervalValues(levels, input.sums);
+  const parts = partsOf(input);
+  const levels = parts.map(levelsOf);
+  const values = levels.flatMap((part) => intervalValues(part, input.sums));
   if (values.length >= MIN_INTERVALS) {
     const sorted = [...values].sort((a, b) => a - b);
     const median = percentile(sorted, MEDIAN);
@@ -536,11 +554,13 @@ function calibrate(input: CalibrationInput): Calibration {
     return ready(median, confidenceOf(sorted.length, spread), sorted.length);
   }
   const { latest, week, sums, collectState } = input;
-  if (latest === null || collectState !== "ok" || latest.usedPercent < MIN_ROUGH_PERCENT) return NOT_READY;
-  const high = levels.at(-1);
+  const first = parts.length > 1 ? parts.at(-1)?.[0] : undefined;
+  const { at: fromMs, usedPercent: fromPercent } = first ?? { at: week.start, usedPercent: 0 };
+  if (latest === null || collectState !== "ok" || latest.usedPercent - fromPercent < MIN_ROUGH_PERCENT) return NOT_READY;
+  const high = levels.at(-1)?.at(-1);
   if (high !== undefined && latest.usedPercent < high.percent) return NOT_READY;
-  const tokens = weightedBetween(sums, slotOf(week.start), slotOf(latest.at));
-  return tokens > 0 ? ready(tokens / latest.usedPercent, "rough", values.length) : NOT_READY;
+  const tokens = weightedBetween(sums, slotOf(fromMs), slotOf(latest.at));
+  return tokens > 0 ? ready(tokens / (latest.usedPercent - fromPercent), "rough", values.length) : NOT_READY;
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +648,7 @@ export function analyze(input: AnalysisInput): Analysis {
         five_hour: lastSeenOrNull(pickLatestSample(samples, provider, "five_hour", nowMs), observations),
         week: lastSeenOrNull(pickLatestSample(samples, provider, "week", nowMs), observations),
       },
-      forecast: latest === null ? null : forecastFrom(lastSeen(latest, observations)),
+      forecast: latest === null ? null : forecastFrom(withStart(lastSeen(latest, observations), samples)),
       calibration,
     };
   });

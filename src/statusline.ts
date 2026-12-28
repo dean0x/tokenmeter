@@ -8,7 +8,8 @@
 //   Claude wk 80% | 140% by reset, runs out in 24h | today 2.7k, 3m ago
 //
 // The week percent and the forecast come from quota-latest.json. The forecast is
-// arithmetic on that reading. Today's tokens (weighted) and the age come from the
+// arithmetic on that reading. After a reset inside the week it counts from that reset,
+// and the line says so while it is not known yet. Today's tokens (weighted) and the age come from the
 // status snapshot that collect wrote. With no snapshot, the line has the quota and
 // the forecast only. A window with a reason code shows "?".
 //
@@ -27,6 +28,7 @@ import { readSnapshot } from "./status.ts";
 import { DAY_MS } from "./store.ts";
 
 export const NO_DATA_LINE = "tokenmeter: no data";
+const FORECAST_NOT_KNOWN = "forecast not known yet";
 
 // A hard bound on the line. The longest line that the parts make is 79.
 const LINE_MAX_CHARS = 80;
@@ -84,8 +86,8 @@ export function tokensText(count: number): string {
 }
 
 function forecastText(week: Extract<QuotaReading, { known: true }>, nowMs: number): string | null {
-  const forecast = forecastFrom({ usedPercent: week.usedPercent, resetsAt: week.resetsAt, at: week.at });
-  if (forecast === null) return null;
+  const forecast = forecastFrom(week);
+  if (forecast === null) return week.start === undefined ? null : FORECAST_NOT_KNOWN;
   const byReset = `${percentText(forecast.atResetPct)} by reset`;
   return forecast.runsOutAt === null ? byReset : `${byReset}, runs out in ${spanText(forecast.runsOutAt - nowMs)}`;
 }

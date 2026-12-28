@@ -383,10 +383,32 @@ test("TP-38: the delta gives burn, percent at reset and the run-out time", (t) =
   });
 });
 
-test("a percent decrease in one reset period gives no delta forecast", (t) => {
+test("a decrease of one or two points in one reset period gives no delta forecast and is no reset", (t) => {
   const sample = forecastWorld(t);
   sample(0, 20);
-  assert.partialDeepStrictEqual(sample(10, 15), { forecast: null, forecast_reason: "negative" });
+  assert.partialDeepStrictEqual(sample(10, 18), { forecast: null, forecast_reason: "negative" });
+  assert.partialDeepStrictEqual(sample(20, 23)?.forecast, { burn_pct_per_h: 30 });
+});
+
+test("a drop before the reset time starts the delta forecast again", (t) => {
+  const sample = forecastWorld(t);
+  sample(0, 10);
+  sample(10, 84);
+  // The older point at 10 percent would give a rate that mixes both sides of the drop.
+  assert.partialDeepStrictEqual(sample(15, 20), { forecast: null, forecast_reason: "reset_between" });
+  assert.partialDeepStrictEqual(sample(20, 22), { forecast: null, forecast_reason: "reset_between" });
+  assert.partialDeepStrictEqual(sample(25, 25)?.forecast, { burn_pct_per_h: 30, basis: "two samples" });
+  // A second drop in the same window.
+  assert.partialDeepStrictEqual(sample(30, 1), { forecast: null, forecast_reason: "reset_between" });
+  assert.partialDeepStrictEqual(sample(40, 6)?.forecast, { burn_pct_per_h: 30 });
+});
+
+test("a drop in small steps starts the delta forecast again", (t) => {
+  const sample = forecastWorld(t);
+  sample(0, 10);
+  sample(10, 20);
+  assert.partialDeepStrictEqual(sample(12, 18.5)?.forecast, { basis: "two samples" });
+  assert.partialDeepStrictEqual(sample(14, 17), { forecast: null, forecast_reason: "reset_between" });
 });
 
 test("equal percent samples give a zero-burn forecast", (t) => {

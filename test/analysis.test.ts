@@ -111,7 +111,12 @@ function sample(
   resetsAt = RESET,
   window: QuotaSample["window"] = "week",
 ): QuotaSample {
-  return { provider, window, at, usedPercent, resetsAt };
+  return { provider, window, at, usedPercent, resetsAt, fresh: true };
+}
+
+// A repeat of an idle session, or a copy in a Codex log.
+function notFresh({ fresh: _, ...rest }: QuotaSample): QuotaSample {
+  return rest;
 }
 
 function run(over: Partial<AnalysisInput>): Analysis {
@@ -546,11 +551,46 @@ test("the Claude forecast uses the later lower sample of the open week", () => {
     sample("claude", START + 80 * HOUR_MS, 100),
     lower,
   ];
-  const forecast = sub(run({ samples }), "claude").forecast;
+  assert.equal(sub(run({ samples }), "claude").forecast, null, "too few samples after the reset");
+  const later = sample("claude", START + 94 * HOUR_MS, 46);
+  const forecast = sub(run({ samples: [...samples, later] }), "claude").forecast;
   assert.ok(forecast !== null);
-  assert.equal(forecast.at, lower.at);
-  near(forecast.burnPctPerHour, 36 / (84 + 1000 / HOUR_MS));
-  assert.equal(forecast.runsOutAt, null);
+  assert.equal(forecast.at, later.at);
+  near(forecast.burnPctPerHour, 1);
+  near(forecast.atResetPct, 46 + 74);
+  assert.equal(forecast.runsOutAt, later.at + 54 * HOUR_MS);
+});
+
+test("a forecast after a reset counts the time and the use since the reset", () => {
+  // 98 percent on day 3, a reset to 0, then 88 percent in 78 hours: about 27 percent a day.
+  const drop = START + 73 * HOUR_MS;
+  const samples = [
+    sample("claude", START + 24 * HOUR_MS, 40),
+    sample("claude", drop - HOUR_MS, 98),
+    sample("claude", drop, 0),
+    sample("claude", drop + 30 * HOUR_MS, 34),
+    sample("claude", drop + 78 * HOUR_MS, 88),
+  ];
+  const forecast = sub(run({ nowMs: drop + 78 * HOUR_MS, samples }), "claude").forecast;
+  assert.ok(forecast !== null);
+  near(forecast.burnPctPerHour, 88 / 78);
+  assert.ok(forecast.runsOutAt !== null && forecast.runsOutAt < RESET, "the week ends before its reset");
+});
+
+test("a normal reset at its time counts from the new window start", () => {
+  const samples = [sample("claude", START - HOUR_MS, 90, START), sample("claude", START + 24 * HOUR_MS, 24)];
+  near(sub(run({ samples }), "claude").forecast?.burnPctPerHour ?? Number.NaN, 1);
+});
+
+test("the forecast after a reset starts after 3 percent of the window", () => {
+  const start = { at: START + 48 * HOUR_MS, usedPercent: 2 };
+  const edge = 18_144_000; // 3 percent of 7 days
+  const point = { usedPercent: 12, resetsAt: RESET, start };
+  assert.equal(forecastFrom({ ...point, at: start.at + edge - 1 }), null);
+  near(forecastFrom({ ...point, at: start.at + edge })?.burnPctPerHour ?? Number.NaN, 10 / 5.04);
+  const lower = forecastFrom({ ...point, usedPercent: 1, at: start.at + edge });
+  assert.equal(lower?.burnPctPerHour, 0, "a point of noise gives no negative burn");
+  assert.equal(lower?.runsOutAt, null);
 });
 
 test("the Codex forecast ignores a restamped older percent", () => {
@@ -754,7 +794,7 @@ test("Codex intervals ignore a restamped older percent and repeats of a percent"
     sample("codex", START + 50 * HOUR_MS, 5),
     sample("codex", START + 60 * HOUR_MS, 15),
     sample("codex", START + 70 * HOUR_MS, 25),
-  ];
+  ].map(notFresh);
   const analysis = run({ rows: STEADY("codex"), samples: [...base, ...noise] });
   const calibration = readyOf(sub(analysis, "codex").calibration);
   near(calibration.perPctWeighted, 5000);
@@ -763,7 +803,7 @@ test("Codex intervals ignore a restamped older percent and repeats of a percent"
 
 test("Claude calibration gives the same intervals with or without a stale drop and its recovery", () => {
   const clean = chain("claude", START + 60 * HOUR_MS, 50, [[4, 10], [4, 10]]);
-  const stale = sample("claude", START + 64.5 * HOUR_MS, 20);
+  const stale = notFresh(sample("claude", START + 64.5 * HOUR_MS, 20));
   const recovery = sample("claude", START + 64.8 * HOUR_MS, 60);
   const expected = claudeCalibration({ samples: clean });
 
@@ -772,17 +812,73 @@ test("Claude calibration gives the same intervals with or without a stale drop a
 });
 
 test("Claude calibration ignores rises below a high that did not end an interval", () => {
-  const samples = chain("claude", START + 60 * HOUR_MS, 50, [[0.5, 15], [3.5, -5], [2, 10], [4, 10]]);
+  const samples = chain("claude", START + 60 * HOUR_MS, 50, [[0.5, 15], [3.5, -5], [2, 10], [4, 10]]).map(notFresh);
   const calibration = readyOf(claudeCalibration({ samples }));
 
   assert.equal(calibration.perPctWeighted, 1400);
   assert.equal(calibration.intervals, 2);
 });
 
-test("Claude calibration counts no intervals from rises that stay below the high after a drop", () => {
+test("Claude calibration counts the intervals after a reset inside the week", () => {
   const samples = chain("claude", START + 72 * HOUR_MS, 100, [[4, -64], [4, 4], [4, 5], [4, 5]]);
+  const calibration = readyOf(claudeCalibration({ samples }));
 
-  assert.equal(claudeCalibration({ samples }).ready, false);
+  assert.equal(calibration.intervals, 2);
+  near(calibration.perPctWeighted, (32_000 / 9 + 16_000 / 5) / 2);
+});
+
+// One point for each hour of STEADY is 4000 weighted tokens for 1 percent.
+function hourly(provider: Provider, pairs: readonly (readonly [hours: number, percent: number])[]): QuotaSample[] {
+  return pairs.map(([hours, percent]) => sample(provider, START + hours * HOUR_MS, percent));
+}
+
+test("the rough calibration after a reset takes the tokens and the percent from the reset", () => {
+  for (const provider of ["claude", "codex"] as const) {
+    for (const samples of [
+      hourly(provider, [[30, 30], [31, 0], [32, 1], [33, 2], [34, 3], [71, 40]]),
+      hourly(provider, [[30, 30], [32, 3], [33, 4], [34, 5], [35, 6], [70, 41]]),
+    ]) {
+      const { calibration } = sub(run({ rows: STEADY(provider), samples }), provider);
+      near(readyOf(calibration).perPctWeighted, 4000);
+      assert.equal(readyOf(calibration).confidence, "rough");
+    }
+  }
+});
+
+test("the rough calibration after a reset needs 5 points since the reset, not the old percent", () => {
+  assert.equal(claudeCalibration({ samples: hourly("claude", [[60, 60], [61, 3], [65, 7]]) }).ready, false);
+  near(readyOf(claudeCalibration({ samples: hourly("claude", [[60, 60], [61, 3], [66, 8]]) })).perPctWeighted, 4000);
+});
+
+test("a Codex calibration does not mix the use before and after a reset", () => {
+  const samples = hourly("codex", [[8, 8], [60, 60], [71, 10], [75, 14], [91, 30]]);
+  near(readyOf(sub(run({ rows: STEADY("codex"), samples }), "codex").calibration).perPctWeighted, 4000);
+});
+
+test("lower Claude readings that are not fresh change neither the forecast nor the calibration", () => {
+  const samples = hourly("claude", [[10, 10], [20, 20], [30, 30], [60, 60]]);
+  const old = hourly("claude", [[40, 12], [41, 13], [42, 14], [43, 15]]).map(notFresh);
+  const of = (all: readonly QuotaSample[]): unknown => {
+    const { forecast, calibration } = sub(run({ rows: STEADY("claude"), samples: all }), "claude");
+    return { forecast, calibration };
+  };
+  assert.deepEqual(of([...samples, ...old]), of(samples));
+});
+
+test("a Codex log percent after a reset counts from the week start, as it can be a copy", () => {
+  const samples = [...hourly("codex", [[60, 60], [71, 10]]), notFresh(sample("codex", START + 75 * HOUR_MS, 80))];
+  near(sub(run({ samples }), "codex").forecast?.burnPctPerHour ?? Number.NaN, 80 / 75);
+});
+
+test("no calibration interval crosses a reset or starts at an old reading", () => {
+  const old = notFresh(sample("claude", START + 21.5 * HOUR_MS, 19));
+  const samples = hourly("claude", [
+    [10, 10], [20, 20], [21, 0], [22, 1], [23, 2], [24, 3], [31, 10], [46, 25],
+    [47, 0], [48, 1], [49, 2], [57, 10], [77, 30],
+  ]);
+  const calibration = readyOf(claudeCalibration({ samples: [...samples, old] }));
+  near(calibration.perPctWeighted, 4000);
+  assert.equal(calibration.intervals, 5);
 });
 
 test("Claude calibration does not use the rough value while the latest percent is below the high", () => {
@@ -795,7 +891,7 @@ test("Claude calibration does not use the rough value while the latest percent i
 });
 
 test("Claude calibration can use the rough value after a drop recovers to the high", () => {
-  const samples = chain("claude", START + 60 * HOUR_MS, 50, [[4, 10], [0.5, -40], [3.5, 40]]);
+  const samples = chain("claude", START + 60 * HOUR_MS, 50, [[4, 10], [0.5, -40], [3.5, 40]]).map(notFresh);
   const calibration = readyOf(claudeCalibration({ samples }));
 
   near(calibration.perPctWeighted, 68 * 4000 / 60);
@@ -1028,6 +1124,7 @@ test("readAnalysis: two Codex passes with the same percent give the latest sampl
 const CLAUDE_QUOTA: StatuslineQuota = {
   five_hour: { reason: "absent" },
   week: { usedPercent: 40, resetsAt: RESET },
+  session: null,
 };
 
 test("the forecast says the time of the reading that it used", () => {

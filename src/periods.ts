@@ -8,13 +8,12 @@
 // period edge that is not on a slot edge gives its slot to the later period, and
 // periods that follow each other never count a slot twice or lose one.
 
-import { type Result, SLOT_MS, err, ok } from "./core.ts";
+import { type Result, SLOT_MS, WEEK_MS, err, ok } from "./core.ts";
 import { ANY_RESET, type QuotaProvider, type QuotaSample, pickLatestSample } from "./quota.ts";
 import { DAY_MS, slotOf } from "./store.ts";
 
-export { FIVE_HOUR_MS } from "./core.ts";
+export { FIVE_HOUR_MS, WEEK_MS } from "./core.ts";
 export const HOUR_MS = 3_600_000;
-export const WEEK_MS = 7 * DAY_MS;
 
 const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60_000;

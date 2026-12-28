@@ -15,9 +15,26 @@ Use `limits` for the source of each window.
 
 The subscription forecast uses the latest usable seven-day reading. `limits` also has a five-hour forecast for Codex, but not for Claude.
 `burn_pct_per_h` is the percent used, divided by the hours from the window start to the sample time.
+A provider can set the used percent back before the reset time. The burn then counts from the first sample after that drop. Earlier samples do not count.
+A drop of one or two points is not a reset.
+
+For Claude, only a new sample can show a reset. A sample is new when the API time of its session went up since the last status line of that session.
+An idle session repeats the limits of its last response, also hours later. Such a repeat does not replace a newer percent. If it is higher and there was no reset, it shows.
+A sample is in doubt in these cases:
+
+- It comes with the first status line of a session, for example after `/clear`.
+- It has no session ID or no API time, or the API time went down.
+- The session showed another percent at the same API time.
+- Its response can be from before the last new sample or the last reset.
+
+A sample in doubt can not show a reset. If it is lower, it replaces the percent only when nothing confirmed that percent for 10 minutes.
+If it is higher and there was a reset, it waits at most 10 minutes. So an old percent can show again for some time, until the next response or the next status line with the last new percent.
+After a reset on another device, the old percent shows until a session on this device gets a response, or until a sample in doubt replaces it.
+
+For Codex, only the app-server shows a drop with the same reset time. The session logs can hold copies of old samples, so tokenmeter keeps their highest percent.
 `runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
 `forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.
-If the sample is in the first 3 percent of the window, the forecast is `null`.
+If the sample is in the first 3 percent of the window, the forecast is `null`. After such a drop, it is `null` until the count covers 3 percent of the window: about 5 hours of a week, or 9 minutes of five hours.
 `runs_out_at` is `null` if the forecast does not reach the limit by the reset.
 
 A token count has five columns: input, cache write (5 minutes), cache write (1 hour), cache read and output.
@@ -195,7 +212,8 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   A value is stale after two refresh intervals: ten minutes, or two hours for Grok.
   `windows` omits expired windows. If the last attempt failed, the list is empty.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
-  The reason is `"negative"` if the used percent falls in the same reset period.
+  The reason is `"reset_between"` after a reset, also if the used percent falls by more than two points before the reset time. The forecast comes back with the second sample after the reset, at least 10 minutes later.
+  The reason is `"negative"` if the used percent falls by one or two points in the same reset period.
 - Devin appears if tokenmeter knows a Devin folder or Devin use. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
   It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
   See [Devin through Subswitch](limits.md#devin-through-subswitch).

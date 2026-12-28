@@ -8,7 +8,7 @@ Use Node 22.0 or newer.
 npm install --global @dean0x/tokenmeter
 ```
 
-To stay on one version, add it to the package name, for example `@dean0x/tokenmeter@0.18.0`.
+To stay on one version, add it to the package name, for example `@dean0x/tokenmeter@0.18.1`.
 The pages use the installed command `tokenmeter`.
 
 ## Install from source
@@ -49,6 +49,9 @@ Claude wk 80% | 140% by reset, runs out in 24h | today 2.7k, 3m ago
 
 - `wk` is the Claude week percent. It shows `?` when the value is unknown or old.
 - `by reset` is the forecast percent at the reset time, at the burn of this week so far.
+  If Claude sets the week back before its reset time, the burn counts from that point.
+- `forecast not known yet` shows for about 5 hours after such a point.
+  The old percent of an idle session does not replace a newer one. For the exceptions, see [the JSON output](json-output.md#what-it-counts).
 - `runs out in` shows only when the week limit runs out before the reset.
 - `today` is the weighted Claude count for today, at the price rule of the last `collect`. The age is the age of that result.
   A count that rounds to 1000 of a unit uses the next unit, for example `1M` instead of `1000k`. The largest text is `>999B`.

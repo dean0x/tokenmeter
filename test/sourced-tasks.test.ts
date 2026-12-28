@@ -219,7 +219,7 @@ test("the total and source queues charge each open item only for its own source"
     label: `done${i}`, tags: {}, match: { folders: [folder] },
     start: "2026-11-03T07:00:00Z", end: "2026-11-03T09:00:00Z",
   })) });
-  const quota = { five_hour: { reason: "absent" }, week: { usedPercent: 10, resetsAt: Date.parse("2026-11-06T12:00:00Z") } } as const;
+  const quota = { five_hour: { reason: "absent" }, week: { usedPercent: 10, resetsAt: Date.parse("2026-11-06T12:00:00Z") }, session: null } as const;
   assert.ok(recordStatuslineQuota(box.dataDir, quota, NOW, DEPS).ok);
   assert.equal((await cli(box, ["collect", "--claude-root", logs])).code, 0);
   const { subscriptions, queue, queue_by_source: [alpha, beta] } = (await cli(box, ["status"])).body.data;

@@ -19,6 +19,7 @@ It also holds the totals of each local day for the last 400 days (`days.json`). 
 These files supply the saved quota data:
 
 - `quota-latest.json` and `quota-YYYY-MM.jsonl` hold Claude and Codex quota values and samples.
+- `quota-sessions.json` shows which Claude limits are new. It holds at most 500 sessions. Each has a part of the SHA-256 digest of the session ID, the API time, the two used percents, and the times of the last change and the last status line.
 - `refresh-state.json` holds the Codex refresh schedule. `codex-version.json` holds the key for a supported Codex executable.
 - `limits-state.json` holds the Gemini, Kimi and Grok attempt results and schedules. `provider-limits.json` holds their last valid windows.
 - `limits-gemini-YYYY-MM.jsonl`, `limits-kimi-YYYY-MM.jsonl` and `limits-grok-YYYY-MM.jsonl` hold limit samples.

@@ -4,6 +4,10 @@ tokenmeter makes tasks from your Claude and Codex sessions on its own. You can a
 A sync that adds data stops the automatic session tasks. See [Tasks from sessions](#tasks-from-sessions).
 
 An estimate needs at least 3 finished tasks and a ready calibration. The calibration uses the Claude week percent from the status line.
+It starts again with each new week. So `estimate` gives no range (`basis: none`) until the Claude week is at 5 percent or more.
+The calibration uses the usable steps before and after a reset inside the week. A usable step is at least 5 points in at least one hour. No step crosses the reset.
+With fewer than two usable steps, the calibration counts the tokens and the percent from the reset. Then `estimate` gives no range until the week percent is 5 points higher than at the reset.
+For Codex, the calibration stays at the use before the reset until the percent passes its old level.
 A repo needs at least 9 finished tasks for its own range. The ranges can be wide.
 
 ## Tasks and tags
@@ -56,6 +60,7 @@ If it has no `project` tag, tokenmeter uses its `repo` tag. If it has both, `pro
 Tag names and values are case-sensitive.
 For synced tasks and `estimate` items, tokenmeter takes the project only from the tags that you send.
 For made tasks, tokenmeter can use the folder name of the main repo as the `repo` tag.
+A session in a folder that is not in a Git repo gets no `repo` tag.
 An item with neither tag uses only the shared candidates.
 
 Choose a short, neutral value. tokenmeter keeps project values in task history, `status.json` and the estimate log.
