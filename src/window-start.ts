@@ -111,9 +111,13 @@ function readingsOf(track: Track): readonly LimitReading[] {
 }
 
 // The track with the lowest cost through all readings. Null: there is no reading.
-function bestTrack(readings: readonly LimitReading[], windowMs: number): Track | null {
-  const newest = readings.at(-1);
+function bestTrack(saved: readonly LimitReading[], windowMs: number): Track | null {
+  const newest = saved.at(-1);
   if (newest === undefined) return null;
+  // A repeat of the reading before it is no change. It must not cost more.
+  const readings = saved.filter(
+    ({ usedPercent }, index) => index === saved.length - 1 || usedPercent !== saved[index - 1]?.usedPercent,
+  );
   const resetCost = RESET_COST * windowMs;
   let tracks: readonly Track[] = [NO_READINGS];
   readings.slice(0, -1).forEach((reading, index) => {
@@ -166,18 +170,18 @@ function isResetProved(peak: LimitReading, since: readonly LimitReading[], windo
   return false;
 }
 
-// The first reading at the last percent, with only noise after it. An idle session can
-// repeat a percent without end, and that must not hide real use.
-function lastChange(readings: readonly LimitReading[], last: LimitReading): LimitReading {
-  const levelStart = readings.findLastIndex(({ usedPercent }) => Math.abs(usedPercent - last.usedPercent) > DROP_NOISE_POINTS) + 1;
-  return readings.slice(levelStart).find(({ usedPercent }) => usedPercent === last.usedPercent) ?? last;
+// The first reading at the last percent since the use was as high as `next`. Idle
+// sessions can repeat their percents in turns without end, and that must not hide real use.
+function firstAtLevel(readings: readonly LimitReading[], last: LimitReading, next: LimitReading): LimitReading {
+  const afterHigh = readings.findLastIndex(({ usedPercent }) => !isDrop(next.usedPercent, usedPercent)) + 1;
+  return readings.slice(afterHigh).find(({ usedPercent }) => usedPercent === last.usedPercent) ?? last;
 }
 
 // True when `next` repeats a percent from before a reset. `readings` are the saved ones
 // of the window in time order.
 export function isOldReading(readings: readonly LimitReading[], next: LimitReading, windowMs: number): boolean {
   const last = readings.at(-1);
-  if (last === undefined || canClimb(lastChange(readings, last), next, windowMs)) return false;
+  if (last === undefined || canClimb(firstAtLevel(readings, last, next), next, windowMs)) return false;
   // The use was never this high, so it is not a repeat.
   if (readings.every(({ usedPercent }) => usedPercent < next.usedPercent)) return false;
   // Go back through the drops up to a proved reset. A drop without a proof can come from an

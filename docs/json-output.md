@@ -17,11 +17,12 @@ The subscription forecast uses the latest usable seven-day reading. `limits` als
 `burn_pct_per_h` is the percent used, divided by the hours from the window start to the sample time.
 A provider can set the used percent back before the reset time. The burn then counts from the first sample after that drop. Earlier samples do not count.
 A drop of one or two points is not a reset. A lower sample that soon goes back to the old percent, for example from an idle session, is not a reset.
-After a reset, a sample that repeats an old, higher percent does not replace the newer one, unless the use can climb that far in the time since the percent last changed.
+After a reset, a sample that repeats an old, higher percent does not replace the newer one, unless the use can climb that far in the time since the newer percent first showed.
 tokenmeter accepts 100 points in 3 percent of the window: about 5 hours of a week. A rise that is faster than this shows some minutes later.
 An old percent can still come back in two cases: before the first small rise after a reset, and when the percent did not change for some hours.
 For Claude, the new percent then shows again after 10 minutes without the old one.
-In rare cases, two idle sessions with old, low percents look like a reset. The true percent then shows again when it rises to a new highest value, or after at most about 5 hours of a week.
+For Codex, only app-server readings give this protection. It can end some hours after the last one, or when the reset time moves by a second.
+In rare cases, idle sessions with old, low percents look like a reset. The true percent then shows again when it rises to a new highest value, or after at most about 5 hours of a week.
 Two resets do not show: one from a used percent of 2 or less, and one with only one sample before the use passes the old percent again.
 `runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
 `forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.

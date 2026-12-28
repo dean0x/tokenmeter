@@ -711,6 +711,30 @@ test("writer: with no reset, idle sessions that change turns do not hide the per
   assert.equal(shown.at(-1), 60);
 });
 
+test("writer: with no reset, three idle sessions in turns hide the percent for at most 5 hours", (t) => {
+  for (const [low, middle, high, every] of [[5, 6, 9, 23], [2, 3, 6, 15], [20, 21, 24, 65]] as const) {
+    const turns = [low, middle, high].flatMap((percent, session) =>
+      Array.from({ length: Math.floor(700 / every) }, (_, index) => [240 + session + index * every, percent] as const));
+    const real = Array.from({ length: 80 }, (_, index) => [243.5 + index * 7, 60] as const);
+    const steps = [[0, low], [1, middle], [3, high], [10, 60], ...turns, ...real].sort(([a = 0], [b = 0]) => a - b) as [number, number][];
+    const shown = weekAfter(makeWorld(t), steps);
+    const back = steps.find(([minutes], index) => minutes > 240 && shown[index] === 60);
+    assert.ok(back !== undefined && back[0] <= 240 + 303, `${low}, ${middle} and ${high}: ${back?.[0]}`);
+  }
+});
+
+test("writer: the line with the last time of a percent does not make a reset for the forecast", (t) => {
+  const w = makeWorld(t);
+  const steps = [
+    [0, 10], [240, 20], [480, 30], [720, 45], [960, 60], [1050, 60], [1065, 20], [1230, 45], [1290, 45],
+    [1425, 10], [1440, 60], [1460, 61], [1500, 62],
+  ] as const;
+  weekAfter(w, steps.map(([minutes, percent]) => [minutes - 1500, percent] as const));
+  const { week } = readLatestQuota(w.dir, NOW, BASE_DEPS);
+  assert.ok(week.known);
+  assert.equal(week.start, undefined);
+});
+
 test("writer: with no reset, the percent comes back after two different lower readings", (t) => {
   assert.equal(weekAfter(makeWorld(t), [[0, 20], [5, 40], [10, 60], [21, 40], [32, 20], [33, 60]]).at(-1), 60);
 });
