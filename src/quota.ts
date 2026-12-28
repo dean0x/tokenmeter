@@ -3,6 +3,9 @@
 //   quota-YYYY-MM.jsonl   one sample per line, in the UTC month of the sample
 //   quota-latest.json     { version, claude: { five_hour, week }, codex?: { five_hour, week } }
 //
+// Before a drop of the Claude percent, the file also gets a line with the time when the
+// old percent was last seen.
+//
 // A sample line is {"p","w","at","pct","reset"}: provider, window, sample time,
 // used percent and reset time, the times in epoch milliseconds. Nothing else
 // from the statusline JSON or from a rollout is stored: only these numbers.
@@ -363,6 +366,21 @@ export function withStart<T extends QuotaSample>(point: T, samples: readonly Quo
   return start === null ? point : { ...point, start };
 }
 
+// The readings that show when the percent of `point` changed. None: the files do not show it.
+function savedReadings(point: QuotaSample, src: CodexSource | undefined, samples: readonly QuotaSample[]): readonly LimitReading[] {
+  // Codex log copies with a reset time some seconds later are no sign of a reset.
+  const own = src === undefined ? samples : samples.filter((s) => s.resetsAt === point.resetsAt);
+  const readings = readingsUpTo(point, own);
+  const { at, usedPercent } = point;
+  const before = readings.at(-2);
+  const isSaved = before?.usedPercent === usedPercent || own.some((s) =>
+    s.provider === point.provider && s.window === point.window && s.at === at && s.usedPercent === usedPercent);
+  if (isSaved) return readings;
+  // A log percent is left out of the file when the file held it before. It changed after
+  // the last saved reading. In other cases, the file is full.
+  return src === "rollouts" && before !== undefined ? [...readings.slice(0, -1), { at: before.at, usedPercent }] : [];
+}
+
 type OldCheck = (window: QuotaWindow, stored: StoredPoint, next: LimitReading & QuotaPoint) => boolean;
 
 // True when `next` repeats a percent from before a reset that `stored` comes after. Only
@@ -374,15 +392,7 @@ function oldCheck(provider: QuotaProvider, dataDir: string, nowMs: number, deps:
   return (window, stored, next) => {
     if (Math.abs(next.resetsAt - stored.resetsAt) > RESET_TOLERANCE_MS || !isDrop(next.usedPercent, stored.usedPercent)) return false;
     samples ??= openWindowSamples(dataDir, nowMs, deps);
-    if (last?.stored !== stored) {
-      const { at, usedPercent } = stored;
-      const readings = readingsUpTo({ provider, window, ...stored }, samples);
-      const isSaved = readings.at(-2)?.usedPercent === usedPercent ||
-        samples.some((s) => s.provider === provider && s.window === window && s.at === at && s.usedPercent === usedPercent);
-      // A full month file does not show when the percent changed, so it proves nothing. A log
-      // percent can be left out of the file, because the file held it before.
-      last = { stored, readings: isSaved || stored.src === "rollouts" ? readings : [] };
-    }
+    if (last?.stored !== stored) last = { stored, readings: savedReadings({ provider, window, ...stored }, stored.src, samples) };
     return isOldReading(last.readings, next, WINDOW_MS[window]);
   };
 }
@@ -642,6 +652,22 @@ function planWindow(
   };
 }
 
+// Before a drop, the month file gets the time when the old percent was last seen. That time
+// tells a reset from an old reading.
+function lastBeforeDrop(
+  old: StoredValue | null, next: QuotaPoint, nowMs: number,
+): (QuotaPoint & { readonly at: number }) | null {
+  if (old === null || isStoredReason(old) || Math.abs(old.resetsAt - next.resetsAt) > RESET_TOLERANCE_MS) return null;
+  const { usedPercent, resetsAt, at } = old;
+  if (at >= nowMs || !checkQuotaPoint(usedPercent, resetsAt, at).ok) return null;
+  return isDrop(usedPercent, next.usedPercent) ? { usedPercent, resetsAt, at } : null;
+}
+
+function isSavedSample(dataDir: string, sample: QuotaSample, nowMs: number, deps: FsDeps): boolean {
+  const line = sampleLine(sample);
+  return readQuotaSamples(dataDir, [monthOf(sample.at)], nowMs, deps).some((saved) => sampleLine(saved) === line);
+}
+
 const PASSING_ERRORS: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EIO", "EMFILE", "ENFILE", "EAGAIN", "EINTR"]);
 
 // True for a short write, a full disk and the like. A file that is not safe or not
@@ -667,6 +693,10 @@ export function recordStatuslineQuota(
     for (const window of QUOTA_WINDOWS) {
       const plan = planWindow(quota[window], before[window], nowMs, (point, next) => isOld(window, point, next));
       next[window] = plan.next;
+      const last = plan.sample === null ? null : lastBeforeDrop(before[window], plan.sample, nowMs);
+      if (last !== null && !isSavedSample(dataDir, { provider: "claude", window, ...last }, nowMs, deps)) {
+        fresh.push({ provider: "claude", window, ...last });
+      }
       if (plan.sample !== null) fresh.push({ provider: "claude", window, at: nowMs, ...plan.sample });
       if (plan.write) write = true;
     }

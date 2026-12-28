@@ -693,6 +693,33 @@ test("writer: with no reset, the percent comes back at once after the lower read
   assert.deepEqual(weekAfter(makeWorld(t), [[0, 40], [5, 41], [10, 60], [21, 40], [21.5, 41], [22, 60]]).at(-1), 60, "two sessions");
 });
 
+// One reading of `percent` every five minutes.
+function every5(from: number, to: number, percent: number): readonly (readonly [number, number])[] {
+  return Array.from({ length: Math.floor((to - from) / 5) + 1 }, (_, index) => [from + index * 5, percent] as const);
+}
+
+test("writer: with no reset, the time that the percent stood does not make idle sessions a proof", (t) => {
+  const w = makeWorld(t);
+  assert.equal(weekAfter(w, [[0, 40], [5, 41], ...every5(10, 200, 60), [211, 40], [211.5, 41], [212, 60]]).at(-1), 60);
+  const saved = readQuotaSamples(w.dir, ["2026-11"], NOW + DAY_MS, BASE_DEPS).filter((s) => s.usedPercent === 60);
+  assert.deepEqual(saved.map((s) => (s.at - NOW) / MINUTE_MS), [10, 200, 212], "the last time before the drop is saved");
+});
+
+test("writer: with no reset, idle sessions that change turns do not hide the percent for more than some hours", (t) => {
+  const turns = Array.from({ length: 40 }, (_, index) => [240 + index * 11, 40 + (index % 2)] as const);
+  const shown = weekAfter(makeWorld(t), [[0, 40], [5, 41], [10, 60], ...turns, [680, 60]]);
+  assert.equal(shown.at(-1), 60);
+});
+
+test("writer: with no reset, the percent comes back after two different lower readings", (t) => {
+  assert.equal(weekAfter(makeWorld(t), [[0, 20], [5, 40], [10, 60], [21, 40], [32, 20], [33, 60]]).at(-1), 60);
+});
+
+test("writer: after a reset, an old percent does not come back after a stray lower reading", (t) => {
+  const steps = [[0, 90], [11, 0], [12, 1], [40, 3], [60, 9], [90, 16], [110, 20], [121, 4], [122, 88], [123, 20], [124, 89]] as const;
+  assert.deepEqual(weekAfter(makeWorld(t), steps).slice(-4), [4, 4, 20, 20]);
+});
+
 test("writer: after a reset, the repeats of an idle session do not hide the real use", (t) => {
   const real = new Map([[30.5, 5], [60.5, 9], [120.5, 15], [300.5, 40], [600.5, 70], [900.5, 89]]);
   const repeats = Array.from({ length: 180 }, (_, index) => [15 + index * 5, 1] as const);
@@ -1617,6 +1644,29 @@ test("codex latest: after a reset, an old percent of a log copy does not replace
   assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [held]);
   must(storeCodexQuota(w.dir, [point(32, 2)], deps));
   assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [{ ...point(32, 2), src: "rollouts" }]);
+});
+
+test("codex latest: after a reset, log percents that the file held before do not hide the later use", (t) => {
+  const w = makeWorld(t);
+  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + 4 * HOUR_MS };
+  const point = (minutes: number, usedPercent: number) =>
+    ({ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false }) as const;
+  must(storeCodexQuota(w.dir, Array.from({ length: 80 }, (_, index) => point(index - 100, index + 1)), deps));
+  for (const reading of [point(0, 80), point(20, 0), point(30, 1)]) must(storeAppServerReading(w.dir, [reading], deps));
+  const shown = [32, 42, 52, 62, 72, 82, 92, 102].map((minutes) => [minutes, 2] as const);
+  for (const [minutes, percent] of [...shown, [103, 6], [106, 7], [113, 10], [130, 14], [150, 17]] as const) {
+    must(storeCodexQuota(w.dir, [point(minutes, percent), point(minutes + 0.1, 80)], deps));
+    assert.deepEqual(readCodexLatest(w.dir, NOW + 4 * HOUR_MS, BASE_DEPS).map((p) => p.usedPercent), [percent], `minute ${minutes}`);
+  }
+});
+
+test("codex latest: with only log samples, a copy with a moved reset time does not hide the use", (t) => {
+  const w = makeWorld(t);
+  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + 4 * HOUR_MS };
+  for (const [minutes, usedPercent, moved] of [[0, 60, 0], [60, 80, 0], [100, 10, 1000], [101, 11, 1000], [102, 80, 1000]] as const) {
+    must(storeCodexQuota(w.dir, [{ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS + moved, reached: false }], deps));
+  }
+  assert.equal(readCodexLatest(w.dir, NOW + 2 * HOUR_MS, BASE_DEPS)[0]?.usedPercent, 80);
 });
 
 test("codex: an app-server reading that comes back after a drop is a new line, a plain repeat is not", (t) => {

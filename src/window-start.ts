@@ -156,32 +156,41 @@ function canClimb(from: LimitReading, to: LimitReading, windowMs: number): boole
 // time since the peak is an old one. The next small rise proves the reset: idle sessions
 // repeat their percents at once or with wide steps.
 function isResetProved(peak: LimitReading, since: readonly LimitReading[], windowMs: number): boolean {
-  const [first] = since;
-  if (first === undefined || !canClimb({ at: peak.at, usedPercent: 0 }, first, windowMs)) return false;
-  return since.some((reading, index) => {
-    const previous = since[index - 1] ?? reading;
+  let previous: LimitReading = { at: peak.at, usedPercent: 0 };
+  for (const [index, reading] of since.entries()) {
+    if (!canClimb(previous, reading, windowMs)) return false;
     const rise = reading.usedPercent - previous.usedPercent;
-    return rise > 0 && rise <= DROP_NOISE_POINTS && reading.at - previous.at >= MIN_RISE_MS;
-  });
+    if (index > 0 && rise > 0 && rise <= DROP_NOISE_POINTS && reading.at - previous.at >= MIN_RISE_MS) return true;
+    previous = reading;
+  }
+  return false;
 }
 
-// True when `next` repeats a percent from before a drop. `readings` are the saved ones
+// The first reading at the last percent, with only noise after it. An idle session can
+// repeat a percent without end, and that must not hide real use.
+function lastChange(readings: readonly LimitReading[], last: LimitReading): LimitReading {
+  const levelStart = readings.findLastIndex(({ usedPercent }) => Math.abs(usedPercent - last.usedPercent) > DROP_NOISE_POINTS) + 1;
+  return readings.slice(levelStart).find(({ usedPercent }) => usedPercent === last.usedPercent) ?? last;
+}
+
+// True when `next` repeats a percent from before a reset. `readings` are the saved ones
 // of the window in time order.
 export function isOldReading(readings: readonly LimitReading[], next: LimitReading, windowMs: number): boolean {
   const last = readings.at(-1);
-  if (last === undefined) return false;
-  // The time counts from the last change. An idle session can repeat the last percent
-  // without end, and that must not hide real use.
-  const changed = readings[readings.findLastIndex(({ usedPercent }) => usedPercent !== last.usedPercent) + 1] ?? last;
-  if (canClimb(changed, next, windowMs)) return false;
+  if (last === undefined || canClimb(lastChange(readings, last), next, windowMs)) return false;
   // The use was never this high, so it is not a repeat.
   if (readings.every(({ usedPercent }) => usedPercent < next.usedPercent)) return false;
-  const afterDrop = readings.findLastIndex(
-    ({ usedPercent }, index) => index > 0 && isDrop((readings[index - 1] ?? last).usedPercent, usedPercent),
-  );
-  const peak = readings[afterDrop - 1];
-  if (peak === undefined) return false;
-  // Without a proof, the lower percent can be the old one. Then the use goes on from the peak.
-  const goesOn = !isDrop(peak.usedPercent, next.usedPercent) && canClimb(peak, next, windowMs);
-  return !goesOn || isResetProved(peak, readings.slice(afterDrop), windowMs);
+  // Go back through the drops up to a proved reset. A drop without a proof can come from an
+  // idle session. Then the use can go on from the peak before it.
+  let end = readings.length;
+  for (let index = readings.length - 1; index > 0; index -= 1) {
+    const peak = readings[index - 1];
+    const first = readings[index];
+    if (peak === undefined || first === undefined || !isDrop(peak.usedPercent, first.usedPercent)) continue;
+    if (isResetProved(peak, readings.slice(index, end), windowMs)) return true;
+    if (!isDrop(peak.usedPercent, next.usedPercent) && canClimb(peak, next, windowMs)) return false;
+    end = index;
+  }
+  // With no drop at all, `next` can not be from before one.
+  return end < readings.length;
 }

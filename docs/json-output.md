@@ -21,6 +21,7 @@ After a reset, a sample that repeats an old, higher percent does not replace the
 tokenmeter accepts 100 points in 3 percent of the window: about 5 hours of a week. A rise that is faster than this shows some minutes later.
 An old percent can still come back in two cases: before the first small rise after a reset, and when the percent did not change for some hours.
 For Claude, the new percent then shows again after 10 minutes without the old one.
+In rare cases, two idle sessions with old, low percents look like a reset. The true percent then shows again when it rises to a new highest value, or after at most about 5 hours of a week.
 Two resets do not show: one from a used percent of 2 or less, and one with only one sample before the use passes the old percent again.
 `runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
 `forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.
