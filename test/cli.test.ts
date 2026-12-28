@@ -5852,7 +5852,7 @@ test("statusline: it does not collect, even when sources sit in the default root
   assert.equal(printed.text, "Claude wk 40% | 70% by reset\n");
   const names = readdirSync(dataDir(w));
   assert.ok(names.length > 0);
-  assert.ok(names.every((name) => name === QUOTA_LATEST_FILE || /^quota-\d{4}-\d{2}\.jsonl$/.test(name)), names.join(","));
+  assert.ok(names.every((name) => name === QUOTA_LATEST_FILE || name === "quota-sessions.json" || /^quota-\d{4}-\d{2}\.jsonl$/.test(name)), names.join(","));
 });
 
 test("statusline: input that is not JSON, empty or over 64 KiB still gives one line", async (t) => {
@@ -6017,6 +6017,7 @@ test("TP-54: statusline stays Claude only with every task provider in status", a
   const status = await cli(w, ["status"]);
   assert.equal(status.code, 0);
   assert.equal(status.env.data.provider_estimates.length, 10);
+  await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   const { text } = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   assert.match(text, /^Claude wk 40%/);
   assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);
