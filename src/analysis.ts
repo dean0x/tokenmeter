@@ -521,12 +521,13 @@ interface WeekCount {
   readonly parts: readonly (readonly LimitReading[])[];
 }
 
-// The samples up to the latest one show the resets. With no reset, all samples count.
+// Only the samples up to the latest one count. For Codex, that is the highest percent: a
+// later, lower one is a copy, or comes after a reset that the use did not pass yet.
 function countOf({ inPeriod, latest }: CalibrationInput): WeekCount {
   const readings = latest === null ? [] : inPeriod.filter((s) => s.at <= latest.at)
     .sort((a, b) => a.at - b.at || a.usedPercent - b.usedPercent);
   const start = startAfterReset(readings, WEEK_MS);
-  return { start, parts: start === null ? [inPeriod] : splitAtResets(readings, WEEK_MS) };
+  return { start, parts: splitAtResets(readings, WEEK_MS) };
 }
 
 // The interval method from two intervals on: the median, with a confidence from

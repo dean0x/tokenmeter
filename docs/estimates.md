@@ -7,6 +7,7 @@ An estimate needs at least 3 finished tasks and a ready calibration. The calibra
 It starts again with each new week. So `estimate` gives no range (`basis: none`) until the Claude week is at 5 percent or more.
 The calibration uses the usable steps before and after a reset inside the week. A usable step is at least 5 points in at least one hour. No step crosses the reset.
 With fewer than two usable steps, the calibration counts the tokens and the percent from the reset. Then `estimate` gives no range until the week percent is 5 points higher than at the reset.
+For Codex, the calibration stays at the use before the reset until the percent passes its old level.
 A repo needs at least 9 finished tasks for its own range. The ranges can be wide.
 
 ## Tasks and tags

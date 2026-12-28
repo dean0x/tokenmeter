@@ -845,6 +845,11 @@ test("the rough calibration after a reset needs 5 points since the reset, not th
   near(readyOf(claudeCalibration({ samples: hourly("claude", [[60, 60], [61, 3], [66, 8]]) })).perPctWeighted, 4000);
 });
 
+test("a Codex calibration does not mix the use before and after a reset", () => {
+  const samples = hourly("codex", [[8, 8], [60, 60], [71, 10], [75, 14], [91, 30]]);
+  near(readyOf(sub(run({ rows: STEADY("codex"), samples }), "codex").calibration).perPctWeighted, 4000);
+});
+
 test("no calibration interval crosses a reset or starts at an old reading", () => {
   const samples = hourly("claude", [
     [10, 10], [20, 20], [21, 0], [21.5, 19], [22, 1], [23, 2], [24, 3], [31, 10], [46, 25],

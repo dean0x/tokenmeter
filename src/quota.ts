@@ -363,14 +363,28 @@ export function withStart<T extends QuotaSample>(point: T, samples: readonly Quo
   return start === null ? point : { ...point, start };
 }
 
-type OldCheck = (window: QuotaWindow, stored: StoredPoint, next: StoredPoint) => boolean;
+type OldCheck = (window: QuotaWindow, stored: StoredPoint, next: LimitReading & QuotaPoint) => boolean;
 
 // True when `next` repeats a percent from before a reset that `stored` comes after. Only
 // a rise in the same period can be one, so most calls read no month file.
 function oldCheck(provider: QuotaProvider, dataDir: string, nowMs: number, deps: FsDeps): OldCheck {
-  return (window, stored, next) =>
-    next.resetsAt === stored.resetsAt && isDrop(next.usedPercent, stored.usedPercent) &&
-    isOldReading(readingsUpTo({ provider, window, ...stored }, openWindowSamples(dataDir, nowMs, deps)), next, WINDOW_MS[window]);
+  let samples: readonly QuotaSample[] | null = null;
+  // One pass can compare many log samples with the same point.
+  let last: { readonly stored: StoredPoint; readonly readings: readonly LimitReading[] } | null = null;
+  return (window, stored, next) => {
+    if (Math.abs(next.resetsAt - stored.resetsAt) > RESET_TOLERANCE_MS || !isDrop(next.usedPercent, stored.usedPercent)) return false;
+    samples ??= openWindowSamples(dataDir, nowMs, deps);
+    if (last?.stored !== stored) {
+      const { at, usedPercent } = stored;
+      const readings = readingsUpTo({ provider, window, ...stored }, samples);
+      const isSaved = readings.at(-2)?.usedPercent === usedPercent ||
+        samples.some((s) => s.provider === provider && s.window === window && s.at === at && s.usedPercent === usedPercent);
+      // A full month file does not show when the percent changed, so it proves nothing. A log
+      // percent can be left out of the file, because the file held it before.
+      last = { stored, readings: isSaved || stored.src === "rollouts" ? readings : [] };
+    }
+    return isOldReading(last.readings, next, WINDOW_MS[window]);
+  };
 }
 
 function monthOf(atMs: number): string {
@@ -697,11 +711,11 @@ function storedMonth(path: string, deps: FsDeps): StoredMonth {
 
 // Compare sources by time. The app-server wins a tie. Only two rollout points
 // use the reset and percent rule, which keeps restamped child copies in order.
-function replacesCodexPoint(window: QuotaWindow, old: StoredPoint, next: StoredPoint, nowMs: number, isOld: OldCheck): boolean {
+function replacesCodexPoint(window: QuotaWindow, old: StoredPoint, next: StoredPoint, nowMs: number): boolean {
   if (window === "five_hour" && !fitsFiveHour(old.at, old.resetsAt)) return true;
   if (old.at > nowMs + FUTURE_SLACK_MS) return true;
   if (next.src === "appserver") return next.at >= old.at;
-  if (old.src === "appserver") return next.at > old.at && !isOld(window, old, next);
+  if (old.src === "appserver") return next.at > old.at;
   return !beats(old, next);
 }
 
@@ -713,19 +727,18 @@ function latestCodexPoint(
   nowMs: number,
   isOld: OldCheck,
 ): StoredPoint | null {
-  let best: RolloutQuotaSample | null = null;
-  for (const sample of samples) {
-    if (sample.window !== window) continue;
-    if (window === "five_hour" && !fitsFiveHour(sample.at, sample.resetsAt)) continue;
-    if (best === null || (src === "appserver" ? sample.at >= best.at : beats(sample, best))) best = sample;
+  const oldPoint = old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok ? old : null;
+  let best: StoredPoint | null = null;
+  for (const { window: sampleWindow, usedPercent, resetsAt, at, reached = false } of [...samples].sort((a, b) => a.at - b.at)) {
+    if (sampleWindow !== window) continue;
+    if (window === "five_hour" && !fitsFiveHour(at, resetsAt)) continue;
+    const next: StoredPoint = { usedPercent, resetsAt, at, src, reached };
+    // A log copy can repeat a percent from before a reset. The check goes in time order, so
+    // that each real step is the base of the next one.
+    if (src === "rollouts" && oldPoint !== null && isOld(window, best ?? oldPoint, next)) continue;
+    if (best === null || src === "appserver" || beats(next, best)) best = next;
   }
-  if (best === null) return null;
-  const { usedPercent, resetsAt, at, reached = false } = best;
-  const next = { usedPercent, resetsAt, at, src, reached };
-  if (old !== null && !isStoredReason(old) && checkQuotaPoint(old.usedPercent, old.resetsAt, old.at).ok) {
-    if (!replacesCodexPoint(window, old, next, nowMs, isOld)) return null;
-  }
-  return next;
+  return best === null || (oldPoint !== null && !replacesCodexPoint(window, oldPoint, best, nowMs)) ? null : best;
 }
 
 function samePoint(a: StoredValue | null, b: StoredPoint): boolean {

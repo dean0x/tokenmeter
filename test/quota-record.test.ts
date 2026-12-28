@@ -12,6 +12,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -675,16 +676,41 @@ test("writer: after a reset, an old percent of an idle session does not replace 
   assert.deepEqual(steps.map(([minutes, percent]) => record(minutes, percent)), [98, 0, 1, 1, 1, 1, 2, 2, 3, 99]);
 });
 
-test("writer: the percent comes back at once after one lower reading of an idle session", (t) => {
+// The week percent after each [minute, percent, reset time] of the statusline.
+function weekAfter(w: World, steps: readonly (readonly [minutes: number, percent: number, resetsAt?: number])[]): readonly number[] {
+  return steps.map(([minutes, percent, resetsAt = WEEK_RESET_MS]) => {
+    const at = NOW + minutes * MINUTE_MS;
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(percent, resetsAt)), at, BASE_DEPS));
+    const { week } = readLatestQuota(w.dir, at, BASE_DEPS);
+    assert.ok(week.known);
+    return week.usedPercent;
+  });
+}
+
+test("writer: with no reset, the percent comes back at once after the lower readings of idle sessions", (t) => {
+  assert.deepEqual(weekAfter(makeWorld(t), [[0, 60], [11, 5], [12, 60]]), [60, 5, 60], "one reading");
+  assert.deepEqual(weekAfter(makeWorld(t), [[0, 40], [5, 45], [10, 50], [21, 40], [31, 40], [41, 40], [51, 40], [52, 50]]).at(-1), 50, "many repeats");
+  assert.deepEqual(weekAfter(makeWorld(t), [[0, 40], [5, 41], [10, 60], [21, 40], [21.5, 41], [22, 60]]).at(-1), 60, "two sessions");
+});
+
+test("writer: after a reset, the repeats of an idle session do not hide the real use", (t) => {
+  const real = new Map([[30.5, 5], [60.5, 9], [120.5, 15], [300.5, 40], [600.5, 70], [900.5, 89]]);
+  const repeats = Array.from({ length: 180 }, (_, index) => [15 + index * 5, 1] as const);
+  const steps = [[0, 90], [11, 0], [12, 1], ...repeats, ...real].sort(([a = 0], [b = 0]) => a - b) as [number, number][];
+  const shown = weekAfter(makeWorld(t), steps);
+  assert.deepEqual(steps.flatMap(([minutes], index) => (real.has(minutes) ? [shown[index]] : [])), [...real.values()]);
+});
+
+test("writer: after a reset, an old percent does not come back with a reset time one second later", (t) => {
+  const later = WEEK_RESET_MS + 1000;
+  assert.deepEqual(weekAfter(makeWorld(t), [[0, 80], [11, 0], [12, 1], [13, 80, later], [14, 1], [15, 80]]), [80, 0, 1, 1, 1, 1]);
+});
+
+test("writer: with a full month file, no reading is held as an old one", (t) => {
   const w = makeWorld(t);
-  const record = (minutes: number, percent: number): void => {
-    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(percent, WEEK_RESET_MS)), NOW + minutes * MINUTE_MS, BASE_DEPS));
-  };
-  record(0, 60);
-  record(11, 5);
-  record(12, 60);
-  const { week } = readLatestQuota(w.dir, NOW + 12 * MINUTE_MS, BASE_DEPS);
-  assert.deepEqual(week, { known: true, usedPercent: 60, resetsAt: WEEK_RESET_MS, at: NOW + 12 * MINUTE_MS });
+  assert.deepEqual(weekAfter(w, [[0, 90], [11, 0], [12, 1]]), [90, 0, 1]);
+  appendFileSync(join(w.dir, "quota-2026-11.jsonl"), "\n".repeat(QUOTA_MONTH_CAP_BYTES));
+  assert.deepEqual(weekAfter(w, [[13, 2], [13.5, 6]]), [2, 6]);
 });
 
 test("writer: a lower week percent replaces a point from before a clock rollback", (t) => {

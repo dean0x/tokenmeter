@@ -124,35 +124,40 @@ test("the readings of a window split at each reset, without the old ones", () =>
 // The readings of a real reset at hour 71, with the first rise after it.
 const RESET_WEEK = [[40, 50], [70, 98], [71, 0], [71.1, 1]] as const;
 
-// The last percent was seen again at the hour `confirmed`.
-function isOld(pairs: readonly (readonly [number, number])[], confirmed: number, next: readonly [number, number]): boolean {
-  const last = pairs.at(-1);
-  const seen = last === undefined || last[0] === confirmed ? pairs : [...pairs, [confirmed, last[1]] as const];
-  return isOldReading(readings(seen, HOUR_MS), weekPoint(...next), WEEK_MS);
+function isOld(pairs: readonly (readonly [number, number])[], next: readonly [number, number]): boolean {
+  return isOldReading(readings(pairs, HOUR_MS), weekPoint(...next), WEEK_MS);
 }
 
 test("a percent from before the reset is old, a small rise and a new highest percent are not", () => {
-  for (const percent of [98, 97, 92, 50, 20]) assert.equal(isOld(RESET_WEEK, 71.1, [71.2, percent]), true, `${percent}`);
-  for (const percent of [1, 2, 3, 99]) assert.equal(isOld(RESET_WEEK, 71.1, [71.2, percent]), false, `${percent}`);
-  assert.equal(isOld([[40, 50]], 40, [41, 90]), false, "no reset");
-  assert.equal(isOld([], 40, [41, 90]), false, "no reading");
+  for (const percent of [98, 97, 92, 50, 20]) assert.equal(isOld(RESET_WEEK, [71.2, percent]), true, `${percent}`);
+  for (const percent of [1, 2, 3, 99]) assert.equal(isOld(RESET_WEEK, [71.2, percent]), false, `${percent}`);
+  assert.equal(isOld([[40, 50]], [40.1, 90]), false, "no reset");
+  assert.equal(isOld([], [41, 90]), false, "no reading");
 });
 
-test("a higher percent after a long silence is real use, as much as the time allows", () => {
+test("a higher percent is real use as far as the time since the last change allows", () => {
   // 100 points need 3 percent of the window: 5.04 hours of a week.
-  assert.equal(isOld(RESET_WEEK, 80, [81, 22]), true);
-  assert.equal(isOld(RESET_WEEK, 80, [81, 20]), false);
-  assert.equal(isOld(RESET_WEEK, 80, [84, 97]), true);
-  assert.equal(isOld(RESET_WEEK, 80, [85, 97]), false);
+  const later = [...RESET_WEEK, [80, 2]] as const;
+  assert.equal(isOld(later, [81, 23]), true);
+  assert.equal(isOld(later, [81, 21]), false);
+  assert.equal(isOld(later, [84, 97]), true);
+  assert.equal(isOld(later, [85, 97]), false);
+  assert.equal(isOld([...later, [83, 2], [84.9, 2]], [85, 97]), false, "repeats of the last percent do not matter");
 });
 
-test("after one lower reading with no rise, the percent before it is not old", () => {
+test("without a small rise after the drop, the percent before it is not old", () => {
   const lower = [[40, 50], [70, 60], [71, 5]] as const;
-  assert.equal(isOld(lower, 71, [71.1, 60]), false);
-  assert.equal(isOld(lower, 71, [71.1, 58]), false);
-  assert.equal(isOld(lower, 71, [71.1, 40]), true, "a percent below the last one is old in each case");
-  assert.equal(isOld(lower, 71.2, [71.3, 60]), true, "the lower percent stood for 10 minutes");
+  assert.equal(isOld(lower, [71.1, 60]), false);
+  assert.equal(isOld(lower, [71.1, 58]), false);
+  assert.equal(isOld(lower, [71.1, 40]), true, "a percent below the last one is old in each case");
+  assert.equal(isOld([...lower, [71.3, 5]], [71.4, 60]), false, "an idle session can repeat its percent");
+  assert.equal(isOld([...lower, [71.001, 6]], [71.4, 60]), false, "two idle sessions that wake up together");
+  assert.equal(isOld([...lower, [71.1, 6]], [71.4, 60]), true, "a real rise");
   const second = [...RESET_WEEK, [76, 10], [82, 20], [90, 30], [91, 2]] as const;
-  assert.equal(isOld(second, 91, [91.1, 60]), true, "higher than the last one");
-  assert.equal(isOld(second, 91, [91.1, 31]), false);
+  assert.equal(isOld(second, [91.1, 60]), true, "higher than the last one");
+  assert.equal(isOld(second, [91.1, 31]), false);
+});
+
+test("a lower percent that is too high for the time since the peak is no reset", () => {
+  assert.equal(isOld([[40, 40], [70, 60], [70.2, 40], [70.3, 41]], [70.4, 60]), false);
 });
