@@ -814,10 +814,45 @@ test("Claude calibration ignores rises below a high that did not end an interval
   assert.equal(calibration.intervals, 2);
 });
 
-test("Claude calibration counts no intervals from rises that stay below the high after a drop", () => {
+test("Claude calibration counts the intervals after a reset inside the week", () => {
   const samples = chain("claude", START + 72 * HOUR_MS, 100, [[4, -64], [4, 4], [4, 5], [4, 5]]);
+  const calibration = readyOf(claudeCalibration({ samples }));
 
-  assert.equal(claudeCalibration({ samples }).ready, false);
+  assert.equal(calibration.intervals, 2);
+  near(calibration.perPctWeighted, (32_000 / 9 + 16_000 / 5) / 2);
+});
+
+// One point for each hour of STEADY is 4000 weighted tokens for 1 percent.
+function hourly(provider: Provider, pairs: readonly (readonly [hours: number, percent: number])[]): QuotaSample[] {
+  return pairs.map(([hours, percent]) => sample(provider, START + hours * HOUR_MS, percent));
+}
+
+test("the rough calibration after a reset takes the tokens and the percent from the reset", () => {
+  for (const provider of ["claude", "codex"] as const) {
+    for (const samples of [
+      hourly(provider, [[30, 30], [31, 0], [32, 1], [33, 2], [34, 3], [71, 40]]),
+      hourly(provider, [[30, 30], [32, 3], [33, 4], [34, 5], [35, 6], [70, 41]]),
+    ]) {
+      const { calibration } = sub(run({ rows: STEADY(provider), samples }), provider);
+      near(readyOf(calibration).perPctWeighted, 4000);
+      assert.equal(readyOf(calibration).confidence, "rough");
+    }
+  }
+});
+
+test("the rough calibration after a reset needs 5 points since the reset, not the old percent", () => {
+  assert.equal(claudeCalibration({ samples: hourly("claude", [[60, 60], [61, 3], [65, 7]]) }).ready, false);
+  near(readyOf(claudeCalibration({ samples: hourly("claude", [[60, 60], [61, 3], [66, 8]]) })).perPctWeighted, 4000);
+});
+
+test("no calibration interval crosses a reset or starts at an old reading", () => {
+  const samples = hourly("claude", [
+    [10, 10], [20, 20], [21, 0], [21.5, 19], [22, 1], [23, 2], [24, 3], [31, 10], [46, 25],
+    [47, 0], [48, 1], [49, 2], [57, 10], [77, 30],
+  ]);
+  const calibration = readyOf(claudeCalibration({ samples }));
+  near(calibration.perPctWeighted, 4000);
+  assert.equal(calibration.intervals, 5);
 });
 
 test("Claude calibration does not use the rough value while the latest percent is below the high", () => {

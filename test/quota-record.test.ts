@@ -659,6 +659,34 @@ test("writer: a lower week percent at 10 minutes replaces the stored point and a
   ]);
 });
 
+test("writer: after a reset, an old percent of an idle session does not replace the new one", (t) => {
+  const w = makeWorld(t);
+  const record = (minutes: number, percent: number): number => {
+    const at = NOW + minutes * MINUTE_MS;
+    must(recordStatuslineQuota(w.dir, quotaOf(rawPoint(percent, FIVE_RESET_MS), rawPoint(percent, WEEK_RESET_MS)), at, BASE_DEPS));
+    const quota = readLatestQuota(w.dir, at, BASE_DEPS);
+    assert.ok(quota.week.known && quota.five_hour.known);
+    assert.equal(quota.week.usedPercent, quota.five_hour.usedPercent);
+    const newest = pickLatestSample(readQuotaSamples(w.dir, ["2026-11"], at, BASE_DEPS), "claude", "week", at);
+    assert.equal(newest?.usedPercent, quota.week.usedPercent, "the month file agrees");
+    return quota.week.usedPercent;
+  };
+  const steps = [[0, 98], [11, 0], [11.5, 1], [12, 93], [12.2, 97], [13, 98], [20, 2], [21, 96], [22, 3], [23, 99]] as const;
+  assert.deepEqual(steps.map(([minutes, percent]) => record(minutes, percent)), [98, 0, 1, 1, 1, 1, 2, 2, 3, 99]);
+});
+
+test("writer: the percent comes back at once after one lower reading of an idle session", (t) => {
+  const w = makeWorld(t);
+  const record = (minutes: number, percent: number): void => {
+    must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(percent, WEEK_RESET_MS)), NOW + minutes * MINUTE_MS, BASE_DEPS));
+  };
+  record(0, 60);
+  record(11, 5);
+  record(12, 60);
+  const { week } = readLatestQuota(w.dir, NOW + 12 * MINUTE_MS, BASE_DEPS);
+  assert.deepEqual(week, { known: true, usedPercent: 60, resetsAt: WEEK_RESET_MS, at: NOW + 12 * MINUTE_MS });
+});
+
 test("writer: a lower week percent replaces a point from before a clock rollback", (t) => {
   const w = makeWorld(t);
   must(recordStatuslineQuota(w.dir, quotaOf(null, rawPoint(100, WEEK_RESET_MS)), NOW + HOUR_MS, BASE_DEPS));
@@ -1550,6 +1578,19 @@ test("codex latest: app-server wins at equal times, and only a later rollout can
   const later = { ...log, at: copy.at, usedPercent: 70 };
   assert.equal(must(storeCodexQuota(w.dir, [later], BASE_DEPS)).latestWritten, true);
   assert.deepEqual(readCodexLatest(w.dir, later.at, BASE_DEPS), [{ ...later, src: "rollouts" }]);
+});
+
+test("codex latest: after a reset, an old percent of a log copy does not replace the app-server reading", (t) => {
+  const w = makeWorld(t);
+  const deps: FsDeps = { ...BASE_DEPS, nowMs: () => NOW + HOUR_MS };
+  const point = (minutes: number, usedPercent: number) =>
+    ({ window: "week", at: NOW + minutes * MINUTE_MS, usedPercent, resetsAt: WEEK_RESET_MS, reached: false }) as const;
+  for (const reading of [point(0, 80), point(20, 0), point(30, 1)]) must(storeAppServerReading(w.dir, [reading], deps));
+  const held = { ...point(30, 1), src: "appserver" };
+  assert.equal(must(storeCodexQuota(w.dir, [point(31, 80)], deps)).latestWritten, false);
+  assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [held]);
+  must(storeCodexQuota(w.dir, [point(32, 2)], deps));
+  assert.deepEqual(readCodexLatest(w.dir, NOW + HOUR_MS, deps), [{ ...point(32, 2), src: "rollouts" }]);
 });
 
 test("codex: an app-server reading that comes back after a drop is a new line, a plain repeat is not", (t) => {

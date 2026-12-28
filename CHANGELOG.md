@@ -6,6 +6,8 @@
 - This applies to the week forecast of Claude, to the week and five-hour forecasts of Codex when its app-server gives the limits, and to all forecasts of Gemini, Kimi and Grok.
 - In the first hours after such a point, the forecast is not known yet. The status line then shows `forecast not known yet`, and `status` gives `null`.
 - A drop of one or two points is not a reset. An old, lower percent from an idle session is not a reset.
+- After such a point, the old, high percent of an idle session does not come back. The status line, the JSON percent and the forecast stay at the new percent.
+- Shares and estimates are correct after such a point. The calibration counts the tokens and the percent from the same point. Before, the shares could be too low, by half in one test.
 - For scripts: no field is new. For Gemini, Kimi and Grok, a drop of more than two points gives the `forecast_reason` `reset_between`. Before, it gave `negative`.
 
 ## 0.18.0 (2026-12-27)

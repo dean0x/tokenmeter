@@ -6,7 +6,7 @@ import "./isolate.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { FIVE_HOUR_MS, HOUR_MS, WEEK_MS } from "../src/periods.ts";
-import { type LimitReading, startAfterReset } from "../src/window-start.ts";
+import { type LimitReading, isOldReading, splitAtResets, startAfterReset } from "../src/window-start.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
 installSuiteGuard();
@@ -108,4 +108,51 @@ test("the five-hour window uses the same rules in its own time", () => {
 test("the search does not depend on whole percents and does not change its input", () => {
   const input = Object.freeze(readings([[10, 20.5], [70, 96.25], [76, 0.5], [120, 40.75]], HOUR_MS).map((r) => Object.freeze(r)));
   assert.deepEqual(startAfterReset(input, WEEK_MS), weekPoint(76, 0.5));
+});
+
+test("the readings of a window split at each reset, without the old ones", () => {
+  const parts = (pairs: readonly (readonly [number, number])[]) =>
+    splitAtResets(readings(pairs, HOUR_MS), WEEK_MS).map((part) => part.map((r) => [(r.at - START) / HOUR_MS, r.usedPercent]));
+  assert.deepEqual(parts([]), []);
+  assert.deepEqual(parts([[10, 20], [40, 60], [40.2, 20], [41, 61]]), [[[10, 20], [40, 60], [41, 61]]]);
+  assert.deepEqual(
+    parts([[10, 20], [40, 60], [48, 0], [48.1, 60], [48.15, 1], [52, 8], [60, 20], [80, 3], [90, 15]]),
+    [[[10, 20], [40, 60]], [[48, 0], [48.15, 1], [52, 8], [60, 20]], [[80, 3], [90, 15]]],
+  );
+});
+
+// The readings of a real reset at hour 71, with the first rise after it.
+const RESET_WEEK = [[40, 50], [70, 98], [71, 0], [71.1, 1]] as const;
+
+// The last percent was seen again at the hour `confirmed`.
+function isOld(pairs: readonly (readonly [number, number])[], confirmed: number, next: readonly [number, number]): boolean {
+  const last = pairs.at(-1);
+  const seen = last === undefined || last[0] === confirmed ? pairs : [...pairs, [confirmed, last[1]] as const];
+  return isOldReading(readings(seen, HOUR_MS), weekPoint(...next), WEEK_MS);
+}
+
+test("a percent from before the reset is old, a small rise and a new highest percent are not", () => {
+  for (const percent of [98, 97, 92, 50, 20]) assert.equal(isOld(RESET_WEEK, 71.1, [71.2, percent]), true, `${percent}`);
+  for (const percent of [1, 2, 3, 99]) assert.equal(isOld(RESET_WEEK, 71.1, [71.2, percent]), false, `${percent}`);
+  assert.equal(isOld([[40, 50]], 40, [41, 90]), false, "no reset");
+  assert.equal(isOld([], 40, [41, 90]), false, "no reading");
+});
+
+test("a higher percent after a long silence is real use, as much as the time allows", () => {
+  // 100 points need 3 percent of the window: 5.04 hours of a week.
+  assert.equal(isOld(RESET_WEEK, 80, [81, 22]), true);
+  assert.equal(isOld(RESET_WEEK, 80, [81, 20]), false);
+  assert.equal(isOld(RESET_WEEK, 80, [84, 97]), true);
+  assert.equal(isOld(RESET_WEEK, 80, [85, 97]), false);
+});
+
+test("after one lower reading with no rise, the percent before it is not old", () => {
+  const lower = [[40, 50], [70, 60], [71, 5]] as const;
+  assert.equal(isOld(lower, 71, [71.1, 60]), false);
+  assert.equal(isOld(lower, 71, [71.1, 58]), false);
+  assert.equal(isOld(lower, 71, [71.1, 40]), true, "a percent below the last one is old in each case");
+  assert.equal(isOld(lower, 71.2, [71.3, 60]), true, "the lower percent stood for 10 minutes");
+  const second = [...RESET_WEEK, [76, 10], [82, 20], [90, 30], [91, 2]] as const;
+  assert.equal(isOld(second, 91, [91.1, 60]), true, "higher than the last one");
+  assert.equal(isOld(second, 91, [91.1, 31]), false);
 });

@@ -51,6 +51,7 @@ Claude wk 80% | 140% by reset, runs out in 24h | today 2.7k, 3m ago
 - `by reset` is the forecast percent at the reset time, at the burn of this week so far.
   If Claude sets the week back before its reset time, the burn counts from that point.
 - `forecast not known yet` shows for about 5 hours after such a point. It can also show for some minutes when an idle session reports an old, lower percent.
+  After such a point, an old, higher percent from an idle session does not show. See [the limits of this check](json-output.md).
 - `runs out in` shows only when the week limit runs out before the reset.
 - `today` is the weighted Claude count for today, at the price rule of the last `collect`. The age is the age of that result.
   A count that rounds to 1000 of a unit uses the next unit, for example `1M` instead of `1000k`. The largest text is `>999B`.

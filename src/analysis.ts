@@ -53,7 +53,7 @@ import {
   parseBucketKey,
   slotOf,
 } from "./store.ts";
-import { type LimitReading, MIN_SPAN_FRACTION } from "./window-start.ts";
+import { type LimitReading, MIN_SPAN_FRACTION, splitAtResets, startAfterReset } from "./window-start.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -451,7 +451,7 @@ interface Level {
 }
 
 // Codex uses the first sample of each percent. A restamped copy does not move it.
-function codexLevels(samples: readonly QuotaSample[]): Level[] {
+function codexLevels(samples: readonly LimitReading[]): Level[] {
   const firstAt = new Map<number, number>();
   for (const sample of samples) {
     const seen = firstAt.get(sample.usedPercent);
@@ -461,7 +461,7 @@ function codexLevels(samples: readonly QuotaSample[]): Level[] {
 }
 
 // Claude keeps only new highs in time order. The higher percent wins a time tie.
-function claudeLevels(samples: readonly QuotaSample[]): Level[] {
+function claudeLevels(samples: readonly LimitReading[]): Level[] {
   let high = -Infinity;
   return samples.map(({ usedPercent, at }) => ({ percent: usedPercent, at }))
     .sort((a, b) => a.at - b.at || b.percent - a.percent)
@@ -514,25 +514,45 @@ interface CalibrationInput {
   readonly collectState: CollectState;
 }
 
+interface WeekCount {
+  // The first sample after the last reset inside the week. Null: there was none.
+  readonly start: LimitReading | null;
+  // The samples of the week, in one part for each reset.
+  readonly parts: readonly (readonly LimitReading[])[];
+}
+
+// The samples up to the latest one show the resets. With no reset, all samples count.
+function countOf({ inPeriod, latest }: CalibrationInput): WeekCount {
+  const readings = latest === null ? [] : inPeriod.filter((s) => s.at <= latest.at)
+    .sort((a, b) => a.at - b.at || a.usedPercent - b.usedPercent);
+  const start = startAfterReset(readings, WEEK_MS);
+  return { start, parts: start === null ? [inPeriod] : splitAtResets(readings, WEEK_MS) };
+}
+
 // The interval method from two intervals on: the median, with a confidence from
 // the count and the spread. Else the day-one rough value: the weighted tokens
 // from the week start to the latest sample, divided by its percent. It needs
 // 5 percent, a finished scan (no backlog), and a latest percent at the week high.
+//
+// After a reset inside the week, no interval crosses it. The rough value then takes the
+// tokens and the points from the first sample after it.
 function calibrate(input: CalibrationInput): Calibration {
   const order = sampleOrder[input.provider];
-  let levels: Level[];
+  let levelsOf: (readings: readonly LimitReading[]) => Level[];
   switch (order) {
     case "latest":
-      levels = claudeLevels(input.inPeriod);
+      levelsOf = claudeLevels;
       break;
     case "highest":
-      levels = codexLevels(input.inPeriod);
+      levelsOf = codexLevels;
       break;
     default:
       order satisfies never;
       return NOT_READY;
   }
-  const values = intervalValues(levels, input.sums);
+  const { start, parts } = countOf(input);
+  const levels = parts.map(levelsOf);
+  const values = levels.flatMap((part) => intervalValues(part, input.sums));
   if (values.length >= MIN_INTERVALS) {
     const sorted = [...values].sort((a, b) => a - b);
     const median = percentile(sorted, MEDIAN);
@@ -540,11 +560,12 @@ function calibrate(input: CalibrationInput): Calibration {
     return ready(median, confidenceOf(sorted.length, spread), sorted.length);
   }
   const { latest, week, sums, collectState } = input;
-  if (latest === null || collectState !== "ok" || latest.usedPercent < MIN_ROUGH_PERCENT) return NOT_READY;
-  const high = levels.at(-1);
+  const { at: fromMs, usedPercent: fromPercent } = start ?? { at: week.start, usedPercent: 0 };
+  if (latest === null || collectState !== "ok" || latest.usedPercent - fromPercent < MIN_ROUGH_PERCENT) return NOT_READY;
+  const high = levels.at(-1)?.at(-1);
   if (high !== undefined && latest.usedPercent < high.percent) return NOT_READY;
-  const tokens = weightedBetween(sums, slotOf(week.start), slotOf(latest.at));
-  return tokens > 0 ? ready(tokens / latest.usedPercent, "rough", values.length) : NOT_READY;
+  const tokens = weightedBetween(sums, slotOf(fromMs), slotOf(latest.at));
+  return tokens > 0 ? ready(tokens / (latest.usedPercent - fromPercent), "rough", values.length) : NOT_READY;
 }
 
 // ---------------------------------------------------------------------------

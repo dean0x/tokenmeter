@@ -5,8 +5,8 @@ A sync that adds data stops the automatic session tasks. See [Tasks from session
 
 An estimate needs at least 3 finished tasks and a ready calibration. The calibration uses the Claude week percent from the status line.
 It starts again with each new week. So `estimate` gives no range (`basis: none`) until the Claude week is at 5 percent or more.
-After a reset inside the week, the calibration from before the reset stays if it had at least two usable steps. A usable step is at least 5 points in at least one hour.
-If it had fewer steps, `estimate` gives no range until the week percent passes its old level again.
+The calibration uses the usable steps before and after a reset inside the week. A usable step is at least 5 points in at least one hour. No step crosses the reset.
+With fewer than two usable steps, the calibration counts the tokens and the percent from the reset. Then `estimate` gives no range until the week percent is 5 points higher than at the reset.
 A repo needs at least 9 finished tasks for its own range. The ranges can be wide.
 
 ## Tasks and tags
