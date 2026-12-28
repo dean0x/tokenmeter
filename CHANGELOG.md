@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.18.1 (2026-12-28)
+## 0.18.1 (2026-12-29)
 
 - The forecast is correct after a provider sets the used percent back before the reset time. It counts from that point. Before, it used the whole window, so the burn was too low.
 - This applies to the week forecast of Claude, to the week and five-hour forecasts of Codex when its app-server gives the limits, and to all forecasts of Gemini, Kimi and Grok.
