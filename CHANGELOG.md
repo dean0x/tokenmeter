@@ -3,7 +3,7 @@
 ## 0.18.1 (2026-12-28)
 
 - The forecast is correct after a provider sets the used percent back before the reset time. It counts from that point. Before, it used the whole window, so the burn was too low.
-- This applies to the week and five-hour forecasts of Claude and Codex, and to all forecasts of Gemini, Kimi and Grok.
+- This applies to the week forecast of Claude, to the week and five-hour forecasts of Codex when its app-server gives the limits, and to all forecasts of Gemini, Kimi and Grok.
 - In the first hours after such a point, the forecast is not known yet. The status line then shows `forecast not known yet`, and `status` gives `null`.
 - A drop of one or two points is not a reset. An old, lower percent from an idle session is not a reset.
 - For scripts: no field is new. For Gemini, Kimi and Grok, a drop of more than two points gives the `forecast_reason` `reset_between`. Before, it gave `negative`.

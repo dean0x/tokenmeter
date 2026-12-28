@@ -17,6 +17,7 @@ The subscription forecast uses the latest usable seven-day reading. `limits` als
 `burn_pct_per_h` is the percent used, divided by the hours from the window start to the sample time.
 A provider can set the used percent back before the reset time. The burn then counts from the first sample after that drop. Earlier samples do not count.
 A drop of one or two points is not a reset. A lower sample that soon goes back to the old percent, for example from an idle session, is not a reset.
+Two resets do not show: one from a used percent of 2 or less, and one with only one sample before the use passes the old percent again.
 `runs_out_at` and `at_reset_pct` use the same burn and sample. `basis` is `latest sample`.
 `forecast.at` is the sample time, in milliseconds. It is the last time tokenmeter saw the percent.
 If the sample is in the first 3 percent of the window, the forecast is `null`. After such a drop, it is `null` until the count covers 3 percent of the window: about 5 hours of a week, or 9 minutes of five hours.

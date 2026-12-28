@@ -71,6 +71,25 @@ test("an old, lower reading that goes away is no reset", () => {
   assert.equal(week(often), null);
 });
 
+test("old, lower readings before a quiet night are no reset", () => {
+  assert.equal(week([[10, 20], [60, 60], [62, 37], [62.3, 38], [72, 61], [80, 66]]), null);
+});
+
+test("a reset at a low percent is found when the use soon passes the old level", () => {
+  assert.deepEqual(week([[70, 10], [71, 0], [72, 3], [73, 6], [74, 9], [75, 12], [90, 40], [100, 60]]), weekPoint(71, 0));
+});
+
+test("an old, lower reading before the reset is not the start", () => {
+  for (const level of [60, 100]) {
+    assert.deepEqual(week([[60, level], [62, 0], [62.2, level], [90, 0], [120, 30]]), weekPoint(90, 0), `level ${level}`);
+  }
+  assert.deepEqual(week([[60, 60], [62, 5], [62.2, 60], [100, 8], [130, 20]]), weekPoint(100, 8));
+});
+
+test("one lower reading before a gap is no proof, so the count stays at the window start", () => {
+  assert.equal(week([[20, 10], [70, 30], [71, 0], [95, 35], [120, 60]]), null);
+});
+
 test("an old, higher reading after the reset does not move the start", () => {
   assert.deepEqual(week([
     [70, 98], [71, 0], [71.1, 97], [71.4, 1], [71.5, 96], [72, 3], [72.1, 97], [72.4, 5], [78, 12], [84, 20], [90, 30],

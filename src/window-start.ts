@@ -7,8 +7,10 @@
 // repeat an old, lower reading. After a real reset it can repeat an old, higher one.
 // So the search follows each possible track of the use through the readings. A track
 // climbs, and a reset starts it again at a lower level. A reading that does not fit
-// costs the time that it stood. A reset costs the shortest span that a forecast needs.
-// The track with the lowest cost wins. The newest reading must be on it.
+// costs the time that it stood, up to a limit. The limit is low for a lower reading:
+// silence after it proves nothing. A reset costs more than two such readings. The limit
+// is high for a higher reading, because it can be real use before a second reset. The
+// track with the lowest cost wins. The newest reading must be on it.
 
 export interface LimitReading {
   readonly at: number;
@@ -17,16 +19,20 @@ export interface LimitReading {
 
 // The shortest span that a forecast counts, as a part of the window.
 export const MIN_SPAN_FRACTION = 0.03;
+// The costs, as parts of the window: about 1, 5 and 2.5 hours of a week.
+const MAX_LOWER_COST = 0.006;
+const MAX_HIGHER_COST = 0.03;
+const RESET_COST = 0.015;
 // A drop of up to this many points is noise or rounding.
 export const DROP_NOISE_POINTS = 2;
 
 interface Track {
   readonly level: number;
-  // The time of the reading that set the level.
+  // The time of the last reading at the level.
   readonly levelAt: number;
   // The first reading after the last reset. Null: no reset, the count is from the window start.
   readonly start: LimitReading | null;
-  // When the level before the last reset was set.
+  // The time of the last reading at the level before the last reset.
   readonly peakAt: number;
   // The highest level before the last reset. An old reading can repeat it.
   readonly ceiling: number;
@@ -56,7 +62,7 @@ function follow(track: Track, reading: LimitReading, resetCost: number): Track {
       ceiling: Math.max(track.ceiling, track.level), cost: track.cost + resetCost,
     };
   }
-  return usedPercent > track.level ? { ...track, level: usedPercent, levelAt: at } : track;
+  return usedPercent >= track.level ? { ...track, level: usedPercent, levelAt: at } : track;
 }
 
 // A higher reading than any before it is real use. It can not be an old one.
@@ -90,17 +96,19 @@ function firstAfterPeak(readings: readonly LimitReading[], start: LimitReading, 
 export function startAfterReset(readings: readonly LimitReading[], windowMs: number): LimitReading | null {
   const newest = readings.at(-1);
   if (newest === undefined) return null;
-  const minSpanMs = MIN_SPAN_FRACTION * windowMs;
+  const resetCost = RESET_COST * windowMs;
   let tracks: readonly Track[] = [NO_READINGS];
   readings.slice(0, -1).forEach((reading, index) => {
-    const stoodMs = Math.min((readings[index + 1] ?? newest).at - reading.at, minSpanMs);
+    const stoodMs = (readings[index + 1] ?? newest).at - reading.at;
     tracks = bestByLevel(tracks.flatMap((track) => {
-      const followed = follow(track, reading, minSpanMs);
-      return canBeOld(track, reading) ? [followed, { ...track, cost: track.cost + stoodMs }] : [followed];
+      const followed = follow(track, reading, resetCost);
+      if (!canBeOld(track, reading)) return [followed];
+      const maxCost = windowMs * (reading.usedPercent < track.level ? MAX_LOWER_COST : MAX_HIGHER_COST);
+      return [followed, { ...track, cost: track.cost + Math.min(stoodMs, maxCost) }];
     }));
   });
-  const { start, peakAt } = tracks.map((track) => follow(track, newest, minSpanMs))
+  const { start, peakAt } = tracks.map((track) => follow(track, newest, resetCost))
     .reduce((best, track) => (isBetter(track, best) ? track : best));
   if (start === null) return null;
-  return newest.at - start.at < minSpanMs ? start : firstAfterPeak(readings, start, peakAt);
+  return newest.at - start.at < MIN_SPAN_FRACTION * windowMs ? start : firstAfterPeak(readings, start, peakAt);
 }
