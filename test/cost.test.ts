@@ -359,3 +359,209 @@ test("the byte, time and reply limits each give read_limit", async (t) => {
   }
   assert.equal((await count()).total.requests, 4);
 });
+
+interface Meta {
+  // Null: the first row names no version.
+  readonly version?: string | null;
+  readonly session?: number;
+  readonly parent?: number;
+  readonly forkedFrom?: number;
+}
+
+const OLD = "0.152.0";
+const at = (type: string, payload: Row, when = AT): Row => ({ timestamp: iso(when), type, payload });
+const turn = (model: string): Row => at("turn_context", { model });
+const use = (input: number, cached = 0, output = 100): Row =>
+  ({ input_tokens: input, cached_input_tokens: cached, output_tokens: output, total_tokens: input + output });
+// A usage record of one thread.
+const record = (thread: number, response: string, usage: Row = use(1000), model?: string): Row =>
+  at("token_usage_record", { thread_id: uuid(thread), response_id: response, model, usage });
+// The event of an older version: the use of the last request and the running total.
+const event = (last: Row, total: number | Row): Row =>
+  at("event_msg", { type: "token_count", info: { last_token_usage: last, total_token_usage: typeof total === "number" ? use(total) : total } });
+// The event that follows a request which shortens the conversation: an estimate with no use.
+const estimate = (): Row => event(use(0, 0, 0), 9999);
+const settings = (tier: string | null): Row =>
+  at("event_msg", { type: "thread_settings_applied", thread_settings: { service_tier: tier } });
+
+function codexFixture(t: TestContext) {
+  const base = fixture(t);
+  const rollout = (n: number, meta: Meta = {}, ...rows: readonly (Row | string)[]) => base.write(
+    join(base.codexRoot, "2026", "11", "18", `rollout-2026-11-18T10-00-00-${uuid(n)}.jsonl`),
+    lines([at("session_meta", {
+      id: uuid(n), session_id: uuid(meta.session ?? n), cwd: base.cwd,
+      cli_version: meta.version === null ? undefined : meta.version ?? "0.160.0",
+      parent_thread_id: meta.parent === undefined ? undefined : uuid(meta.parent),
+      forked_from_id: meta.forkedFrom === undefined ? undefined : uuid(meta.forkedFrom),
+    }, AT - MINUTE), turn("gpt-6.1-sol"), ...rows]),
+  );
+  return { ...base, rollout };
+}
+
+test("each Codex response counts once over the thread and its subagents", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, turn("gpt-6.1-sol"), record(1, "resp_1", use(1000, 400)), record(1, "resp_1", use(1000, 400)),
+    record(1, "resp_2"));
+  rollout(2, { session: 1, parent: 1 }, turn("gpt-6-luna"), record(2, "resp_2"), record(2, "resp_3"));
+  const answer = await count();
+  assert.deepEqual([answer.agent, answer.lead.requests, answer.subagents.requests, answer.subagents.count, answer.total.requests],
+    ["codex", 2, 1, 1, 3]);
+  assert.deepEqual(answer.total.tokens, tokens(2600, 0, 0, 400, 300));
+  near(answer.total.usd, (600 * 2 + 400 * 0.1 + 100 * 10 + 1000 * 2 + 100 * 10 + 1000 * 0.1 + 100 * 0.5) / 1e6);
+  assert.deepEqual([answer.startedAt, answer.lastReplyAt, answer.reasons, answer.weighted.map((row) => row.agent)],
+    [AT - MINUTE, AT, [], ["codex"]]);
+});
+
+test("a record of another thread does not count, and a record with no owner or no response ID is a bad row", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const orphan = record(1, "resp_2") as { payload: Row };
+  const unnamed = record(1, "resp_3") as { payload: Row };
+  rollout(1, {}, record(1, "resp_1"), record(7, "resp_9"),
+    { ...orphan, payload: { ...orphan.payload, thread_id: undefined } },
+    { ...unnamed, payload: { ...unnamed.payload, response_id: undefined } });
+  const answer = await count();
+  assert.deepEqual([answer.total.requests, reasons(answer)], [1, { bad_rows: 2 }]);
+});
+
+test("a record with no model takes the model of the latest turn context", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, turn("gpt-6-luna"), record(1, "resp_1"), turn("gpt-6.1-sol"), record(1, "resp_2"), record(1, "resp_3", use(1), "gpt-6-luna"));
+  const answer = await count();
+  assert.deepEqual(answer.models.map((model) => [model.model, model.requests]), [["gpt-6.1-sol", 1], ["gpt-6-luna", 2]]);
+});
+
+test("with no compact, the records and the old events give equal tokens", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const uses = [use(1000, 400, 50), use(3000, 1000, 70)];
+  rollout(1, {}, turn("gpt-6.1-sol"), ...uses.map((usage, index) => record(1, `resp_${index}`, usage)));
+  rollout(2, { version: OLD }, turn("gpt-6.1-sol"), ...uses.map((usage, index) => event(usage, 1000 * (index + 1))));
+  const records = await count();
+  const events = await count({ argument: uuid(2) });
+  assert.deepEqual([events.total, events.models], [records.total, records.models]);
+  assert.deepEqual([reasons(records), reasons(events)], [{}, { old_log_format: null }]);
+});
+
+test("a thread from an older version that went on counts both parts once, in both row orders", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const first = use(1000);
+  const shared = use(2000);
+  const last = use(3000);
+  // The request of both forms: its event can come before its record or after it.
+  const orders = [
+    [event(shared, 3000), record(1, "resp_s", shared)],
+    [record(1, "resp_s", shared), event(shared, 3000)],
+  ];
+  for (const version of [OLD, "0.153.0-alpha.2", null]) {
+    for (const [index, order] of orders.entries()) {
+      rollout(1, { version }, turn("gpt-6.1-sol"), event(first, 1000), ...order, record(1, "resp_l", last), event(last, 6000));
+      const answer = await count();
+      assert.deepEqual([answer.total.requests, answer.total.tokens.input, reasons(answer)],
+        [3, 6000, { old_log_format: null }], `${version} order ${index}`);
+    }
+  }
+});
+
+test("a file from 0.153.0 or later never counts a token_count event", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  for (const version of ["0.153.0", "0.160.0", "1.0.0"]) {
+    rollout(1, { version }, event(use(500), 500), record(1, "resp_1"), event(use(700), 1200));
+    const answer = await count();
+    assert.deepEqual([answer.total.requests, answer.total.tokens.input, answer.reasons], [1, 1000, []], version);
+  }
+});
+
+test("in the old part of a file, a record does not count a second time through its estimate event", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  // The first record ends the old part, so this pair counts the record only.
+  rollout(1, { version: OLD }, event(use(500), 500), record(1, "resp_1"), estimate());
+  assert.deepEqual([(await count()).total.requests, (await count()).total.tokens.input], [2, 1500]);
+  // A copied record of another thread is not a request of this file, also before an estimate.
+  rollout(1, { version: OLD }, event(use(500), 500), record(7, "resp_9", use(4000)), estimate(), record(1, "resp_1"));
+  assert.deepEqual([(await count()).total.requests, (await count()).total.tokens.input], [2, 1500]);
+});
+
+test("copied token_count rows in a newer child do not count", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  rollout(2, { session: 1, parent: 1 }, event(use(500), 500), record(2, "resp_2"), event(use(600), 1100));
+  rollout(3, { session: 1, parent: 1 }, event(use(500), 500), event(use(600), 1100));
+  const answer = await count();
+  assert.deepEqual([answer.total.requests, answer.total.tokens.input, answer.reasons], [2, 2000, []]);
+});
+
+test("an old event that stands in the thread and in its child counts once", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const [first, second] = [event(use(500), 500), event(use(600), 1100)];
+  rollout(1, { version: OLD }, turn("gpt-6.1-sol"), first, second, record(1, "resp_2", use(600)));
+  rollout(2, { version: OLD, session: 1, parent: 1 }, turn("gpt-6.1-sol"), first, second, event(use(700), 1800));
+  const answer = await count();
+  assert.deepEqual([answer.lead.requests, answer.subagents.requests, answer.total.tokens.input], [2, 1, 1800]);
+  assert.deepEqual(reasons(answer), { old_log_format: null });
+});
+
+test("old events of a fork, of a child alone and of a child with no parent file can include another session", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const rows = [event(use(500), 500)];
+  rollout(1, { version: OLD, forkedFrom: 9 }, ...rows);
+  rollout(2, { version: OLD, session: 3, parent: 3 }, ...rows);
+  rollout(3, {}, record(3, "resp_1"));
+  rollout(4, { version: OLD, parent: 8 }, ...rows);
+  for (const n of [1, 2, 4]) {
+    const answer = await count({ argument: uuid(n) });
+    assert.deepEqual([reasons(answer), answer.canBeTooHigh, answer.partial],
+      [{ old_log_format: null, other_session_rows: null }, true, true], `thread ${n}`);
+  }
+  // With the parent in the answer, a copied event has its key there, so it cannot count twice.
+  assert.deepEqual(reasons(await count({ argument: uuid(3) })), { old_log_format: null });
+});
+
+test("codex-auto-review shows its tokens with a null cost", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, turn("gpt-6.1-sol"), record(1, "resp_1"), turn("codex-auto-review"), record(1, "resp_2"));
+  const answer = await count();
+  assert.deepEqual([answer.total.requests, answer.total.unpriced, reasons(answer), answer.partial], [2, 1, { unknown_price: 1 }, true]);
+  assert.deepEqual(answer.models.at(-1), { model: "codex-auto-review", requests: 1, tokens: tokens(1000, 0, 0, 0, 100), usd: null, unpriced: 1 });
+});
+
+test("the Priority tier gives extra_price, and the Flex tier gives lower_price only", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"), settings("priority"), record(1, "resp_2"), record(1, "resp_3"),
+    settings(null), record(1, "resp_4"));
+  const fast = await count();
+  assert.deepEqual([reasons(fast), fast.partial, fast.canBeTooHigh], [{ extra_price: 2 }, true, false]);
+  rollout(1, {}, settings("flex"), record(1, "resp_1"));
+  const flex = await count();
+  assert.deepEqual([reasons(flex), flex.partial, flex.canBeTooHigh], [{ lower_price: 1 }, false, true]);
+});
+
+test("a long Codex request changes the dollars but not the share units", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const answerFor = async (input: number) => {
+    rollout(1, {}, turn("gpt-6.1-sol"), record(1, "resp_1", use(input, 0, 1000)));
+    return count();
+  };
+  const [short, long] = [await answerFor(272_000), await answerFor(272_001)];
+  near(short.total.usd, (272_000 * 2 + 1000 * 10) / 1e6);
+  near(long.total.usd, (272_001 * 4 + 1000 * 15) / 1e6);
+  assert.deepEqual([short.weighted[0]?.units, long.weighted[0]?.units], [272_000 + 5000, 272_001 + 5000]);
+});
+
+test("a bad old event is a bad row, but only in the part that counts", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const bad = event({ input_tokens: -1, output_tokens: 1 }, 10);
+  rollout(1, { version: OLD }, event(use(500), 500), bad, record(1, "resp_1"), bad);
+  assert.deepEqual(reasons(await count()), { old_log_format: null, bad_rows: 1 });
+  rollout(1, {}, bad, record(1, "resp_1"), bad);
+  assert.deepEqual(reasons(await count()), {});
+});
+
+test("Codex rows with no use give no sign", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  const limits = at("event_msg", { type: "token_count", info: null, rate_limits: { primary: { used_percent: 500 } } });
+  const rows = [limits, at("response_item", { type: "message" }), at("compacted", { latest_token_usage_record: {} }), estimate(), settings("default")];
+  for (const version of [OLD, "0.160.0"]) {
+    rollout(1, { version }, ...rows);
+    const answer = await count();
+    assert.deepEqual([answer.total.requests, answer.total.usd, answer.reasons, answer.partial], [0, 0, [], false], version);
+  }
+});

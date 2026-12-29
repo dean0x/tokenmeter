@@ -2,8 +2,9 @@
 // reply one time, and then prices each one. It saves nothing. Its result holds no path, no
 // full ID and no working folder.
 
+import { CODEX_PREFILTER } from "./collect.ts";
 import {
-  TOKEN_BUCKETS, asRow, compareText, familyOf, routeOfClaudeKey, sanitizeTime, type TokenRecord,
+  TOKEN_BUCKETS, asRow, compareText, familyOf, rawTokens, routeOfClaudeKey, sanitizeTime, type TokenRecord,
 } from "./core.ts";
 import type { CostAgent, SessionLog } from "./cost-files.ts";
 import type { CostSession } from "./cost-session.ts";
@@ -11,7 +12,8 @@ import { defaultDeps, type FsDeps } from "./fsafe.ts";
 import { readRows, type Row } from "./lines.ts";
 import { familyCost, isPriceRoute, tokensFromColumns, usdOf } from "./prices.ts";
 import {
-  claudeCallParser, parseClaudeRow, readClaudeSide, type ClaudeEntry, type SkipReason,
+  CODEX_INITIAL_STATE, claudeCallParser, parseClaudeRow, parseCodexRecord, readClaudeSide, readCodexThreadId, readCodexTier,
+  stepCodexRow, type ClaudeEntry, type SkipReason,
 } from "./sources.ts";
 import { decideDuplicate, type DedupeEntry } from "./store.ts";
 
@@ -28,6 +30,8 @@ export type ReasonCode = (typeof REASON_CODES)[number];
 // These say that the number can be too high. All other codes say that a part is missing.
 const TOO_HIGH: ReadonlySet<ReasonCode> = new Set(["other_session_rows", "lower_price"]);
 
+// The rows of a Codex log that the count reads.
+const CODEX_COUNT_PREFILTER: readonly string[] = [...CODEX_PREFILTER, "thread_settings_applied"];
 const MODEL_ROWS = 16;
 const OTHER_MODELS = "other models";
 
@@ -73,8 +77,9 @@ interface Counted {
   readonly route: string;
   readonly model: string;
   readonly tokens: TokenRecord;
-  // It had a higher price that no table here holds.
+  // It had a higher or a lower price that no table here holds.
   readonly extra: boolean;
+  readonly lower: boolean;
 }
 
 interface ClaudeReply {
@@ -93,6 +98,10 @@ interface Tally {
   // The reply limit stopped the count.
   full: boolean;
   readonly claude: Map<string, ClaudeReply>;
+  // Null: the key of an old event whose request counts through its usage record.
+  readonly codex: Map<string, Counted | null>;
+  // Old events with no key.
+  unkeyed: number;
   readonly copied: Set<string>;
   readonly relayed: Set<string>;
   readonly webCalls: Set<string>;
@@ -109,19 +118,22 @@ function mark(tally: Tally, code: ReasonCode, count: number | null = null): void
 }
 
 // The kinds of rows that the count reads. The same skip is a loss in one kind and not in another.
-type RowKind = "reply" | "compact";
-type Signs = Readonly<Record<RowKind, "bad_rows" | "relayed_replies" | "compact_without_usage" | null>>;
-const NO_SIGN: Signs = { reply: null, compact: null };
-const LOST: Signs = { reply: "bad_rows", compact: "bad_rows" };
-const RELAYED: Signs = { reply: "relayed_replies", compact: "relayed_replies" };
+type RowKind = "reply" | "compact" | "record" | "event";
+type Sign = "bad_rows" | "relayed_replies" | "compact_without_usage" | null;
+type Signs = Readonly<Record<RowKind, Sign>>;
+const every = (sign: Sign): Signs => ({ reply: sign, compact: sign, record: sign, event: sign });
+const NO_SIGN = every(null);
+const LOST = every("bad_rows");
+const RELAYED = every("relayed_replies");
 
 // Each skip reason has its own line, so a new one does not compile with no decision.
 const SKIP_SIGNS: Readonly<Record<SkipReason, Signs>> = {
   not_assistant: NO_SIGN,
   api_error: NO_SIGN,
   synthetic: NO_SIGN,
-  // A reply with no usage holds no use. A request that shortens a conversation always has one.
-  no_usage: { reply: null, compact: "compact_without_usage" },
+  // A reply or an old event with no usage holds no use: such an event often has the rate limits only.
+  // A request that shortens a conversation and a usage record always have a usage.
+  no_usage: { reply: null, compact: "compact_without_usage", record: "bad_rows", event: null },
   cursor_route: RELAYED,
   devin_route: RELAYED,
   missing_id: LOST,
@@ -144,30 +156,34 @@ const SKIP_SIGNS: Readonly<Record<SkipReason, Signs>> = {
   bad_reset: NO_SIGN,
 };
 
-function skip(tally: Tally, reason: SkipReason, kind: RowKind, row: Row): void {
-  const sign = SKIP_SIGNS[reason][kind];
-  // A relayed reply can stand on more than one row, so its ID counts.
-  if (sign === "relayed_replies") tally.relayed.add(String(asRow(row["message"])?.["id"]));
-  else if (sign !== null) mark(tally, sign, 1);
-}
-
 // False: the reply limit is reached, so no new reply comes in.
 function hasRoom(tally: Tally): boolean {
-  if (tally.claude.size + tally.copied.size + tally.relayed.size < tally.limits.replies) return true;
+  if (tally.claude.size + tally.codex.size + tally.copied.size + tally.relayed.size < tally.limits.replies) return true;
   tally.full = true;
   mark(tally, "read_limit");
   return false;
 }
 
+// A reply can stand on more than one row, so a set holds each one time.
+function note(tally: Tally, replies: Set<string>, id: string): void {
+  if (!replies.has(id) && hasRoom(tally)) replies.add(id);
+}
+
+function skip(tally: Tally, reason: SkipReason, kind: RowKind, row: Row): void {
+  const sign = SKIP_SIGNS[reason][kind];
+  if (sign === "relayed_replies") note(tally, tally.relayed, String(asRow(row["message"])?.["id"]));
+  else if (sign !== null) mark(tally, sign, 1);
+}
+
 // Reads one file inside the budget of the whole answer. Each part that it cannot read leaves a sign.
-function readLog(tally: Tally, file: SessionLog, onRow: (row: Row) => void): void {
+function readLog(tally: Tally, file: SessionLog, onRow: (row: Row) => void, prefilter: readonly string[] = []): void {
   if (tally.full) return;
   const left = tally.limits.bytes - tally.bytes;
   if (left <= 0 || tally.deps.nowMs() >= tally.stopAtMs) {
     mark(tally, "read_limit");
     return;
   }
-  const options = { offset: 0, maxBytes: left, stopAtMs: tally.stopAtMs, identity: file };
+  const options = { offset: 0, maxBytes: left, stopAtMs: tally.stopAtMs, identity: file, prefilter };
   const scanned = readRows(file.path, options, (row) => {
     if (!tally.full) onRow(row);
   }, tally.deps);
@@ -206,7 +222,7 @@ function readClaudeFile(tally: Tally, file: SessionLog): void {
     const parsed = parse(row, tally.nowMs);
     const side = readClaudeSide(row);
     if (side.forkedFrom !== null && side.forkedFrom.toLowerCase() !== file.uuid) {
-      if (parsed.ok && hasRoom(tally)) tally.copied.add(parsed.value.key);
+      if (parsed.ok) note(tally, tally.copied, parsed.value.key);
       return;
     }
     if (part === "lead") {
@@ -225,9 +241,86 @@ function readClaudeFile(tally: Tally, file: SessionLog): void {
   });
 }
 
+// Codex writes a usage record for each request from 0.153.0. An older log has only its `token_count` events.
+function isOldCodex(version: string | null): boolean {
+  const [, major, minor, patch, pre] = /^(\d+)\.(\d+)\.(\d+)(-)?/.exec(version ?? "") ?? [];
+  if (major === undefined) return true;
+  return major === "0" && (Number(minor) < 153 || (minor === "153" && patch === "0" && pre !== undefined));
+}
+
+// The first count of a key stays: a response counts once over the thread and its subagents.
+function addCodex(tally: Tally, key: string, request: Counted, at: number): boolean {
+  if (tally.codex.has(key) || !hasRoom(tally)) return false;
+  tally.codex.set(key, request);
+  tally.lastReplyAt = Math.max(tally.lastReplyAt ?? at, at);
+  return true;
+}
+
+const sameTokens = (first: TokenRecord, second: TokenRecord): boolean =>
+  TOKEN_BUCKETS.every((bucket) => first[bucket] === second[bucket]);
+
+function readCodexFile(tally: Tally, file: SessionLog, threads: ReadonlySet<string>): void {
+  const old = isOldCodex(file.head?.cliVersion ?? null);
+  const startedAt = file.role === "lead" ? file.head?.at ?? null : null;
+  if (startedAt !== null) tally.startedAt = Math.min(tally.startedAt ?? startedAt, startedAt);
+  let state = CODEX_INITIAL_STATE;
+  let tier: ReturnType<typeof readCodexTier> = null;
+  // A usage record of this thread came. The old part of the file ends there.
+  let recorded = false;
+  // The last old event waits, because the first record can be of the same request.
+  let held: { readonly key: string; readonly request: Counted; readonly at: number } | null = null;
+  let addedOld = false;
+  const settle = (): void => {
+    if (held !== null && addCodex(tally, held.key, held.request, held.at)) addedOld = true;
+    held = null;
+  };
+  const requestOf = (model: string, tokens: TokenRecord): Counted =>
+    ({ part: file.role, route: "codex", model, tokens, extra: tier === "priority", lower: tier === "flex" });
+
+  readLog(tally, file, (row) => {
+    if (row["type"] === "token_usage_record") {
+      const owner = readCodexThreadId(row)?.toLowerCase();
+      if (owner === undefined) return skip(tally, "missing_id", "record", row);
+      if (owner !== file.uuid) return;
+      const record = parseCodexRecord(row, state.model, tally.nowMs);
+      if (!recorded && record.ok && held !== null && sameTokens(held.request.tokens, record.value.tokens)) {
+        // The record counts for this request. The key of its event stays, so a copy of the event counts no more.
+        if (!tally.codex.has(held.key)) tally.codex.set(held.key, null);
+        held = null;
+      }
+      recorded = true;
+      settle();
+      if (!record.ok) return skip(tally, record.error, "record", row);
+      addCodex(tally, record.value.key, requestOf(record.value.model, record.value.tokens), record.value.at);
+      return;
+    }
+    if (row["type"] === "event_msg" && asRow(row["payload"])?.["type"] === "thread_settings_applied") tier = readCodexTier(row);
+    // The step rule gets no record, so it cannot give one a second time.
+    const step = stepCodexRow(state, row, tally.nowMs);
+    state = step.state;
+    if (!old || recorded) return;
+    for (const reason of step.skips) skip(tally, reason, "event", row);
+    // The estimate after a shortened conversation has no use, and it is not a request.
+    if (step.entry === null || rawTokens(step.entry.tokens) === 0) return;
+    settle();
+    const { key, model, tokens, at } = step.entry;
+    held = { key: key ?? `unkeyed:${(tally.unkeyed += 1)}`, request: requestOf(model, tokens), at };
+  }, CODEX_COUNT_PREFILTER);
+  settle();
+
+  if (!addedOld) return;
+  mark(tally, "old_log_format");
+  // An old log can hold copied events of the session that it came from.
+  const { forkedFromId = null, parentThreadId = null } = file.head ?? {};
+  if (forkedFromId !== null || (parentThreadId !== null && !threads.has(parentThreadId.toLowerCase()))) {
+    mark(tally, "other_session_rows");
+  }
+}
+
 function claudeRequests(tally: Tally): Counted[] {
-  return [...tally.claude].map(([key, { entry, part, extra }]) =>
-    ({ part, route: routeOfClaudeKey(key), model: entry[1], tokens: tokensFromColumns(entry.slice(3) as number[]), extra }));
+  return [...tally.claude].map(([key, { entry, part, extra }]) => ({
+    part, route: routeOfClaudeKey(key), model: entry[1], tokens: tokensFromColumns(entry.slice(3) as number[]), extra, lower: false,
+  }));
 }
 
 type Priced = Counted & { readonly usd: number | null };
@@ -298,6 +391,8 @@ function answerOf(session: CostSession, tally: Tally, counted: readonly Counted[
   if (total.unpriced > 0) mark(tally, "unknown_price", total.unpriced);
   const extra = requests.filter((request) => request.extra).length;
   if (extra > 0) mark(tally, "extra_price", extra);
+  const lower = requests.filter((request) => request.lower).length;
+  if (lower > 0) mark(tally, "lower_price", lower);
   if (tally.relayed.size > 0) mark(tally, "relayed_replies", tally.relayed.size);
   const reasons = REASON_CODES.flatMap((code): Reason[] => {
     const count = tally.reasons.get(code);
@@ -309,14 +404,14 @@ function answerOf(session: CostSession, tally: Tally, counted: readonly Counted[
   const known = <T extends CostGroup>(part: T): T => (total.requests === 0 && partial ? { ...part, usd: null } : part);
   const { agent, id, folder, root, selectedBy, otherSession, idle, archiveNotSearched, searchCut, files } = session;
   // A thread can have two files, and all Claude files have the ID of their session.
-  const agents = files.filter((file) => file.role === "subagent").map((file) => (agent === "claude" ? file.path : file.uuid));
+  const children = files.filter((file) => file.role === "subagent").map((file) => (agent === "claude" ? file.path : file.uuid));
   return {
     agent, id, folder, root, selectedBy, otherSession, idle, archiveNotSearched, searchCut,
     startedAt: tally.startedAt,
     lastReplyAt: tally.lastReplyAt,
     total: known(total),
     lead: { ...known(lead), compact: compacts.length === 0 ? null : groupOf(compacts) },
-    subagents: { ...known(subagents), count: new Set(agents).size },
+    subagents: { ...known(subagents), count: new Set(children).size },
     models: modelsOf(requests),
     reasons,
     partial,
@@ -331,9 +426,13 @@ export async function countSessionCost(session: CostSession, deps: FsDeps = defa
   const nowMs = deps.nowMs();
   const tally: Tally = {
     deps, limits, nowMs, stopAtMs: nowMs + limits.ms, bytes: 0, full: false,
-    claude: new Map(), copied: new Set(), relayed: new Set(), webCalls: new Set(), webCallUnread: false,
+    claude: new Map(), codex: new Map(), unkeyed: 0, copied: new Set(), relayed: new Set(), webCalls: new Set(), webCallUnread: false,
     startedAt: null, lastReplyAt: null, reasons: new Map(),
   };
-  for (const file of session.files) readClaudeFile(tally, file);
-  return answerOf(session, tally, claudeRequests(tally));
+  const threads = new Set(session.files.map((file) => file.uuid));
+  for (const file of session.files) {
+    if (session.agent === "claude") readClaudeFile(tally, file);
+    else readCodexFile(tally, file, threads);
+  }
+  return answerOf(session, tally, [...claudeRequests(tally), ...[...tally.codex.values()].filter((request) => request !== null)]);
 }
