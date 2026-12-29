@@ -245,7 +245,8 @@ For Claude Code, the total of Claude Code itself is higher.
 It is higher usually by about 4%, in the worst case we saw by 68% (a session with much web research).
 If one Claude Code process writes more than one session, for example a fork, the total of Claude Code includes all of them.
 `cost` shows only the one session, so the difference can then be much larger.
-For Codex, the token sum is equal to the total of Codex in 195 of 196 threads.
+For Codex, 193 threads had a total of their own. The token sum of 192 of them is equal to that total.
+The other one is a fork that a person made. Also, 200 of 200 threads give the same answer from the compressed logs as from the plain ones.
 Requests that no log lists, probably permission checks, are missing.
 
 ### Prices
@@ -269,7 +270,8 @@ They ship with tokenmeter. It does not fetch prices.
 
 ### Known limits
 
-- This version can not read a compressed or archived Codex log.
+- On Node 22.0 to 22.14, a compressed Codex log can not be read. Node 22.15 or newer can read it.
+- `collect` and `tasks` do not read compressed Codex logs. This is a known difference from `cost`.
 - A Claude Code compact request with no model name, or with a non-Claude model, shows no tokens: the answer says "at least" and counts it under "log rows could not be used".
 - A fork of a Claude Code session starts with copied replies. They do not count, and the answer shows their number.
   An old version of Claude Code (we saw 2.1.296) does not mark them. They then count in the fork also.
@@ -277,6 +279,7 @@ They ship with tokenmeter. It does not fetch prices.
 - A Codex log before 0.153.0 does not show the compacts. A pre-release of 0.153.0 counts as older.
 - A log row above 1 MiB is not read, so the answer says "at least".
 - One answer reads at most 4 GiB of logs and 500,000 replies, and stops after 30 seconds. The answer then says "at least".
+  A compressed log counts with its unpacked size.
 - A missing subagent file is not visible.
 - A compact request that the log also lists as a normal reply counts two times. We found no such case.
 - The web call count is the number of tool calls, not of requests.
@@ -293,6 +296,7 @@ They ship with tokenmeter. It does not fetch prices.
 | Unit | One session with its subagents | A span of time in a folder. Parallel tasks split it. |
 | Compacts | Counted | Counted. Compacts from before 0.18.2 can be missing. |
 | Long requests | Higher API price in the dollars | No higher price in `weighted` |
+| Compressed Codex logs | Read, with Node 22.15 or newer | Not read |
 
 Thus `cost` can show more tokens and a larger share than `tasks` for the same work.
 The dollars of `cost` include the higher API price of long Codex requests. The shares do not.

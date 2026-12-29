@@ -414,7 +414,7 @@ All other codes set `partial`.
 | `unreadable_file` | Log files or folders that could not be read, for example a link or a file of another user. |
 | `search_limit` | Not all folders were searched. With `--codex-root`, each Codex answer has this code. |
 | `read_limit` | A byte, time or reply limit stopped the count. |
-| `compressed_log` | Compressed or archived logs that could not be read. |
+| `compressed_log` | Compressed Codex logs that could not be read, because the Node version is older than 22.15. |
 | `old_log_format` | An old Codex log that does not show the compacts. |
 | `other_session_rows` | An old Codex log that can include use of the session that it came from. |
 | `lower_price` | Requests in the Flex tier. |
