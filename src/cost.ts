@@ -217,6 +217,7 @@ function readClaudeFile(tally: Tally, file: SessionLog): void {
   const parse = compact ? claudeCallParser() : parseClaudeRow;
   const kind: RowKind = compact ? "compact" : "reply";
   const part: Part = compact ? "compact" : file.role;
+  let started = part !== "lead";
   readLog(tally, file, (row) => {
     // The parser of compact requests learns the model from earlier rows, so it gets each row.
     const parsed = parse(row, tally.nowMs);
@@ -226,9 +227,11 @@ function readClaudeFile(tally: Tally, file: SessionLog): void {
       if (parsed.ok) note(tally, tally.copied, parsed.value.key);
       return;
     }
-    if (part === "lead") {
+    // The first row with a time gives the start. A fork can have older rows after it: copies with no mark.
+    if (!started) {
       const at = sanitizeTime(row["timestamp"], tally.nowMs);
       if (at.ok) tally.startedAt = Math.min(tally.startedAt ?? at.value, at.value);
+      started = at.ok;
     }
     for (const id of side.webCallIds) tally.webCalls.add(id);
     tally.webCallUnread ||= side.webCallUnread;

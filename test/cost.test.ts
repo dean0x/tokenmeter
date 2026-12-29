@@ -171,8 +171,10 @@ test("a fork counts only its own replies, also when a copy has no tokens but an 
   const emptied = reply("b", { requestSession: first, at: old, input: 0, output: 0, write1h: 2000 });
   const usage = (emptied["message"] as Row)["usage"] as Row;
   usage["cache_creation_input_tokens"] = 0;
+  // A copied row that is no reply has no mark, only its old time.
+  const prompt = { type: "user", timestamp: iso(old - MINUTE) };
   lead(
-    reply("a", { requestSession: first, at: old, tools: [["WebSearch", "toolu_old"]] }), emptied,
+    prompt, reply("a", { requestSession: first, at: old, tools: [["WebSearch", "toolu_old"]] }), emptied,
     reply("c", { requestSession: uuid(1).toUpperCase() }), reply("d"),
   );
   subagent("x", reply("e", { requestSession: uuid(1) }), reply("f", { requestSession: first, at: old }));
