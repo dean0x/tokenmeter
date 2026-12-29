@@ -245,9 +245,9 @@ const STRICT_FILE_CAPS: Readonly<Record<ScanId, number | null>> = {
   claude: null, codex: null, cursor: STRICT_FILE_CAP_BYTES, kimi: KIMI_WIRE_CAP_BYTES, devin: STRICT_FILE_CAP_BYTES,
 };
 const MAX_FILES_PER_PASS = 100_000;
-const SUBAGENTS_FOLDER = "subagents";
-const CLAUDE_CALLS_FOLDER = "model-calls";
-const CLAUDE_CALLS_FILE = "calls.jsonl.record";
+export const SUBAGENTS_FOLDER = "subagents";
+export const CLAUDE_CALLS_FOLDER = "model-calls";
+export const CLAUDE_CALLS_FILE = "calls.jsonl.record";
 const JSONL_SUFFIX = ".jsonl";
 const CODEX_FILE = /^rollout-.*\.jsonl$/;
 const FOUR_DIGITS = /^\d{4}$/;
@@ -280,7 +280,7 @@ interface WalkClock {
   readonly deadlineMs: number;
 }
 
-interface Finder {
+export interface Finder {
   readonly allowFirstFile: boolean;
   readonly horizonMs: number;
   readonly maxEntries: number;
@@ -314,7 +314,7 @@ interface OpenedRoot {
   readonly real: string | null;
 }
 
-function openRoot(root: string | null): OpenedRoot {
+export function openRoot(root: string | null): OpenedRoot {
   if (root === null) return { state: "skipped", real: null };
   if (!isAbsolute(root)) return { state: "unsafe", real: null };
   const resolved = attemptFs(() => realpathSync.native(root));
@@ -377,7 +377,7 @@ export function devinRootStateOf(root: string | null, uid: number): RootState {
   return openDevinRoot(root, uid).state;
 }
 
-function isInside(realRoot: string, path: string): boolean {
+export function isInside(realRoot: string, path: string): boolean {
   const resolved = attemptFs(() => realpathSync.native(path));
   return resolved.ok && (resolved.value === realRoot || resolved.value.startsWith(`${realRoot}${sep}`));
 }
@@ -409,7 +409,7 @@ function walkStopped(finder: Finder, provider: ScanSource): boolean {
   return finder.halted.has(provider);
 }
 
-function listFolder(finder: Finder, provider: ScanSource, path: string): readonly string[] {
+export function listFolder(finder: Finder, provider: ScanSource, path: string): readonly string[] {
   if (walkStopped(finder, provider)) return [];
   const listing = listDir(path, finder.maxEntries);
   if (!listing.ok) {
@@ -425,7 +425,7 @@ function listFolder(finder: Finder, provider: ScanSource, path: string): readonl
 }
 
 // A real folder under the root: not a link, and its realpath is inside the root.
-function enterFolder(finder: Finder, provider: Provider, realRoot: string, path: string): boolean {
+export function enterFolder(finder: Finder, provider: Provider, realRoot: string, path: string): boolean {
   const info = lstatEntry(path);
   if (!info.ok) {
     if (info.error.code !== "not_found") markUnavailable(finder, provider);
@@ -715,7 +715,7 @@ interface Discovery {
   readonly finder: Finder;
 }
 
-function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clock: WalkClock, allowFirstFile: boolean, uid: number): Finder {
+export function makeFinder(horizonMs: number, maxEntries: number, maxFiles: number, clock: WalkClock, allowFirstFile: boolean, uid: number): Finder {
   return {
     horizonMs,
     maxEntries,
