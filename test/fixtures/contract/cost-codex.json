@@ -1,0 +1,98 @@
+{
+  "schema": "tokenmeter.v1",
+  "ok": true,
+  "data": {
+    "session": {
+      "id": "375955e2aeb1",
+      "agent": "codex",
+      "folder": "webapp",
+      "root": null,
+      "started_at": 1793700000000,
+      "last_reply_at": 1793700120000,
+      "selected_by": "argument"
+    },
+    "requests": 3,
+    "tokens": {
+      "input": 460000,
+      "cache_write_5m": 40000,
+      "cache_write_1h": 0,
+      "cache_read": 144001,
+      "output": 40000
+    },
+    "cost_usd": 1.5116,
+    "unpriced": 0,
+    "partial": false,
+    "can_be_too_high": false,
+    "reasons": [],
+    "basis": "logged_requests",
+    "claude_code_total_higher_pct": null,
+    "models": [
+      {
+        "model": "gpt-6.1-sol",
+        "requests": 2,
+        "tokens": {
+          "input": 360000,
+          "cache_write_5m": 40000,
+          "cache_write_1h": 0,
+          "cache_read": 144001,
+          "output": 20000
+        },
+        "cost_usd": 1.4916,
+        "unpriced": 0
+      },
+      {
+        "model": "gpt-6-luna",
+        "requests": 1,
+        "tokens": {
+          "input": 100000,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 0,
+          "output": 20000
+        },
+        "cost_usd": 0.02,
+        "unpriced": 0
+      }
+    ],
+    "lead": {
+      "requests": 2,
+      "tokens": {
+        "input": 360000,
+        "cache_write_5m": 40000,
+        "cache_write_1h": 0,
+        "cache_read": 144001,
+        "output": 20000
+      },
+      "cost_usd": 1.4916,
+      "unpriced": 0,
+      "compact": null
+    },
+    "subagents": {
+      "count": 1,
+      "requests": 1,
+      "tokens": {
+        "input": 100000,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0,
+        "cache_read": 0,
+        "output": 20000
+      },
+      "cost_usd": 0.02,
+      "unpriced": 0
+    },
+    "copied_replies": 0,
+    "other_session": null,
+    "week_shares": [
+      {
+        "agent": "codex",
+        "pct": 10,
+        "reason": null
+      }
+    ],
+    "prices": {
+      "rule": 1,
+      "read_on": "2026-12-29",
+      "unit": "USD"
+    }
+  }
+}
