@@ -316,3 +316,34 @@ test("a short ID never matches a file name by its text", (t) => {
   lead(1, { mtime: NOW - MINUTE });
   assert.equal(failure(find(uuid(1).slice(-12))).code, "session_not_found");
 });
+
+test("one deadline bounds the walk of all project folders of Claude Code", (t) => {
+  const { lead, find, box } = fixture(t);
+  for (let n = 1; n <= 12; n += 1) lead(n, { cwd: box.path("work", `p${n}`) });
+  let now = NOW;
+  const error = failure(find(uuid(99), { limits: { walkMs: 8 }, nowMs: () => (now += 1) }));
+  assert.equal(error.code, "search_incomplete");
+});
+
+test("a child thread as argument shows only that thread and names its main session", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  const child = rollout(2, { session: uuid(1), parent: uuid(1) });
+  rollout(3, { session: uuid(1), parent: uuid(2) });
+  rollout(4, { archived: true, parent: uuid(2) });
+  rollout(5, { text: "no newline" });
+  const found = session(find(uuid(2)));
+  assert.deepEqual(pathsOf(found), [child]);
+  assert.deepEqual([found.id, found.root], [shortIdOf("codex", uuid(2)), shortIdOf("codex", uuid(1))]);
+  assert.deepEqual(found.reasons, []);
+});
+
+test("the main session of a child is the top of its parents, also when a log is gone", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  rollout(2, { parent: uuid(1) });
+  rollout(3, { parent: uuid(2) });
+  rollout(5, { parent: uuid(4) });
+  assert.equal(session(find(uuid(3))).root, shortIdOf("codex", uuid(1)));
+  assert.equal(session(find(uuid(5))).root, shortIdOf("codex", uuid(4)));
+});

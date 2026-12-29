@@ -21,12 +21,14 @@ export const SEARCH_LIMITS = {
   subagentFiles: 5_000,
   childFiles: 5_000,
   childMs: 1_000,
-  // One listing of all folders of one agent.
+  // The walk of the folders of one agent.
   walkMs: 10_000,
 } as const;
 export type SearchLimits = Readonly<Record<keyof typeof SEARCH_LIMITS, number>>;
 
 const JSONL = ".jsonl";
+// The most parents that a child is followed up.
+const CHAIN_STEPS = 32;
 const ROLLOUT = /^(rollout-.*?)\.jsonl(\.zst)?$/s;
 const ROLLOUT_DAY = /^rollout-(\d{4})-(\d{2})-(\d{2})T/;
 const DAY_FOLDERS = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
@@ -137,11 +139,19 @@ interface Files {
   readonly files: readonly SessionLog[];
   readonly faults: Faults;
   readonly compressed: number;
+  // The thread above a child, as the names have it.
+  readonly main: string | null;
 }
 
-// One walk of the present finder, with its own counters.
-function probe<T>(walk: Walk, faults: Faults, maxEntries: number, run: (finder: Finder) => T): T {
-  const clock = { nowMs: walk.deps.nowMs, deadlineMs: walk.deps.nowMs() + walk.limits.walkMs };
+type Clock = Finder["clock"];
+
+// One deadline for the whole walk of one agent.
+function clockOf({ deps, limits }: Walk): Clock {
+  return { nowMs: deps.nowMs, deadlineMs: deps.nowMs() + limits.walkMs };
+}
+
+// One step of a walk, on a finder with its own counters.
+function probe<T>(walk: Walk, clock: Clock, faults: Faults, maxEntries: number, run: (finder: Finder) => T): T {
   const finder = makeFinder(0, maxEntries, walk.limits.names, clock, false, walk.deps.uid);
   const value = run(finder);
   faults.refused += finder.skippedLinks + (finder.cappedFolders === 0 && finder.unavailable.size > 0 ? 1 : 0);
@@ -175,11 +185,16 @@ function logOf(
 }
 
 function walkClaude(walk: Walk, real: string, faults: Faults): ClaudeLead[] {
-  const projects = probe(walk, faults, walk.limits.projects, (finder) => listFolder(finder, "claude", real));
+  const clock = clockOf(walk);
+  const projects = probe(walk, clock, faults, walk.limits.projects, (finder) => listFolder(finder, "claude", real));
   const leads: ClaudeLead[] = [];
   for (const project of [...projects].sort()) {
+    if (clock.nowMs() >= clock.deadlineMs) {
+      faults.cut = true;
+      break;
+    }
     const path = join(real, project);
-    probe(walk, faults, walk.limits.names, (finder) => {
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
       if (!enterFolder(finder, "claude", real, path)) return;
       for (const name of listFolder(finder, "claude", path)) {
         const uuid = name.endsWith(JSONL) ? uuidOfName("claude", name.slice(0, -JSONL.length)) : null;
@@ -198,6 +213,7 @@ function dayOf(name: string): number | null {
 // The day folders, newest first, so that a cut walk misses only the oldest.
 function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Faults): Map<string, CodexFile[]> {
   const threads = new Map<string, CodexFile[]>();
+  const clock = clockOf(walk);
   let names = 0;
   const take = (folder: string, listed: readonly string[], archived: boolean): void => {
     for (const name of [...listed].sort().reverse()) {
@@ -217,7 +233,7 @@ function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Fault
   };
   const { real } = openRoot(root.path);
   if (real !== null) {
-    probe(walk, faults, walk.limits.names, (finder) => {
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
       let folders = [real];
       for (const pattern of DAY_FOLDERS) {
         folders = folders.flatMap((folder) => listFolder(finder, "codex", folder)
@@ -232,7 +248,7 @@ function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Fault
   const archived = openRoot(archive);
   if (archived.state === "unsafe") faults.refused += 1;
   const folder = archived.real;
-  if (folder !== null) probe(walk, faults, walk.limits.names, (finder) => take(folder, listFolder(finder, "codex", folder), true));
+  if (folder !== null) probe(walk, clock, faults, walk.limits.names, (finder) => take(folder, listFolder(finder, "codex", folder), true));
   return threads;
 }
 
@@ -273,6 +289,7 @@ function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
   const faults: Faults = { refused: 0, cut: false };
   const main: SessionLog[] = [];
   const compacts: SessionLog[] = [];
+  const clock = clockOf(walk);
   const subagents: SessionLog[] = [];
   for (const lead of leads) {
     const stat = statLog(lead.path, faults);
@@ -280,7 +297,7 @@ function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
     // The folder of the session is beside its lead file, with the listed name.
     const session = lead.path.slice(0, -JSONL.length);
     const root = dirname(dirname(lead.path));
-    probe(walk, faults, walk.limits.names, (finder) => {
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
       const folder = join(session, SUBAGENTS_FOLDER);
       if (!enterFolder(finder, "claude", root, session) || !enterFolder(finder, "claude", root, folder)) return;
       for (const name of [...listFolder(finder, "claude", folder)].sort()) {
@@ -300,7 +317,7 @@ function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
       if (found !== null) compacts.push(logOf(path, lead.uuid, found, "lead", null, "compact_requests"));
     });
   }
-  return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0 };
+  return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0, main: null };
 }
 
 function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
@@ -332,7 +349,7 @@ function membersOf(root: string, children: readonly Child[]): ReadonlySet<string
   return members;
 }
 
-function codexChildren(walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults): Files {
+function codexChildren(walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults): Omit<Files, "main"> {
   const children: Child[] = [];
   const deadline = walk.deps.nowMs() + walk.limits.childMs;
   let examined = 0;
@@ -367,6 +384,37 @@ function codexChildren(walk: Walk, index: Index, root: string, firstDay: number 
   return { files, faults, compressed };
 }
 
+// The thread that the first row of a file puts above its own thread, or null.
+function parentOf(uuid: string, head: CodexHead | null): string | null {
+  return [head?.sessionId, head?.parentThreadId].find((id) => typeof id === "string" && id.toLowerCase() !== uuid) ?? null;
+}
+
+// The first readable first row of a thread.
+export function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
+  for (const file of index.threads.get(thread) ?? []) {
+    const stat = file.packed ? null : statLog(file.path, { refused: 0, cut: false });
+    const head = stat === null ? null : headOf(walk, file.path, stat);
+    if (head?.ok === true && head.value !== null) return head.value;
+  }
+  return null;
+}
+
+// The main thread of a child, as high as the first rows name it. Null for a main thread.
+export function mainOf(walk: Walk, index: Index, thread: string): string | null {
+  const seen = new Set([thread]);
+  let main: string | null = null;
+  let current = thread;
+  for (let step = 0; step < CHAIN_STEPS; step += 1) {
+    const above = parentOf(current, threadHead(walk, index, current));
+    if (above === null || seen.has(above.toLowerCase())) break;
+    main = above;
+    current = above.toLowerCase();
+    seen.add(current);
+  }
+  // As the file name has it, when the log is there: the short ID uses that form.
+  return main === null ? null : index.threads.get(current)?.[0]?.uuid ?? main;
+}
+
 function codexFiles(walk: Walk, index: Index, thread: string): Files {
   const faults: Faults = { refused: 0, cut: false };
   const own = index.threads.get(thread) ?? [];
@@ -382,11 +430,14 @@ function codexFiles(walk: Walk, index: Index, thread: string): Files {
     const head = headOf(walk, file.path, stat);
     main.push(logOf(file.path, file.uuid, stat, "lead", head.ok ? head.value : null));
   }
-  if (main.length === 0) return { files: [], faults, compressed };
+  if (main.length === 0) return { files: [], faults, compressed, main: null };
+  // A child shows only its own thread.
+  const above = mainOf(walk, index, thread);
+  if (above !== null) return { files: main, faults, compressed, main: above };
   const days = own.map((file) => file.day);
   const firstDay = days.every((day) => day !== null) ? Math.min(...days) : null;
   const children = codexChildren(walk, index, thread, firstDay, faults);
-  return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed };
+  return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed, main: null };
 }
 function reasonsOf(faults: Faults, compressed: number, archiveNotSearched: boolean): CostReason[] {
   const reasons: CostReason[] = [];
@@ -411,7 +462,7 @@ function claudeFolder(walk: Walk, lead: readonly SessionLog[]): Result<string | 
 export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<SessionFiles, Unreadable> {
   const { agent, uuid } = match;
   const key = uuid.toLowerCase();
-  const { files, faults, compressed } = agent === "claude"
+  const { files, faults, compressed, main } = agent === "claude"
     ? claudeFiles(walk, index.leads.filter((lead) => lead.uuid.toLowerCase() === key))
     : codexFiles(walk, index, key);
   const lead = files.filter((file) => file.role === "lead" && file.kind === "log");
@@ -434,7 +485,7 @@ export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: M
     agent,
     id: shortIdOf(agent, uuid),
     folder,
-    root: null,
+    root: main === null ? null : shortIdOf(agent, main),
     files,
     reasons: reasonsOf(all, compressed, archiveNotSearched),
     archiveNotSearched,
