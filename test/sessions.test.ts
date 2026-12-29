@@ -399,6 +399,36 @@ test("TP-27: UUIDs become provider-specific digests and null IDs stay distinct a
   assert.doesNotMatch(JSON.stringify(data), /hidden|private|claude-example|kimi-for-coding|wd_work|00000000-0000-0000/);
 });
 
+test("sessions: a reverted Codex file gets the ID of its thread, and all other IDs stay", (t) => {
+  const { file, roots } = sandbox(t);
+  const thread = "00000000-0000-0000-0000-000000000001";
+  const rollout = "00000000-0000-0000-0000-000000000002";
+  file(codexRollout(`2026-11-18T10-00-00-${thread}_${rollout}`), NOW, jsonl(codexCount(5, 10)));
+  file(codexRollout(`2026-11-18T09-00-00-${thread}`), NOW - 1_000, jsonl(codexCount(5, 10)));
+  assert.deepEqual(sessionData(roots).sessions.map((row) => row.id), ["023722fb6c87", "023722fb6c87"]);
+});
+
+test("session IDs: the UUID of a file name and its short ID", () => {
+  const first = "00000000-0000-0000-0000-000000000001";
+  const last = "00000000-0000-0000-0000-00000000000A";
+  for (const [provider, stem, uuid] of [
+    ["claude", first, first],
+    ["claude", last, last],
+    ["claude", `x-${first}`, null],
+    ["codex", `rollout-2026-11-18T10-00-00-${first}`, first],
+    ["codex", `rollout-2026-11-18T10-00-00-${first}_${last}`, first],
+    ["codex", `rollout-${first}-${last}`, last],
+    ["codex", `rollout-${first}_tail`, null],
+    ["codex", first, null],
+    ["kimi", `session_${first}`, first],
+    ["kimi", first, null],
+  ] as const) {
+    assert.equal(sessions.uuidOfName(provider, stem), uuid, `${provider} ${stem}`);
+  }
+  assert.deepEqual((["claude", "codex", "kimi"] as const).map((provider) => sessions.shortIdOf(provider, first)),
+    ["6116e4d5f039", "023722fb6c87", "08892be4eb09"]);
+});
+
 test("TP-40: Claude and Kimi subagent files give no session row", (t) => {
   const { file, roots } = sandbox(t);
   file(["claude", "project", "session", "subagents", "worker.jsonl"], NOW, jsonl(CLAUDE_USAGE));
