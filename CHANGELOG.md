@@ -12,7 +12,7 @@
 - For Claude Code, the total of Claude Code itself is higher: usually by about 4%, in the worst case we saw by 68% (a session with much web research).
 - For Codex, 193 threads had a total of their own. The token sum of 192 of them is equal to that total. The other one is a fork that a person made. Also, 200 of 200 threads give the same answer from the compressed logs as from the plain ones.
 - **`cost` can show more than `tasks` for the same work.** `cost` counts one session with its subagents, and `tasks` counts a span of time in a folder.
-  `collect` and `tasks` do not read compressed Codex logs, and compacts from before 0.18.2 can be missing there. The [limits page](docs/limits.md#the-cost-of-one-session) has the details.
+  `collect` and `tasks` do not read compressed or archived Codex logs, and compacts from before 0.18.2 can be missing there. The [limits page](docs/limits.md#the-cost-of-one-session) has the details.
 - For scripts: `sessions --format json` gives a new `id` for the second file of a reverted Codex thread. It is now the `id` of the thread, so two files can have the same `id`. All other IDs stay.
 
 ## 0.18.2 (2026-12-29)
