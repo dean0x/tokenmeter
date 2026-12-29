@@ -90,6 +90,8 @@ A session like this usually takes 0.30% of your week. Set 0.61% aside. The last 
 
 [How estimates work](https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md)
 
+And what did one session cost? `tokenmeter cost` shows it at API list prices, subagents included. It is not a bill, and [it has limits](https://github.com/dean0x/tokenmeter/blob/main/docs/limits.md#the-cost-of-one-session).
+
 ## Counts you can trust
 
 - **Claude and Codex subagents included.** The parallel work that eats your week is in the number.
@@ -121,6 +123,7 @@ Building your own view? Every number is JSON, with a stable schema name to check
 | `tokenmeter sessions` | Your recent agent sessions and the size of their context |
 | `tokenmeter tasks` | Your latest tasks and the share of the week each one used |
 | `tokenmeter estimate` | What the next piece of work will cost |
+| `tokenmeter cost` | What one Claude Code or Codex session cost at API list prices |
 | `tokenmeter collect` | Reads the new lines of your logs |
 
 You need Node.js 22 or later. The Claude forecast comes with a Claude Pro, Max or Ultra plan.
