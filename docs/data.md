@@ -319,7 +319,8 @@ If the month changes before the re-read ends, unread rows can fall outside the h
 A Codex file that `collect` had already read past its first row before the update to session tasks does not make a task.
 A Codex row that predates the cache write split keeps its raw columns. tokenmeter does not count it again.
 The first `collect` of a version that counts compacts adds the Claude compacts inside the store horizon to their days.
-It does not add a Codex compact from a part of a log that an older version already read.
+It reads a Codex log on from the place where the older version stopped. A compact before that place counts only if `collect` must read the full log again, for example after a restore from a backup.
+A compact makes no new task near a finished task of the same session.
 A completed version 1 backfill supplies the marks for Claude and Codex.
 
 ### Model prices since 0.16.0

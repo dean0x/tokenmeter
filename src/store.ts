@@ -530,15 +530,13 @@ export function loadDayRows(dataDir: string, deps: FsDeps = defaultDeps()): Resu
   return rows.ok ? ok(rows.value ?? new DayRows()) : rows;
 }
 
-const TOKEN_COLUMNS = ["input", "cacheWrite5m", "cacheWrite1h", "cacheRead", "output"] as const;
-
 function parsePending(value: unknown): CodexRecord | null {
   const body = asObject(value);
   const counts = asObject(body?.["tokens"]);
   if (body === null || counts === null) return null;
   const { key, at, model, cacheInvalid } = body;
   if (!isText(key, CODEX_KEY) || !isCount(at) || !isText(model, MODEL_NAME) || typeof cacheInvalid !== "boolean") return null;
-  const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = TOKEN_COLUMNS.map((name) => counts[name]);
+  const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = TOKEN_BUCKETS.map((name) => counts[name]);
   if (!isCount(input) || !isCount(cacheWrite5m) || !isCount(cacheWrite1h) || !isCount(cacheRead) || !isCount(output)) return null;
   return { key, at, model, tokens: { input, cacheWrite5m, cacheWrite1h, cacheRead, output }, cacheInvalid };
 }

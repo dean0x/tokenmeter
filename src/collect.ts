@@ -1012,7 +1012,7 @@ function scanClaude(
       if (stored[0] !== incoming[0] || stored[2] !== incoming[2]) return false;
       if ((outcome === "repeat" && !replay) || (replay && claimed)) return false;
       const cwd = row["cwd"];
-      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, ...(typeof cwd === "string" ? { cwd } : {}) });
+      capture.capture({ key, folderKey: entry.folderKey, at: entry.at, compact: file.calls === true, ...(typeof cwd === "string" ? { cwd } : {}) });
       return true;
     } : undefined);
     if (!applied.ok) {

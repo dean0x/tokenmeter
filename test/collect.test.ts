@@ -3324,6 +3324,30 @@ test("claude compact: it belongs to the task of its session, and other files of 
     [[fileKeyOf(claudeFile(w, "sess-1")), Date.parse(at), Date.parse(minuteIso(at, 20))]]);
 });
 
+test("claude compact: old compacts of a finished task count after an update and make no new task", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-01T08:00:00Z";
+  const start = Date.parse(at);
+  put(claudeFile(w, "sess-1"), claudeLines(...[0, 40, 80, 120].map((minutes) => ({ id: `m${minutes}`, at: minuteIso(at, minutes) }))));
+  passOk(w, { made: MADE });
+  const frozen = new Set([windowId(`made:${start.toString(36)}`, start)]);
+  // The older version never read this file. One compact comes after the last reply.
+  put(callsFile(w, "sess-1"), sentLine + [10, 110, 130].map((minutes) => cameLine(`req_${minutes}`, minuteIso(at, minutes))).join(""));
+  const report = passOk(w, { made: { ...MADE, frozen } });
+  assert.equal(report.rows.counted, 3);
+  assert.deepEqual(madeRecords(w).map((r) => [r.start, r.last, r.frozen]), [[start, start + 120 * MINUTE_MS, true]]);
+});
+
+test("compacts from before the horizon count in the first backfill, once each", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-09-15T10:00:00Z";
+  const old = Date.parse(at);
+  const move = (text: string): string => text.replaceAll(COMPACT_AT, at);
+  put(callsFile(w, "sess-1"), move(sentLine + cameLine("req_C") + cameLine("req_C")), old);
+  put(codexFile(w, "old", "2026/09/15"), move(codexHead + codexReply + codexRecord("resp_compact", 700) + codexEstimate(900)), old);
+  assert.equal(passOk(w, { zone: HISTORY_ZONE }).backfill.rows, 3);
+});
+
 test("claude compact: a link in place of the folder is not followed", (t) => {
   const w = makeWorld(t);
   const target = w.sb.path("elsewhere");

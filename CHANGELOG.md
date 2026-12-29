@@ -7,7 +7,7 @@
   In 196 Codex threads, the tokens go up by 1.3%, the output by 7.8% and the weighted count by 1.8%. A session with no compact does not change.
 - Claude Code writes these requests to its log from version 2.1.339, and Codex from 0.153.0. The compacts of older versions still do not count.
 - Saved days: the first `collect` after the update adds the Claude compacts from the start of the [store horizon](docs/data.md#after-an-update). So the numbers of these days can go up once.
-  A Codex compact counts only if `collect` reads it after the update. Finished tasks in the history keep their totals.
+  A Codex log that `collect` has read before is not read again, so its old compacts stay out. Finished tasks in the history keep their totals.
 
 ## 0.18.1 (2026-12-29)
 
