@@ -5,10 +5,10 @@
 import { dirname, join, resolve } from "node:path";
 import {
   CLAUDE_CALLS_FILE, CLAUDE_CALLS_FOLDER, SUBAGENTS_FOLDER,
-  enterFolder, findKimiSessionFiles, listFolder, makeFinder, openRoot, type Finder,
+  enterFolder, listFolder, makeFinder, openRoot, type Finder,
 } from "./collect.ts";
 import { MAX_ENTRIES_PER_FOLDER, err, ok, type Result } from "./core.ts";
-import { defaultDeps, lstatEntry, type FsDeps, type FsError } from "./fsafe.ts";
+import { lstatEntry, type FsDeps, type FsError } from "./fsafe.ts";
 import { shortIdOf, uuidOfName } from "./sessions.ts";
 import { readClaudeHead, readCodexHead, type CodexHead } from "./sources.ts";
 import { DAY_MS } from "./store.ts";
@@ -30,7 +30,6 @@ const JSONL = ".jsonl";
 const ROLLOUT = /^(rollout-.*?)\.jsonl(\.zst)?$/s;
 const ROLLOUT_DAY = /^rollout-(\d{4})-(\d{2})-(\d{2})T/;
 const DAY_FOLDERS = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
-const SHORT_ID = /^[0-9a-f]{12}$/i;
 
 export type CostAgent = "claude" | "codex";
 
@@ -66,13 +65,12 @@ export interface CostReason {
   readonly count: number | null;
 }
 
-export interface CostSession {
+export interface SessionFiles {
   readonly agent: CostAgent;
   readonly id: string;
   readonly folder: string | null;
   // The short ID of the main session, when this one is a child of it.
   readonly root: string | null;
-  readonly selectedBy: "argument";
   // Lead files first, then the compact requests, then the subagents or children.
   readonly files: readonly SessionLog[];
   readonly reasons: readonly CostReason[];
@@ -81,16 +79,16 @@ export interface CostSession {
   readonly searchCut: boolean;
 }
 
-export interface FindFailure {
-  readonly code:
-    | "usage_error" | "session_not_found" | "session_ambiguous" | "search_incomplete"
-    | "log_root_unusable" | "session_unreadable" | "agent_not_supported";
-  readonly selectedBy: CostSession["selectedBy"];
-  // A flag or a variable set a searched log folder.
-  readonly setFolder: boolean;
-  // The logs of the session are compressed or archived.
+export interface Match {
+  readonly agent: CostAgent;
+  // As the file name has it.
+  readonly uuid: string;
+}
+
+// The logs of the session exist, but none of its lead files can be read.
+export interface Unreadable {
+  // They are compressed or archived.
   readonly compressed: boolean;
-  readonly sessions: readonly never[];
 }
 
 // What a walk refused and whether a limit cut it.
@@ -99,7 +97,7 @@ interface Faults {
   cut: boolean;
 }
 
-interface Walk {
+export interface Walk {
   readonly deps: FsDeps;
   readonly limits: SearchLimits;
   readonly heads: Map<string, Result<CodexHead | null, FsError>>;
@@ -126,7 +124,7 @@ interface Root {
   readonly set: boolean;
 }
 
-interface Index {
+export interface Index {
   readonly leads: readonly ClaudeLead[];
   // Keyed by the thread ID in lower case.
   readonly threads: ReadonlyMap<string, readonly CodexFile[]>;
@@ -245,7 +243,7 @@ function rootOf(flag: string | null, variable: string | undefined, below: string
   return { path: home, set: false };
 }
 
-function rootsOf(input: SearchInput): { readonly claude: Root; readonly codex: Root } {
+export function rootsOf(input: SearchInput): { readonly claude: Root; readonly codex: Root } {
   const { env, homeDir } = input;
   return {
     claude: rootOf(input.claudeRoot, env["CLAUDE_CONFIG_DIR"], "projects", join(homeDir, ".claude", "projects")),
@@ -253,7 +251,7 @@ function rootsOf(input: SearchInput): { readonly claude: Root; readonly codex: R
   };
 }
 
-function indexOf(walk: Walk, input: SearchInput): Index {
+export function indexOf(walk: Walk, input: SearchInput): Index {
   const roots = rootsOf(input);
   const claude: Faults = { refused: 0, cut: false };
   const codex: Faults = { refused: 0, cut: false };
@@ -390,54 +388,6 @@ function codexFiles(walk: Walk, index: Index, thread: string): Files {
   const children = codexChildren(walk, index, thread, firstDay, faults);
   return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed };
 }
-
-type Ref = { readonly uuid: string } | { readonly short: string };
-
-// One parser for a given session value: a UUID in any case, or the 12-character ID.
-function parseRef(text: string, allowShort: boolean): Ref | null {
-  const uuid = uuidOfName("claude", text);
-  if (uuid !== null) return { uuid: uuid.toLowerCase() };
-  return allowShort && SHORT_ID.test(text) ? { short: text.toLowerCase() } : null;
-}
-
-function matches(ref: Ref, agent: CostAgent, uuid: string): boolean {
-  return "uuid" in ref ? uuid.toLowerCase() === ref.uuid : shortIdOf(agent, uuid) === ref.short;
-}
-
-interface Match {
-  readonly agent: CostAgent;
-  // As the file name has it.
-  readonly uuid: string;
-}
-
-// The sessions that the value names, one for each agent and ID.
-function matchesOf(index: Index, ref: Ref): Match[] {
-  const found = new Map<string, Match>();
-  const add = (agent: CostAgent, uuid: string): void => {
-    if (matches(ref, agent, uuid)) found.set(`${agent} ${uuid.toLowerCase()}`, { agent, uuid });
-  };
-  for (const lead of index.leads) add("claude", lead.uuid);
-  for (const files of index.threads.values()) add("codex", files[0]?.uuid ?? "");
-  return [...found.values()];
-}
-
-function kimiSearch(walk: Walk, homeDir: string, ref: Ref): "found" | "incomplete" | "absent" {
-  const found = findKimiSessionFiles(
-    join(homeDir, ".kimi-code", "sessions"), 0, walk.deps.nowMs() + walk.limits.walkMs, walk.deps);
-  if (!found.ok) return "incomplete";
-  const match = found.value.candidates.some((file) => {
-    // sessions/<work folder>/session_<uuid>/agents/main/wire.jsonl
-    const uuid = uuidOfName("kimi", file.path.split("/").at(-4) ?? "");
-    return uuid !== null && ("uuid" in ref ? uuid.toLowerCase() === ref.uuid : shortIdOf("kimi", uuid) === ref.short);
-  });
-  if (match) return "found";
-  return found.value.incomplete || found.value.state === "unsafe" ? "incomplete" : "absent";
-}
-
-function fail(code: FindFailure["code"], more: Partial<Omit<FindFailure, "code">> = {}): Result<never, FindFailure> {
-  return err({ code, selectedBy: "argument", setFolder: false, compressed: false, sessions: [], ...more });
-}
-
 function reasonsOf(faults: Faults, compressed: number, archiveNotSearched: boolean): CostReason[] {
   const reasons: CostReason[] = [];
   if (faults.refused > 0) reasons.push({ code: "unreadable_file", count: faults.refused });
@@ -458,7 +408,7 @@ function claudeFolder(walk: Walk, lead: readonly SessionLog[]): Result<string | 
   return readable ? ok(null) : err("unreadable");
 }
 
-function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<CostSession, FindFailure> {
+export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<SessionFiles, Unreadable> {
   const { agent, uuid } = match;
   const key = uuid.toLowerCase();
   const { files, faults, compressed } = agent === "claude"
@@ -468,11 +418,11 @@ function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): 
   let folder: string | null = null;
   if (agent === "claude") {
     const label = claudeFolder(walk, lead);
-    if (!label.ok) return fail("session_unreadable");
+    if (!label.ok) return err({ compressed: false });
     folder = label.value;
   } else {
     if (!lead.some((file) => walk.heads.get(file.path)?.ok === true)) {
-      return fail("session_unreadable", { compressed: lead.length === 0 && compressed > 0 });
+      return err({ compressed: lead.length === 0 && compressed > 0 });
     }
     folder = lead.find((file) => file.head !== null)?.head?.folder ?? null;
   }
@@ -485,34 +435,9 @@ function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): 
     id: shortIdOf(agent, uuid),
     folder,
     root: null,
-    selectedBy: "argument",
     files,
     reasons: reasonsOf(all, compressed, archiveNotSearched),
     archiveNotSearched,
     searchCut: all.cut,
   });
-}
-
-function byId(walk: Walk, input: SearchInput, ref: Ref): Result<CostSession, FindFailure> {
-  const index = indexOf(walk, input);
-  const found = matchesOf(index, ref);
-  const [first] = found;
-  if (found.length > 1) return fail("session_ambiguous");
-  if (first !== undefined) return sessionOf(walk, input, index, first);
-  if (index.unusable) return fail("log_root_unusable");
-  const kimi = kimiSearch(walk, input.homeDir, ref);
-  if (kimi === "found") return fail("agent_not_supported");
-  const { claude, codex } = index;
-  // "Not found" means deleted, so it needs a complete search.
-  if (kimi === "incomplete" || claude.cut || codex.cut || claude.refused + codex.refused > 0) return fail("search_incomplete");
-  const roots = rootsOf(input);
-  return fail("session_not_found", { setFolder: roots.claude.set || roots.codex.set });
-}
-
-export function findCostSession(
-  input: SearchInput, deps: FsDeps = defaultDeps(), limits: SearchLimits = SEARCH_LIMITS,
-): Result<CostSession, FindFailure> {
-  const walk: Walk = { deps, limits, heads: new Map() };
-  const ref = parseRef(input.argument ?? "", true);
-  return ref === null ? fail("usage_error") : byId(walk, input, ref);
 }

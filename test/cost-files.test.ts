@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { folderKey } from "../src/core.ts";
 import * as costFiles from "../src/cost-files.ts";
+import * as costSession from "../src/cost-session.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { shortIdOf } from "../src/sessions.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
@@ -81,7 +82,7 @@ function fixture(t: TestContext) {
       return write(join(folder, name), options.text ?? `${JSON.stringify(meta)}\n`, options.mtime);
     },
     find(argument: string | null, search: Search = {}) {
-      return costFiles.findCostSession({
+      return costSession.findCostSession({
         argument, env: search.env ?? {}, cwd: search.cwd ?? cwd, homeDir: box.home,
         claudeRoot: search.claudeRoot ?? null, codexRoot: search.codexRoot ?? null,
       }, { ...DEPS, nowMs: search.nowMs ?? DEPS.nowMs }, { ...costFiles.SEARCH_LIMITS, ...search.limits });
@@ -89,19 +90,19 @@ function fixture(t: TestContext) {
   };
 }
 
-function session(result: ReturnType<typeof costFiles.findCostSession>) {
+function session(result: ReturnType<typeof costSession.findCostSession>) {
   assert.ok(result.ok, result.ok ? "" : result.error.code);
   return result.value;
 }
 
-function failure(result: ReturnType<typeof costFiles.findCostSession>) {
+function failure(result: ReturnType<typeof costSession.findCostSession>) {
   assert.ok(!result.ok, "expected a failure");
   return result.error;
 }
 
-const filesOf = (found: costFiles.CostSession) => found.files.map((file) => [file.role, file.kind, file.path]);
-const pathsOf = (found: costFiles.CostSession) => found.files.map((file) => file.path).sort();
-const codes = (found: costFiles.CostSession) => found.reasons.map((reason) => [reason.code, reason.count]);
+const filesOf = (found: costSession.CostSession) => found.files.map((file) => [file.role, file.kind, file.path]);
+const pathsOf = (found: costSession.CostSession) => found.files.map((file) => file.path).sort();
+const codes = (found: costSession.CostSession) => found.reasons.map((reason) => [reason.code, reason.count]);
 
 test("a Claude session gives its lead, its compact requests and its subagents, by either ID form", (t) => {
   const { lead, subagent, calls, find } = fixture(t);
