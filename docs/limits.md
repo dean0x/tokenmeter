@@ -282,6 +282,7 @@ They ship with tokenmeter. It does not fetch prices.
 - The web call count is the number of tool calls, not of requests.
 - With no `<session>`, the command can miss a session in a renamed or very long project folder. An ID always works.
 - With no `<session>`, a newer log whose first 64 KiB do not show its folder stops the choice.
+- With no `<session>`, a newer log that is a link stops the choice. The time of the link counts, not the time of its target.
 - With no `<session>`, a linked project folder is refused. The answer can then name an older session as the newest one.
 - With no `<session>`, a project folder with more than 5,000 names stops the search (`search_incomplete`).
 

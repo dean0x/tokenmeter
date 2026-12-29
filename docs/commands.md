@@ -124,6 +124,7 @@ If the session of the variable had no new row for 30 minutes, the answer can nam
 If in doubt, the command names no session and gives an error.
 With no `<session>` and no variable, a newer compressed or archived Codex log causes this, also if it is of another folder.
 A newer log whose first rows are too large to show its folder causes this too.
+So does a newer log that is a link. The time of the link itself counts.
 Then give the ID.
 
 ### Log folders

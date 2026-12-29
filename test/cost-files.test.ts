@@ -1,7 +1,7 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { folderKey } from "../src/core.ts";
@@ -602,6 +602,40 @@ test("a large log with a readable head, or a complete first row of another type,
   rollout(2, { text: `{"type":"turn_context"}\n${long}` });
   lead(3, { project: box.path("work", "app"), text: `${JSON.stringify({ type: "user", cwd: box.path("work-app") })}\n${long}` });
   assert.equal(session(find(null)).id, claudeId(1));
+});
+
+test("a newer log that is a link stops the choice by the time of the link, in the current folder only", (t) => {
+  // Puts the file elsewhere and a link in its place, each with its own time.
+  const linkAt = (f: ReturnType<typeof fixture>, path: string, linked: number) => {
+    const moved = f.box.path("moved.jsonl");
+    renameSync(path, moved);
+    symlinkSync(moved, path);
+    lutimesSync(path, linked / 1000, linked / 1000);
+  };
+  const logs = {
+    claude: (f: ReturnType<typeof fixture>, mtime: number) => f.lead(2, { mtime }),
+    codex: (f: ReturnType<typeof fixture>, mtime: number) => f.rollout(2, { mtime }),
+  };
+  for (const [agent, write] of Object.entries(logs)) {
+    const newer = fixture(t);
+    newer.lead(1, { mtime: ago(50) });
+    linkAt(newer, write(newer, ago(90)), ago(10));
+    assert.equal(failure(newer.find(null)).code, "search_incomplete", agent);
+    const older = fixture(t);
+    older.lead(1, { mtime: ago(50) });
+    linkAt(older, write(older, ago(1)), ago(60));
+    assert.equal(session(older.find(null)).id, claudeId(1), agent);
+    const only = fixture(t);
+    linkAt(only, write(only, ago(90)), ago(10));
+    const error = failure(only.find(null));
+    assert.deepEqual([error.code, error.sessions], ["search_incomplete", [
+      { id: shortIdOf(agent as "claude" | "codex", uuid(2)), agent, folder: null, last_write_at: ago(10) },
+    ]]);
+  }
+  const elsewhere = fixture(t);
+  elsewhere.lead(1, { mtime: ago(50) });
+  linkAt(elsewhere, elsewhere.lead(2, { cwd: elsewhere.box.path("work", "other") }), ago(10));
+  assert.equal(session(elsewhere.find(null)).id, claudeId(1));
 });
 
 test("with no ID a log folder that is not usable gives log_root_unusable", (t) => {

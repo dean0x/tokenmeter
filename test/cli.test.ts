@@ -6379,7 +6379,7 @@ test("each failure of cost has its code, hint and exit code, in text and in JSON
   w.rollout(2, [], { packed: true });
   const linked = w.sb.path("linked-target");
   put(linked, "{}\n");
-  // A linked lead log stands alone in its root: it would leave each other search there incomplete.
+  // A linked lead log stands alone in its root: a newer one stops the choice of a search with no ID there.
   const unsafe = w.sb.path("unsafe-root");
   mkdirSync(join(unsafe, folderKey(w.cwd)), { recursive: true });
   symlinkSync(linked, `${w.folderOf(3, unsafe)}.jsonl`);

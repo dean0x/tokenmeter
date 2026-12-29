@@ -9,7 +9,7 @@ import {
   type CostAgent, type Index, type Match, type SearchInput, type SearchLimits, type SessionFiles, type Stat, type Walk,
 } from "./cost-files.ts";
 import { err, folderKey, ok, type Result } from "./core.ts";
-import { attemptFs, defaultDeps, type FsDeps } from "./fsafe.ts";
+import { attemptFs, defaultDeps, lstatEntry, type FsDeps } from "./fsafe.ts";
 import { LIVE_WINDOW_MS, shortIdOf, uuidOfName } from "./sessions.ts";
 import { isCodexHeadCut, readClaudeHead, type LogHead } from "./sources.ts";
 
@@ -59,8 +59,8 @@ type Ref = { readonly uuid: string } | { readonly short: string };
 // One session of one agent in the folders.
 interface Entry extends Match {
   writtenAt: number;
-  // The logs with a first row that this version can read.
-  readonly logs: { readonly path: string; readonly stat: Stat }[];
+  // The logs that are not compressed or archived. A null stat: the log is refused, so only its path counts.
+  readonly logs: { readonly path: string; readonly stat: Stat | null }[];
 }
 
 interface Folder {
@@ -126,11 +126,14 @@ function inProjects(entry: Entry, projects: ReadonlySet<string>): boolean {
 function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Entry[] {
   const found = new Map<string, Entry>();
   const add = (match: Match, path: string, packed: boolean): void => {
-    // A file that is refused here gets no read, so it needs no count.
-    const stat = statLog(path, { refused: 0, cut: false });
-    if (stat === null) return;
-    const entry = found.get(keyOf(match)) ?? { ...match, writtenAt: stat.mtimeMs, logs: [] };
-    entry.writtenAt = Math.max(entry.writtenAt, stat.mtimeMs);
+    const faults = { refused: 0, cut: false };
+    const stat = statLog(path, faults);
+    // A refused log is never read, but it can be the newest. A link gives its own time.
+    const own = faults.refused > 0 ? lstatEntry(path) : null;
+    const writtenAt = stat?.mtimeMs ?? (own?.ok === true ? own.value.mtimeMs : null);
+    if (writtenAt === null) return;
+    const entry = found.get(keyOf(match)) ?? { ...match, writtenAt, logs: [] };
+    entry.writtenAt = Math.max(entry.writtenAt, writtenAt);
     if (!packed) entry.logs.push({ path, stat });
     found.set(keyOf(match), entry);
   };
@@ -162,9 +165,9 @@ function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
 // The head of one log of a session. An error: no log of it can be read, or the byte limit
 // cut the head, so its folder is not known.
 function headFor(walk: Walk, entry: Entry, projects: ReadonlySet<string> | null): Result<LogHead | null, "unreadable"> {
-  const log = entry.agent === "codex" || projects === null
-    ? entry.logs[0] : entry.logs.find(({ path }) => projects.has(projectOf(path)));
-  if (log === undefined) return err("unreadable");
+  const log = entry.logs.find(({ path, stat }) =>
+    stat !== null && (entry.agent === "codex" || projects === null || projects.has(projectOf(path))));
+  if (log === undefined || log.stat === null) return err("unreadable");
   if (entry.agent === "claude") {
     const head = readClaudeHead(log.path, log.stat, walk.deps);
     return head.ok && !head.value.cut ? ok(head.value) : err("unreadable");
