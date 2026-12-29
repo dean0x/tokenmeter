@@ -70,7 +70,17 @@ export type Row = Readonly<Record<string, unknown>>;
 
 export const SUBSWITCH_LINE_CAP_BYTES = 4 * 1024;
 
-type OnLine = (line: string, raw: Uint8Array, end: number) => void;
+export type OnLine = (line: string, raw: Uint8Array, end: number) => void;
+
+export type SplitOptions = Pick<LineOptions, "offset" | "lineCap" | "prefilter" | "discardFirstLine" | "firstLineOnly">;
+
+export type SplitCounts = Pick<LineScan, "offset" | "lines" | "delivered" | "filtered" | "skippedLong">;
+
+export interface LineSplitter {
+  // Takes the next bytes and keeps no view of them. False: the one wanted line is done, so no more bytes.
+  readonly push: (view: Buffer) => boolean;
+  readonly counts: () => SplitCounts;
+}
 
 const NEWLINE = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
@@ -114,17 +124,11 @@ function deliver(raw: Buffer, lineEnd: number, needles: readonly Buffer[], count
   onLine(DECODER.decode(line), raw, lineEnd);
 }
 
-function scanOpened(
-  file: OpenedFile,
-  options: LineOptions,
-  onLine: OnLine,
-  nowMs: FsDeps["nowMs"],
-): Result<LineScan, FsError> {
+// Cuts a stream of bytes into lines, whatever supplies the bytes. The first byte is at options.offset.
+export function lineSplitter(options: SplitOptions, onLine: OnLine): LineSplitter {
   const lineCap = options.lineCap ?? LINE_CAP_BYTES;
   const needles = (options.prefilter ?? []).map((text) => Buffer.from(text, "utf8"));
-  const limit = options.maxBytes === undefined ? file.size : Math.min(file.size, options.offset + options.maxBytes);
   const counts: Counts = { lines: 0, delivered: 0, skippedLong: 0 };
-  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
 
   let committed = options.offset;
   let pos = options.offset;
@@ -132,22 +136,9 @@ function scanOpened(
   let pendingLen = 0;
   let skipping = false;
   let discardFirst = options.discardFirstLine === true && options.offset > 0;
-  let stopped = false;
 
-  const { stopAtMs } = options;
-  const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
-  chunks: for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
-    if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
-      stopped = true;
-      break;
-    }
-    const want = Math.min(CHUNK_BYTES, limit - pos);
-    const got = attemptFs(() => readSync(file.fd, chunk, 0, want, pos));
-    if (!got.ok) return got;
-    const n = got.value;
-    if (n === 0) break;
-    const view = chunk.subarray(0, n);
-
+  const push = (view: Buffer): boolean => {
+    const n = view.length;
     let start = 0;
     // A chunk of n bytes holds at most n newlines.
     for (let found = 0; found < n; found += 1) {
@@ -169,7 +160,7 @@ function scanOpened(
       pendingLen = 0;
       start = newline + 1;
       committed = pos + start;
-      if (options.firstLineOnly) break chunks;
+      if (options.firstLineOnly) return false;
     }
 
     if (start < n && !skipping) {
@@ -184,19 +175,49 @@ function scanOpened(
       }
     }
     pos += n;
+    return true;
+  };
+
+  return {
+    push,
+    counts: () => ({
+      offset: committed,
+      lines: counts.lines,
+      delivered: counts.delivered,
+      filtered: counts.lines - counts.delivered,
+      skippedLong: counts.skippedLong,
+    }),
+  };
+}
+
+function scanOpened(
+  file: OpenedFile,
+  options: LineOptions,
+  onLine: OnLine,
+  nowMs: FsDeps["nowMs"],
+): Result<LineScan, FsError> {
+  const limit = options.maxBytes === undefined ? file.size : Math.min(file.size, options.offset + options.maxBytes);
+  const splitter = lineSplitter(options, onLine);
+  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+  let pos = options.offset;
+  let stopped = false;
+
+  const { stopAtMs } = options;
+  const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
+  for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
+    if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
+      stopped = true;
+      break;
+    }
+    const want = Math.min(CHUNK_BYTES, limit - pos);
+    const got = attemptFs(() => readSync(file.fd, chunk, 0, want, pos));
+    if (!got.ok) return got;
+    const n = got.value;
+    if (n === 0 || !splitter.push(chunk.subarray(0, n))) break;
+    pos += n;
   }
 
-  return ok({
-    offset: committed,
-    size: file.size,
-    dev: file.dev,
-    ino: file.ino,
-    lines: counts.lines,
-    delivered: counts.delivered,
-    filtered: counts.lines - counts.delivered,
-    skippedLong: counts.skippedLong,
-    stopped,
-  });
+  return ok({ ...splitter.counts(), size: file.size, dev: file.dev, ino: file.ino, stopped });
 }
 
 // The raw view excludes LF and is valid only for the duration of the callback.
