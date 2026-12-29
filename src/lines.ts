@@ -94,6 +94,17 @@ function isCount(value: number | undefined): boolean {
   return value === undefined || (Number.isInteger(value) && value >= 0);
 }
 
+export function hasValidLimits(options: Pick<LineOptions, "maxBytes" | "stopAtMs" | "lineCap">): boolean {
+  const { maxBytes, stopAtMs, lineCap } = options;
+  if (!isCount(maxBytes) || (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs))) return false;
+  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= LINE_CAP_BYTES);
+}
+
+// False: the path now names another file than the one that the search found.
+export function isSameFile(file: OpenedFile, identity: LineOptions["identity"]): boolean {
+  return identity === undefined || (file.dev === identity.dev && file.ino === identity.ino);
+}
+
 // JSON.parse in try. The error object is dropped: only a reason code is kept.
 export function parseRow(line: string): Result<Row, ParseReason> {
   let parsed: unknown;
@@ -227,38 +238,27 @@ export function readLines(
   onLine: OnLine,
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
-  const { lineCap, stopAtMs } = options;
-  if (!isCount(options.offset) || !isCount(options.maxBytes)) return err(BAD_INPUT);
-  if (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs)) return err(BAD_INPUT);
-  if (lineCap !== undefined && (!isCount(lineCap) || lineCap === 0 || lineCap > LINE_CAP_BYTES)) return err(BAD_INPUT);
+  if (!isCount(options.offset) || !hasValidLimits(options)) return err(BAD_INPUT);
   const opened = options.strict ? openStrictRead(path, deps, options.strictFileCapBytes) : openRegularRead(path, deps);
   if (!opened.ok) return opened;
   try {
-    const { identity } = options;
-    if (identity !== undefined && (opened.value.dev !== identity.dev || opened.value.ino !== identity.ino)) {
-      return err({ code: "unsafe_file", sys: null });
-    }
+    if (!isSameFile(opened.value, options.identity)) return err({ code: "unsafe_file", sys: null });
     return scanOpened(opened.value, options, onLine, deps.nowMs);
   } finally {
     closeFd(opened.value.fd);
   }
 }
 
-// Lines that pass the pre-filter are parsed; objects go to `onRow`, and every
-// failure is counted by reason code. The parsed object is not kept.
-export function readRows(
-  path: string,
-  options: LineOptions,
-  onRow: (row: Row, raw: Uint8Array, lineEnd: number) => void,
-  deps: FsDeps = defaultDeps(),
-): Result<RowScan, FsError> {
+export type OnRow = (row: Row, raw: Uint8Array, lineEnd: number) => void;
+
+// Parses each delivered line: objects go to `onRow`, and every failure is
+// counted by reason code. The parsed object is not kept.
+export function rowCounter(onRow: OnRow): { readonly onLine: OnLine; readonly counts: () => Pick<RowScan, "rows" | "badJson" | "notObject"> } {
   let rows = 0;
   let badJson = 0;
   let notObject = 0;
-  const scanned = readLines(
-    path,
-    options,
-    (line, raw, lineEnd) => {
+  return {
+    onLine: (line, raw, lineEnd) => {
       const parsed = parseRow(line);
       if (parsed.ok) {
         rows += 1;
@@ -269,8 +269,19 @@ export function readRows(
         notObject += 1;
       }
     },
-    deps,
-  );
+    counts: () => ({ rows, badJson, notObject }),
+  };
+}
+
+// The rows of the lines that pass the pre-filter.
+export function readRows(
+  path: string,
+  options: LineOptions,
+  onRow: OnRow,
+  deps: FsDeps = defaultDeps(),
+): Result<RowScan, FsError> {
+  const counter = rowCounter(onRow);
+  const scanned = readLines(path, options, counter.onLine, deps);
   if (!scanned.ok) return scanned;
-  return ok({ ...scanned.value, rows, badJson, notObject });
+  return ok({ ...scanned.value, ...counter.counts() });
 }
