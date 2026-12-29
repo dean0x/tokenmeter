@@ -140,8 +140,8 @@ A relative path, or a path that is not a folder, gives `log_root_unusable`.
 A set folder that does not exist has no session.
 
 For Codex, the command also looks for logs in `archived_sessions`, beside the session folder. It reads them too.
-Node 22.15 or newer can read a compressed Codex log (`.jsonl.zst`). On Node 22.0 to 22.14, a compressed log can not be read.
 With `--codex-root`, it does not look there, and each Codex answer says "at least".
+Node 22.15 or newer can read a compressed Codex log (`.jsonl.zst`). On Node 22.0 to 22.14, a compressed log can not be read.
 
 ### The answer
 

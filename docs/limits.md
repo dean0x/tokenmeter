@@ -271,7 +271,7 @@ They ship with tokenmeter. It does not fetch prices.
 ### Known limits
 
 - On Node 22.0 to 22.14, a compressed Codex log can not be read. Node 22.15 or newer can read it.
-- `collect` and `tasks` do not read compressed Codex logs. This is a known difference from `cost`.
+- `collect` and `tasks` do not read compressed Codex logs, and they do not search `archived_sessions`. This is a known difference from `cost`.
 - A Claude Code compact request with no model name, or with a non-Claude model, shows no tokens: the answer says "at least" and counts it under "log rows could not be used".
 - A fork of a Claude Code session starts with copied replies. They do not count, and the answer shows their number.
   An old version of Claude Code (we saw 2.1.296) does not mark them. They then count in the fork also.

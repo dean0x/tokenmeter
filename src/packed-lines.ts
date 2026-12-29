@@ -35,7 +35,7 @@ export interface PackedOptions {
 export type PackedError =
   | FsError
   | { readonly code: "no_zstd"; readonly sys: null }
-  // The data is cut or not valid. The rows before that point went to `onRow`.
+  // The data is cut or not valid. Rows from before that point can have gone to `onRow`.
   // `size` is the unpacked bytes up to there, for the budget of the caller.
   | { readonly code: "damaged"; readonly sys: null; readonly size: number };
 

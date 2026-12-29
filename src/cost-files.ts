@@ -387,7 +387,8 @@ interface Copy {
 
 // The one copy of a rollout to count: two copies would count the old events two times. A copy
 // that gives no first row counts as refused when the next one gives it, so that one does not
-// stand for it with no sign. Null: no copy is there to read.
+// stand for it with no sign. If no copy gives one, each copy that is left out counts as refused:
+// it can hold the use. A first row that is only too long is no such case. Null: no copy is there to read.
 async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults): Promise<Copy | null> {
   let failed: Copy | null = null;
   for (const file of copies) {
@@ -399,12 +400,20 @@ async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults
       if (failed !== null) faults.refused += 1;
       return copy;
     }
-    failed ??= copy;
+    if (failed === null) failed = copy;
+    else if (givesNoRow(failed.first)) faults.refused += 1;
   }
   return failed;
 }
 
 const headIn = (first: FirstRead): CodexHead | null => (first.ok ? first.value.head : null);
+
+// The file cannot be read, or it has no first row at all. A row that passes the read limit is one.
+const givesNoRow = (first: FirstRead): boolean => !first.ok || (first.value.head === null && !first.value.cut);
+
+// The use can be in a compressed copy that this Node cannot read, because the copy to count gives nothing.
+const hidesPacked = (walk: Walk, copies: readonly CodexFile[], copy: Copy | null): boolean =>
+  (copy === null || givesNoRow(copy.first)) && copies.some((file) => !canRead(walk, file));
 
 interface Child {
   readonly file: CodexFile;
@@ -458,7 +467,10 @@ async function codexChildren(
       }
       const at = next;
       next += 1;
-      read[at] = await readCopy(walk, candidates[at]!.copies, faults);
+      const { copies } = candidates[at]!;
+      const copy = await readCopy(walk, copies, faults);
+      if (hidesPacked(walk, copies, copy)) compressed += 1;
+      read[at] = copy;
     }
   };
   await Promise.all(Array.from({ length: walk.limits.childReads }, work));
@@ -511,11 +523,8 @@ async function codexFiles(walk: Walk, index: Index, thread: string): Promise<Fil
   const main: SessionLog[] = [];
   let compressed = 0;
   for (const copies of copiesOf(own)) {
-    if (!copies.some((file) => canRead(walk, file))) {
-      compressed += 1;
-      continue;
-    }
     const copy = await readCopy(walk, copies, faults);
+    if (hidesPacked(walk, copies, copy)) compressed += 1;
     if (copy !== null) main.push(logOf(copy.file.path, copy.file.uuid, copy.stat, "lead", headIn(copy.first)));
   }
   if (main.length === 0) return { files: [], faults, compressed, main: null };

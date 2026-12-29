@@ -385,6 +385,37 @@ test("a plain file with no first row leaves its compressed copy, with unreadable
   }
 });
 
+test("with no ID an empty plain log does not hide its compressed copy", NEEDS_ZSTD, async (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(9, { mtime: ago(90) });
+  const packed = rollout(1, { packed: true });
+  rollout(1, { text: "" });
+  assert.deepEqual(pathsOf(session(await find(null))), [packed]);
+  // An older session is never named as the newest one in its place.
+  assert.equal(failure(await find(null, { zstd: null })).code, "search_incomplete");
+});
+
+test("an empty plain log gives a sign for a compressed copy that cannot be read", async (t) => {
+  const { rollout, find, write } = fixture(t);
+  const packed = rollout(1, { packed: true });
+  const plain = rollout(1, { text: "" });
+  const old = session(await find(uuid(1), { zstd: null }));
+  assert.deepEqual([pathsOf(old), codes(old)], [[plain], [["compressed_log", 1]]]);
+  if (!HAS_ZSTD) return;
+  write(packed, "not a compressed file");
+  const damaged = session(await find(uuid(1)));
+  assert.deepEqual([pathsOf(damaged), codes(damaged)], [[plain], [["unreadable_file", 1]]]);
+});
+
+test("a first row above the read limit gives no sign for the compressed copy", NEEDS_ZSTD, async (t) => {
+  const { rollout, find } = fixture(t);
+  const text = `${JSON.stringify({ type: "session_meta", payload: { id: uuid(1), long: "x".repeat(70_000) } })}\n`;
+  const plain = rollout(1, { text });
+  rollout(1, { packed: true, text });
+  const found = session(await find(uuid(1)));
+  assert.deepEqual([pathsOf(found), codes(found)], [[plain], []]);
+});
+
 test("a cut search for children reads the oldest candidates first", async (t) => {
   const { rollout, find } = fixture(t);
   rollout(1);

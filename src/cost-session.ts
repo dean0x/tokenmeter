@@ -60,8 +60,8 @@ type Ref = { readonly uuid: string } | { readonly short: string };
 // One session of one agent in the folders.
 interface Entry extends Match {
   writtenAt: number;
-  // The logs that this Node can read, a plain file before its compressed copy.
-  // A null stat: the log is refused, so only its path counts.
+  // A plain file stands before its compressed copy. A null stat: the log is refused,
+  // or this Node can not read it, so only its path counts.
   readonly logs: { readonly path: string; readonly compressed: boolean; readonly stat: Stat | null }[];
 }
 
@@ -136,7 +136,7 @@ function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Ent
     if (writtenAt === null) return;
     const entry = found.get(keyOf(match)) ?? { ...match, writtenAt, logs: [] };
     entry.writtenAt = Math.max(entry.writtenAt, writtenAt);
-    if (canRead(walk, { compressed })) entry.logs.push({ path, compressed, stat });
+    entry.logs.push({ path, compressed, stat: canRead(walk, { compressed }) ? stat : null });
     found.set(keyOf(match), entry);
   };
   for (const { uuid, path } of index.leads) add({ agent: "claude", uuid }, path, false);
@@ -171,15 +171,20 @@ function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
 async function headFor(
   walk: Walk, entry: Entry, projects: ReadonlySet<string> | null,
 ): Promise<Result<LogHead | null, "unreadable">> {
-  const log = entry.logs.find(({ path, stat }) =>
-    stat !== null && (entry.agent === "codex" || projects === null || projects.has(projectOf(path))));
-  if (log === undefined || log.stat === null) return err("unreadable");
   if (entry.agent === "claude") {
+    const log = entry.logs.find(({ path, stat }) => stat !== null && (projects === null || projects.has(projectOf(path))));
+    if (log === undefined || log.stat === null) return err("unreadable");
     const head = readClaudeHead(log.path, log.stat, walk.deps);
     return head.ok && !head.value.cut ? ok(head.value) : err("unreadable");
   }
-  const first = await headOf(walk, log, log.stat);
-  return first.ok && !first.value.cut ? ok(first.value.head) : err("unreadable");
+  // Behind a file with no first row, the next one can have it: the copy of an empty plain log.
+  for (const log of entry.logs) {
+    if (log.stat === null) continue;
+    const first = await headOf(walk, log, log.stat);
+    if (!first.ok || first.value.cut) return err("unreadable");
+    if (first.value.head !== null) return ok(first.value.head);
+  }
+  return entry.logs.some((log) => log.stat === null) ? err("unreadable") : ok(null);
 }
 
 // With no given ID a Codex child stands for its main thread, when that one has logs.
