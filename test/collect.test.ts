@@ -3198,3 +3198,162 @@ test("a bad saved Kimi cursor stops collect without a store write", (t) => {
   assert.deepEqual(mustFail(pass(w, patch, KIMI_DEPS)), { code: "store_corrupt", file: LEDGER_FILE });
   assert.deepEqual(snapshot(w.data), before);
 });
+
+// ---------------------------------------------------------------------------
+// Requests that shorten a conversation
+// ---------------------------------------------------------------------------
+
+const COMPACT_AT = "2026-11-03T08:02:00Z";
+const SOL_ALPHA = rowKey(COMPACT_AT, "codex", "gpt-5-codex", "-work-alpha");
+
+function codexRecord(id: string, output: number): string {
+  const usage = { input_tokens: 5000, cached_input_tokens: 3000, output_tokens: output, reasoning_output_tokens: 0, total_tokens: 5000 + output };
+  return `${JSON.stringify({ timestamp: COMPACT_AT, type: "token_usage_record", payload: { response_id: id, usage } })}\n`;
+}
+
+function codexEstimate(total: number): string {
+  const last = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: total };
+  return `${JSON.stringify({ timestamp: COMPACT_AT, type: "event_msg",
+    payload: { type: "token_count", info: { last_token_usage: last, total_token_usage: last } } })}\n`;
+}
+
+const codexHead = codexMeta(COMPACT_AT, "s1", "/work/alpha") + codexTurn(COMPACT_AT, "gpt-5-codex");
+// A normal reply has a record and an event with the same use.
+const codexReply = codexRecord("resp_reply", 5) + codexEvent({ at: COMPACT_AT, n: 1 });
+
+test("codex compact: it counts once, and a normal reply with a usage record counts once", (t) => {
+  const w = makeWorld(t);
+  const text = codexHead + codexReply + codexRecord("resp_compact", 700) + codexEstimate(900);
+  put(codexFile(w, "one"), text);
+  const report = passOk(w);
+  const expected = { [SOL_ALPHA]: [91 + 2000, 0, 0, 10 + 3000, 5 + 700] };
+  assert.equal(report.rows.counted, 2);
+  assert.deepEqual(totals(w), expected);
+  // A copy in another file and a full second read change nothing.
+  put(codexFile(w, "copy"), text);
+  rewriteLedgerEntry(w, codexFile(w, "one"), (entry) => ({ ...entry, offset: 0 }));
+  assert.equal(passOk(w).rows.counted, 0);
+  assert.deepEqual(totals(w), expected);
+});
+
+test("codex compact: it counts once when a pass ends between its two rows", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "split");
+  put(path, codexHead + codexReply + codexRecord("resp_compact", 700));
+  assert.equal(passOk(w).rows.counted, 1);
+  append(path, codexEstimate(900));
+  assert.equal(passOk(w).rows.counted, 1);
+  assert.deepEqual(totals(w), { [SOL_ALPHA]: [2091, 0, 0, 3010, 705] });
+  append(path, codexEvent({ at: COMPACT_AT, n: 2 }), DEFAULT_MTIME + 10 * MINUTE_MS);
+  assert.equal(passOk(w).rows.counted, 1);
+  const ledger = readJson(join(w.data, LEDGER_FILE)) as LedgerFile;
+  assert.ok(!("pending" in (ledger.files[fileKeyOf(path)]?.["codex"] as object)));
+});
+
+test("codex compact: a damaged waiting record in the ledger gives store_corrupt", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "bad");
+  put(path, codexHead + codexRecord("resp_compact", 700));
+  passOk(w);
+  rewriteLedgerEntry(w, path, (entry) => {
+    const codex = entry["codex"] as { pending: object };
+    return { ...entry, codex: { ...codex, pending: { ...codex.pending, tokens: { input: -1 } } } };
+  });
+  assert.equal(mustFail(pass(w)).code, "store_corrupt");
+});
+
+test("codex compact: a compact that an older version read stays out, and the next one counts", (t) => {
+  const w = makeWorld(t);
+  const path = codexFile(w, "old");
+  const old = codexHead + codexRecord("resp_old", 700) + codexEstimate(900);
+  put(path, old);
+  passOk(w);
+  // The state that an older version leaves: the full file is read, the compact is not counted.
+  for (const name of readdirSync(w.data)) if (/^(buckets|dedupe)/.test(name)) unlinkSync(join(w.data, name));
+  append(path, codexRecord("resp_new", 40) + codexEstimate(901));
+  assert.equal(passOk(w).rows.counted, 1);
+  assert.deepEqual(totals(w), { [SOL_ALPHA]: [2000, 0, 0, 3000, 40] });
+});
+
+const COMPACT_USE = { input_tokens: 20, cache_creation_input_tokens: 300, cache_read_input_tokens: 4000, output_tokens: 600 };
+
+function callsFile(w: World, session: string): string {
+  return join(w.claude, PROJECT, session, "subagents", "model-calls", "calls.jsonl.record");
+}
+
+function callLine(uuid: string, parentUuid: string | null, call: Record<string, unknown>, at = COMPACT_AT): string {
+  return `${JSON.stringify({ type: "attachment", uuid, parentUuid, timestamp: at, cwd: "/work/alpha",
+    attachment: { type: "model_call", source: "compact", ...call } })}\n`;
+}
+const sentLine = callLine("s1", null, { sent: { model: "claude-sonnet-5-5" } });
+const cameLine = (id: string, at?: string): string => callLine(`c-${id}`, "s1", { came: { requestId: id, usage: COMPACT_USE } }, at);
+
+test("claude compact: it counts once, also with a copy in another session and a second read", (t) => {
+  const w = makeWorld(t);
+  put(claudeFile(w, "sess-1"), claudeLines({ id: "S", at: "2026-11-03T08:01:00Z", output: 7 }));
+  put(callsFile(w, "sess-1"), sentLine + cameLine("req_C") + cameLine("req_C"));
+  put(callsFile(w, "sess-2"), sentLine + cameLine("req_C"));
+  const report = passOk(w);
+  const expected = { [SONNET_ALPHA]: [21, 300, 0, 4000, 607] };
+  assert.equal(report.files, 3);
+  assert.equal(report.rows.counted, 2);
+  assert.deepEqual(totals(w), expected);
+  rewriteLedgerEntry(w, callsFile(w, "sess-1"), (entry) => ({ ...entry, offset: 0 }));
+  assert.equal(passOk(w).rows.counted, 0);
+  assert.deepEqual(totals(w), expected);
+});
+
+test("claude compact: the model is found when a pass ends between the request and the answer", (t) => {
+  const w = makeWorld(t);
+  const path = callsFile(w, "sess-1");
+  put(path, sentLine);
+  assert.equal(passOk(w).rows.counted, 0);
+  append(path, cameLine("req_C"));
+  assert.equal(passOk(w).rows.counted, 1);
+  assert.deepEqual(totals(w), { [SONNET_ALPHA]: [20, 300, 0, 4000, 600] });
+});
+
+test("claude compact: it belongs to the task of its session, and other files of the folder stay out", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-03T08:01:00Z";
+  put(claudeFile(w, "sess-1"), claudeLines({ id: "S", at }));
+  put(callsFile(w, "sess-1"), sentLine + cameLine("req_C", minuteIso(at, 20)));
+  put(join(dirname(callsFile(w, "sess-1")), "other.jsonl"), claudeLines({ id: "X", at }));
+  passOk(w, { made: MADE });
+  assert.deepEqual(madeRecords(w).map(({ key, start, last }) => [key, start, last]),
+    [[fileKeyOf(claudeFile(w, "sess-1")), Date.parse(at), Date.parse(minuteIso(at, 20))]]);
+});
+
+test("claude compact: old compacts of a finished task count after an update and make no new task", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-11-01T08:00:00Z";
+  const start = Date.parse(at);
+  put(claudeFile(w, "sess-1"), claudeLines(...[0, 40, 80, 120].map((minutes) => ({ id: `m${minutes}`, at: minuteIso(at, minutes) }))));
+  passOk(w, { made: MADE });
+  const frozen = new Set([windowId(`made:${start.toString(36)}`, start)]);
+  // The older version never read this file. One compact comes after the last reply.
+  put(callsFile(w, "sess-1"), sentLine + [10, 110, 130].map((minutes) => cameLine(`req_${minutes}`, minuteIso(at, minutes))).join(""));
+  const report = passOk(w, { made: { ...MADE, frozen } });
+  assert.equal(report.rows.counted, 3);
+  assert.deepEqual(madeRecords(w).map((r) => [r.start, r.last, r.frozen]), [[start, start + 120 * MINUTE_MS, true]]);
+});
+
+test("compacts from before the horizon count in the first backfill, once each", (t) => {
+  const w = makeWorld(t);
+  const at = "2026-09-15T10:00:00Z";
+  const old = Date.parse(at);
+  const move = (text: string): string => text.replaceAll(COMPACT_AT, at);
+  put(callsFile(w, "sess-1"), move(sentLine + cameLine("req_C") + cameLine("req_C")), old);
+  put(codexFile(w, "old", "2026/09/15"), move(codexHead + codexReply + codexRecord("resp_compact", 700) + codexEstimate(900)), old);
+  assert.equal(passOk(w, { zone: HISTORY_ZONE }).backfill.rows, 3);
+});
+
+test("claude compact: a link in place of the folder is not followed", (t) => {
+  const w = makeWorld(t);
+  const target = w.sb.path("elsewhere");
+  put(join(target, "calls.jsonl.record"), sentLine + cameLine("req_C"));
+  mkdirSync(join(w.claude, PROJECT, "sess-1", "subagents"), { recursive: true });
+  symlinkSync(target, dirname(callsFile(w, "sess-1")));
+  const report = passOk(w);
+  assert.deepEqual([report.files, report.skippedLinks], [0, 1]);
+});

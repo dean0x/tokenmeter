@@ -12,7 +12,7 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 
 | Source | Files or input |
 |---|---|
-| Claude | `.jsonl` transcripts under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read the rate limits, the session ID and the API time from stdin. `record` also copies stdin to stdout. |
+| Claude | `.jsonl` transcripts and the `calls.jsonl.record` file of each session under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read the rate limits, the session ID and the API time from stdin. `record` also copies stdin to stdout. |
 | Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect` or `sessions`. `refresh` uses only the tails of recent logs at the default root. |
 | Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
 | Devin use through Subswitch | Each port folder can have `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`. The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if the cache path is absolute, then `~/.cache/subswitch/devin-usage`. The reader keeps times, token counts, model names and digests of run IDs. If a record has no usable run ID, the digest is of the port and the full line. It reads no file of Devin itself. |

@@ -184,6 +184,45 @@ export function parseClaudeRow(row: Row, nowMs: number): Result<ClaudeEntry, Ski
   });
 }
 
+const CLAUDE_CALL_KEY_PREFIX = "compact";
+
+// Claude Code keeps the requests that shorten a conversation in a file of their own.
+// The answer row has the usage, and the request row before it has the model. A row
+// between them passes the model on. Make one parser for each file, and give it the
+// rows in file order.
+export function claudeCallParser(): typeof parseClaudeRow {
+  const models = new Map<string, string>();
+  return (row, nowMs) => {
+    const call = asRow(row["attachment"]);
+    const { uuid, parentUuid } = row;
+    const model = typeof parentUuid === "string" ? models.get(parentUuid) : undefined;
+    const answer = asRow(call?.["came"]);
+    if (call?.["source"] !== "compact" || answer === null) {
+      const sent = call?.["source"] === "compact" ? asRow(call["sent"]) : null;
+      const next = sent === null ? model : sanitizeModel(sent["model"]);
+      if (typeof uuid === "string" && next !== undefined) models.set(uuid, next);
+      return err("ignored_type");
+    }
+    const usage = asRow(answer["usage"]);
+    if (usage === null) return err("no_usage");
+    const requestId = readId(answer["requestId"]);
+    if (requestId === null || RESERVED_KEY_TAGS.some((tag) => tag === requestId)) return err("missing_id");
+    // A relay writes its own record of a reply. So only a Claude model counts here.
+    if (model === undefined || !model.startsWith("claude-")) return err("bad_model");
+    const at = sanitizeTime(row["timestamp"], nowMs);
+    if (!at.ok) return at;
+    const tokens = readClaudeTokens(usage);
+    if (!tokens.ok) return tokens;
+    return ok({
+      key: `${CLAUDE_CALL_KEY_PREFIX}${CLAUDE_KEY_SEPARATOR}${requestId}`,
+      at: at.value,
+      model,
+      folderKey: folderOf(row["cwd"]),
+      tokens: tokens.value,
+    });
+  };
+}
+
 export interface ClaudeContext {
   // For an exact window lookup only. Do not emit the model name.
   readonly model: string | null;
@@ -467,6 +506,15 @@ export interface CodexEntry {
   readonly cacheInvalid: boolean;
 }
 
+// One `token_usage_record` row: the use of one request.
+export interface CodexRecord {
+  readonly key: string;
+  readonly at: number;
+  readonly model: string;
+  readonly tokens: TokenRecord;
+  readonly cacheInvalid: boolean;
+}
+
 // Small per-file state. The caller threads it through the rows of one file.
 export interface CodexFileState {
   // True after the first session_meta, so a later one changes nothing.
@@ -477,6 +525,8 @@ export interface CodexFileState {
   readonly model: string;
   // Identity of the previous counted event, to skip a direct repeat.
   readonly previous: string | null;
+  // The latest usage record, until the event of its request comes.
+  readonly pending: CodexRecord | null;
 }
 
 export const CODEX_INITIAL_STATE: CodexFileState = {
@@ -485,6 +535,7 @@ export const CODEX_INITIAL_STATE: CodexFileState = {
   folderKey: UNKNOWN_FOLDER,
   model: "other",
   previous: null,
+  pending: null,
 };
 
 export interface CodexStep {
@@ -508,6 +559,7 @@ const KEY_HEX_CHARS = 32;
 const HASH_SEPARATOR = "|";
 const KEY_TAG = "k";
 const IDENTITY_TAG = "f";
+const RECORD_TAG = "r";
 
 const FIVE_HOUR_MINUTES = 300;
 const WEEK_MINUTES = 10080;
@@ -560,6 +612,14 @@ interface CacheWrite {
 function readCacheWrite(usage: Row): CacheWrite {
   const read = optionalCount(usage["cache_write_input_tokens"], sanitizeTokens);
   return read.ok ? { count: read.value, invalid: false } : { count: 0, invalid: true };
+}
+
+// The cache write is a part of the input, as the cached input is. It moves to the
+// 5 minute column and never more than the input holds, so the raw total stays.
+function codexTokens(usage: UsageFields, cacheWrite: CacheWrite): TokenRecord {
+  const uncached = Math.max(0, usage.input - usage.cached);
+  const written = Math.min(cacheWrite.count, uncached);
+  return { input: uncached - written, cacheWrite5m: written, cacheWrite1h: 0, cacheRead: usage.cached, output: usage.output };
 }
 
 function digest(parts: readonly string[]): string {
@@ -631,6 +691,33 @@ function readTurnContext(state: CodexFileState, payload: Row | null): CodexStep 
   return quietStep({ ...state, model: sanitizeModel(payload?.["model"]) });
 }
 
+// An old record has no model of its own: the model of the turn counts.
+export function parseCodexRecord(row: Row, turnModel: string, nowMs: number): Result<CodexRecord, SkipReason> {
+  const payload = asRow(row["payload"]);
+  const responseId = readId(payload?.["response_id"]);
+  if (responseId === null) return err("missing_id");
+  const usageRow = asRow(payload?.["usage"]);
+  if (usageRow === null) return err("no_usage");
+  const at = sanitizeTime(row["timestamp"], nowMs);
+  if (!at.ok) return at;
+  const usage = readUsage(usageRow, sanitizeTokens);
+  if (!usage.ok) return usage;
+  const cacheWrite = readCacheWrite(usageRow);
+  const model = payload?.["model"];
+  return ok({
+    key: digest([RECORD_TAG, responseId]),
+    at: at.value,
+    model: typeof model === "string" ? sanitizeModel(model) : turnModel,
+    tokens: codexTokens(usage.value, cacheWrite),
+    cacheInvalid: cacheWrite.invalid,
+  });
+}
+
+function readUsageRecord(state: CodexFileState, row: Row, nowMs: number): CodexStep {
+  const record = parseCodexRecord(row, state.model, nowMs);
+  return record.ok ? quietStep({ ...state, pending: record.value }) : quietStep({ ...state, pending: null }, [record.error]);
+}
+
 function readTokenCount(state: CodexFileState, row: Row, payload: Row, nowMs: number): CodexStep {
   const at = sanitizeTime(row["timestamp"], nowMs);
   if (!at.ok) return quietStep(state, ["bad_time"]);
@@ -657,28 +744,26 @@ function readTokenCount(state: CodexFileState, row: Row, payload: Row, nowMs: nu
       ? null
       : digest([KEY_TAG, state.model, fieldsText(last.value), fieldsText(total.value)]);
   const identity = key ?? digest([IDENTITY_TAG, String(at.value), state.model, fieldsText(last.value)]);
+  const next = { ...state, previous: identity, pending: null };
+
+  // A request that shortens the conversation gives a usage record, and then an event
+  // with an estimate and no use. Only then the record counts. The use of all other
+  // requests is in their event, and its key is the one in the store.
+  if (state.pending !== null && last.value.input === 0 && last.value.output === 0) {
+    return { state: next, entry: { ...state.pending, folderKey: state.folderKey }, quota: quota.samples, skips: quota.skips };
+  }
   if (state.previous === identity) return quietStep(state, ["repeat_event"]);
 
-  // The cache write is a part of the input, as the cached input is. It moves to the
-  // 5 minute column and never more than the input holds, so the raw total stays.
   const cacheWrite = readCacheWrite(lastRow);
-  const uncached = Math.max(0, last.value.input - last.value.cached);
-  const written = Math.min(cacheWrite.count, uncached);
   const entry: CodexEntry = {
     key,
     at: at.value,
     model: state.model,
     folderKey: state.folderKey,
-    tokens: {
-      input: uncached - written,
-      cacheWrite5m: written,
-      cacheWrite1h: 0,
-      cacheRead: last.value.cached,
-      output: last.value.output,
-    },
+    tokens: codexTokens(last.value, cacheWrite),
     cacheInvalid: cacheWrite.invalid,
   };
-  return { state: { ...state, previous: identity }, entry, quota: quota.samples, skips: quota.skips };
+  return { state: next, entry, quota: quota.samples, skips: quota.skips };
 }
 
 // Reads one row and returns the next file state with what the row gave.
@@ -688,6 +773,7 @@ export function stepCodexRow(state: CodexFileState, row: Row, nowMs: number): Co
   const type = row["type"];
   if (type === "session_meta") return readSessionMeta(state, payload);
   if (type === "turn_context") return readTurnContext(state, payload);
+  if (type === "token_usage_record") return readUsageRecord(state, row, nowMs);
   if (type === "event_msg" && payload !== null && payload["type"] === "token_count") {
     return readTokenCount(state, row, payload, nowMs);
   }

@@ -44,6 +44,8 @@ export interface MadeRow {
   readonly folderKey: string;
   readonly at: number;
   readonly cwd?: string;
+  // A request that shortens the conversation. It opens no span at a finished one.
+  readonly compact?: boolean;
 }
 
 export interface MadeCaptureResult {
@@ -388,7 +390,7 @@ export function captureMadeTasks(
     if (opensRefused(session, at)) skipped += 1;
   };
   return {
-    capture({ key, folderKey, at, cwd }, readCwd) {
+    capture({ key, folderKey, at, cwd, compact = false }, readCwd) {
       if (!DIGEST.test(key) || !FOLDER_KEY.test(folderKey) || !sanitizeEpochMs(at, nowMs).ok ||
           at < horizon || at >= Number.MAX_SAFE_INTEGER) return;
       const folder = fileKeyOf(folderKey);
@@ -405,6 +407,7 @@ export function captureMadeTasks(
         }
         return;
       }
+      if (compact && settled.some((span) => span.start <= at && at - span.last <= GAP)) return;
       const index = prevIndex + 1;
       const next = active[index];
       const nearHeld = settled.some((span) => !span.frozen && span.start <= at && at - span.last <= GAP);
