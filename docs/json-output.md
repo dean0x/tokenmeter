@@ -7,6 +7,9 @@ Model-scoped weekly limits (Opus, Sonnet) and Claude Desktop transcripts do not.
 
 The Claude quota comes from the status line, with `record` or `statusline`.
 `collect` reads Claude `.jsonl` transcripts and Codex `rollout-*.jsonl` session logs at the roots in [Commands](commands.md).
+It also reads `<session>/subagents/model-calls/calls.jsonl.record`, where Claude Code from 2.1.339 writes the requests that shorten a conversation (compacts).
+A compact counts one time, as a request of its session. Only a compact with a Claude model and a token count in the log counts.
+A Codex compact counts from Codex 0.153.0. Older logs do not show the use of a compact.
 It gets Codex quota from the session logs. The [refresh](limits.md#provider-limits-and-refresh) can also read current limits from Codex.
 `status` and `usage` read the quotas for both subscriptions from `quota-latest.json` when they run. They do not use the quotas in the snapshot.
 The Codex subscription's `quota.source` is `appserver` if at least one known window came from the app-server.

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `collect` counts the requests that shorten a long conversation (compacts), for Claude Code and for Codex. Before, `status`, `usage` and `tasks` showed too few tokens for a session with a compact.
+- In a sample of 141 Claude sessions, the tokens go up by 0.7%, the output by 2.3% and the weighted count by 1.1%.
+  In 196 Codex threads, the tokens go up by 1.3%, the output by 7.8% and the weighted count by 1.8%. A session with no compact does not change.
+- Claude Code writes these requests to its log from version 2.1.339, and Codex from 0.153.0. The compacts of older versions still do not count.
+- Saved days: the first `collect` after the update adds the Claude compacts from the start of the [store horizon](docs/data.md#after-an-update). So the numbers of these days can go up once.
+  A Codex compact counts only if `collect` reads it after the update. Finished tasks in the history keep their totals.
+
 ## 0.18.1 (2026-12-29)
 
 - The forecast is correct after a provider sets the used percent back before the reset time. It counts from that point. Before, it used the whole window, so the burn was too low.

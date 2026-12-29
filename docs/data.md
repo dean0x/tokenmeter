@@ -41,6 +41,7 @@ Only the newest 20,000 tasks count across both files. See [Task history limits](
 See [How to use an older tokenmeter](#how-to-use-an-older-tokenmeter) for restore steps.
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
+For a Codex log that ends between the two rows of a request, `ledger.json` also keeps the digest, time, model and token counts of that request.
 `status.json` stores Codex raw log totals for today, the week, the month and each UTC date in `codex_raw`.
 That field holds only dates and token counts. It does not appear in command output.
 `account-usage.json` holds UTC dates and raw Codex account totals, the fetch time, and the last attempt time and result.
@@ -317,6 +318,8 @@ Only rows inside the horizon can add tokens. A row that already counts does not 
 If the month changes before the re-read ends, unread rows can fall outside the horizon.
 A Codex file that `collect` had already read past its first row before the update to session tasks does not make a task.
 A Codex row that predates the cache write split keeps its raw columns. tokenmeter does not count it again.
+The first `collect` of a version that counts compacts adds the Claude compacts inside the store horizon to their days.
+It does not add a Codex compact from a part of a log that an older version already read.
 A completed version 1 backfill supplies the marks for Claude and Codex.
 
 ### Model prices since 0.16.0

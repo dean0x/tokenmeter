@@ -691,7 +691,7 @@ test("codex: a rate limit only event does not break the repeat check", () => {
 test("codex: the entry holds only the fixed fields", () => {
   const step = stepFrom(CODEX_INITIAL_STATE, countRow({ last_token_usage: LAST_USAGE, total_token_usage: LAST_USAGE }));
   assert.deepEqual(Object.keys(step.entry as CodexEntry).sort(), ["at", "cacheInvalid", "folderKey", "key", "model", "tokens"]);
-  assert.deepEqual(Object.keys(step.state).sort(), ["folderKey", "metaSeen", "model", "previous", "sessionId"]);
+  assert.deepEqual(Object.keys(step.state).sort(), ["folderKey", "metaSeen", "model", "pending", "previous", "sessionId"]);
 });
 
 test("codex: a step does not change the state or the row it was given", () => {
@@ -1179,4 +1179,123 @@ test("TP-21: a Devin relay reply and its session context are skipped, and the Cl
   assert.deepEqual(parseClaudeRow({ ...row, requestId: "req_devin_A" }, NOW), skipped);
   assert.deepEqual(sources.parseClaudeContext(row), skipped);
   assert.equal(sources.CLAUDE_PARSER_REV, 3);
+});
+
+// ---------------------------------------------------------------------------
+// Requests that shorten a conversation
+// ---------------------------------------------------------------------------
+
+const RECORD_USAGE = {
+  input_tokens: 5000, cached_input_tokens: 3000, cache_write_input_tokens: 500,
+  output_tokens: 700, reasoning_output_tokens: 90, total_tokens: 5700,
+};
+const ESTIMATE = {
+  last_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 900 },
+  total_token_usage: LAST_USAGE,
+};
+const RECORD_TOKENS = { input: 1500, cacheWrite5m: 500, cacheWrite1h: 0, cacheRead: 3000, output: 700 };
+
+function recordRow(id: unknown, usage: unknown = RECORD_USAGE, extra: Record<string, unknown> = {}): Row {
+  return { timestamp: AT_ISO, type: "token_usage_record", payload: { response_id: id, usage, ...extra } };
+}
+
+test("codex: a usage record before an estimate event counts once, with its own tokens", () => {
+  const waiting = stepFrom(CODEX_BASE, recordRow("resp_A"));
+  assert.equal(waiting.entry, null, "the record waits for the next event");
+  const step = stepFrom(waiting.state, countRow(ESTIMATE, { primary: windowOf(300, 10, RESET_5H_SECONDS) }));
+  assert.deepEqual(step.entry?.tokens, RECORD_TOKENS);
+  assert.equal(step.entry.model, "gpt-5-codex");
+  assert.match(step.entry.key ?? "", /^[0-9a-f]{32}$/);
+  assert.equal(step.quota.length, 1);
+  assert.equal(step.state.pending, null);
+  const again = stepFrom(step.state, countRow(ESTIMATE));
+  assert.deepEqual([again.entry, again.skips], [null, ["repeat_event"]]);
+});
+
+test("codex: two shortenings with equal estimate events both count, with their own keys", () => {
+  const first = stepFrom(stepFrom(CODEX_BASE, recordRow("resp_A")).state, countRow(ESTIMATE));
+  const second = stepFrom(stepFrom(first.state, recordRow("resp_B")).state, countRow(ESTIMATE));
+  assert.ok(first.entry !== null && second.entry !== null);
+  assert.notEqual(first.entry.key, second.entry.key);
+});
+
+test("codex: a usage record of a normal reply does not count, its event keeps its key and tokens", () => {
+  const event = countRow({ last_token_usage: LAST_USAGE, total_token_usage: LAST_USAGE });
+  const alone = stepFrom(CODEX_BASE, event);
+  const step = stepFrom(stepFrom(CODEX_BASE, recordRow("resp_A", LAST_USAGE)).state, event);
+  assert.deepEqual(step.entry, alone.entry);
+  assert.equal(step.state.pending, null);
+  // The estimate event of an old log has no record. It stays an entry with no tokens.
+  assert.equal(stepFrom(step.state, countRow(ESTIMATE)).entry?.tokens.output, 0);
+});
+
+test("codex: an event with no usage or a repeat keeps the waiting record", () => {
+  const event = countRow({ last_token_usage: LAST_USAGE, total_token_usage: LAST_USAGE });
+  let state = stepFrom(stepFrom(CODEX_BASE, event).state, recordRow("resp_A")).state;
+  for (const row of [event, countRow(null)]) state = stepFrom(state, row).state;
+  assert.deepEqual(stepFrom(state, countRow(ESTIMATE)).entry?.tokens, RECORD_TOKENS);
+});
+
+test("codex: a usage record names its own model, else the model of the turn counts", () => {
+  const model = (extra: Record<string, unknown>) => must(sources.parseCodexRecord(recordRow("resp_A", RECORD_USAGE, extra), "gpt-5-codex", NOW)).model;
+  assert.equal(model({ model: "gpt-6.1-sol" }), "gpt-6.1-sol");
+  assert.equal(model({ model: null }), "gpt-5-codex");
+  assert.equal(model({}), "gpt-5-codex");
+});
+
+test("codex: a bad usage record gives a reason and does not wait", () => {
+  for (const [row, reason] of [
+    [recordRow(undefined), "missing_id"],
+    [recordRow("has space"), "missing_id"],
+    [recordRow("resp_A", null), "no_usage"],
+    [recordRow("resp_A", { ...RECORD_USAGE, output_tokens: -1 }), "bad_token"],
+    [{ ...recordRow("resp_A"), timestamp: "never" }, "bad_time"],
+  ] as const) {
+    const step = stepFrom(stepFrom(CODEX_BASE, recordRow("resp_old")).state, row);
+    assert.deepEqual([step.entry, step.skips, step.state.pending], [null, [reason], null]);
+  }
+});
+
+const COMPACT_USAGE = {
+  input_tokens: 20, cache_creation_input_tokens: 300, cache_read_input_tokens: 4000, output_tokens: 600,
+  cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 },
+};
+
+function callRow(uuid: string, parentUuid: string | null, call: Record<string, unknown> | null, source = "compact"): Row {
+  return {
+    type: call === null ? "user" : "attachment", uuid, parentUuid, timestamp: AT_ISO, cwd: "/work/alpha",
+    ...(call === null ? {} : { attachment: { type: "model_call", source, ...call } }),
+  };
+}
+const sentRow = (uuid: string, model: unknown = "claude-opus-5-6", source = "compact") => callRow(uuid, null, { sent: { model } }, source);
+const cameRow = (parentUuid: string, came: Record<string, unknown> = {}, source = "compact") =>
+  callRow("came", parentUuid, { came: { requestId: "req_C", isAborted: false, usage: COMPACT_USAGE, ...came } }, source);
+
+function parseCalls(...rows: readonly Row[]) {
+  const parse = sources.claudeCallParser();
+  return rows.map((row) => parse(row, NOW)).at(-1);
+}
+
+test("claude calls: a compact answer gets the model of its request over one or two steps", () => {
+  const expected = { ok: true, value: {
+    key: "compact|req_C", at: AT_MS, model: "claude-opus-5-6", folderKey: "-work-alpha",
+    tokens: { input: 20, cacheWrite5m: 100, cacheWrite1h: 200, cacheRead: 4000, output: 600 },
+  } };
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s")), expected);
+  assert.deepEqual(parseCalls(sentRow("s"), callRow("u", "s", null), cameRow("u")), expected);
+  assert.deepEqual(parseCalls(sentRow("s"), sentRow("t", "claude-sonnet-5-5"), cameRow("s")), expected);
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { isAborted: true })), expected);
+});
+
+test("claude calls: an answer that can not be counted safely gives a reason", () => {
+  assert.deepEqual(parseCalls(sentRow("s")), { ok: false, error: "ignored_type" });
+  assert.deepEqual(parseCalls(sentRow("s"), callRow("u", "s", null)), { ok: false, error: "ignored_type" });
+  assert.deepEqual(parseCalls(sentRow("s", undefined, "WebFetch"), cameRow("s", {}, "WebFetch")), { ok: false, error: "ignored_type" });
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { usage: undefined })), { ok: false, error: "no_usage" });
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { requestId: undefined })), { ok: false, error: "missing_id" });
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { requestId: "proxy" })), { ok: false, error: "missing_id" });
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("lost")), { ok: false, error: "bad_model" });
+  // A relay writes its own record of the reply, so another model must not count here.
+  assert.deepEqual(parseCalls(sentRow("s", "gpt-9-test"), cameRow("s")), { ok: false, error: "bad_model" });
+  assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { usage: { ...COMPACT_USAGE, output_tokens: -1 } })), { ok: false, error: "bad_token" });
 });

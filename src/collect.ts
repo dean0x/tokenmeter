@@ -56,6 +56,7 @@ import {
   type CodexQuotaSample,
   type QuotaWindow,
   UNKNOWN_FOLDER,
+  claudeCallParser,
   parseClaudeRow,
   parseCursorRow,
   parseDevinRow,
@@ -225,7 +226,9 @@ export const DEFAULT_BUDGET: CollectBudget = { bytes: SCAN_BUDGET_BYTES, ms: SCA
 
 const LOCK_FILE = "collect.lock";
 const CLAUDE_PREFILTER: readonly string[] = ['"usage"'];
-export const CODEX_PREFILTER: readonly string[] = ["token_count", "session_meta", "turn_context"];
+export const CODEX_PREFILTER: readonly string[] = ["token_count", "token_usage_record", "session_meta", "turn_context"];
+// A request row comes shortly before its answer row.
+const CLAUDE_CALLS_LOOK_BACK_BYTES = 1024 * 1024;
 const CODEX_META_READ_MAX_BYTES = 64 * 1024;
 const SUBSWITCH_PREFILTER: readonly string[] = ['"outcome"'];
 const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
@@ -243,6 +246,8 @@ const STRICT_FILE_CAPS: Readonly<Record<ScanId, number | null>> = {
 };
 const MAX_FILES_PER_PASS = 100_000;
 const SUBAGENTS_FOLDER = "subagents";
+const CLAUDE_CALLS_FOLDER = "model-calls";
+const CLAUDE_CALLS_FILE = "calls.jsonl.record";
 const JSONL_SUFFIX = ".jsonl";
 const CODEX_FILE = /^rollout-.*\.jsonl$/;
 const FOUR_DIGITS = /^\d{4}$/;
@@ -253,7 +258,8 @@ const TWO_DIGITS = /^\d{2}$/;
 // ---------------------------------------------------------------------------
 
 type Source =
-  | { readonly provider: "claude"; readonly parent?: string }
+  // `calls` marks the file with the requests that shorten a conversation.
+  | { readonly provider: "claude"; readonly parent?: string; readonly calls?: true }
   | { readonly provider: Exclude<ScanId, "claude" | SubswitchRoute> }
   | { readonly provider: SubswitchRoute; readonly port: number };
 type ScanSource = Source["provider"];
@@ -508,8 +514,12 @@ function findClaude(finder: Finder, realRoot: string): void {
       // checked first: a path through a link would be followed otherwise.
       if (!enterFolder(finder, "claude", realRoot, path)) continue;
       const subagents = join(path, SUBAGENTS_FOLDER);
-      if (enterFolder(finder, "claude", realRoot, subagents)) {
-        addFolderFiles(finder, { provider: "claude", parent: `${path}${JSONL_SUFFIX}` }, subagents, isClaudeFile, true);
+      if (!enterFolder(finder, "claude", realRoot, subagents)) continue;
+      const source = { provider: "claude", parent: `${path}${JSONL_SUFFIX}` } as const;
+      addFolderFiles(finder, source, subagents, isClaudeFile, true);
+      const calls = join(subagents, CLAUDE_CALLS_FOLDER);
+      if (enterFolder(finder, "claude", realRoot, calls)) {
+        addFile(finder, { ...source, calls: true }, join(calls, CLAUDE_CALLS_FILE), true);
       }
     }
   }
@@ -919,11 +929,12 @@ function sampleOrder(a: CodexQuotaSample, b: CodexQuotaSample): number {
 }
 
 function restoreState(snapshot: CodexSnapshot): CodexFileState {
-  return { ...snapshot, sessionId: null };
+  return { ...snapshot, sessionId: null, pending: snapshot.pending ?? null };
 }
 
 function snapshotOf(state: CodexFileState): CodexSnapshot {
-  return { metaSeen: state.metaSeen, folderKey: state.folderKey, model: state.model, previous: state.previous };
+  const { metaSeen, folderKey, model, previous, pending } = state;
+  return { metaSeen, folderKey, model, previous, ...(pending === null ? {} : { pending }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -958,14 +969,27 @@ interface CapturePosition {
   readonly made?: true;
 }
 
+// The parser for a file of requests must know the request rows before the start.
+function claudeCallParserAt(file: Candidate, start: number, nowMs: number, deps: FsDeps): Result<typeof parseClaudeRow, FsError> {
+  const parse = claudeCallParser();
+  const offset = Math.max(0, start - CLAUDE_CALLS_LOOK_BACK_BYTES);
+  const read = readRows(file.path, { offset, maxBytes: start - offset, discardFirstLine: true, identity: file }, (row) => {
+    parse(row, nowMs);
+  }, deps);
+  return read.ok ? ok(parse) : read;
+}
+
 function scanClaude(
   pass: Pass, file: Candidate & { readonly provider: "claude" }, start: number, maxBytes: number, replayEnd = 0,
 ): Result<FileScan, FsError> {
   const capture = pass.made;
   const key = capture === undefined ? "" : fileKeyOf(file.parent ?? file.path);
-  const scanned = readRows(file.path, { offset: start, maxBytes, prefilter: CLAUDE_PREFILTER }, (row, _raw, lineEnd) => {
+  const parser = file.calls === true ? claudeCallParserAt(file, start, pass.nowMs, pass.deps) : ok(parseClaudeRow);
+  if (!parser.ok) return parser;
+  const options = { offset: start, maxBytes, ...(file.calls === true ? {} : { prefilter: CLAUDE_PREFILTER }) };
+  const scanned = readRows(file.path, options, (row, _raw, lineEnd) => {
     if (pass.failure !== null) return;
-    const parsed = parseClaudeRow(row, pass.nowMs);
+    const parsed = parser.value(row, pass.nowMs);
     if (!parsed.ok) {
       noteSkip(pass.tally, parsed.error);
       return;

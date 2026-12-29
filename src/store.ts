@@ -69,7 +69,7 @@ import {
 } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
-import { type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
+import { type CodexRecord, type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and time
@@ -263,6 +263,8 @@ export interface CodexSnapshot {
   readonly folderKey: string;
   readonly model: string;
   readonly previous: string | null;
+  // A usage record whose event was not in the file yet. Most files have none.
+  readonly pending?: CodexRecord;
 }
 
 interface LedgerPosition {
@@ -528,13 +530,28 @@ export function loadDayRows(dataDir: string, deps: FsDeps = defaultDeps()): Resu
   return rows.ok ? ok(rows.value ?? new DayRows()) : rows;
 }
 
+const TOKEN_COLUMNS = ["input", "cacheWrite5m", "cacheWrite1h", "cacheRead", "output"] as const;
+
+function parsePending(value: unknown): CodexRecord | null {
+  const body = asObject(value);
+  const counts = asObject(body?.["tokens"]);
+  if (body === null || counts === null) return null;
+  const { key, at, model, cacheInvalid } = body;
+  if (!isText(key, CODEX_KEY) || !isCount(at) || !isText(model, MODEL_NAME) || typeof cacheInvalid !== "boolean") return null;
+  const [input, cacheWrite5m, cacheWrite1h, cacheRead, output] = TOKEN_COLUMNS.map((name) => counts[name]);
+  if (!isCount(input) || !isCount(cacheWrite5m) || !isCount(cacheWrite1h) || !isCount(cacheRead) || !isCount(output)) return null;
+  return { key, at, model, tokens: { input, cacheWrite5m, cacheWrite1h, cacheRead, output }, cacheInvalid };
+}
+
 function parseSnapshot(value: unknown): CodexSnapshot | null {
   const body = asObject(value);
   if (body === null) return null;
   const { metaSeen, folderKey, model, previous } = body;
   if (typeof metaSeen !== "boolean" || !isText(folderKey, FOLDER_NAME) || !isText(model, MODEL_NAME)) return null;
   if (previous !== null && !isText(previous, CODEX_KEY)) return null;
-  return { metaSeen, folderKey, model, previous };
+  if (body["pending"] === undefined) return { metaSeen, folderKey, model, previous };
+  const pending = parsePending(body["pending"]);
+  return pending === null ? null : { metaSeen, folderKey, model, previous, pending };
 }
 
 type StoredLedgerEntry = LedgerEntry | { readonly unread: Json };
@@ -717,7 +734,8 @@ function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
     a.codex.metaSeen === b.codex.metaSeen &&
     a.codex.folderKey === b.codex.folderKey &&
     a.codex.model === b.codex.model &&
-    a.codex.previous === b.codex.previous
+    a.codex.previous === b.codex.previous &&
+    a.codex.pending?.key === b.codex.pending?.key
   );
 }
 
