@@ -11,8 +11,9 @@ import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { TOKEN_BUCKETS, asRow, err, familyOf, ok, type Result, type TokenRecord } from "../src/core.ts";
 import { findCostSession, type CostSession } from "../src/cost-session.ts";
-import { countSessionCost, type SessionCost } from "../src/cost.ts";
+import { COUNT_LIMITS, countSessionCost, type SessionCost } from "../src/cost.ts";
 import { readRows, type Row } from "../src/lines.ts";
+import { readPackedRows } from "../src/packed-lines.ts";
 import { usdOf } from "../src/prices.ts";
 import { uuidOfName } from "../src/sessions.ts";
 import { parseClaudeRow, readCodexThreadId, type CodexHead } from "../src/sources.ts";
@@ -348,12 +349,12 @@ async function proveClaude(folders: Folders, limit: number): Promise<void> {
 const CODEX_TOTAL = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"] as const;
 
 // The last total of the thread itself, and the service tiers of its settings.
-function readCodex(files: readonly Log[], thread: string, tiers: Tally, form: Tally): Row | null {
+async function readCodex(files: readonly Log[], thread: string, tiers: Tally, form: Tally): Promise<Row | null> {
   let total: Row | null = null;
   let totalAt = 0;
   for (const file of files) {
     const prefilter = ["token_usage_record", "thread_settings_applied"];
-    readRows(file.path, { offset: 0, identity: file, prefilter }, (row) => {
+    const onRow = (row: Row): void => {
       const payload = asRow(row["payload"]);
       if (row["type"] === "event_msg" && payload?.["type"] === "thread_settings_applied") {
         const tier = asRow(payload["thread_settings"])?.["service_tier"];
@@ -366,7 +367,10 @@ function readCodex(files: readonly Log[], thread: string, tiers: Tally, form: Ta
       if (usage === null || at < totalAt) return;
       total = usage;
       totalAt = at;
-    });
+    };
+    // A compressed file needs a byte limit: the answer itself has the same one.
+    if (file.compressed) await readPackedRows(file.path, { maxBytes: COUNT_LIMITS.bytes, identity: file, prefilter }, onRow);
+    else readRows(file.path, { offset: 0, identity: file, prefilter }, onRow);
   }
   const last = total as Row | null;
   if (last !== null) {
@@ -384,7 +388,7 @@ function readCodex(files: readonly Log[], thread: string, tiers: Tally, form: Ta
 // The name of a Codex log, plain or compressed.
 const CODEX_LOG = /^(.*)\.jsonl(\.zst)?$/s;
 
-async function proveCodex(folders: Folders, limit: number): Promise<void> {
+export async function proveCodex(folders: Folders, limit: number): Promise<void> {
   const logs = readdirSync(folders.codex, { recursive: true, encoding: "utf8" }).slice(0, MAX_NAMES)
     .flatMap((name) => CODEX_LOG.exec(basename(name))?.[1] ?? [])
     .flatMap((stem) => uuidOfName("codex", stem)?.toLowerCase() ?? []);
@@ -414,7 +418,7 @@ async function proveCodex(folders: Folders, limit: number): Promise<void> {
       const old = cost.reasons.some((reason) => reason.code === "old_log_format");
       add(seen, `${kind} threads`);
       add(seen, "threads with old events", old ? 1 : 0);
-      const theirs = readCodex(own, thread, tiers, form);
+      const theirs = await readCodex(own, thread, tiers, form);
       if (theirs === null) {
         add(seen, `no thread total, ${cost.lead.requests > 0 ? "with" : "without"} counted requests`);
         continue;
