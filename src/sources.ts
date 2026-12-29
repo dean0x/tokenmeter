@@ -834,8 +834,8 @@ export function readCodexTier(row: Row): "priority" | "flex" | null {
 // Log heads
 // ---------------------------------------------------------------------------
 
-export const HEAD_BYTES = 64 * 1024;
-export const FOLDER_LABEL_MAX = 64;
+const HEAD_BYTES = 64 * 1024;
+const FOLDER_LABEL_MAX = 64;
 
 export interface LogHead {
   // The folder as the log has it. Only for a compare with the current folder, never for output.

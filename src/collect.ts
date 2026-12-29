@@ -377,7 +377,7 @@ export function devinRootStateOf(root: string | null, uid: number): RootState {
   return openDevinRoot(root, uid).state;
 }
 
-export function isInside(realRoot: string, path: string): boolean {
+function isInside(realRoot: string, path: string): boolean {
   const resolved = attemptFs(() => realpathSync.native(path));
   return resolved.ok && (resolved.value === realRoot || resolved.value.startsWith(`${realRoot}${sep}`));
 }

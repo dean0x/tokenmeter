@@ -235,7 +235,6 @@ The known model IDs are `kimi-code/k3.1-pro` and `kimi-code/kimi-for-coding`. Ot
 The reader does not store session text. Direct use has no task folder.
 Task history can retain raw Kimi totals from relay rows with a task folder.
 
-
 ## The cost of one session
 
 These limits apply to [`tokenmeter cost`](commands.md#the-cost-of-one-session), also as `tokenmeter usage <session>`.
