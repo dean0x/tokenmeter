@@ -220,3 +220,66 @@ export function costOf(route: string, columns: readonly number[], modelRows?: Re
   const unnamed = rest.map((value, index) => fits[index] ? value : columns[index] ?? 0);
   return cost + weighted(tokensFromColumns(unnamed), reference);
 }
+
+// Dollar prices of one request, apart from the weighted units above. Here a long request costs more, and only a listed
+// model has a price. Each number was read on COST_PRICE_READ_ON from
+// https://platform.claude.com/docs/en/about-claude/pricing for Claude and
+// https://developers.openai.com/api/docs/pricing for GPT.
+export const COST_PRICE_RULE = 1;
+export const COST_PRICE_READ_ON = "2026-12-29";
+// The Codex rows are credits of https://learn.chatgpt.com/docs/pricing. At this factor each row gives the API price in
+// USD (compared on COST_PRICE_READ_ON).
+export const CODEX_CREDITS_PER_USD = 25;
+// A model of the OpenAI price page with no credit row: USD per million tokens.
+export const USD_ONLY_ROWS: readonly PriceRow[] = [["gpt-5.5", 5, 0.50, 30]];
+
+// The rates of a request with more prompt tokens than this. They apply to all tokens of the request.
+interface LongPrice {
+  readonly above: number;
+  readonly rates: TokenRecord;
+}
+
+interface DollarPrice {
+  readonly rates: TokenRecord;
+  readonly long?: LongPrice | undefined;
+}
+
+function longPrice(rates: TokenRecord, above: number, inputTimes: number, outputTimes: number): LongPrice {
+  return { above, rates: {
+    input: rates.input * inputTimes,
+    cacheWrite5m: rates.cacheWrite5m * inputTimes,
+    cacheWrite1h: rates.cacheWrite1h * inputTimes,
+    cacheRead: rates.cacheRead * inputTimes,
+    output: rates.output * outputTimes,
+  } };
+}
+
+function claudeDollars([model, input, cacheRead, output]: PriceRow): [string, DollarPrice] {
+  const rates = { input, cacheWrite5m: input * 1.25, cacheWrite1h: input * 2, cacheRead, output };
+  return [model, { rates, long: model === "claude-haiku-5-5" ? longPrice(rates, 100_000, 5, 5) : undefined }];
+}
+
+// A Codex log does not say how long a cache write lasts, so both write columns take the same factor.
+function openAiDollars([model, input, cacheRead, output]: PriceRow, writeTimes: number): [string, DollarPrice] {
+  const write = input * writeTimes;
+  const rates = { input, cacheWrite5m: write, cacheWrite1h: write, cacheRead, output };
+  return [model, { rates, long: longPrice(rates, 272_000, 2, 1.5) }];
+}
+
+const DOLLAR_PRICES: ReadonlyMap<string, DollarPrice> = new Map([
+  ...PRICE_ROWS.claude.map(claudeDollars),
+  ...PRICE_ROWS.codex.map(([model, input, cacheRead, output]) => openAiDollars(
+    [model, input / CODEX_CREDITS_PER_USD, cacheRead / CODEX_CREDITS_PER_USD, output / CODEX_CREDITS_PER_USD], 1.25)),
+  // These have no write price, so a write costs the input price.
+  ...USD_ONLY_ROWS.map((row) => openAiDollars(row, 1)),
+]);
+
+// Dollars for one request, or null if no table lists the model. Never add requests first: the long price is per request.
+export function usdOf(model: string, tokens: TokenRecord): number | null {
+  // Only Cursor names have their own family rule, so one route serves the models of both tables.
+  const price = DOLLAR_PRICES.get(familyOf("claude", model));
+  if (price === undefined) return null;
+  const prompt = tokens.input + tokens.cacheWrite5m + tokens.cacheWrite1h + tokens.cacheRead;
+  const rates = price.long !== undefined && prompt > price.long.above ? price.long.rates : price.rates;
+  return weighted(tokens, rates) / 1_000_000;
+}
