@@ -117,16 +117,17 @@ function reportedOf(row: Row): ModelUse[] {
   });
 }
 
-const copiedFrom = (row: Row, uuid: string): boolean => {
-  const fork = asRow(row["forkedFrom"])?.["sessionId"];
-  return typeof fork === "string" && fork.toLowerCase() !== uuid;
-};
+const sourcesOf = (row: Row): readonly (readonly [string, unknown])[] => [
+  ["forkedFrom.sessionId", asRow(row["forkedFrom"])?.["sessionId"]],
+  ["requestSessionId", row["requestSessionId"]],
+];
+const isOther = (id: unknown, uuid: string): boolean => typeof id === "string" && id.toLowerCase() !== uuid;
+const isCopied = (row: Row, uuid: string): boolean => sourcesOf(row).some(([, id]) => isOther(id, uuid));
 
 function fieldsInto(fields: Tally, row: Row, uuid: string): void {
-  const fork = asRow(row["forkedFrom"])?.["sessionId"];
-  if (fork !== undefined) {
-    const value = typeof fork !== "string" ? kindOf(fork) : copiedFrom(row, uuid) ? "another session" : "this session";
-    add(fields, `forkedFrom.sessionId = ${value}`);
+  for (const [field, id] of sourcesOf(row)) {
+    if (id === undefined) continue;
+    add(fields, `${field} = ${typeof id !== "string" ? kindOf(id) : isOther(id, uuid) ? "another session" : "this session"}`);
   }
   const answer = asRow(asRow(row["attachment"])?.["came"]) ?? asRow(row["message"]);
   const usage = asRow(answer?.["usage"]);
@@ -152,7 +153,7 @@ function readClaude(session: CostSession, fields: Tally) {
     const scanned = readRows(file.path, { offset: 0, identity: file }, (row) => {
       fieldsInto(fields, row, uuid);
       const reply = parseClaudeRow(row, nowMs);
-      const own = reply.ok && !copiedFrom(row, uuid) ? reply.value : null;
+      const own = reply.ok && !isCopied(row, uuid) ? reply.value : null;
       if (file.role === "subagent") {
         if (own !== null) subagents.set(own.key, own.at);
         return;
@@ -194,6 +195,7 @@ interface Compared {
   readonly n: number;
   readonly version: string;
   readonly ours: number;
+  readonly copied: number;
   readonly reported: number;
   // Null: a web call has no usable ID.
   readonly web: number | null;
@@ -226,8 +228,11 @@ function printTargets(rows: readonly Compared[], priceEqual: number, priceAll: n
     return { text: `${count} of ${part.length} (${percent(count / part.length)})`, value: count / part.length };
   };
   const worst = (part: readonly Compared[]): number => Math.min(...part.map(below));
-  const few = rows.filter((row) => row.web !== null && row.web < 10);
-  const many = rows.filter((row) => row.web !== null && row.web >= 10);
+  // The total of Claude Code is the total of a process. For a fork it can include the first session too.
+  const forks = rows.filter((row) => row.copied > 0);
+  const single = rows.filter((row) => row.copied === 0);
+  const few = single.filter((row) => row.web !== null && row.web < 10);
+  const many = single.filter((row) => row.web !== null && row.web >= 10);
   const notAbove = share(rows, (row) => row.ours - row.reported <= 0.005);
   const price = priceEqual / priceAll;
   const middle = median(rows.map(below));
@@ -239,12 +244,13 @@ function printTargets(rows: readonly Compared[], priceEqual: number, priceAll: n
   line("Price test", "99% equal to 0.0001 USD", `${priceEqual} of ${priceAll} (${percent(price)})`, price >= 0.99);
   line("Middle, all", "not more than 5% below", percent(middle), middle >= -0.05);
   line("Within 10%, all", "at least 80%", allWithin.text, allWithin.value >= 0.80);
-  line("Fewer than 10 web calls: within 10%", "at least 90%", fewWithin.text, fewWithin.value >= 0.90);
-  line("Fewer than 10 web calls: worst", "not more than 20% below", percent(worst(few)), worst(few) >= -0.20);
+  line("Fewer than 10 web calls, not a fork: within 10%", "at least 90%", fewWithin.text, fewWithin.value >= 0.90);
+  line("Fewer than 10 web calls, not a fork: worst", "not more than 20% below", percent(worst(few)), worst(few) >= -0.20);
   line(`10 or more web calls: worst (${many.length} sessions)`, "no limit", many.length === 0 ? "none" : percent(worst(many)), null);
-  console.log(`web call count not known: ${rows.length - few.length - many.length} sessions`);
-  const higher = rows.map((row) => (row.reported - row.ours) / row.ours);
-  console.log(`reported is higher: middle ${percent(median(higher))}, worst ${percent(Math.max(...higher))}`);
+  line(`forks: worst (${forks.length} sessions)`, "no limit", forks.length === 0 ? "none" : percent(worst(forks)), null);
+  console.log(`web call count not known: ${rows.length - forks.length - few.length - many.length} sessions`);
+  const higher = single.map((row) => (row.reported - row.ours) / row.ours);
+  console.log(`reported is higher, not a fork: middle ${percent(median(higher))}, worst ${percent(Math.max(...higher))}`);
 }
 
 async function proveClaude(folders: Folders, limit: number): Promise<void> {
@@ -305,7 +311,7 @@ async function proveClaude(folders: Folders, limit: number): Promise<void> {
       }
       const web = cost.reasons.find((reason) => reason.code === "web_calls");
       const row: Compared = {
-        n, version: read.version, reported,
+        n, version: read.version, reported, copied: cost.copiedReplies,
         ours: models.reduce((sum, use) => sum + (use.usd ?? 0), 0),
         web: web === undefined ? 0 : web.count,
         searches: claude.reduce((sum, use) => sum + use.searches, 0),

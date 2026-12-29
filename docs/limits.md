@@ -244,6 +244,8 @@ These limits apply to [`tokenmeter cost`](commands.md#the-cost-of-one-session), 
 
 For Claude Code, the total of Claude Code itself is higher.
 It is higher usually by about 4%, in the worst case we saw by 68% (a session with much web research).
+If one Claude Code process writes more than one session, for example a fork, the total of Claude Code includes all of them.
+`cost` shows only the one session, so the difference can then be much larger.
 For Codex, the token sum is equal to the total of Codex in 195 of 196 threads.
 Requests that no log lists, probably permission checks, are missing.
 
@@ -270,6 +272,8 @@ They ship with tokenmeter. It does not fetch prices.
 
 - This version can not read a compressed or archived Codex log.
 - A Claude Code compact request with no model name, or with a non-Claude model, shows no tokens: the answer says "at least" and counts it under "log rows could not be used".
+- A fork of a Claude Code session starts with copied replies. They do not count, and the answer shows their number.
+  An old version of Claude Code (we saw 2.1.296) does not mark them. They then count in the fork also.
 - Claude Code writes compacts to its log from version 2.1.339. Older compacts are missing, and the answer gives no sign.
 - A Codex log before 0.153.0 does not show the compacts. A pre-release of 0.153.0 counts as older.
 - A log row above 1 MiB is not read, so the answer says "at least".
