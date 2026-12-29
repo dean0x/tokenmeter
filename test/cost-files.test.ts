@@ -572,3 +572,14 @@ test("with no ID a log folder that is not usable gives log_root_unusable", (t) =
   const error = failure(find(null, { env: { CODEX_HOME: "relative" } }));
   assert.deepEqual([error.code, error.selectedBy], ["log_root_unusable", "folder"]);
 });
+
+test("an ID that both agents have gives session_ambiguous and no choice", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1, { mtime: ago(3) });
+  rollout(1, { mtime: ago(2) });
+  const error = failure(find(uuid(1)));
+  assert.deepEqual([error.code, error.selectedBy], ["session_ambiguous", "argument"]);
+  assert.deepEqual(error.sessions.map((row) => [row.agent, row.id]), [["codex", codexId(1)], ["claude", claudeId(1)]]);
+  // Each short ID names one of the two.
+  assert.equal(session(find(claudeId(1))).agent, "claude");
+});
