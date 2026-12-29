@@ -386,8 +386,8 @@ interface Copy {
 }
 
 // The one copy of a rollout to count: two copies would count the old events two times. A copy
-// that can not be read counts as refused, so the next one does not stand for it with no sign.
-// Null: no copy is there to read.
+// that gives no first row counts as refused when the next one gives it, so that one does not
+// stand for it with no sign. Null: no copy is there to read.
 async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults): Promise<Copy | null> {
   let failed: Copy | null = null;
   for (const file of copies) {
@@ -395,7 +395,7 @@ async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults
     const stat = statLog(file.path, faults);
     if (stat === null) continue;
     const copy = { file, stat, first: await headOf(walk, file, stat) };
-    if (copy.first.ok) {
+    if (headIn(copy.first) !== null) {
       if (failed !== null) faults.refused += 1;
       return copy;
     }

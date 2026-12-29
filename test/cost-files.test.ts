@@ -374,6 +374,17 @@ test("a plain file that cannot be read leaves its compressed copy, with unreadab
   }
 });
 
+test("a plain file with no first row leaves its compressed copy, with unreadable_file", NEEDS_ZSTD, async (t) => {
+  for (const text of ["", '{"type":"session_meta"']) {
+    const { rollout, find } = fixture(t);
+    const packed = [rollout(1, { packed: true }), rollout(2, { packed: true, parent: uuid(1) })];
+    rollout(1, { text });
+    rollout(2, { text });
+    const found = session(await find(uuid(1)));
+    assert.deepEqual([pathsOf(found), codes(found)], [[...packed].sort(), [["unreadable_file", 2]]], JSON.stringify(text));
+  }
+});
+
 test("a cut search for children reads the oldest candidates first", async (t) => {
   const { rollout, find } = fixture(t);
   rollout(1);
