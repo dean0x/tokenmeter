@@ -70,13 +70,13 @@ export type Row = Readonly<Record<string, unknown>>;
 
 export const SUBSWITCH_LINE_CAP_BYTES = 4 * 1024;
 
-export type OnLine = (line: string, raw: Uint8Array, end: number) => void;
+type OnLine = (line: string, raw: Uint8Array, end: number) => void;
 
-export type SplitOptions = Pick<LineOptions, "offset" | "lineCap" | "prefilter" | "discardFirstLine" | "firstLineOnly">;
+type SplitOptions = Pick<LineOptions, "offset" | "lineCap" | "prefilter" | "discardFirstLine" | "firstLineOnly">;
 
-export type SplitCounts = Pick<LineScan, "offset" | "lines" | "delivered" | "filtered" | "skippedLong">;
+type SplitCounts = Pick<LineScan, "offset" | "lines" | "delivered" | "filtered" | "skippedLong">;
 
-export interface LineSplitter {
+interface LineSplitter {
   // Takes the next bytes and keeps no view of them. False: the one wanted line is done, so no more bytes.
   readonly push: (view: Buffer) => boolean;
   readonly counts: () => SplitCounts;
