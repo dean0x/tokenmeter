@@ -1,7 +1,7 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { chmodSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as zlib from "node:zlib";
@@ -423,6 +423,19 @@ test("a cut search for children reads the oldest candidates first", async (t) =>
   rollout(3, { day: "2026-11-20" });
   const found = session(await find(uuid(1), { limits: { childFiles: 1 } }));
   assert.deepEqual([pathsOf(found).includes(child), codes(found)], [true, [["search_limit", null]]]);
+});
+
+test("a possible child that is gone after the walk gives unreadable_file", NEEDS_ZSTD, async (t) => {
+  const { rollout, find } = fixture(t);
+  const main = rollout(1, { packed: true });
+  const child = rollout(2, { parent: uuid(1) });
+  // The first decoder reads the main log, after the walk. Codex packs the child at that time.
+  const zstd: typeof zlib.createZstdDecompress = (options) => {
+    if (existsSync(child)) renameSync(child, `${child}.zst`);
+    return zlib.createZstdDecompress(options);
+  };
+  const found = session(await find(uuid(1), { zstd }));
+  assert.deepEqual([pathsOf(found), codes(found)], [[main], [["unreadable_file", 1]]]);
 });
 
 test("a subagents folder that cannot be opened gives unreadable_file", async (t) => {

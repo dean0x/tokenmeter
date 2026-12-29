@@ -389,20 +389,24 @@ interface Copy {
 // that gives no first row counts as refused when the next one gives it, so that one does not
 // stand for it with no sign. If no copy gives one, each copy that is left out counts as refused:
 // it can hold the use. A first row that is only too long is no such case. Null: no copy is there to read.
+// The walk named each file, so a rollout that is gone now counts as refused: Codex can have packed it since.
 async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults): Promise<Copy | null> {
+  const readable = copies.filter((file) => canRead(walk, file));
+  const refusedStats: Faults = { refused: 0, cut: false };
   let failed: Copy | null = null;
-  for (const file of copies) {
-    if (!canRead(walk, file)) continue;
-    const stat = statLog(file.path, faults);
+  for (const file of readable) {
+    const stat = statLog(file.path, refusedStats);
     if (stat === null) continue;
     const copy = { file, stat, first: await headOf(walk, file, stat) };
     if (headIn(copy.first) !== null) {
-      if (failed !== null) faults.refused += 1;
+      faults.refused += refusedStats.refused + (failed === null ? 0 : 1);
       return copy;
     }
     if (failed === null) failed = copy;
     else if (givesNoRow(failed.first)) faults.refused += 1;
   }
+  const gone = failed === null && readable.length > 0 && refusedStats.refused === 0;
+  faults.refused += refusedStats.refused + (gone ? 1 : 0);
   return failed;
 }
 
