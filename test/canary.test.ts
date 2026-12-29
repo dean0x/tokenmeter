@@ -16,11 +16,12 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
+import { CURSOR_ROUTE_ID_PREFIX, ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
+import { REASON_CODES } from "../src/cost.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
 import { appendProviderEstimateLines, readProviderEstimateLog } from "../src/estimate-log.ts";
@@ -37,6 +38,7 @@ import {
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
+import { shortIdOf } from "../src/sessions.ts";
 import { LEDGER_FILE, fileKeyOf } from "../src/store.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE } from "../src/tasks.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
@@ -187,6 +189,138 @@ function plantSources(w: World, mtimeMs: number, date: string = FIXTURE_DATE): v
 }
 
 // ---------------------------------------------------------------------------
+// The logs of cost
+// ---------------------------------------------------------------------------
+
+const costUuid = (n: number): string => `11111111-2222-4333-8444-${String(n).padStart(12, "0")}`;
+const COST_CLAUDE = costUuid(1);
+const COST_CODEX = costUuid(2);
+const COST_CHILD = costUuid(3);
+const COST_OLD_CODEX = costUuid(4);
+// Cost shows the last part of a folder and of a model name. The marker stands in the parts before them.
+const COST_CWD = `/Users/${CANARY}/private-${CANARY}/webapp`;
+const COST_MODEL = `${CANARY}/claude-sonnet-5-6`;
+const COST_GPT = `${CANARY}/gpt-6.1-sol`;
+
+const jsonLines = (rows: readonly object[]): string => rows.map((row) => `${JSON.stringify(row)}\n`).join("");
+
+// A reply with the marker in each field that cost reads or passes over. `key` gives it IDs of its own.
+function costReply(key: string, at: string, row: object = {}, message: object = {}): object {
+  return {
+    type: "assistant", timestamp: at, cwd: COST_CWD, requestId: `req_${key}${CANARY}`, sessionId: CANARY, uuid: CANARY,
+    parentUuid: CANARY, gitBranch: CANARY, version: CANARY, slug: CANARY, ...row,
+    message: {
+      id: `msg_01${key}${CANARY}`, role: CANARY, model: COST_MODEL, stop_reason: CANARY,
+      content: [
+        { type: "text", text: CANARY },
+        { type: "tool_use", id: `toolu_${key}${CANARY}`, name: "WebFetch", input: { url: CANARY, prompt: CANARY } },
+        { type: "tool_use", id: CANARY, name: CANARY, input: { [CANARY]: CANARY } },
+        { type: CANARY, [CANARY]: CANARY },
+      ],
+      usage: { input_tokens: 10, output_tokens: 5, speed: CANARY, inference_geo: CANARY, service_tier: CANARY, cache_creation: { [CANARY]: 1 } },
+      ...message,
+    },
+  };
+}
+
+// One good reply, and then one reply for each field that holds the marker where a value must stand.
+function costClaudeLead(at: string): string {
+  const rows = [
+    { type: "user", timestamp: CANARY_TEXT, cwd: COST_CWD, message: { content: CANARY } },
+    costReply("good", at),
+    costReply("type", at, { type: CANARY }),
+    costReply("apierror", at, { isApiErrorMessage: CANARY }),
+    costReply("time", CANARY),
+    costReply("request", at, { requestId: CANARY_TEXT }),
+    costReply("id", at, {}, { id: CANARY_TEXT }),
+    costReply("model", at, {}, { model: CANARY_TEXT }),
+    costReply("tokens", at, {}, { usage: { input_tokens: CANARY, output_tokens: { [CANARY]: 1 } } }),
+    costReply("creation", at, {}, { usage: { input_tokens: 1, output_tokens: 1, cache_creation: CANARY } }),
+    costReply("fork", at, { forkedFrom: { sessionId: `fork-${CANARY}`, messageUuid: CANARY } }),
+    costReply("forktext", at, { forkedFrom: { sessionId: CANARY_TEXT } }),
+    costReply("relay", at, {}, { id: `${CURSOR_ROUTE_ID_PREFIX}${CANARY}` }),
+    costReply("cwd", at, { cwd: { [CANARY]: 1 } }),
+  ];
+  return jsonLines(rows) + CLAUDE_CORRUPT + overLongLine("assistant");
+}
+
+function costCompactLog(at: string): string {
+  const call = (uuid: string, parentUuid: string | null, attachment: object) =>
+    ({ type: "attachment", uuid, parentUuid, timestamp: at, cwd: COST_CWD, attachment: { type: CANARY, ...attachment } });
+  const came = (requestId: string) => ({ source: "compact", came: { requestId, content: CANARY, usage: { input_tokens: 10, output_tokens: 5, note: CANARY } } });
+  return jsonLines([
+    call(`sent-${CANARY}`, null, { source: "compact", sent: { model: COST_MODEL, system: CANARY, messages: [CANARY] } }),
+    call(`came-${CANARY}`, `sent-${CANARY}`, came(`req_compact_${CANARY}`)),
+    call(`bad-${CANARY}`, `came-${CANARY}`, came(CANARY_TEXT)),
+    call(CANARY_TEXT, `sent-${CANARY}`, { source: CANARY, came: CANARY }),
+  ]);
+}
+
+interface CostThread {
+  readonly id: string;
+  readonly main?: string;
+  readonly version?: string;
+  // The folder of the first row.
+  readonly cwd?: string;
+}
+
+function costCodexLog(thread: CostThread, at: string): string {
+  const { id, main = id, version = "0.160.0", cwd = COST_CWD } = thread;
+  const usage = { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5, total_tokens: 15, [CANARY]: CANARY };
+  const record = (key: string, payload: object, time: string = at) => ({ timestamp: time, type: "token_usage_record",
+    payload: { thread_id: id, response_id: `resp_${key}${id.slice(-2)}${CANARY}`, model: COST_GPT, note: CANARY, usage, ...payload } });
+  const event = (payload: object) => ({ timestamp: at, type: "event_msg", payload });
+  const count = (info: unknown) => event({ type: "token_count", info,
+    rate_limits: { limit_id: CANARY, plan_type: CANARY, rate_limit_reached_type: CANARY, primary: { used_percent: CANARY } } });
+  const records = [
+    record("good", {}),
+    record("thread", { thread_id: `other-${CANARY}` }),
+    record("threadtext", { thread_id: CANARY_TEXT }),
+    record("response", { response_id: CANARY_TEXT }),
+    record("model", { model: CANARY_TEXT }),
+    record("usage", { usage: { input_tokens: CANARY, output_tokens: CANARY } }),
+    record("nousage", { usage: CANARY }),
+    record("time", {}, CANARY),
+  ];
+  const rows = [
+    { timestamp: at, type: "session_meta", payload: {
+      id, session_id: main, parent_thread_id: main === id ? undefined : main, forked_from_id: `fork-${CANARY}`, cwd, cli_version: version,
+      originator: CANARY, instructions: CANARY, model_provider: CANARY, git: { branch: CANARY, repository_url: CANARY },
+    } },
+    { type: "turn_context", payload: { model: COST_GPT, cwd: CANARY, effort: CANARY, summary: CANARY } },
+    event({ type: "thread_settings_applied", thread_settings: { service_tier: CANARY, model: CANARY } }),
+    // An old version has no usage record, so cost counts its events.
+    ...(version === "0.160.0" ? records : []),
+    count({ last_token_usage: usage, total_token_usage: usage, model_context_window: CANARY, [CANARY]: CANARY }),
+    count({ last_token_usage: CANARY, total_token_usage: CANARY }),
+    count(CANARY),
+    { timestamp: at, type: "response_item", payload: { type: "message", content: CANARY } },
+  ];
+  return jsonLines(rows) + CODEX_CORRUPT + overLongLine("event_msg");
+}
+
+// The marker is in the folder names and file names too.
+function plantCostLogs(claudeRoot: string, codexRoot: string, date: string): void {
+  const at = `${date}T09:00:00Z`;
+  const mtime = Date.parse(at);
+  const project = join(claudeRoot, folderKey(COST_CWD));
+  const session = join(project, COST_CLAUDE);
+  plant(`${session}.jsonl`, costClaudeLead(at), mtime);
+  plant(join(session, "subagents", `agent-${CANARY}.jsonl`), jsonLines([costReply("sub", at)]), mtime);
+  plant(join(session, "subagents", "model-calls", "calls.jsonl.record"), costCompactLog(at), mtime);
+  plant(join(session, "subagents", `notes-${CANARY}.txt`), CANARY, mtime);
+  plant(join(project, `${CANARY}.jsonl`), CANARY, mtime);
+  plant(join(claudeRoot, `-other-${CANARY}`, `${CANARY}.jsonl`), CANARY, mtime);
+  const day = join(codexRoot, ...date.split("-"));
+  const rollout = (thread: CostThread) =>
+    plant(join(day, `rollout-${CANARY}-${thread.id}.jsonl`), costCodexLog(thread, at), mtime);
+  rollout({ id: COST_CODEX });
+  rollout({ id: COST_CHILD, main: COST_CODEX });
+  rollout({ id: COST_OLD_CODEX, version: "0.100.0" });
+  plant(join(day, `rollout-${date}T09-00-00-${CANARY}.jsonl`), CANARY, mtime);
+}
+
+// ---------------------------------------------------------------------------
 // The commands
 // ---------------------------------------------------------------------------
 
@@ -207,6 +341,16 @@ function syncBody(date: string): string {
 }
 const ESTIMATE_BODY = JSON.stringify({ items: [{ key: "I-1", tags: { type: "feature" } }, { key: "I-2", tags: {} }] });
 
+// The logs of cost stand in their own folders, so the counts of collect do not change.
+function costSteps(w: World, date: string, format: "json" | "text"): readonly Step[] {
+  const roots = [w.sb.path("cost-logs", "claude"), w.sb.path("cost-logs", "codex")] as const;
+  plantCostLogs(...roots, date);
+  const flags = ["--claude-root", roots[0], "--codex-root", roots[1], "--format", format];
+  return ([
+    ["cost", COST_CLAUDE], ["usage", COST_CLAUDE], ["cost", COST_CODEX], ["usage", COST_OLD_CODEX],
+  ] as const).map(([command, id], index) => ({ name: `${command} session ${index} ${format}`, args: [command, id, ...flags], stdin: "" }));
+}
+
 // The commands that print the JSON envelope. The task windows are on `date`.
 function jsonSteps(w: World, date: string = FIXTURE_DATE): readonly Step[] {
   const roots = ["--claude-root", w.claude, "--codex-root", w.codex];
@@ -219,6 +363,7 @@ function jsonSteps(w: World, date: string = FIXTURE_DATE): readonly Step[] {
     { name: "tasks", args: ["tasks"], stdin: "" },
     { name: "estimate", args: ["estimate"], stdin: ESTIMATE_BODY },
     { name: "doctor", args: ["doctor", ...roots], stdin: "" },
+    ...costSteps(w, date, "json"),
   ];
 }
 
@@ -255,7 +400,7 @@ function runChild(args: readonly string[], env: NodeJS.ProcessEnv, input: string
   return { code: child.status, stdout: child.stdout, stderr: child.stderr };
 }
 
-async function runHere(w: World, step: Step, deps = DEPS, env = w.sb.env): Promise<Output> {
+async function runHere(w: World, step: Step, deps = DEPS, env = w.sb.env, cwd?: string): Promise<Output> {
   const out: string[] = [];
   const errs: string[] = [];
   const io: CliIo = {
@@ -268,6 +413,7 @@ async function runHere(w: World, step: Step, deps = DEPS, env = w.sb.env): Promi
     deps,
     zone: UTC,
     budget: DEFAULT_BUDGET,
+    ...(cwd === undefined ? {} : { cwd: () => cwd }),
   };
   const code = await runCli(step.args, io);
   return { code, stdout: out.join(""), stderr: errs.join("") };
@@ -456,6 +602,7 @@ test("TP-28: no text, run ID, port or path of a Devin record is stored or printe
     ...jsonSteps(w),
     { name: "sessions", args: ["sessions"], stdin: "" },
     { name: "sessions table", args: ["sessions", "--format", "table"], stdin: "" },
+    ...costSteps(w, FIXTURE_DATE, "text"),
   ];
   for (const step of steps) {
     const run = await runHere(w, step);
@@ -572,6 +719,7 @@ test("made tasks keep only the sanitized repo name from session folders in task 
     { ...collect, name: "collect after sync" },
     { name: "estimate", args: ["estimate"], stdin: ESTIMATE_BODY },
     { name: "doctor", args: ["doctor", ...collect.args.slice(1)], stdin: "" },
+    ...costSteps(w, FIXTURE_DATE, "text"),
   ]) await check(step);
   for (const name of ["estimates-2026-11.jsonl", "provider-estimates-2026-11.jsonl"]) {
     const text = read(name);
@@ -1244,7 +1392,7 @@ test("TP-21: no source file names a Grok credential file, home variable, key var
 });
 
 const READ_ONLY_ENTRIES = {
-  status: "cli", usage: "cli", sessions: "cli", hud: "hud", statusline: "statusline", record: "record",
+  status: "cli", usage: "cli", sessions: "cli", cost: "cli", hud: "hud", statusline: "statusline", record: "record",
 } as const;
 
 test("TP-57 and sessions TP-33: read commands do not import refresh, network or credential modules", () => {
@@ -1547,8 +1695,10 @@ test("status and usage start no process or write state when Codex and Gemini ref
   ]);
   assert.ok(stored.ok && stored.value.latestWritten);
 
-  for (const command of ["status", "usage"] as const) {
-    const { stdout, starts } = probeStarts(box, command, env);
+  plantCostLogs(join(box.home, ".claude", "projects"), join(box.home, ".codex", "sessions"), FIXTURE_DATE);
+  const session = [COST_CLAUDE, "--format", "json"];
+  for (const [command, args] of [["status", []], ["usage", []], ["cost", session], ["usage", session]] as const) {
+    const { stdout, starts } = probeStarts(box, command, env, "", args);
     assert.deepEqual(starts, [], command);
     assert.equal(jsonObject(stdout).ok, true, command);
     for (const file of ["app-server-calls", "provider-limits.json", "limits-state.json"]) {
@@ -1775,6 +1925,233 @@ test("publish probes: unexpected files, manifest fields and registry URLs fail t
 });
 
 // ---------------------------------------------------------------------------
+// The privacy of cost
+// ---------------------------------------------------------------------------
+
+const COST_AT = `${FIXTURE_DATE}T09:00:00Z`;
+const FULL_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const COST_DAY = FIXTURE_DATE.split("-");
+
+// The default log folders under the sandbox home.
+const defaultRoots = (box: Sandbox): readonly [claude: string, codex: string] =>
+  [join(box.home, ".claude", "projects"), join(box.home, ".codex", "sessions")];
+const costEnv = (box: Sandbox) => ({ ...box.env, CODEX_HOME: join(box.home, ".codex") });
+
+async function runCost(w: World, args: readonly string[], env: Record<string, string> = {}, cwd?: string): Promise<Output> {
+  return runHere(w, { name: args.join(" "), args, stdin: "" }, DEPS, { ...costEnv(w.sb), ...env }, cwd);
+}
+
+// No marker, full ID, ID of a request, message, response or tool, and no path.
+function assertPrivate(w: World, run: Output, where: string): void {
+  assert.equal(run.stderr, "", `${where}: stderr`);
+  assertCleanText(run.stdout, `${where}: stdout`);
+  assert.doesNotMatch(run.stdout, FULL_UUID, `${where}: full ID`);
+  assert.doesNotMatch(run.stdout, /req_|msg_|resp_|toolu_|\/Users\//, `${where}: log ID or path`);
+  assert.ok(!run.stdout.includes(w.sb.root), `${where}: sandbox path`);
+}
+
+// The parts of a JSON answer that show which rows were read.
+function costRead(stdout: string) {
+  const data = asRow(jsonObject(stdout).data);
+  const { reasons, models } = data ?? {};
+  assert.ok(data !== null && Array.isArray(reasons) && Array.isArray(models));
+  const session = asRow(data.session);
+  return {
+    folder: session?.folder, root: session?.root, selectedBy: session?.selected_by,
+    requests: data.requests, copied: data.copied_replies, subagents: asRow(data.subagents)?.count,
+    models: models.map((row) => asRow(row)?.model).sort(), reasons: reasons.map((row) => asRow(row)?.code),
+  };
+}
+
+test("cost shows no marker of a log field, a file name or a folder name, for Claude and Codex", async (t) => {
+  const w = makeWorld(t);
+  plantCostLogs(...defaultRoots(w.sb), FIXTURE_DATE);
+  const claude = shortIdOf("claude", COST_CLAUDE);
+  const codex = shortIdOf("codex", COST_CODEX);
+  const sessions: readonly { args: readonly string[]; env?: Record<string, string>; cwd?: string }[] = [
+    { args: [COST_CLAUDE] }, { args: [claude] }, { args: [COST_CODEX] }, { args: [COST_CHILD] }, { args: [COST_OLD_CODEX] },
+    { args: [], env: { CLAUDE_CODE_SESSION_ID: COST_CLAUDE } }, { args: [], env: { CODEX_THREAD_ID: COST_CHILD } },
+    { args: [], cwd: COST_CWD },
+  ];
+  for (const { args, env, cwd } of sessions) {
+    for (const command of ["cost", "usage"].slice(0, args.length === 0 ? 1 : 2)) {
+      for (const format of ["json", "text"]) {
+        const where = `${command} ${args.join(" ")} ${format} ${JSON.stringify(env ?? cwd ?? "")}`;
+        const run = await runCost(w, [command, ...args, "--format", format], env, cwd);
+        assert.equal(run.code, 0, `${where}: ${run.stdout.slice(0, 200)}`);
+        assertPrivate(w, run, where);
+      }
+    }
+  }
+
+  // The answers come from rows that were read, else a clean output would prove nothing.
+  const read = async (id: string) => costRead((await runCost(w, ["cost", id, "--format", "json"])).stdout);
+  const lead = await read(COST_CLAUDE);
+  assert.deepEqual([lead.folder, lead.copied, lead.subagents, lead.models], ["webapp", 1, 1, ["claude-sonnet-5-6", "other"]]);
+  for (const code of ["web_calls", "unknown_price", "relayed_replies", "bad_rows"]) assert.ok(lead.reasons.includes(code), code);
+  const thread = await read(COST_CODEX);
+  assert.deepEqual([thread.folder, thread.subagents, thread.models], ["webapp", 1, ["gpt-6.1-sol", "other"]]);
+  assert.ok(thread.reasons.includes("bad_rows"));
+  assert.equal((await read(COST_CHILD)).root, codex);
+  assert.ok((await read(COST_OLD_CODEX)).reasons.includes("old_log_format"));
+});
+
+test("cost shows a folder and a model name only in their cleaned and cut form", async (t) => {
+  const w = makeWorld(t);
+  const [root] = defaultRoots(w.sb);
+  const long = "m".repeat(40);
+  const cwd = `/Users/${CANARY}/my app\u001b[31m\u202eé${"x".repeat(100)}`;
+  const reply = (key: string, model: string) => costReply(key, COST_AT, { cwd }, { model });
+  plant(join(root, folderKey(cwd), `${COST_CLAUDE}.jsonl`), jsonLines([
+    reply("dated", `${CANARY}/deep/claude-sonnet-5-6-20260101`), reply("long", `${CANARY}/${long}`),
+    reply("path", `/Users/${CANARY}/claude-opus-5-6`),
+  ]), NOW - HOUR_MS);
+  const folder = `my?app??31m??${"x".repeat(51)}`;
+
+  const json = await runCost(w, ["cost", COST_CLAUDE, "--format", "json"]);
+  assertPrivate(w, json, "json");
+  const read = costRead(json.stdout);
+  assert.deepEqual([read.folder, read.models], [folder, ["claude-sonnet-5-6", long, "other"]]);
+
+  const text = await runCost(w, ["cost", COST_CLAUDE]);
+  assertPrivate(w, text, "text");
+  assert.match(text.stdout, /^[\x20-\x7e\n]*$/);
+  assert.ok(text.stdout.includes(`${folder.slice(0, 37)}...`) && !text.stdout.includes(folder.slice(0, 41)), text.stdout);
+  assert.ok(text.stdout.includes(`${long.slice(0, 19)}...`) && !text.stdout.includes(long.slice(0, 23)), text.stdout);
+});
+
+interface CostFailure {
+  readonly code: string;
+  readonly args: readonly string[];
+  readonly env?: Record<string, string>;
+  readonly cwd?: string;
+  // The answer lists sessions, with folder names from their logs.
+  readonly list?: true;
+}
+
+function link(target: string, path: string): void {
+  mkdirSync(dirname(assertGuarded(path)), { recursive: true });
+  symlinkSync(target, path);
+}
+
+test("each failure of cost that a log can cause shows no marker, path, full ID or argument", async (t) => {
+  const w = makeWorld(t);
+  const [claude, codex] = defaultRoots(w.sb);
+  plantCostLogs(claude, codex, FIXTURE_DATE);
+  const mtime = NOW - HOUR_MS;
+  const [both, packed, kimi, linked, absent] = [costUuid(5), costUuid(6), costUuid(7), costUuid(8), costUuid(99)];
+  const rollout = (id: string) => join(...COST_DAY, `rollout-${CANARY}-${id}.jsonl`);
+  // One ID for both agents.
+  plant(join(claude, folderKey(COST_CWD), `${both}.jsonl`), jsonLines([costReply("both", COST_AT)]), mtime);
+  plant(join(codex, rollout(both)), costCodexLog({ id: both }, COST_AT), mtime);
+  plant(join(codex, `${rollout(packed)}.zst`), CANARY, mtime);
+  const wire = join(w.sb.home, ".kimi-code", "sessions", "wd_project_012345abcdef", `session_${kimi}`, "agents", "main", "wire.jsonl");
+  plant(wire, `${CANARY}\n`, mtime);
+  chmodSync(wire, 0o600);
+
+  const target = w.sb.path(`target-${CANARY}`);
+  plant(join(target, `${CANARY}.jsonl`), CANARY, mtime);
+  const file = join(target, `${CANARY}.jsonl`);
+  const roots = (name: string) => w.sb.path(`${name}-${CANARY}`);
+  const [empty, hidden, hiddenCodex, unsafe, unsafeCodex] =
+    [roots("empty"), roots("hidden"), roots("hidden-codex"), roots("unsafe"), roots("unsafe-codex")];
+  mkdirSync(empty);
+  link(target, join(hidden, `-work-${CANARY}`));
+  link(target, join(hiddenCodex, "2026", "11", "04"));
+  link(file, join(unsafe, folderKey(COST_CWD), `${linked}.jsonl`));
+  link(file, join(unsafeCodex, rollout(linked)));
+
+  const elsewhere = `/Users/${CANARY}/elsewhere`;
+  const cases: readonly CostFailure[] = [
+    { code: "usage_error", args: [`/Users/${CANARY}/log.jsonl`] },
+    { code: "usage_error", args: [], env: { CLAUDE_CODE_SESSION_ID: CANARY } },
+    { code: "usage_error", args: [], env: { CODEX_THREAD_ID: CANARY } },
+    { code: "session_not_found", args: [absent] },
+    { code: "session_not_found", args: [], env: { CLAUDE_CODE_SESSION_ID: absent } },
+    { code: "session_not_found", args: [], env: { CODEX_SESSION_ID: absent } },
+    { code: "session_not_found", args: ["--codex-root", empty], cwd: elsewhere, list: true },
+    { code: "session_ambiguous", args: [both], list: true },
+    { code: "session_ambiguous", args: [], env: { CLAUDE_CODE_SESSION_ID: both, CODEX_THREAD_ID: both }, list: true },
+    { code: "search_incomplete", args: [absent, "--claude-root", hidden], list: true },
+    { code: "search_incomplete", args: [absent, "--codex-root", hiddenCodex], list: true },
+    { code: "log_root_unusable", args: [absent, "--claude-root", `${CANARY}/relative`] },
+    { code: "log_root_unusable", args: [], env: { CODEX_HOME: CANARY } },
+    { code: "session_unreadable", args: [linked, "--claude-root", unsafe] },
+    { code: "session_unreadable", args: [linked, "--codex-root", unsafeCodex] },
+    { code: "session_unreadable", args: [packed] },
+    { code: "agent_not_supported", args: [shortIdOf("kimi", kimi)] },
+  ];
+  for (const { code, args, env, cwd, list } of cases) {
+    for (const format of ["json", "text"]) {
+      const where = `${code} ${args.join(" ")} ${format} ${JSON.stringify(env ?? "")}`;
+      const run = await runCost(w, ["cost", ...args, "--format", format], env, cwd);
+      assert.equal(run.code, code === "usage_error" ? 2 : 1, `${where}: ${run.stdout.slice(0, 200)}`);
+      assertPrivate(w, run, where);
+      if (format === "text") continue;
+      const error = asRow(jsonObject(run.stdout).error);
+      assert.equal(error?.code, code, where);
+      const rows = error?.sessions;
+      assert.equal(Array.isArray(rows) && rows.length > 0, list === true, `${where}: list`);
+    }
+  }
+});
+
+// Each entry below `root`, with its mode, its write time and its content.
+function treeOf(root: string): readonly string[] {
+  return readdirSync(root, { recursive: true, encoding: "utf8" }).sort().map((name) => {
+    const path = join(root, name);
+    const info = lstatSync(path);
+    const body = info.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex")
+      : info.isSymbolicLink() ? readlinkSync(path) : "folder";
+    return `${name} ${info.mode} ${info.mtimeMs} ${body}`;
+  });
+}
+
+test("cost leaves the logs, the data folder and the home as they were, with and without a data folder", async (t) => {
+  const w = makeWorld(t);
+  plantCostLogs(...defaultRoots(w.sb), FIXTURE_DATE);
+  const linked = costUuid(8);
+  const [claude] = defaultRoots(w.sb);
+  link(join(claude, "nowhere"), join(claude, folderKey(COST_CWD), `${linked}.jsonl`));
+  const commands: readonly (readonly [code: number, args: readonly string[]])[] = [
+    [0, ["cost", COST_CLAUDE]], [0, ["usage", COST_CODEX, "--format", "json"]], [1, ["cost", costUuid(99)]], [1, ["cost", linked]],
+  ];
+  const assertNothingChanged = async (state: string): Promise<void> => {
+    const before = treeOf(w.sb.root);
+    for (const [code, args] of commands) {
+      assert.equal((await runCost(w, args)).code, code, `${state}: ${args.join(" ")}`);
+      assert.equal(runChild(args, costEnv(w.sb), "").code, code, `${state}, child: ${args.join(" ")}`);
+    }
+    assert.deepEqual(treeOf(w.sb.root), before, state);
+  };
+
+  await assertNothingChanged("no data folder");
+  assert.equal(existsSync(w.sb.dataDir), false);
+
+  assert.equal((await runCost(w, ["collect"])).code, 0);
+  assert.ok(existsSync(w.sb.dataDir), "collect made the data folder");
+  await assertNothingChanged("with a data folder");
+  // The share came from the data folder, so cost did read it.
+  const shares = asRow(jsonObject((await runCost(w, ["cost", COST_CLAUDE, "--format", "json"])).stdout).data)?.week_shares;
+  assert.ok(Array.isArray(shares) && asRow(shares[0])?.reason !== "not_collected", JSON.stringify(shares));
+});
+
+test("cost starts no process and reaches no network module, for a session and for a failure", (t) => {
+  const box = makeSandbox(t);
+  plantCostLogs(...defaultRoots(box), FIXTURE_DATE);
+  const env = { ...costEnv(box), PATH: box.path("bin") };
+  const commands: readonly (readonly [code: number, args: readonly string[]])[] = [
+    [0, ["cost", COST_CLAUDE]], [0, ["usage", COST_CODEX, "--format", "json"]], [1, ["cost", costUuid(99)]],
+  ];
+  for (const [index, [code, args]] of commands.entries()) {
+    // The guard of the child also fails it on a network call.
+    const { result, starts } = observeStarts(box, `cost-${index}`, (observer) => runChild(args, env, "", [observer]));
+    assert.deepEqual(starts, [], args.join(" "));
+    assert.deepEqual([result.code, result.stderr], [code, ""], args.join(" "));
+  }
+});
+
+// ---------------------------------------------------------------------------
 // The README and the docs pages
 // ---------------------------------------------------------------------------
 
@@ -1789,10 +2166,11 @@ function manualText(): string {
 
 test("README and docs: they name every command, every error code and the limits of what tokenmeter counts", () => {
   const text = manualText();
-  for (const command of ["collect", "status", "usage", "sessions", "tasks sync", "tasks", "estimate", "doctor", "record", "statusline", "hud", "config", "config app_server off"]) {
+  for (const command of ["collect", "status", "usage", "sessions", "tasks sync", "tasks", "estimate", "doctor", "record", "statusline", "hud", "config", "config app_server off", "cost"]) {
     assert.ok(text.includes(`tokenmeter ${command}`), `the command ${command}`);
   }
   for (const code of ERROR_CODES) assert.ok(text.includes(code), `the error code ${code}`);
+  for (const code of REASON_CODES) assert.ok(text.includes(code), `the reason code ${code}`);
   for (const phrase of [
     "Node 22.0", "no credentials", "five_hour", "seven_day", "Opus", "Sonnet", "Claude Desktop", "TOKENMETER_DATA_DIR",
     "codex app-server", "on by default", "npm run build",
