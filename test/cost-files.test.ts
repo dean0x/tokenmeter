@@ -217,6 +217,16 @@ test("a folder above its name limit gives search_incomplete, never deleted", (t)
   assert.equal(failure(find(uuid(9), { limits: { codexNames: 2 } })).code, "search_incomplete");
 });
 
+test("a cut walk of the Claude project folders gives search_limit, because a second lead file can be missing", (t) => {
+  const { lead, find, box } = fixture(t);
+  const elsewhere = box.path("work", "other");
+  lead(1);
+  for (const n of [1, 2, 3]) lead(n, { cwd: elsewhere });
+  assert.deepEqual(codes(session(find(uuid(1)))), []);
+  const found = session(find(uuid(1), { limits: { names: 2 } }));
+  assert.deepEqual([codes(found), found.searchCut], [[["search_limit", null]], true]);
+});
+
 test("more subagent files than the limit give search_limit", (t) => {
   const { lead, subagent, find } = fixture(t);
   lead(1);

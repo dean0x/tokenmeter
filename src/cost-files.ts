@@ -449,6 +449,7 @@ function codexFiles(walk: Walk, index: Index, thread: string): Files {
   const children = codexChildren(walk, index, thread, firstDay, faults);
   return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed, main: null };
 }
+
 function reasonsOf(faults: Faults, compressed: number, archiveNotSearched: boolean): CostReason[] {
   const reasons: CostReason[] = [];
   if (faults.refused > 0) reasons.push({ code: "unreadable_file", count: faults.refused });
@@ -487,10 +488,13 @@ export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: M
     }
     folder = lead.find((file) => file.head !== null)?.head?.folder ?? null;
   }
-  // The walk of its own agent can have missed files of this session.
   const archiveNotSearched = agent === "codex" && input.codexRoot !== null;
-  const all: Faults = { refused: faults.refused + (agent === "codex" ? index.codex.refused : 0),
-    cut: faults.cut || (agent === "codex" && index.codex.cut) };
+  // A cut walk of its own agent can have missed files of this session. A refused entry gives a sign for Codex only:
+  // for Claude Code it is most often the project folder of other work.
+  const all: Faults = {
+    refused: faults.refused + (agent === "codex" ? index.codex.refused : 0),
+    cut: faults.cut || index[agent].cut,
+  };
   return ok({
     agent,
     id: shortIdOf(agent, uuid),
