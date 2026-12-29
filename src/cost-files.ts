@@ -23,6 +23,12 @@ export const SEARCH_LIMITS = {
   childMs: 1_000,
   // The walk of the folders of one agent.
   walkMs: 10_000,
+  // The search for the newest session of the current folder.
+  folderReads: 300,
+  folderMs: 1_000,
+  // The newest Claude sessions whose subagent logs count as their writes.
+  subagentLeads: 5,
+  listRows: 10,
 } as const;
 export type SearchLimits = Readonly<Record<keyof typeof SEARCH_LIMITS, number>>;
 
@@ -132,7 +138,8 @@ export interface Index {
   readonly threads: ReadonlyMap<string, readonly CodexFile[]>;
   readonly claude: Faults;
   readonly codex: Faults;
-  readonly unusable: boolean;
+  // A root that is not an absolute path to a folder.
+  readonly unusable: Readonly<Record<CostAgent, boolean>>;
 }
 
 interface Files {
@@ -159,10 +166,10 @@ function probe<T>(walk: Walk, clock: Clock, faults: Faults, maxEntries: number, 
   return value;
 }
 
-type Stat = Pick<SessionLog, "size" | "mtimeMs" | "dev" | "ino">;
+export type Stat = Pick<SessionLog, "size" | "mtimeMs" | "dev" | "ino">;
 
 // Null: gone, a folder, or refused. A link or an entry that cannot be checked is refused.
-function statLog(path: string, faults: Faults): Stat | null {
+export function statLog(path: string, faults: Faults): Stat | null {
   const info = lstatEntry(path);
   if (!info.ok) {
     if (info.error.code !== "not_found") faults.refused += 1;
@@ -281,11 +288,11 @@ export function indexOf(walk: Walk, input: SearchInput): Index {
     threads: codexState === "unsafe" ? new Map() : walkCodex(walk, roots.codex, archive, codex),
     claude,
     codex,
-    unusable: claudeRoot.state === "unsafe" || codexState === "unsafe",
+    unusable: { claude: claudeRoot.state === "unsafe", codex: codexState === "unsafe" },
   };
 }
 
-function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
+export function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
   const faults: Faults = { refused: 0, cut: false };
   const main: SessionLog[] = [];
   const compacts: SessionLog[] = [];
@@ -320,7 +327,7 @@ function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
   return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0, main: null };
 }
 
-function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
+export function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
   const known = walk.heads.get(path) ?? readCodexHead(path, stat, walk.deps);
   walk.heads.set(path, known);
   return known;
@@ -390,7 +397,7 @@ function parentOf(uuid: string, head: CodexHead | null): string | null {
 }
 
 // The first readable first row of a thread.
-export function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
+function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
   for (const file of index.threads.get(thread) ?? []) {
     const stat = file.packed ? null : statLog(file.path, { refused: 0, cut: false });
     const head = stat === null ? null : headOf(walk, file.path, stat);
