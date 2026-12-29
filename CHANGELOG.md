@@ -6,7 +6,7 @@
 - With no `<session>`, an agent that runs the command gets its own session. If not, you get the newest session of the current folder.
 - The answer shows the tokens and the dollars. It shows the main session and the subagents apart, and each model. With the saved data of `collect`, it also shows the share of one week.
 - The answer is text for a person. `--format json` gives JSON for a script.
-- If a part of the use is missing, the answer says "at least" and gives the reason. A model with no list price shows `unknown`, never 0.
+- If tokenmeter sees that a part of the use is missing, the answer says "at least" and gives the reason. Some gaps give no sign: the [limits page](docs/limits.md#the-cost-of-one-session) names them. A model with no list price shows `unknown`, never 0.
 - The command reads logs and saved data only. It writes no file and uses no network. It needs no proxy and no key.
 - It reads compressed and archived Codex logs too. A compressed log needs Node 22.15 or newer.
 - For Claude Code, the total of Claude Code itself is higher: usually by about 4%, in the worst case we saw by 68% (a session with much web research).

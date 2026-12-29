@@ -384,7 +384,7 @@ A group has these fields:
 | `session.root` | For a Codex subagent, the short ID of its main session. Otherwise `null`. |
 | `session.started_at`, `session.last_reply_at` | The start and the last counted request, or `null`. |
 | `session.selected_by` | `argument`, `environment` or `folder`. |
-| `partial` | `true` if a part of the use is missing. |
+| `partial` | `true` if tokenmeter sees that a part of the use is missing. Some gaps give no sign: the [limits page](limits.md#the-cost-of-one-session) names them. |
 | `can_be_too_high` | `true` if the number can be too high. |
 | `reasons` | A list of `{code, count}`. `count` is an integer, or `null` if there is no number. |
 | `basis` | `logged_requests`. |

@@ -169,8 +169,9 @@ Claude Code's own total is higher: usually by about 4%, in the worst case we saw
 by 68% (a session with much web research).
 ```
 
-- "at least" means that a part of the use is missing. "about" means that the number can also be too high.
+- "at least" means that tokenmeter sees that a part of the use is missing. "about" means that the number can also be too high.
   The lines below `At least, because:` or `Not exact, because:` give the reasons.
+  Some gaps give no sign. The [limits page](limits.md#the-cost-of-one-session) names them.
 - "compacts" are the requests that shorten a long conversation. They are part of the main session.
 - A model with no list price shows `unknown`, never 0. If no request has a price, the total is not known.
 - The share of the week needs the saved data of a `collect` and logs in the default log folder. If not known, a line says why.
