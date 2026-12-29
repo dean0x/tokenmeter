@@ -259,6 +259,7 @@ They ship with tokenmeter. It does not fetch prices.
   These counts include cache reads and cache writes.
 - For `gpt-5.5`, the price page says that the long price applies to the full session. `cost` uses it for each request.
 - The Codex log does not give the lifetime of a cache write. `cost` uses the 30-minute price.
+  `gpt-5.5` has no price for a cache write, so `cost` uses its input price.
 - A model with no list price shows `unknown`. `cost` uses no price of another model.
   A model name that ends in a date of the form `-YYYY-MM-DD` also shows `unknown`.
 - `cost` has no price for fast mode, US residency, the Priority tier or the Flex tier.
@@ -287,7 +288,6 @@ They ship with tokenmeter. It does not fetch prices.
 | Unit | One session with its subagents | A span of time in a folder. Parallel tasks split it. |
 | Compacts | Counted | Counted. Compacts from before 0.18.2 can be missing. |
 | Long requests | Higher API price in the dollars | No higher price in `weighted` |
-| Share of the week | From `weighted`, with no higher price for long requests | From `weighted`, with no higher price for long requests |
 
 Thus `cost` can show more tokens and a larger share than `tasks` for the same work.
 The dollars of `cost` include the higher API price of long Codex requests. The shares do not.
