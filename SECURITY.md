@@ -12,8 +12,8 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 
 | Source | Files or input |
 |---|---|
-| Claude | `.jsonl` transcripts and the `calls.jsonl.record` file of each session under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read the rate limits, the session ID and the API time from stdin. `record` also copies stdin to stdout. |
-| Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect` or `sessions`. `refresh` uses only the tails of recent logs at the default root. |
+| Claude | `.jsonl` transcripts and the `calls.jsonl.record` file of each session under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read the rate limits, the session ID and the API time from stdin. `record` also copies stdin to stdout. [`cost`](#the-cost-of-one-session) can read other folders. |
+| Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect` or `sessions`. `refresh` uses only the tails of recent logs at the default root. [`cost`](#the-cost-of-one-session) can read other folders. |
 | Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
 | Devin use through Subswitch | Each port folder can have `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`. The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if the cache path is absolute, then `~/.cache/subswitch/devin-usage`. The reader keeps times, token counts, model names and digests of run IDs. If a record has no usable run ID, the digest is of the port and the full line. It reads no file of Devin itself. |
 | Direct Kimi use | `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`. The reader skips lines without the literal `"usage.record"` before it parses JSON. It keeps timestamps, token counts and fixed model IDs, not session text. |
@@ -67,6 +67,30 @@ The Kimi root, its parent and each folder below the root must be real folders th
 Those folders must not permit group or world writes. The Kimi wire must be private and have only one hard link.
 The wire file must not exceed 256 MiB.
 
+### The cost of one session
+
+`tokenmeter cost` and `tokenmeter usage <session>` read only logs and saved data.
+They write no file, start no process and open no network connection.
+
+They read these sources:
+
+- The logs of one session and of its subagents. They search the [log folders](docs/commands.md#log-folders) of Claude Code and Codex.
+- To choose a session, the names, times and first rows of other Claude Code and Codex logs.
+- For an ID that matches no Claude Code or Codex log, the names of the Kimi session files.
+- The variables `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and the current folder.
+- The saved data in the data folder, for the share of the week.
+
+The link and file checks of [`sessions`](#recent-session-reads) also apply to these Claude Code and Codex logs.
+
+An output can hold this data:
+
+- The 12-character ID of the session, of its main session, of another session of the folder and of listed sessions.
+- The last part of the folder name of a session. For a session that started in your home folder, this is your account name.
+- Model names, times, token counts, dollar amounts and shares of the week.
+
+It holds no full session ID, no path and no session text.
+`repo_tags off` does not hide the folder name, because `cost` saves nothing.
+
 ### Programs and services
 
 | Program | Switch and default | Service |
@@ -86,7 +110,7 @@ A non-private file or two slot files give unknown limits and no request.
 tokenmeter does not store, log or refresh the token. It does not read Kimi configuration or use Kimi environment overrides.
 The limits store holds fixed IDs, checked numbers, outcome codes and, for a hold, a digest of file metadata only.
 
-`status`, `usage`, `record`, `statusline` and `sessions` start no process.
+`status`, `usage`, `record`, `statusline`, `sessions` and `cost` start no process.
 `hud` can start one detached Node process for tokenmeter's `refresh` command per call.
 Only `refresh` can start any provider CLI, and only when its switch is on.
 `refresh` reads tokenmeter's package version from `package.json` for the Codex request.
