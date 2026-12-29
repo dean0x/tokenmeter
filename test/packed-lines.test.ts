@@ -213,6 +213,16 @@ test("the time limit stops a read between pieces of one frame", NEEDS_ZSTD, asyn
   assert.ok(decoder.given() <= 8 * PIECE);
 });
 
+test("a frame with a checksum is read, and so is the frame after it", NEEDS_ZSTD, async (t) => {
+  const summed = zlib.zstdCompressSync(Buffer.from(rowLine(0)), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+  const { path } = fileOf(t, Buffer.concat([summed, pack(rowLine(1))]));
+
+  const { rows, result } = await read(path);
+
+  assert.equal(codeOf(result), "ok");
+  assert.equal(rows.length, 2);
+});
+
 test("a cut or damaged file gives the code damaged and no text of the decoder", NEEDS_ZSTD, async (t) => {
   const first = pack(rowLine(0));
   const second = pack(rowLines(50));

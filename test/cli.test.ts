@@ -6452,7 +6452,8 @@ test("cost reads a compressed Codex log", { skip: typeof zlib.zstdCompressSync !
   w.rollout(2, [["r1", { input: 1000, output: 100 }]], { packed: true });
   const run = await w.run(["cost", costId(2)]);
   assert.equal(run.code, 0, run.text);
-  assert.match(run.text, /^Session [0-9a-f]{12} cost /);
+  assert.match(run.text, /^Session [0-9a-f]{12} cost <\$0\.01\./);
+  assert.match(run.text, /^Main session +1 +1k +0 +0 +100 /m);
 });
 
 test("a bad format value and a second session are usage errors", async (t) => {

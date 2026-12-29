@@ -495,6 +495,15 @@ test("a compressed file that is gone or plain at the read gives unreadable_file"
   assert.deepEqual([reasons(answer), answer.total.requests, answer.partial], [{ unreadable_file: 1 }, 1, true]);
 });
 
+test("a compressed log that was replaced after the search gives no content", NEEDS_ZSTD, async (t) => {
+  const { rollout, textOf, write, box, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  const child = rollout(2, { session: 1, parent: 1, packed: true }, record(2, "resp_2"));
+  const other = pack(textOf(2, { session: 1, parent: 1 }, [record(2, "resp_3")]));
+  const answer = await count({ between: () => renameSync(write(box.path("spare"), other), child) });
+  assert.deepEqual([reasons(answer), answer.total.requests], [{ unreadable_file: 1 }, 1]);
+});
+
 test("with no zstd a compressed child beside a plain root gives compressed_log and at least", NEEDS_ZSTD, async (t) => {
   const { rollout, find, count } = codexFixture(t);
   rollout(1, {}, record(1, "resp_1"));
