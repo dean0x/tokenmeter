@@ -259,7 +259,7 @@ function claudeDollars([model, input, cacheRead, output]: PriceRow): [string, Do
   return [model, { rates, long: model === "claude-haiku-5-5" ? longPrice(rates, 100_000, 5, 5) : undefined }];
 }
 
-// A Codex log does not say how long a cache write lasts, so both write columns take the same factor.
+// codexTokens reads one count of cache writes, with no lifetime, so both write columns take the same factor.
 function openAiDollars([model, input, cacheRead, output]: PriceRow, writeTimes: number): [string, DollarPrice] {
   const write = input * writeTimes;
   const rates = { input, cacheWrite5m: write, cacheWrite1h: write, cacheRead, output };
