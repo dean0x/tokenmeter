@@ -374,6 +374,56 @@ test("a plain file that cannot be read leaves its compressed copy, with unreadab
   }
 });
 
+test("a cut search for children reads the oldest candidates first", async (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  const child = rollout(2, { parent: uuid(1) });
+  rollout(3, { day: "2026-11-20" });
+  const found = session(await find(uuid(1), { limits: { childFiles: 1 } }));
+  assert.deepEqual([pathsOf(found).includes(child), codes(found)], [true, [["search_limit", null]]]);
+});
+
+test("a subagents folder that cannot be opened gives unreadable_file", async (t) => {
+  const { lead, subagent, find, sessionFolder } = fixture(t);
+  lead(1);
+  subagent(1, "agent-a");
+  const folder = join(sessionFolder(1), "subagents");
+  chmodSync(folder, 0o000);
+  const found = session(await find(uuid(1)));
+  chmodSync(folder, 0o700);
+  assert.deepEqual(codes(found), [["unreadable_file", 1]]);
+});
+
+test("an archived_sessions that is not a folder gives unreadable_file", async (t) => {
+  const { rollout, find, write, codexRoot } = fixture(t);
+  rollout(1);
+  write(join(dirname(codexRoot), "archived_sessions"), "not a folder");
+  assert.deepEqual(codes(session(await find(uuid(1)))), [["unreadable_file", 1]]);
+});
+
+test("a thread with one plain and one compressed file has both, or compressed_log with no zstd", NEEDS_ZSTD, async (t) => {
+  const { rollout, find } = fixture(t);
+  const first = rollout(1);
+  const second = rollout(1, { second: uuid(9), day: "2026-11-19", packed: true });
+  const both = session(await find(uuid(1)));
+  assert.deepEqual([pathsOf(both), codes(both)], [[first, second].sort(), []]);
+  const one = session(await find(uuid(1), { zstd: null }));
+  assert.deepEqual([pathsOf(one), codes(one)], [[first], [["compressed_log", 1]]]);
+});
+
+test("an idle session of the variable names no newest session after a cut walk", async (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  lead(1, { mtime: ago(90) });
+  lead(2, { mtime: ago(40) });
+  rollout(3, { cwd: box.path("work", "other"), mtime: ago(200) });
+  rollout(4, { cwd: box.path("work", "other"), mtime: ago(200) });
+  const env = { CLAUDE_CODE_SESSION_ID: uuid(1) };
+  const whole = session(await find(null, { env }));
+  assert.deepEqual([whole.idle, whole.otherSession?.id], [true, claudeId(2)]);
+  const cut = session(await find(null, { env, limits: { codexNames: 1 } }));
+  assert.deepEqual([cut.idle, cut.otherSession], [false, null]);
+});
+
 test("with a Codex root flag the archive is not searched, and the answer says so", async (t) => {
   const { rollout, find, codexRoot } = fixture(t);
   rollout(1);

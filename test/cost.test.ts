@@ -519,6 +519,25 @@ test("a plain log and its compressed copy count old events with no key one time"
   assert.deepEqual([answer.lead.requests, answer.subagents.requests, reasons(answer)], [1, 1, { old_log_format: null }]);
 });
 
+test("a Codex child with two files counts as one subagent", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  rollout(2, { session: 1, parent: 1 }, record(2, "resp_2"));
+  rollout(2, { session: 1, parent: 1, second: 9 }, record(2, "resp_3"));
+  const answer = await count();
+  assert.deepEqual([answer.subagents.requests, answer.subagents.count], [2, 1]);
+});
+
+test("a session whose lead log has another owner is unreadable", async (t) => {
+  const { lead, cwd, box } = fixture(t);
+  lead(reply("a"));
+  const found = await findCostSession({
+    argument: uuid(1), env: {}, cwd, homeDir: box.home, claudeRoot: null, codexRoot: null,
+  }, { ...DEPS, uid: DEPS.uid + 1 });
+  assert.ok(!found.ok);
+  assert.deepEqual([found.error.code, found.error.compressed], ["session_unreadable", false]);
+});
+
 test("each Codex response counts once over the thread and its subagents", async (t) => {
   const { rollout, count } = codexFixture(t);
   rollout(1, {}, turn("gpt-6.1-sol"), record(1, "resp_1", use(1000, 400)), record(1, "resp_1", use(1000, 400)),
