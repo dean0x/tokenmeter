@@ -266,7 +266,9 @@ function rootOf(flag: string | null, variable: string | undefined, below: string
   return { path: home, set: false };
 }
 
-export function rootsOf(input: SearchInput): { readonly claude: Root; readonly codex: Root } {
+export function rootsOf(
+  input: Pick<SearchInput, "env" | "homeDir" | "claudeRoot" | "codexRoot">,
+): { readonly claude: Root; readonly codex: Root } {
   const { env, homeDir } = input;
   return {
     claude: rootOf(input.claudeRoot, env["CLAUDE_CONFIG_DIR"], "projects", join(homeDir, ".claude", "projects")),

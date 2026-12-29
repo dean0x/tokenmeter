@@ -20,6 +20,9 @@ const VARIABLES = {
   codex: ["CODEX_SESSION_ID", "CODEX_THREAD_ID"],
 } as const satisfies Readonly<Record<CostAgent, readonly string[]>>;
 
+// All the environment variables that the search reads.
+export const SEARCH_VARIABLES = [...VARIABLES.claude, ...VARIABLES.codex, "CLAUDE_CONFIG_DIR", "CODEX_HOME"] as const;
+
 export interface ListedSession {
   readonly id: string;
   readonly agent: CostAgent;
