@@ -1,8 +1,10 @@
-// Row parsers for Claude transcripts, Codex rollouts and local usage.
+// Row parsers for Claude transcripts, Codex rollouts and local usage, and the
+// readers of the first rows of a log.
 //
 // Each parser takes one parsed row and returns a fixed record, or a skip reason
 // code. Only named fields are copied into new records. The parsed row, and every
-// text field in it, is dropped: no record holds a reference to it. Field names
+// text field in it, is dropped: no record holds a reference to it. Only a log head
+// keeps a path, the folder that the log names. Field names
 // are the ones in the schema note and are unverified until the first real-data check.
 
 import { createHash } from "node:crypto";
@@ -31,7 +33,8 @@ import {
   sanitizeTime,
   sanitizeTokens,
 } from "./core.ts";
-import type { Row } from "./lines.ts";
+import { type FsDeps, type FsError, defaultDeps } from "./fsafe.ts";
+import { type LineOptions, type Row, readRows } from "./lines.ts";
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -250,6 +253,37 @@ export function parseClaudeContext(row: Row): Result<ClaudeContext, SkipReason> 
   if (!total.ok) return total;
   const model = sanitizeModel(message["model"]);
   return ok({ model: model === "other" ? null : model, tokens: total.value });
+}
+
+// What a row says beside its token counts, for the cost of one session.
+export interface ClaudeSide {
+  // The session that the row was copied from.
+  readonly forkedFrom: string | null;
+  readonly fast: boolean;
+  readonly usGeo: boolean;
+  readonly webCallIds: readonly string[];
+  // A web tool call has no usable ID, so it can not be counted.
+  readonly webCallUnread: boolean;
+}
+
+const WEB_TOOLS: readonly unknown[] = ["WebFetch", "WebSearch"];
+
+// Of a tool call, only the name and the ID are read. The input can hold any text.
+export function readClaudeSide(row: Row): ClaudeSide {
+  const message = asRow(row["message"]);
+  const usage = asRow(message?.["usage"]);
+  const content: unknown = message?.["content"];
+  const ids = (Array.isArray(content) ? content : [])
+    .map(asRow)
+    .filter((block) => block?.["type"] === "tool_use" && WEB_TOOLS.includes(block["name"]))
+    .map((block) => readId(block?.["id"]));
+  return {
+    forkedFrom: readId(asRow(row["forkedFrom"])?.["sessionId"]),
+    fast: usage?.["speed"] === "fast",
+    usGeo: usage?.["inference_geo"] === "us",
+    webCallIds: ids.filter((id) => id !== null),
+    webCallUnread: ids.includes(null),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -778,4 +812,98 @@ export function stepCodexRow(state: CodexFileState, row: Row, nowMs: number): Co
     return readTokenCount(state, row, payload, nowMs);
   }
   return quietStep(state, ["ignored_type"]);
+}
+
+// The thread that made a usage record. A file can also hold records of other threads.
+export function readCodexThreadId(row: Row): string | null {
+  return readId(asRow(row["payload"])?.["thread_id"]);
+}
+
+// The tier that was asked for. The log has no field for the tier that the service used.
+export function readCodexTier(row: Row): "priority" | "flex" | null {
+  const payload = asRow(row["payload"]);
+  if (row["type"] !== "event_msg" || payload?.["type"] !== "thread_settings_applied") return null;
+  const tier = asRow(payload["thread_settings"])?.["service_tier"];
+  return tier === "priority" || tier === "flex" ? tier : null;
+}
+
+// ---------------------------------------------------------------------------
+// Log heads
+// ---------------------------------------------------------------------------
+
+export const HEAD_BYTES = 64 * 1024;
+export const FOLDER_LABEL_MAX = 64;
+
+export interface LogHead {
+  // The folder as the log has it. Only for a compare with the current folder, never for output.
+  readonly cwd: string | null;
+  // The safe form of that folder, for output.
+  readonly folder: string | null;
+  readonly at: number | null;
+}
+
+export interface CodexHead extends LogHead {
+  readonly id: string | null;
+  readonly sessionId: string | null;
+  readonly parentThreadId: string | null;
+  readonly forkedFromId: string | null;
+  readonly cliVersion: string | null;
+}
+
+// The device and inode that the walk saw, so a replaced file is refused.
+type FileIdentity = NonNullable<LineOptions["identity"]>;
+
+// The last part of a path, with only plain characters. The "u" flag makes a
+// surrogate pair one character.
+export function folderLabel(cwd: unknown): string | null {
+  if (typeof cwd !== "string") return null;
+  const last = cwd.split(/[\\/]/).findLast((part) => part !== "");
+  return last === undefined ? null : last.replace(/[^A-Za-z0-9._-]/gu, "?").slice(0, FOLDER_LABEL_MAX);
+}
+
+function readCwd(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function readAt(value: unknown, nowMs: number): number | null {
+  const at = sanitizeTime(value, nowMs);
+  return at.ok ? at.value : null;
+}
+
+// A transcript has no one head row: each value comes from the first row that has it.
+export function readClaudeHead(path: string, identity: FileIdentity, deps: FsDeps = defaultDeps()): Result<LogHead, FsError> {
+  const now = deps.nowMs();
+  let cwd: string | null = null;
+  let at: number | null = null;
+  const read = readRows(path, { offset: 0, maxBytes: HEAD_BYTES, identity }, (row) => {
+    cwd ??= readCwd(row["cwd"]);
+    at ??= readAt(row["timestamp"], now);
+  }, deps);
+  return read.ok ? ok({ cwd, folder: folderLabel(cwd), at }) : read;
+}
+
+function codexHeadOf(row: Row, nowMs: number): CodexHead | null {
+  const payload = row["type"] === "session_meta" ? asRow(row["payload"]) : null;
+  if (payload === null) return null;
+  const cwd = readCwd(payload["cwd"]);
+  return {
+    id: readId(payload["id"]),
+    sessionId: readId(payload["session_id"]),
+    parentThreadId: readId(payload["parent_thread_id"]),
+    forkedFromId: readId(payload["forked_from_id"]),
+    cliVersion: readId(payload["cli_version"]),
+    cwd,
+    folder: folderLabel(cwd),
+    at: readAt(row["timestamp"], nowMs),
+  };
+}
+
+// Only the first row counts: a later session_meta can be a copy of the parent.
+// Null means that the first row is not a session_meta that fits in HEAD_BYTES.
+export function readCodexHead(path: string, identity: FileIdentity, deps: FsDeps = defaultDeps()): Result<CodexHead | null, FsError> {
+  let head: CodexHead | null = null;
+  const read = readRows(path, { offset: 0, maxBytes: HEAD_BYTES, firstLineOnly: true, identity }, (row) => {
+    head = codexHeadOf(row, deps.nowMs());
+  }, deps);
+  return read.ok ? ok(head) : read;
 }
