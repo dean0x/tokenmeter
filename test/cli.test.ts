@@ -53,6 +53,7 @@ import {
   type StatuslineQuota,
   readQuotaSamples,
   recordStatuslineQuota,
+  storeAppServerReading,
 } from "../src/quota.ts";
 import { writeProviderLimits } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
@@ -65,7 +66,7 @@ import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
 import { shortIdOf } from "../src/sessions.ts";
 import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type PricesJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
-import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
+import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories, runGuardedBin } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
 import { grokCanaryReply, writeFakeGrok } from "./fixtures/fake-agy.mjs";
 
@@ -6599,4 +6600,54 @@ test("a Codex session with a child gives its numbers in text and in JSON", async
   assert.deepEqual([data.session.agent, data.requests, data.cost_usd, data.lead.cost_usd, data.subagents.count, data.subagents.cost_usd],
     ["codex", 2, 0.24, 0.224, 1, 0.016]);
   assert.equal(data.claude_code_total_higher_pct, null);
+});
+
+test("bin cost as a child process takes the session of the folder that it starts in", (t) => {
+  const w = costWorld(t);
+  // The child has the real clock, so its log is one hour old by that clock.
+  const written = Date.now() - HOUR_MS;
+  put(`${w.folderOf(1)}.jsonl`, jsonLines([{ ...costReply("a", w.cwd), timestamp: new Date(written).toISOString() }]), written);
+  const env = { ...w.sb.env, CODEX_HOME: join(w.sb.home, ".codex") };
+  for (const [variables, selectedBy] of [[{}, "folder"], [{ CLAUDE_CODE_SESSION_ID: costId(1) }, "environment"]] as const) {
+    const child = runGuardedBin(["cost", "--format", "json"], { ...env, ...variables }, "", [], w.cwd);
+    assert.deepEqual([child.status, child.stderr], [0, ""], child.stdout);
+    const { session } = (JSON.parse(child.stdout) as Envelope).data;
+    assert.deepEqual([session.id, session.selected_by], [shortIdOf("claude", costId(1)), selectedBy]);
+  }
+});
+
+test("a Claude session with Codex replies through the proxy has one share for each subscription", async (t) => {
+  const w = costWorld(t);
+  const proxy = (name: string): object => ({ type: "assistant", timestamp: COST_AT, cwd: w.cwd,
+    message: { id: `resp_${name}`, model: "gpt-6.1-sol", usage: claudeUse({ input: 100_000, output: 10_000 }) } });
+  // Two equal sessions, so the first one has one half of each week.
+  w.lead(1, [costReply("a", w.cwd), proxy("a")]);
+  w.lead(2, [costReply("b", w.cwd), proxy("b")]);
+  const world: World = { sb: w.sb, claude: w.claudeRoot, codex: w.codexRoot };
+  recordPoints(world, 5, 10);
+  assert.ok(storeAppServerReading(w.sb.dataDir, [
+    { window: "week", at: NOW, usedPercent: 20, resetsAt: WEEK_RESET, reached: false },
+  ], DEPS).ok);
+  await collectOk(world);
+  const run = await w.json(["cost", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const shares = run.env.data.week_shares as { agent: string; pct: number; reason: string | null }[];
+  assert.deepEqual(shares.map(({ agent, pct, reason }) => [agent, Math.round(pct * 1e6) / 1e6, reason]),
+    [["claude", 5, null], ["codex", 10, null]]);
+});
+
+test("a Kimi search that is not complete gives search_incomplete for an ID that no log has", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  const wire = join(w.sb.home, ".kimi-code", "sessions", "wd_work_aabbccddeeff", `session_${costId(4)}`, "agents", "main", "wire.jsonl");
+  put(wire, "{}\n");
+  chmodSync(wire, 0o600);
+  const failure = async () => {
+    const run = await w.json(["cost", costId(99)]);
+    return [run.code, run.env.error.code];
+  };
+  assert.deepEqual(await failure(), [1, "session_not_found"]);
+  // The Kimi reader takes private files only, so it can not look into this one.
+  chmodSync(wire, 0o644);
+  assert.deepEqual(await failure(), [1, "search_incomplete"]);
 });
