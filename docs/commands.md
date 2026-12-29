@@ -122,7 +122,7 @@ With rule 2 or 3, the answer can also name another session of the folder that wa
 If the session of the variable had no new row for 30 minutes, the answer can name a newer session of the folder.
 
 If in doubt, the command names no session and gives an error.
-With no `<session>` and no variable, a newer compressed or archived Codex log causes this, also if it is of another folder.
+On Node 22.0 to 22.14, with no `<session>` and no variable, a newer compressed Codex log causes this, also if it is of another folder.
 A newer log whose first rows are too large to show its folder causes this too.
 So does a newer log that is a link. The time of the link itself counts.
 Then give the ID.
@@ -139,8 +139,9 @@ This differs from `sessions`, which ignores these two variables.
 A relative path, or a path that is not a folder, gives `log_root_unusable`.
 A set folder that does not exist has no session.
 
-For Codex, the command also looks for logs in `archived_sessions`, beside the session folder. It can not read them.
+For Codex, the command also looks for logs in `archived_sessions`, beside the session folder. It reads them too.
 With `--codex-root`, it does not look there, and each Codex answer says "at least".
+Node 22.15 or newer can read a compressed Codex log (`.jsonl.zst`). On Node 22.0 to 22.14, a compressed log can not be read.
 
 ### The answer
 
@@ -168,8 +169,9 @@ Claude Code's own total is higher: usually by about 4%, in the worst case we saw
 by 68% (a session with much web research).
 ```
 
-- "at least" means that a part of the use is missing. "about" means that the number can also be too high.
+- "at least" means that tokenmeter sees that a part of the use is missing. "about" means that the number can also be too high.
   The lines below `At least, because:` or `Not exact, because:` give the reasons.
+  Some gaps give no sign. The [limits page](limits.md#the-cost-of-one-session) names them.
 - "compacts" are the requests that shorten a long conversation. They are part of the main session.
 - A model with no list price shows `unknown`, never 0. If no request has a price, the total is not known.
 - The share of the week needs the saved data of a `collect` and logs in the default log folder. If not known, a line says why.
@@ -182,7 +184,7 @@ by 68% (a session with much web research).
 - The replies of Cursor or Devin through Subswitch.
 - The requests that no log lists, probably permission checks.
 - A session that another agent started as its own process. It is a separate session: run `cost` for it too.
-- Compressed or archived Codex logs. This version can not read them.
+- Compressed Codex logs, on Node 22.0 to 22.14. Node 22.15 or newer can read them.
 - Sessions of Kimi, Gemini CLI, Grok Build and Devin CLI. See [the other agents](limits.md#other-agents).
 
 See [the limits of `cost`](limits.md#the-cost-of-one-session) for how exact the number is and which prices it uses.
@@ -200,7 +202,7 @@ The exit code is 2 for `usage_error` and 1 for every other error.
 | The variables of Claude Code and Codex both have a value, or the ID matches a session of each | `session_ambiguous` | Give the ID of one session. |
 | The search is not complete | `search_incomplete` | A limit, or a log that could not be read, stopped the search. The session can still exist. |
 | A log folder is not usable | `log_root_unusable` | Correct the flag or the variable. |
-| The log exists, but tokenmeter can not read it or refuses it | `session_unreadable` | For a compressed or archived log, the hint says so. |
+| The log exists, but tokenmeter can not read it or refuses it | `session_unreadable` | For a compressed log on Node 22.0 to 22.14, the hint names Node 22.15. |
 | The ID is of a Kimi session | `agent_not_supported` | tokenmeter can not calculate its cost. |
 | The session has no reply yet | ok | The cost is $0.00, and the text has no table. |
 | The share of the week is not known | ok | A line gives the reason. The cost stays. |

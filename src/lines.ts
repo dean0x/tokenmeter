@@ -72,6 +72,16 @@ export const SUBSWITCH_LINE_CAP_BYTES = 4 * 1024;
 
 type OnLine = (line: string, raw: Uint8Array, end: number) => void;
 
+type SplitOptions = Pick<LineOptions, "offset" | "lineCap" | "prefilter" | "discardFirstLine" | "firstLineOnly">;
+
+type SplitCounts = Pick<LineScan, "offset" | "lines" | "delivered" | "filtered" | "skippedLong">;
+
+interface LineSplitter {
+  // Takes the next bytes and keeps no view of them. False: the one wanted line is done, so no more bytes.
+  readonly push: (view: Buffer) => boolean;
+  readonly counts: () => SplitCounts;
+}
+
 const NEWLINE = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 // Slack on the read loop bound, for short reads.
@@ -82,6 +92,17 @@ const DECODER = new TextDecoder("utf-8", { fatal: false });
 
 function isCount(value: number | undefined): boolean {
   return value === undefined || (Number.isInteger(value) && value >= 0);
+}
+
+export function hasValidLimits(options: Pick<LineOptions, "maxBytes" | "stopAtMs" | "lineCap">): boolean {
+  const { maxBytes, stopAtMs, lineCap } = options;
+  if (!isCount(maxBytes) || (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs))) return false;
+  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= LINE_CAP_BYTES);
+}
+
+// False: the path now names another file than the one that the search found.
+export function isSameFile(file: OpenedFile, identity: LineOptions["identity"]): boolean {
+  return identity === undefined || (file.dev === identity.dev && file.ino === identity.ino);
 }
 
 // JSON.parse in try. The error object is dropped: only a reason code is kept.
@@ -114,17 +135,11 @@ function deliver(raw: Buffer, lineEnd: number, needles: readonly Buffer[], count
   onLine(DECODER.decode(line), raw, lineEnd);
 }
 
-function scanOpened(
-  file: OpenedFile,
-  options: LineOptions,
-  onLine: OnLine,
-  nowMs: FsDeps["nowMs"],
-): Result<LineScan, FsError> {
+// Cuts a stream of bytes into lines, whatever supplies the bytes. The first byte is at options.offset.
+export function lineSplitter(options: SplitOptions, onLine: OnLine): LineSplitter {
   const lineCap = options.lineCap ?? LINE_CAP_BYTES;
   const needles = (options.prefilter ?? []).map((text) => Buffer.from(text, "utf8"));
-  const limit = options.maxBytes === undefined ? file.size : Math.min(file.size, options.offset + options.maxBytes);
   const counts: Counts = { lines: 0, delivered: 0, skippedLong: 0 };
-  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
 
   let committed = options.offset;
   let pos = options.offset;
@@ -132,22 +147,9 @@ function scanOpened(
   let pendingLen = 0;
   let skipping = false;
   let discardFirst = options.discardFirstLine === true && options.offset > 0;
-  let stopped = false;
 
-  const { stopAtMs } = options;
-  const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
-  chunks: for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
-    if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
-      stopped = true;
-      break;
-    }
-    const want = Math.min(CHUNK_BYTES, limit - pos);
-    const got = attemptFs(() => readSync(file.fd, chunk, 0, want, pos));
-    if (!got.ok) return got;
-    const n = got.value;
-    if (n === 0) break;
-    const view = chunk.subarray(0, n);
-
+  const push = (view: Buffer): boolean => {
+    const n = view.length;
     let start = 0;
     // A chunk of n bytes holds at most n newlines.
     for (let found = 0; found < n; found += 1) {
@@ -169,7 +171,7 @@ function scanOpened(
       pendingLen = 0;
       start = newline + 1;
       committed = pos + start;
-      if (options.firstLineOnly) break chunks;
+      if (options.firstLineOnly) return false;
     }
 
     if (start < n && !skipping) {
@@ -184,19 +186,49 @@ function scanOpened(
       }
     }
     pos += n;
+    return true;
+  };
+
+  return {
+    push,
+    counts: () => ({
+      offset: committed,
+      lines: counts.lines,
+      delivered: counts.delivered,
+      filtered: counts.lines - counts.delivered,
+      skippedLong: counts.skippedLong,
+    }),
+  };
+}
+
+function scanOpened(
+  file: OpenedFile,
+  options: LineOptions,
+  onLine: OnLine,
+  nowMs: FsDeps["nowMs"],
+): Result<LineScan, FsError> {
+  const limit = options.maxBytes === undefined ? file.size : Math.min(file.size, options.offset + options.maxBytes);
+  const splitter = lineSplitter(options, onLine);
+  const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
+  let pos = options.offset;
+  let stopped = false;
+
+  const { stopAtMs } = options;
+  const maxIterations = Math.max(0, Math.ceil((limit - pos) / CHUNK_BYTES)) + READ_SLACK_ITERATIONS;
+  for (let iteration = 0; iteration < maxIterations && pos < limit; iteration += 1) {
+    if (stopAtMs !== undefined && nowMs() >= stopAtMs) {
+      stopped = true;
+      break;
+    }
+    const want = Math.min(CHUNK_BYTES, limit - pos);
+    const got = attemptFs(() => readSync(file.fd, chunk, 0, want, pos));
+    if (!got.ok) return got;
+    const n = got.value;
+    if (n === 0 || !splitter.push(chunk.subarray(0, n))) break;
+    pos += n;
   }
 
-  return ok({
-    offset: committed,
-    size: file.size,
-    dev: file.dev,
-    ino: file.ino,
-    lines: counts.lines,
-    delivered: counts.delivered,
-    filtered: counts.lines - counts.delivered,
-    skippedLong: counts.skippedLong,
-    stopped,
-  });
+  return ok({ ...splitter.counts(), size: file.size, dev: file.dev, ino: file.ino, stopped });
 }
 
 // The raw view excludes LF and is valid only for the duration of the callback.
@@ -206,38 +238,27 @@ export function readLines(
   onLine: OnLine,
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
-  const { lineCap, stopAtMs } = options;
-  if (!isCount(options.offset) || !isCount(options.maxBytes)) return err(BAD_INPUT);
-  if (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs)) return err(BAD_INPUT);
-  if (lineCap !== undefined && (!isCount(lineCap) || lineCap === 0 || lineCap > LINE_CAP_BYTES)) return err(BAD_INPUT);
+  if (!isCount(options.offset) || !hasValidLimits(options)) return err(BAD_INPUT);
   const opened = options.strict ? openStrictRead(path, deps, options.strictFileCapBytes) : openRegularRead(path, deps);
   if (!opened.ok) return opened;
   try {
-    const { identity } = options;
-    if (identity !== undefined && (opened.value.dev !== identity.dev || opened.value.ino !== identity.ino)) {
-      return err({ code: "unsafe_file", sys: null });
-    }
+    if (!isSameFile(opened.value, options.identity)) return err({ code: "unsafe_file", sys: null });
     return scanOpened(opened.value, options, onLine, deps.nowMs);
   } finally {
     closeFd(opened.value.fd);
   }
 }
 
-// Lines that pass the pre-filter are parsed; objects go to `onRow`, and every
-// failure is counted by reason code. The parsed object is not kept.
-export function readRows(
-  path: string,
-  options: LineOptions,
-  onRow: (row: Row, raw: Uint8Array, lineEnd: number) => void,
-  deps: FsDeps = defaultDeps(),
-): Result<RowScan, FsError> {
+export type OnRow = (row: Row, raw: Uint8Array, lineEnd: number) => void;
+
+// Parses each delivered line: objects go to `onRow`, and every failure is
+// counted by reason code. The parsed object is not kept.
+export function rowCounter(onRow: OnRow): { readonly onLine: OnLine; readonly counts: () => Pick<RowScan, "rows" | "badJson" | "notObject"> } {
   let rows = 0;
   let badJson = 0;
   let notObject = 0;
-  const scanned = readLines(
-    path,
-    options,
-    (line, raw, lineEnd) => {
+  return {
+    onLine: (line, raw, lineEnd) => {
       const parsed = parseRow(line);
       if (parsed.ok) {
         rows += 1;
@@ -248,8 +269,19 @@ export function readRows(
         notObject += 1;
       }
     },
-    deps,
-  );
+    counts: () => ({ rows, badJson, notObject }),
+  };
+}
+
+// The rows of the lines that pass the pre-filter.
+export function readRows(
+  path: string,
+  options: LineOptions,
+  onRow: OnRow,
+  deps: FsDeps = defaultDeps(),
+): Result<RowScan, FsError> {
+  const counter = rowCounter(onRow);
+  const scanned = readLines(path, options, counter.onLine, deps);
   if (!scanned.ok) return scanned;
-  return ok({ ...scanned.value, rows, badJson, notObject });
+  return ok({ ...scanned.value, ...counter.counts() });
 }

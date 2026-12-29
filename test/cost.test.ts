@@ -1,9 +1,10 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import * as zlib from "node:zlib";
 import { folderKey } from "../src/core.ts";
 import * as cost from "../src/cost.ts";
 import { SEARCH_LIMITS, type SearchLimits } from "../src/cost-files.ts";
@@ -19,6 +20,8 @@ const AT = NOW - 60 * MINUTE;
 const DEPS: FsDeps = { ...defaultDeps(), nowMs: () => NOW };
 const uuid = (n: number): string => `abcdef00-1111-4222-8333-${String(n).padStart(12, "0")}`;
 const iso = (at: number): string => new Date(at).toISOString();
+const NEEDS_ZSTD = { skip: typeof zlib.zstdCompressSync === "function" ? false : "this Node has no zstd" };
+const pack = (text: string): Buffer => zlib.zstdCompressSync(Buffer.from(text));
 
 type Row = Record<string, unknown>;
 
@@ -81,6 +84,8 @@ interface Options {
   readonly deps?: FsDeps;
   // Runs between the search and the read.
   readonly between?: () => void;
+  // Null: a Node with no zstd.
+  readonly zstd?: typeof zlib.createZstdDecompress | null;
 }
 
 function fixture(t: TestContext) {
@@ -89,17 +94,17 @@ function fixture(t: TestContext) {
   mkdirSync(cwd, { recursive: true });
   const claudeRoot = join(box.home, ".claude", "projects");
   const codexRoot = join(box.home, ".codex", "sessions");
-  const write = (path: string, text: string): string => {
+  const write = (path: string, text: string | Buffer): string => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, text, { mode: 0o600 });
     return path;
   };
   const sessionFolder = join(claudeRoot, folderKey(cwd), uuid(1));
   const head = { type: "user", cwd, timestamp: iso(AT - MINUTE) };
-  const find = (options: Options = {}) => {
-    const found = findCostSession({
+  const find = async (options: Options = {}) => {
+    const found = await findCostSession({
       argument: options.argument ?? uuid(1), env: {}, cwd, homeDir: box.home, claudeRoot: null, codexRoot: null,
-    }, DEPS, { ...SEARCH_LIMITS, ...options.search });
+    }, DEPS, { ...SEARCH_LIMITS, ...options.search }, options.zstd);
     assert.ok(found.ok, found.ok ? "" : found.error.code);
     return found.value;
   };
@@ -111,9 +116,9 @@ function fixture(t: TestContext) {
       write(join(sessionFolder, "subagents", `agent-${name}.jsonl`), lines(rows)),
     calls: (...rows: readonly Row[]) => write(join(sessionFolder, "subagents", "model-calls", "calls.jsonl.record"), lines(rows)),
     async count(options: Options = {}) {
-      const session = find(options);
+      const session = await find(options);
       options.between?.();
-      return cost.countSessionCost(session, options.deps ?? DEPS, { ...cost.COUNT_LIMITS, ...options.limits });
+      return cost.countSessionCost(session, options.deps ?? DEPS, { ...cost.COUNT_LIMITS, ...options.limits }, options.zstd);
     },
   };
 }
@@ -390,6 +395,11 @@ interface Meta {
   readonly session?: number;
   readonly parent?: number;
   readonly forkedFrom?: number;
+  // A compressed file, or one in the archive folder.
+  readonly packed?: boolean;
+  readonly archived?: boolean;
+  // The second file of a thread has a rollout ID after the thread ID.
+  readonly second?: number;
 }
 
 const OLD = "0.152.0";
@@ -410,17 +420,132 @@ const settings = (tier: string | null): Row =>
 
 function codexFixture(t: TestContext) {
   const base = fixture(t);
-  const rollout = (n: number, meta: Meta = {}, ...rows: readonly (Row | string)[]) => base.write(
-    join(base.codexRoot, "2026", "11", "18", `rollout-2026-11-18T10-00-00-${uuid(n)}.jsonl`),
-    lines([at("session_meta", {
-      id: uuid(n), session_id: uuid(meta.session ?? n), cwd: base.cwd,
-      cli_version: meta.version === null ? undefined : meta.version ?? "0.160.0",
-      parent_thread_id: meta.parent === undefined ? undefined : uuid(meta.parent),
-      forked_from_id: meta.forkedFrom === undefined ? undefined : uuid(meta.forkedFrom),
-    }, AT - MINUTE), turn("gpt-6.1-sol"), ...rows]),
-  );
-  return { ...base, rollout };
+  const textOf = (n: number, meta: Meta, rows: readonly (Row | string)[]): string => lines([at("session_meta", {
+    id: uuid(n), session_id: uuid(meta.session ?? n), cwd: base.cwd,
+    cli_version: meta.version === null ? undefined : meta.version ?? "0.160.0",
+    parent_thread_id: meta.parent === undefined ? undefined : uuid(meta.parent),
+    forked_from_id: meta.forkedFrom === undefined ? undefined : uuid(meta.forkedFrom),
+  }, AT - MINUTE), turn("gpt-6.1-sol"), ...rows]);
+  const rollout = (n: number, meta: Meta = {}, ...rows: readonly (Row | string)[]) => {
+    const second = meta.second === undefined ? "" : `_${uuid(meta.second)}`;
+    const name = `rollout-2026-11-18T10-00-00-${uuid(n)}${second}.jsonl${meta.packed === true ? ".zst" : ""}`;
+    const folder = meta.archived === true
+      ? join(dirname(base.codexRoot), "archived_sessions") : join(base.codexRoot, "2026", "11", "18");
+    const text = textOf(n, meta, rows);
+    return base.write(join(folder, name), meta.packed === true ? pack(text) : text);
+  };
+  return { ...base, rollout, textOf };
 }
+
+// The parts of an answer that come from the counted rows.
+const counted = (answer: cost.SessionCost) => [
+  answer.total, answer.lead, answer.subagents, answer.models, answer.reasons, answer.startedAt, answer.lastReplyAt,
+];
+
+test("a compressed root with plain, compressed and archived children gives the same count as plain files", NEEDS_ZSTD, async (t) => {
+  const write = (where: (n: number) => Meta) => {
+    const { rollout, count } = codexFixture(t);
+    rollout(1, where(1), record(1, "resp_1", use(1000, 400)), record(1, "resp_2"));
+    rollout(2, { session: 1, parent: 1, ...where(2) }, record(2, "resp_2"), record(2, "resp_3", use(2000)));
+    rollout(3, { session: 1, parent: 1, ...where(3) }, record(3, "resp_4"));
+    rollout(4, { session: 1, parent: 2, ...where(4) }, record(4, "resp_5"));
+    rollout(5, { session: 1, parent: 1, ...where(5) }, record(5, "resp_6"));
+    return count();
+  };
+  const plain = await write(() => ({}));
+  const mixed = await write((n) => [{}, { packed: true }, {}, { packed: true }, { archived: true },
+    { archived: true, packed: true }][n]!);
+  assert.deepEqual([plain.total.requests, plain.subagents.count, plain.partial], [6, 4, false]);
+  assert.deepEqual(counted(mixed), counted(plain));
+});
+
+test("many small compressed files stop at the one byte limit of the answer", NEEDS_ZSTD, async (t) => {
+  const { rollout, textOf, count } = codexFixture(t);
+  rollout(1, { packed: true }, record(1, "resp_1"));
+  for (let n = 2; n <= 12; n += 1) rollout(n, { session: 1, parent: 1, packed: true }, record(n, `resp_${n}`));
+  // Room for three files, in unpacked bytes.
+  const one = Buffer.byteLength(textOf(2, { session: 1, parent: 1 }, [record(2, "resp_2")]));
+  const answer = await count({ limits: { bytes: 3 * one } });
+  assert.deepEqual([reasons(answer), answer.partial], [{ read_limit: null }, true]);
+  assert.ok(answer.total.requests >= 2 && answer.total.requests <= 4, `${answer.total.requests} requests`);
+});
+
+test("a damaged compressed file counts its rows, gives unreadable_file and uses the budget", NEEDS_ZSTD, async (t) => {
+  const { rollout, textOf, write, count } = codexFixture(t);
+  const lead = rollout(1, { packed: true });
+  const whole = textOf(1, {}, [record(1, "resp_1"), record(1, "resp_2")]);
+  write(lead, Buffer.concat([pack(whole), pack("x".repeat(200)).subarray(0, 12)]));
+  rollout(2, { session: 1, parent: 1 }, record(2, "resp_3"));
+  const answer = await count();
+  assert.deepEqual([reasons(answer), answer.lead.requests, answer.subagents.requests], [{ unreadable_file: 1 }, 2, 1]);
+  const cut = await count({ limits: { bytes: Buffer.byteLength(whole) + 10 } });
+  assert.deepEqual([reasons(cut), cut.lead.requests, cut.subagents.requests], [{ read_limit: null, unreadable_file: 1 }, 2, 0]);
+});
+
+test("a compressed file that is gone or plain at the read gives unreadable_file", NEEDS_ZSTD, async (t) => {
+  const { rollout, textOf, write, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  const child = rollout(2, { session: 1, parent: 1, packed: true }, record(2, "resp_2"));
+  const answer = await count({
+    between: () => {
+      unlinkSync(child);
+      write(child.slice(0, -".zst".length), textOf(2, { session: 1, parent: 1 }, [record(2, "resp_2")]));
+    },
+  });
+  assert.deepEqual([reasons(answer), answer.total.requests, answer.partial], [{ unreadable_file: 1 }, 1, true]);
+});
+
+test("a compressed log that was replaced after the search gives no content", NEEDS_ZSTD, async (t) => {
+  const { rollout, textOf, write, box, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  const child = rollout(2, { session: 1, parent: 1, packed: true }, record(2, "resp_2"));
+  const other = pack(textOf(2, { session: 1, parent: 1 }, [record(2, "resp_3")]));
+  const answer = await count({ between: () => renameSync(write(box.path("spare"), other), child) });
+  assert.deepEqual([reasons(answer), answer.total.requests], [{ unreadable_file: 1 }, 1]);
+});
+
+test("with no zstd a compressed child beside a plain root gives compressed_log and at least", NEEDS_ZSTD, async (t) => {
+  const { rollout, find, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  rollout(2, { session: 1, parent: 1, packed: true }, record(2, "resp_2"));
+  const answer = await count({ zstd: null });
+  assert.deepEqual([reasons(answer), answer.total.requests, answer.partial], [{ compressed_log: 1 }, 1, true]);
+  // The search found the file, but the count has no decoder.
+  const session = await find();
+  const later = await cost.countSessionCost(session, DEPS, cost.COUNT_LIMITS, null);
+  assert.deepEqual([reasons(later), later.total.requests], [{ compressed_log: 1 }, 1]);
+});
+
+test("a plain log and its compressed copy count old events with no key one time", NEEDS_ZSTD, async (t) => {
+  const { rollout, count } = codexFixture(t);
+  // No running total, so the event has no key that a copy would share.
+  const unkeyed = at("event_msg", { type: "token_count", info: { last_token_usage: use(1000) } });
+  for (const meta of [{}, { packed: true }, { archived: true, packed: true }]) {
+    rollout(1, { version: OLD, ...meta }, unkeyed);
+    rollout(2, { version: OLD, session: 1, parent: 1, ...meta }, unkeyed);
+  }
+  const answer = await count();
+  assert.deepEqual([answer.lead.requests, answer.subagents.requests, reasons(answer)], [1, 1, { old_log_format: null }]);
+});
+
+test("a Codex child with two files counts as one subagent", async (t) => {
+  const { rollout, count } = codexFixture(t);
+  rollout(1, {}, record(1, "resp_1"));
+  rollout(2, { session: 1, parent: 1 }, record(2, "resp_2"));
+  rollout(2, { session: 1, parent: 1, second: 9 }, record(2, "resp_3"));
+  const answer = await count();
+  assert.deepEqual([answer.subagents.requests, answer.subagents.count], [2, 1]);
+});
+
+test("a session whose lead log has another owner is unreadable", async (t) => {
+  const { lead, cwd, box } = fixture(t);
+  lead(reply("a"));
+  const found = await findCostSession({
+    argument: uuid(1), env: {}, cwd, homeDir: box.home, claudeRoot: null, codexRoot: null,
+  }, { ...DEPS, uid: DEPS.uid + 1 });
+  assert.ok(!found.ok);
+  assert.deepEqual([found.error.code, found.error.compressed], ["session_unreadable", false]);
+});
 
 test("each Codex response counts once over the thread and its subagents", async (t) => {
   const { rollout, count } = codexFixture(t);

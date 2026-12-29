@@ -205,11 +205,9 @@ test("example (d): a model with no list price", () => {
   ].join("\n"));
 });
 
-test("example (e): a compressed log", () => {
-  assert.equal(failureText(failure({ code: "session_unreadable", selectedBy: "argument", compressed: true })), [
-    "The cost of this session is not known. Its log is compressed or archived, and",
-    "this version of tokenmeter can not read it yet.",
-  ].join("\n"));
+test("example (e): a compressed log on a Node with no zstd", () => {
+  assert.equal(failureText(failure({ code: "session_unreadable", selectedBy: "argument", compressed: true })),
+    "The log of this session is compressed. Node 22.15 or newer can read it.");
 });
 
 // ---------------------------------------------------------------------------
@@ -360,7 +358,7 @@ test("each reason has its fixed line for a count above 1", () => {
     "- 2 log rows could not be used.",
     "- 2 log files or folders could not be read.",
     "- A read limit stopped the count, so a part of the use is missing.",
-    "- 2 compressed or archived logs could not be read.",
+    "- 2 compressed logs could not be read.",
     "- The log has an old format that does not show the compact requests.",
     "- The number can include use of the session that this one came from.",
     "- 5 requests have a lower price (Flex) that tokenmeter does not know.",
@@ -379,7 +377,7 @@ test("one count of 1 uses the singular", () => {
     "- 1 reply of Cursor or Devin is not counted.",
     "- 1 log row could not be used.",
     "- 1 log file or folder could not be read.",
-    "- 1 compressed or archived log could not be read.",
+    "- 1 compressed log could not be read.",
     "- 1 request has a lower price (Flex) that tokenmeter does not know.",
     "- 1 request of claude-sonnet-5-6 has no list price.",
   ]);
@@ -508,7 +506,7 @@ test("each failure has the fixed hint of its case", () => {
       "A log folder from a flag, CLAUDE_CONFIG_DIR or CODEX_HOME is not an absolute path to a folder. tokenmeter used no other folder."],
     [{ code: "session_unreadable" }, "The log of this session exists, but tokenmeter could not read it or refused it as not safe."],
     [{ code: "session_unreadable", compressed: true },
-      "The cost of this session is not known. Its log is compressed or archived, and this version of tokenmeter can not read it yet."],
+      "The log of this session is compressed. Node 22.15 or newer can read it."],
     [{ code: "agent_not_supported" }, "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet."],
   ];
   for (const [over, hint] of cases) {

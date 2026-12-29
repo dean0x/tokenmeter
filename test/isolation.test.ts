@@ -2,12 +2,13 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
+import zlib from "node:zlib";
 import { SEARCH_VARIABLES } from "../src/cost-session.ts";
-import { proofFolders } from "./cost-proof.ts";
+import { proofFolders, proveCodex } from "./cost-proof.ts";
 import { installSuiteGuard, makeSandbox, runGuardedBin, SANDBOX_BASE } from "./helpers.ts";
 import { assertChildEnv, assertTestEnv } from "./sandbox.ts";
 
@@ -94,4 +95,30 @@ test("the cost proof refuses a folder of the real home, also through a link", (t
   assert.equal(proofFolders(box.path("copies"), options).ok, true);
   symlinkSync(box.path("account", "logs"), box.path("copies", ".claude", "projects"));
   assert.deepEqual(proofFolders(box.path("copies"), options), { ok: false, error: "under_real_home" });
+});
+
+const NEEDS_ZSTD = { skip: typeof zlib.zstdCompressSync === "function" ? false : "this Node has no zstd" };
+
+test("the cost proof compares the thread total of a compressed log", NEEDS_ZSTD, async (t) => {
+  const box = makeSandbox(t);
+  const thread = "019a0000-0000-7000-8000-000000000001";
+  const timestamp = "2026-11-03T10:00:00.000Z";
+  const usage = { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100, total_tokens: 1100 };
+  const rows = [
+    { timestamp, type: "session_meta", payload: { id: thread, session_id: thread, cwd: box.root, cli_version: "0.160.0" } },
+    {
+      timestamp, type: "token_usage_record",
+      payload: { thread_id: thread, response_id: "r1", model: "gpt-6.1-sol", usage, thread_token_usage: usage },
+    },
+  ];
+  const folder = box.path("copies", ".codex", "sessions", "2026", "11", "03");
+  mkdirSync(folder, { recursive: true });
+  const text = rows.map((row) => `${JSON.stringify(row)}\n`).join("");
+  writeFileSync(join(folder, `rollout-2026-11-03T10-00-00-${thread}.jsonl.zst`), zlib.zstdCompressSync(Buffer.from(text)));
+  const folders = proofFolders(box.path("copies"), { home: box.path("account"), allowedBase: box.path("none") });
+  assert.ok(folders.ok);
+  const printed: string[] = [];
+  t.mock.method(console, "log", (line: string) => void printed.push(line));
+  await proveCodex(folders.value, 1);
+  assert.match(printed.join("\n"), /^equal: main: 1$/m);
 });

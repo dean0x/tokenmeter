@@ -35,6 +35,7 @@ import {
 } from "./core.ts";
 import { type FsDeps, type FsError, defaultDeps } from "./fsafe.ts";
 import { type LineOptions, type Row, readRows } from "./lines.ts";
+import { type CreateZstd, type PackedError, readPackedRows } from "./packed-lines.ts";
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -914,6 +915,20 @@ export function readCodexHead(path: string, identity: FileIdentity, deps: FsDeps
     head = codexHeadOf(row, deps.nowMs());
   }, deps);
   return read.ok ? ok(head) : read;
+}
+
+// The same head from a compressed file. One read gives it and says if the row was cut.
+export async function readPackedCodexHead(
+  path: string, identity: FileIdentity, deps: FsDeps, zstd: CreateZstd | null,
+): Promise<Result<{ readonly head: CodexHead | null; readonly cut: boolean }, PackedError>> {
+  let head: CodexHead | null = null;
+  const read = await readPackedRows(path, { maxBytes: HEAD_BYTES, firstLineOnly: true, identity }, (row) => {
+    head = codexHeadOf(row, deps.nowMs());
+  }, deps, zstd);
+  if (!read.ok) return read;
+  // `stopped` is also true for a file with many empty frames, where the size can be 0.
+  const { offset, size, stopped } = read.value;
+  return ok({ head, cut: offset === 0 && (stopped || size > HEAD_BYTES) });
 }
 
 // The first row did not end inside HEAD_BYTES, so a null head says nothing about it.

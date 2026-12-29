@@ -61,6 +61,7 @@ import {
   renderHelp,
 } from "./commands.ts";
 import { type SessionCost, countSessionCost } from "./cost.ts";
+import type { CreateZstd } from "./packed-lines.ts";
 import { type CostAgent, type SearchInput, rootsOf as logRootsOf } from "./cost-files.ts";
 import { type FindFailure, SEARCH_VARIABLES, findCostSession } from "./cost-session.ts";
 import { type CostError, type ShareReason, type WeekShare, costData, costError, costErrorText, costText } from "./cost-text.ts";
@@ -188,6 +189,8 @@ export interface CliIo {
   readonly locale?: string;
   // The current folder, for cost with no session. It can throw: a shell can stand in a deleted folder.
   readonly cwd?: () => string;
+  // The zstd decoder, for cost. Null: a Node with none. Defaults to the one of this Node.
+  readonly zstd?: CreateZstd | null;
 }
 
 const EXIT_ERROR = 1;
@@ -1047,9 +1050,10 @@ async function costCommand(ctx: Ctx, argument: string | null): Promise<number> {
   const format = formatOf(ctx, ["text", "json"]);
   if (!format.ok) return emit(stdout, format);
   try {
-    const found = findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps);
+    const { zstd } = ctx.io;
+    const found = await findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps, undefined, zstd);
     if (!found.ok) return costFailure(ctx, format.value, found.error);
-    const session = await countSessionCost(found.value, deps);
+    const session = await countSessionCost(found.value, deps, undefined, zstd);
     const shares = weekSharesOf(ctx, session);
     if (format.value === "json") return emit(stdout, ok(costData(session, shares)));
     const text = costText(session, shares, zone);

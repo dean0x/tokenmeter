@@ -384,7 +384,7 @@ A group has these fields:
 | `session.root` | For a Codex subagent, the short ID of its main session. Otherwise `null`. |
 | `session.started_at`, `session.last_reply_at` | The start and the last counted request, or `null`. |
 | `session.selected_by` | `argument`, `environment` or `folder`. |
-| `partial` | `true` if a part of the use is missing. |
+| `partial` | `true` if tokenmeter sees that a part of the use is missing. Some gaps give no sign: the [limits page](limits.md#the-cost-of-one-session) names them. |
 | `can_be_too_high` | `true` if the number can be too high. |
 | `reasons` | A list of `{code, count}`. `count` is an integer, or `null` if there is no number. |
 | `basis` | `logged_requests`. |
@@ -414,7 +414,7 @@ All other codes set `partial`.
 | `unreadable_file` | Log files or folders that could not be read, for example a link or a file of another user. |
 | `search_limit` | Not all folders were searched. With `--codex-root`, each Codex answer has this code. |
 | `read_limit` | A byte, time or reply limit stopped the count. |
-| `compressed_log` | Compressed or archived logs that could not be read. |
+| `compressed_log` | Compressed Codex logs that could not be read, because the Node version is older than 22.15. |
 | `old_log_format` | An old Codex log that does not show the compacts. |
 | `other_session_rows` | An old Codex log that can include use of the session that it came from. |
 | `lower_price` | Requests in the Flex tier. |

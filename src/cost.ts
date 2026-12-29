@@ -10,6 +10,7 @@ import type { CostAgent, SessionLog } from "./cost-files.ts";
 import type { CostSession } from "./cost-session.ts";
 import { defaultDeps, type FsDeps } from "./fsafe.ts";
 import { readRows, type Row } from "./lines.ts";
+import { ZSTD, readPackedRows, type CreateZstd } from "./packed-lines.ts";
 import { familyCost, isPriceRoute, tokensFromColumns, usdOf } from "./prices.ts";
 import {
   CODEX_INITIAL_STATE, claudeCallParser, parseClaudeRow, parseCodexRecord, readClaudeSide, readCodexThreadId, readCodexTier,
@@ -91,6 +92,7 @@ interface ClaudeReply {
 // What the count has read so far.
 interface Tally {
   readonly deps: FsDeps;
+  readonly zstd: CreateZstd | null;
   readonly limits: CountLimits;
   readonly nowMs: number;
   readonly stopAtMs: number;
@@ -176,19 +178,27 @@ function skip(tally: Tally, reason: SkipReason, kind: RowKind, row: Row): void {
 }
 
 // Reads one file inside the budget of the whole answer. Each part that it cannot read leaves a sign.
-function readLog(tally: Tally, file: SessionLog, onRow: (row: Row) => void, prefilter: readonly string[] = []): void {
+// The budget of a compressed file is its unpacked bytes.
+async function readLog(
+  tally: Tally, file: SessionLog, onRow: (row: Row) => void, prefilter: readonly string[] = [],
+): Promise<void> {
   if (tally.full) return;
   const left = tally.limits.bytes - tally.bytes;
   if (left <= 0 || tally.deps.nowMs() >= tally.stopAtMs) {
     mark(tally, "read_limit");
     return;
   }
-  const options = { offset: 0, maxBytes: left, stopAtMs: tally.stopAtMs, identity: file, prefilter };
-  const scanned = readRows(file.path, options, (row) => {
+  const options = { maxBytes: left, stopAtMs: tally.stopAtMs, identity: file, prefilter };
+  const keep = (row: Row): void => {
     if (!tally.full) onRow(row);
-  }, tally.deps);
+  };
+  const scanned = file.compressed
+    ? await readPackedRows(file.path, options, keep, tally.deps, tally.zstd)
+    : readRows(file.path, { offset: 0, ...options }, keep, tally.deps);
   if (!scanned.ok) {
-    mark(tally, "unreadable_file", 1);
+    // The rows before the damage are counted, so their bytes are used.
+    if (scanned.error.code === "damaged") tally.bytes += scanned.error.size;
+    mark(tally, scanned.error.code === "no_zstd" ? "compressed_log" : "unreadable_file", 1);
     return;
   }
   const { size, offset, stopped, badJson, notObject, skippedLong } = scanned.value;
@@ -212,13 +222,13 @@ function countReply(tally: Tally, reply: ClaudeEntry, part: Part, extra: boolean
   tally.lastReplyAt = Math.max(tally.lastReplyAt ?? at, at);
 }
 
-function readClaudeFile(tally: Tally, file: SessionLog): void {
+async function readClaudeFile(tally: Tally, file: SessionLog): Promise<void> {
   const compact = file.kind === "compact_requests";
   const parse = compact ? claudeCallParser() : parseClaudeRow;
   const kind: RowKind = compact ? "compact" : "reply";
   const part: Part = compact ? "compact" : file.role;
   let started = part !== "lead";
-  readLog(tally, file, (row) => {
+  await readLog(tally, file, (row) => {
     // The parser of compact requests learns the model from earlier rows, so it gets each row.
     const parsed = parse(row, tally.nowMs);
     const side = readClaudeSide(row);
@@ -263,7 +273,7 @@ function addCodex(tally: Tally, key: string, request: Counted, at: number): bool
 const sameTokens = (first: TokenRecord, second: TokenRecord): boolean =>
   TOKEN_BUCKETS.every((bucket) => first[bucket] === second[bucket]);
 
-function readCodexFile(tally: Tally, file: SessionLog, threads: ReadonlySet<string>): void {
+async function readCodexFile(tally: Tally, file: SessionLog, threads: ReadonlySet<string>): Promise<void> {
   const old = isOldCodex(file.head?.cliVersion ?? null);
   const startedAt = file.role === "lead" ? file.head?.at ?? null : null;
   if (startedAt !== null) tally.startedAt = Math.min(tally.startedAt ?? startedAt, startedAt);
@@ -281,7 +291,7 @@ function readCodexFile(tally: Tally, file: SessionLog, threads: ReadonlySet<stri
   const requestOf = (model: string, tokens: TokenRecord): Counted =>
     ({ part: file.role, route: "codex", model, tokens, extra: tier === "priority", lower: tier === "flex" });
 
-  readLog(tally, file, (row) => {
+  await readLog(tally, file, (row) => {
     if (row["type"] === "token_usage_record") {
       const owner = readCodexThreadId(row)?.toLowerCase();
       if (owner === undefined) return skip(tally, "missing_id", "record", row);
@@ -425,18 +435,20 @@ function answerOf(session: CostSession, tally: Tally, counted: readonly Counted[
   };
 }
 
-// Async, so a reader of compressed logs changes no caller.
-export async function countSessionCost(session: CostSession, deps: FsDeps = defaultDeps(), limits: CountLimits = COUNT_LIMITS): Promise<SessionCost> {
+// One file after the other: all of them share one budget.
+export async function countSessionCost(
+  session: CostSession, deps: FsDeps = defaultDeps(), limits: CountLimits = COUNT_LIMITS, zstd: CreateZstd | null = ZSTD,
+): Promise<SessionCost> {
   const nowMs = deps.nowMs();
   const tally: Tally = {
-    deps, limits, nowMs, stopAtMs: nowMs + limits.ms, bytes: 0, full: false,
+    deps, zstd, limits, nowMs, stopAtMs: nowMs + limits.ms, bytes: 0, full: false,
     claude: new Map(), codex: new Map(), unkeyed: 0, copied: new Set(), relayed: new Set(), webCalls: new Set(), webCallUnread: false,
     startedAt: null, lastReplyAt: null, reasons: new Map(),
   };
   const threads = new Set(session.files.map((file) => file.uuid));
   for (const file of session.files) {
-    if (session.agent === "claude") readClaudeFile(tally, file);
-    else readCodexFile(tally, file, threads);
+    if (session.agent === "claude") await readClaudeFile(tally, file);
+    else await readCodexFile(tally, file, threads);
   }
   return answerOf(session, tally, [...claudeRequests(tally), ...[...tally.codex.values()].filter((request) => request !== null)]);
 }

@@ -75,6 +75,8 @@ They write no file, start no process and open no network connection.
 They read these sources:
 
 - The logs of one session and of its subagents. They search the [log folders](docs/commands.md#log-folders) of Claude Code and Codex.
+- For Codex, also the logs in the archive folder `archived_sessions`, beside the session folder. With `--codex-root`, they do not read this folder.
+- A compressed Codex log, unpacked in memory only. This needs Node 22.15 or newer.
 - To choose a session, the names, times and first rows of other Claude Code and Codex logs.
 - For an ID that matches no Claude Code or Codex log, the names of the Kimi session files.
 - The variables `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and the current folder.

@@ -2,15 +2,16 @@
 // path is ever built from a given ID. It starts no process and writes nothing. The caller
 // gives the environment, the folders, the flags and the clock.
 
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   CLAUDE_CALLS_FILE, CLAUDE_CALLS_FOLDER, SUBAGENTS_FOLDER,
   enterFolder, listFolder, makeFinder, openRoot, type Finder,
 } from "./collect.ts";
-import { MAX_ENTRIES_PER_FOLDER, err, ok, type Result } from "./core.ts";
+import { MAX_ENTRIES_PER_FOLDER, compareText, err, ok, type Result } from "./core.ts";
 import { lstatEntry, type FsDeps, type FsError } from "./fsafe.ts";
+import type { CreateZstd, PackedError } from "./packed-lines.ts";
 import { shortIdOf, uuidOfName } from "./sessions.ts";
-import { readClaudeHead, readCodexHead, type CodexHead } from "./sources.ts";
+import { isCodexHeadCut, readClaudeHead, readCodexHead, readPackedCodexHead, type CodexHead } from "./sources.ts";
 import { DAY_MS } from "./store.ts";
 
 export const SEARCH_LIMITS = {
@@ -20,6 +21,8 @@ export const SEARCH_LIMITS = {
   codexNames: 20_000,
   subagentFiles: 5_000,
   childFiles: 5_000,
+  // The first rows of possible children that are read at one time.
+  childReads: 8,
   childMs: 1_000,
   // The walk of the folders of one agent.
   walkMs: 10_000,
@@ -33,6 +36,7 @@ export const SEARCH_LIMITS = {
 export type SearchLimits = Readonly<Record<keyof typeof SEARCH_LIMITS, number>>;
 
 const JSONL = ".jsonl";
+const ZSTD_SUFFIX = ".zst";
 // The most parents that a child is followed up.
 const CHAIN_STEPS = 32;
 const ROLLOUT = /^(rollout-.*?)\.jsonl(\.zst)?$/s;
@@ -64,6 +68,7 @@ export interface SessionLog {
   readonly mtimeMs: number;
   readonly dev: number;
   readonly ino: number;
+  readonly compressed: boolean;
   // The first row of a Codex file, or null.
   readonly head: CodexHead | null;
 }
@@ -96,7 +101,7 @@ export interface Match {
 
 // The logs of the session exist, but none of its lead files can be read.
 export interface Unreadable {
-  // They are compressed or archived.
+  // They are compressed, and this Node can not read such a file.
   readonly compressed: boolean;
 }
 
@@ -106,10 +111,21 @@ interface Faults {
   cut: boolean;
 }
 
+// What the first row of a Codex file gave.
+interface FirstRow {
+  readonly head: CodexHead | null;
+  // The row did not end inside the read limit, so a null head says nothing about it.
+  readonly cut: boolean;
+}
+
+type FirstRead = Result<FirstRow, FsError | PackedError>;
+
 export interface Walk {
   readonly deps: FsDeps;
   readonly limits: SearchLimits;
-  readonly heads: Map<string, Result<CodexHead | null, FsError>>;
+  // Null: a Node that can not read a compressed file.
+  readonly zstd: CreateZstd | null;
+  readonly heads: Map<string, Promise<FirstRead>>;
 }
 
 interface ClaudeLead {
@@ -123,8 +139,7 @@ interface CodexFile {
   readonly path: string;
   // The day of the name, in days since 1970.
   readonly day: number | null;
-  // Compressed or archived: this version does not read it.
-  readonly packed: boolean;
+  readonly compressed: boolean;
 }
 
 interface Root {
@@ -189,7 +204,7 @@ function logOf(
   path: string, uuid: string, stat: Stat, role: SessionLog["role"], head: CodexHead | null = null,
   kind: SessionLog["kind"] = "log",
 ): SessionLog {
-  return { path, uuid: uuid.toLowerCase(), role, kind, head, ...stat };
+  return { path, uuid: uuid.toLowerCase(), role, kind, compressed: path.endsWith(ZSTD_SUFFIX), head, ...stat };
 }
 
 function walkClaude(walk: Walk, real: string, faults: Faults): ClaudeLead[] {
@@ -223,7 +238,7 @@ function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Fault
   const threads = new Map<string, CodexFile[]>();
   const clock = clockOf(walk);
   let names = 0;
-  const take = (folder: string, listed: readonly string[], archived: boolean): void => {
+  const take = (folder: string, listed: readonly string[]): void => {
     for (const name of [...listed].sort().reverse()) {
       const match = ROLLOUT.exec(name);
       const uuid = match === null ? null : uuidOfName("codex", match[1] ?? "");
@@ -235,7 +250,7 @@ function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Fault
       names += 1;
       const key = uuid.toLowerCase();
       const files = threads.get(key) ?? [];
-      files.push({ uuid, path: join(folder, name), day: dayOf(name), packed: archived || match[2] !== undefined });
+      files.push({ uuid, path: join(folder, name), day: dayOf(name), compressed: match[2] !== undefined });
       threads.set(key, files);
     }
   };
@@ -249,14 +264,14 @@ function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Fault
           .map((name) => join(folder, name))
           .filter((path) => enterFolder(finder, "codex", real, path)));
       }
-      for (const folder of folders) take(folder, listFolder(finder, "codex", folder), false);
+      for (const folder of folders) take(folder, listFolder(finder, "codex", folder));
     });
   }
   if (archive === null) return threads;
   const archived = openRoot(archive);
   if (archived.state === "unsafe") faults.refused += 1;
   const folder = archived.real;
-  if (folder !== null) probe(walk, clock, faults, walk.limits.names, (finder) => take(folder, listFolder(finder, "codex", folder), true));
+  if (folder !== null) probe(walk, clock, faults, walk.limits.names, (finder) => take(folder, listFolder(finder, "codex", folder)));
   return threads;
 }
 
@@ -330,11 +345,79 @@ export function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
   return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0, main: null };
 }
 
-export function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
-  const known = walk.heads.get(path) ?? readCodexHead(path, stat, walk.deps);
-  walk.heads.set(path, known);
+// False: a compressed file on a Node with no zstd. It is not opened.
+export function canRead(walk: Walk, file: { readonly compressed: boolean }): boolean {
+  return !file.compressed || walk.zstd !== null;
+}
+
+async function firstRowOf(walk: Walk, path: string, compressed: boolean, stat: Stat): Promise<FirstRead> {
+  if (compressed) return readPackedCodexHead(path, stat, walk.deps, walk.zstd);
+  const head = readCodexHead(path, stat, walk.deps);
+  if (!head.ok) return head;
+  if (head.value !== null) return ok({ head: head.value, cut: false });
+  const cut = isCodexHeadCut(path, stat, walk.deps);
+  return cut.ok ? ok({ head: null, cut: cut.value }) : cut;
+}
+
+// The first row of a Codex file. Each file is read one time.
+export function headOf(walk: Walk, file: { readonly path: string; readonly compressed: boolean }, stat: Stat): Promise<FirstRead> {
+  const known = walk.heads.get(file.path) ?? firstRowOf(walk, file.path, file.compressed, stat);
+  walk.heads.set(file.path, known);
   return known;
 }
+
+// The name of a rollout: its plain file and its compressed copy have the same one.
+const rolloutName = (file: CodexFile): string => basename(file.path, ZSTD_SUFFIX);
+
+// The rollouts of one thread, each with its copies: the plain file first.
+export function copiesOf(files: readonly CodexFile[]): CodexFile[][] {
+  const byName = new Map<string, CodexFile[]>();
+  for (const file of files) {
+    const name = rolloutName(file);
+    byName.set(name, [...(byName.get(name) ?? []), file]);
+  }
+  return [...byName.values()].map((copies) => copies.sort((a, b) => Number(a.compressed) - Number(b.compressed)));
+}
+
+interface Copy {
+  readonly file: CodexFile;
+  readonly stat: Stat;
+  readonly first: FirstRead;
+}
+
+// The one copy of a rollout to count: two copies would count the old events two times. A copy
+// that gives no first row counts as refused when the next one gives it, so that one does not
+// stand for it with no sign. If no copy gives one, each copy that is left out counts as refused:
+// it can hold the use. A first row that is only too long is no such case. Null: no copy is there to read.
+// The walk named each file, so a rollout that is gone now counts as refused: Codex can have packed it since.
+async function readCopy(walk: Walk, copies: readonly CodexFile[], faults: Faults): Promise<Copy | null> {
+  const readable = copies.filter((file) => canRead(walk, file));
+  const refusedStats: Faults = { refused: 0, cut: false };
+  let failed: Copy | null = null;
+  for (const file of readable) {
+    const stat = statLog(file.path, refusedStats);
+    if (stat === null) continue;
+    const copy = { file, stat, first: await headOf(walk, file, stat) };
+    if (headIn(copy.first) !== null) {
+      faults.refused += refusedStats.refused + (failed === null ? 0 : 1);
+      return copy;
+    }
+    if (failed === null) failed = copy;
+    else if (givesNoRow(failed.first)) faults.refused += 1;
+  }
+  const gone = failed === null && readable.length > 0 && refusedStats.refused === 0;
+  faults.refused += refusedStats.refused + (gone ? 1 : 0);
+  return failed;
+}
+
+const headIn = (first: FirstRead): CodexHead | null => (first.ok ? first.value.head : null);
+
+// The file cannot be read, or it has no first row at all. A row that passes the read limit is one.
+const givesNoRow = (first: FirstRead): boolean => !first.ok || (first.value.head === null && !first.value.cut);
+
+// The use can be in a compressed copy that this Node cannot read, because the copy to count gives nothing.
+const hidesPacked = (walk: Walk, copies: readonly CodexFile[], copy: Copy | null): boolean =>
+  (copy === null || givesNoRow(copy.first)) && copies.some((file) => !canRead(walk, file));
 
 interface Child {
   readonly file: CodexFile;
@@ -359,31 +442,44 @@ function membersOf(root: string, children: readonly Child[]): ReadonlySet<string
   return members;
 }
 
-function codexChildren(walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults): Omit<Files, "main"> {
-  const children: Child[] = [];
-  const deadline = walk.deps.nowMs() + walk.limits.childMs;
-  let examined = 0;
+async function codexChildren(
+  walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults,
+): Promise<Omit<Files, "main">> {
+  const candidates: { readonly name: string; readonly copies: readonly CodexFile[] }[] = [];
   let compressed = 0;
   for (const [uuid, files] of index.threads) {
     if (uuid === root) continue;
-    for (const file of files) {
-      // A child cannot start before its root. One day of slack covers local time.
-      if (firstDay !== null && file.day !== null && file.day < firstDay - 1) continue;
-      if (file.packed) {
-        compressed += 1;
-        continue;
-      }
-      if (faults.cut || examined >= walk.limits.childFiles || walk.deps.nowMs() >= deadline) {
-        faults.cut = true;
-        continue;
-      }
-      examined += 1;
-      const stat = statLog(file.path, faults);
-      if (stat === null) continue;
-      const head = headOf(walk, file.path, stat);
-      children.push({ file, stat, head: head.ok ? head.value : null });
+    // A child cannot start before its root. One day of slack covers local time.
+    const late = files.filter((file) => firstDay === null || file.day === null || file.day >= firstDay - 1);
+    for (const copies of copiesOf(late)) {
+      if (copies.some((file) => canRead(walk, file))) candidates.push({ name: rolloutName(copies[0]!), copies });
+      else compressed += 1;
     }
   }
+  // The oldest first: most children start soon after their root, so a cut loses the newest files.
+  candidates.sort((a, b) => compareText(a.name, b.name));
+  const read: (Copy | null)[] = [];
+  const deadline = walk.deps.nowMs() + walk.limits.childMs;
+  let next = 0;
+  // A few of these run at one time. Each result has the place of its file, so their order does not count.
+  const work = async (): Promise<void> => {
+    // Each turn takes one candidate.
+    while (next < candidates.length) {
+      if (next >= walk.limits.childFiles || walk.deps.nowMs() >= deadline) {
+        faults.cut = true;
+        return;
+      }
+      const at = next;
+      next += 1;
+      const { copies } = candidates[at]!;
+      const copy = await readCopy(walk, copies, faults);
+      if (hidesPacked(walk, copies, copy)) compressed += 1;
+      read[at] = copy;
+    }
+  };
+  await Promise.all(Array.from({ length: walk.limits.childReads }, work));
+  const children = read.flatMap((copy): Child[] =>
+    (copy ? [{ file: copy.file, stat: copy.stat, head: headIn(copy.first) }] : []));
   const members = membersOf(root, children);
   const files: SessionLog[] = [];
   for (const { file, stat, head } of children) {
@@ -400,22 +496,22 @@ function parentOf(uuid: string, head: CodexHead | null): string | null {
 }
 
 // The first readable first row of a thread.
-function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
-  for (const file of index.threads.get(thread) ?? []) {
-    const stat = file.packed ? null : statLog(file.path, { refused: 0, cut: false });
-    const head = stat === null ? null : headOf(walk, file.path, stat);
-    if (head?.ok === true && head.value !== null) return head.value;
+async function threadHead(walk: Walk, index: Index, thread: string): Promise<CodexHead | null> {
+  for (const copies of copiesOf(index.threads.get(thread) ?? [])) {
+    const copy = await readCopy(walk, copies, { refused: 0, cut: false });
+    const head = copy === null ? null : headIn(copy.first);
+    if (head !== null) return head;
   }
   return null;
 }
 
 // The main thread of a child, as high as the first rows name it. Null for a main thread.
-export function mainOf(walk: Walk, index: Index, thread: string): string | null {
+export async function mainOf(walk: Walk, index: Index, thread: string): Promise<string | null> {
   const seen = new Set([thread]);
   let main: string | null = null;
   let current = thread;
   for (let step = 0; step < CHAIN_STEPS; step += 1) {
-    const above = parentOf(current, threadHead(walk, index, current));
+    const above = parentOf(current, await threadHead(walk, index, current));
     if (above === null || seen.has(above.toLowerCase())) break;
     main = above;
     current = above.toLowerCase();
@@ -425,28 +521,23 @@ export function mainOf(walk: Walk, index: Index, thread: string): string | null 
   return main === null ? null : index.threads.get(current)?.[0]?.uuid ?? main;
 }
 
-function codexFiles(walk: Walk, index: Index, thread: string): Files {
+async function codexFiles(walk: Walk, index: Index, thread: string): Promise<Files> {
   const faults: Faults = { refused: 0, cut: false };
   const own = index.threads.get(thread) ?? [];
   const main: SessionLog[] = [];
   let compressed = 0;
-  for (const file of own) {
-    if (file.packed) {
-      compressed += 1;
-      continue;
-    }
-    const stat = statLog(file.path, faults);
-    if (stat === null) continue;
-    const head = headOf(walk, file.path, stat);
-    main.push(logOf(file.path, file.uuid, stat, "lead", head.ok ? head.value : null));
+  for (const copies of copiesOf(own)) {
+    const copy = await readCopy(walk, copies, faults);
+    if (hidesPacked(walk, copies, copy)) compressed += 1;
+    if (copy !== null) main.push(logOf(copy.file.path, copy.file.uuid, copy.stat, "lead", headIn(copy.first)));
   }
   if (main.length === 0) return { files: [], faults, compressed, main: null };
   // A child shows only its own thread.
-  const above = mainOf(walk, index, thread);
+  const above = await mainOf(walk, index, thread);
   if (above !== null) return { files: main, faults, compressed, main: above };
   const days = own.map((file) => file.day);
   const firstDay = days.every((day) => day !== null) ? Math.min(...days) : null;
-  const children = codexChildren(walk, index, thread, firstDay, faults);
+  const children = await codexChildren(walk, index, thread, firstDay, faults);
   return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed, main: null };
 }
 
@@ -470,12 +561,14 @@ function claudeFolder(walk: Walk, lead: readonly SessionLog[]): Result<string | 
   return readable ? ok(null) : err("unreadable");
 }
 
-export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<SessionFiles, Unreadable> {
+export async function sessionOf(
+  walk: Walk, input: SearchInput, index: Index, match: Match,
+): Promise<Result<SessionFiles, Unreadable>> {
   const { agent, uuid } = match;
   const key = uuid.toLowerCase();
   const { files, faults, compressed, main } = agent === "claude"
     ? claudeFiles(walk, index.leads.filter((lead) => lead.uuid.toLowerCase() === key))
-    : codexFiles(walk, index, key);
+    : await codexFiles(walk, index, key);
   const lead = files.filter((file) => file.role === "lead" && file.kind === "log");
   let folder: string | null = null;
   if (agent === "claude") {
@@ -483,9 +576,8 @@ export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: M
     if (!label.ok) return err({ compressed: false });
     folder = label.value;
   } else {
-    if (!lead.some((file) => walk.heads.get(file.path)?.ok === true)) {
-      return err({ compressed: lead.length === 0 && compressed > 0 });
-    }
+    const heads = await Promise.all(lead.map((file) => headOf(walk, file, file)));
+    if (!heads.some((head) => head.ok)) return err({ compressed: lead.length === 0 && compressed > 0 });
     folder = lead.find((file) => file.head !== null)?.head?.folder ?? null;
   }
   const archiveNotSearched = agent === "codex" && input.codexRoot !== null;
