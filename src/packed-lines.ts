@@ -19,6 +19,8 @@ import {
 
 // A named import of this function stops the program on a Node with no zstd.
 export type CreateZstd = typeof zlib.createZstdDecompress;
+// Null on a Node with no zstd (below 22.15).
+export const ZSTD: CreateZstd | null = zlib.createZstdDecompress ?? null;
 
 export interface PackedOptions {
   // Limit of the unpacked bytes.
@@ -246,8 +248,7 @@ export async function readPackedRows(
   options: PackedOptions,
   onRow: OnRow,
   deps: FsDeps = defaultDeps(),
-  // Null on a Node with no zstd (below 22.15).
-  zstd: CreateZstd | null = zlib.createZstdDecompress ?? null,
+  zstd: CreateZstd | null = ZSTD,
 ): Promise<Result<RowScan, PackedError>> {
   if (zstd === null) return err({ code: "no_zstd", sys: null });
   if (options.maxBytes === undefined || !hasValidLimits(options)) return err({ code: "bad_input", sys: null });

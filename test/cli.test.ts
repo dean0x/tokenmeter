@@ -11,6 +11,7 @@ import "./isolate.ts";
 // is relative to the real now. No test reads or writes the real home.
 
 import { test, type TestContext } from "node:test";
+import * as zlib from "node:zlib";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -388,7 +389,7 @@ function failureOf(run: Run): string {
   return run.env.error.code;
 }
 
-function put(path: string, text: string, mtimeMs: number = NOW - HOUR_MS): void {
+function put(path: string, text: string | Buffer, mtimeMs: number = NOW - HOUR_MS): void {
   assertGuarded(path);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
@@ -6251,7 +6252,10 @@ function costWorld(t: TestContext) {
         },
       }));
       const name = `rollout-2026-11-03T10-00-00-${costId(n)}.jsonl${options.packed === true ? ".zst" : ""}`;
-      put(join(codexRoot, "2026", "11", "03", name), jsonLines([{ timestamp: COST_AT, type: "session_meta", payload: meta }, ...rows]));
+      const text = jsonLines([{ timestamp: COST_AT, type: "session_meta", payload: meta }, ...rows]);
+      // On a Node with no zstd the bytes are never read, so the text stands for them.
+      const packs = options.packed === true && typeof zlib.zstdCompressSync === "function";
+      put(join(codexRoot, "2026", "11", "03", name), packs ? zlib.zstdCompressSync(Buffer.from(text)) : text);
     },
   };
 }
@@ -6423,7 +6427,7 @@ test("each failure of cost has its code, hint and exit code, in text and in JSON
       hint: "A log folder from a flag, CLAUDE_CONFIG_DIR or CODEX_HOME is not an absolute path to a folder. tokenmeter used no other folder." },
     { args: ["cost", costId(3), "--claude-root", unsafe], code: "session_unreadable",
       hint: "The log of this session exists, but tokenmeter could not read it or refused it as not safe." },
-    { args: ["cost", costId(2)], code: "session_unreadable",
+    { args: ["cost", costId(2)], io: { zstd: null }, code: "session_unreadable",
       hint: "The cost of this session is not known. Its log is compressed or archived, and this version of tokenmeter can not read it yet." },
     { args: ["cost", shortIdOf("kimi", costId(4))], code: "agent_not_supported",
       hint: "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet." },
@@ -6441,6 +6445,14 @@ test("each failure of cost has its code, hint and exit code, in text and in JSON
     assert.equal((text.text.split("\n\n")[0] ?? "").trimEnd().replaceAll("\n", " "), hint, label);
     for (const out of [json.text, text.text]) assert.ok(!out.includes(CANARY) && !out.includes(w.sb.root), label);
   }
+});
+
+test("cost reads a compressed Codex log", { skip: typeof zlib.zstdCompressSync !== "function" }, async (t) => {
+  const w = costWorld(t);
+  w.rollout(2, [["r1", { input: 1000, output: 100 }]], { packed: true });
+  const run = await w.run(["cost", costId(2)]);
+  assert.equal(run.code, 0, run.text);
+  assert.match(run.text, /^Session [0-9a-f]{12} cost /);
 });
 
 test("a bad format value and a second session are usage errors", async (t) => {

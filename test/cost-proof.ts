@@ -381,10 +381,13 @@ function readCodex(files: readonly Log[], thread: string, tiers: Tally, form: Ta
   return last;
 }
 
+// The name of a Codex log, plain or compressed.
+const CODEX_LOG = /^(.*)\.jsonl(\.zst)?$/s;
+
 async function proveCodex(folders: Folders, limit: number): Promise<void> {
   const logs = readdirSync(folders.codex, { recursive: true, encoding: "utf8" }).slice(0, MAX_NAMES)
-    .filter((name) => name.endsWith(".jsonl"))
-    .flatMap((name) => uuidOfName("codex", basename(name, ".jsonl"))?.toLowerCase() ?? []);
+    .flatMap((name) => CODEX_LOG.exec(basename(name))?.[1] ?? [])
+    .flatMap((stem) => uuidOfName("codex", stem)?.toLowerCase() ?? []);
   const threads = [...new Set(logs)].sort().slice(0, limit);
   const reasons: Tally = new Map();
   const counts: Tally = new Map();

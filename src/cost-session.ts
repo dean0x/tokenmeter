@@ -5,13 +5,14 @@ import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { findKimiSessionFiles } from "./collect.ts";
 import {
-  SEARCH_LIMITS, claudeFiles, headOf, indexOf, mainOf, rootsOf, sessionOf, statLog,
+  SEARCH_LIMITS, canRead, claudeFiles, copiesOf, headOf, indexOf, mainOf, rootsOf, sessionOf, statLog,
   type CostAgent, type Index, type Match, type SearchInput, type SearchLimits, type SessionFiles, type Stat, type Walk,
 } from "./cost-files.ts";
 import { err, folderKey, ok, type Result } from "./core.ts";
 import { attemptFs, defaultDeps, lstatEntry, type FsDeps } from "./fsafe.ts";
+import { ZSTD, type CreateZstd } from "./packed-lines.ts";
 import { LIVE_WINDOW_MS, shortIdOf, uuidOfName } from "./sessions.ts";
-import { isCodexHeadCut, readClaudeHead, type LogHead } from "./sources.ts";
+import { readClaudeHead, type LogHead } from "./sources.ts";
 
 const SHORT_ID = /^[0-9a-f]{12}$/i;
 // The first variable with a value counts. An empty one is not set.
@@ -47,7 +48,7 @@ export interface FindFailure {
   readonly selectedBy: CostSession["selectedBy"];
   // A flag or a variable set a searched log folder.
   readonly setFolder: boolean;
-  // The logs of the session are compressed or archived.
+  // The logs of the session are compressed, and this Node can not read them.
   readonly compressed: boolean;
   // The last sessions, for the person to choose one.
   readonly sessions: readonly ListedSession[];
@@ -59,8 +60,9 @@ type Ref = { readonly uuid: string } | { readonly short: string };
 // One session of one agent in the folders.
 interface Entry extends Match {
   writtenAt: number;
-  // The logs that are not compressed or archived. A null stat: the log is refused, so only its path counts.
-  readonly logs: { readonly path: string; readonly stat: Stat | null }[];
+  // The logs that this Node can read, a plain file before its compressed copy.
+  // A null stat: the log is refused, so only its path counts.
+  readonly logs: { readonly path: string; readonly compressed: boolean; readonly stat: Stat | null }[];
 }
 
 interface Folder {
@@ -125,7 +127,7 @@ function inProjects(entry: Entry, projects: ReadonlySet<string>): boolean {
 
 function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Entry[] {
   const found = new Map<string, Entry>();
-  const add = (match: Match, path: string, packed: boolean): void => {
+  const add = (match: Match, path: string, compressed: boolean): void => {
     const faults = { refused: 0, cut: false };
     const stat = statLog(path, faults);
     // A refused log is never read, but it can be the newest. A link gives its own time.
@@ -134,12 +136,14 @@ function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Ent
     if (writtenAt === null) return;
     const entry = found.get(keyOf(match)) ?? { ...match, writtenAt, logs: [] };
     entry.writtenAt = Math.max(entry.writtenAt, writtenAt);
-    if (!packed) entry.logs.push({ path, stat });
+    if (canRead(walk, { compressed })) entry.logs.push({ path, compressed, stat });
     found.set(keyOf(match), entry);
   };
   for (const { uuid, path } of index.leads) add({ agent: "claude", uuid }, path, false);
   for (const files of index.threads.values()) {
-    for (const file of files) add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.packed);
+    for (const file of copiesOf(files).flat()) {
+      add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.compressed);
+    }
   }
   const entries = [...found.values()].sort(newestWrite);
   // A subagent can write while its lead file is idle.
@@ -174,11 +178,8 @@ async function headFor(
     const head = readClaudeHead(log.path, log.stat, walk.deps);
     return head.ok && !head.value.cut ? ok(head.value) : err("unreadable");
   }
-  const head = await headOf(walk, log.path, log.stat);
-  if (!head.ok) return err("unreadable");
-  if (head.value !== null) return ok(head.value);
-  const cut = isCodexHeadCut(log.path, log.stat, walk.deps);
-  return cut.ok && !cut.value ? ok(null) : err("unreadable");
+  const first = await headOf(walk, log, log.stat);
+  return first.ok && !first.value.cut ? ok(first.value.head) : err("unreadable");
 }
 
 // With no given ID a Codex child stands for its main thread, when that one has logs.
@@ -348,9 +349,9 @@ async function byFolder(walk: Walk, input: SearchInput): Promise<Chosen> {
 }
 
 export async function findCostSession(
-  input: SearchInput, deps: FsDeps = defaultDeps(), limits: SearchLimits = SEARCH_LIMITS,
+  input: SearchInput, deps: FsDeps = defaultDeps(), limits: SearchLimits = SEARCH_LIMITS, zstd: CreateZstd | null = ZSTD,
 ): Promise<Chosen> {
-  const walk: Walk = { deps, limits, heads: new Map() };
+  const walk: Walk = { deps, limits, zstd, heads: new Map() };
   if (input.argument !== null) {
     const ref = parseRef(input.argument, true);
     return ref === null ? fail("usage_error") : byId(walk, input, ref);

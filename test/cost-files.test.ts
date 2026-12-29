@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import * as zlib from "node:zlib";
 import { folderKey } from "../src/core.ts";
 import * as costFiles from "../src/cost-files.ts";
 import * as costSession from "../src/cost-session.ts";
@@ -17,6 +18,10 @@ const NOW = Date.UTC(2026, 10, 18, 12);
 const MINUTE = 60_000;
 const DEPS = { ...defaultDeps(), nowMs: () => NOW };
 const uuid = (n: number): string => `abcdef00-1111-4222-8333-${String(n).padStart(12, "0")}`;
+const HAS_ZSTD = typeof zlib.zstdCompressSync === "function";
+const NEEDS_ZSTD = { skip: HAS_ZSTD ? false : "this Node has no zstd" };
+// On a Node with no zstd the bytes are never read, so the text stands for them.
+const pack = (text: string): string | Buffer => (HAS_ZSTD ? zlib.zstdCompressSync(Buffer.from(text)) : text);
 
 interface Rollout {
   readonly day?: string;
@@ -38,6 +43,8 @@ interface Search {
   readonly codexRoot?: string;
   readonly limits?: Partial<costFiles.SearchLimits>;
   readonly nowMs?: () => number;
+  // Null: a Node with no zstd.
+  readonly zstd?: typeof zlib.createZstdDecompress | null;
 }
 
 function fixture(t: TestContext) {
@@ -46,7 +53,7 @@ function fixture(t: TestContext) {
   mkdirSync(cwd, { recursive: true });
   const claudeRoot = join(box.home, ".claude", "projects");
   const codexRoot = join(box.home, ".codex", "sessions");
-  const write = (path: string, text: string, mtime = NOW): string => {
+  const write = (path: string, text: string | Buffer, mtime = NOW): string => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, text, { mode: 0o600 });
     utimesSync(path, mtime / 1000, mtime / 1000);
@@ -79,13 +86,14 @@ function fixture(t: TestContext) {
           cwd: options.cwd ?? cwd, cli_version: "0.160.0",
         },
       };
-      return write(join(folder, name), options.text ?? `${JSON.stringify(meta)}\n`, options.mtime);
+      const text = options.text ?? `${JSON.stringify(meta)}\n`;
+      return write(join(folder, name), options.packed === true ? pack(text) : text, options.mtime);
     },
     find(argument: string | null, search: Search = {}) {
       return costSession.findCostSession({
         argument, env: search.env ?? {}, cwd: search.cwd ?? cwd, homeDir: box.home,
         claudeRoot: search.claudeRoot ?? null, codexRoot: search.codexRoot ?? null,
-      }, { ...DEPS, nowMs: search.nowMs ?? DEPS.nowMs }, { ...costFiles.SEARCH_LIMITS, ...search.limits });
+      }, { ...DEPS, nowMs: search.nowMs ?? DEPS.nowMs }, { ...costFiles.SEARCH_LIMITS, ...search.limits }, search.zstd);
     },
   };
 }
@@ -257,24 +265,112 @@ test("a possible child with no readable first row gives unreadable_file", async 
   assert.deepEqual(codes(session(await find(uuid(1)))), [["unreadable_file", 1]]);
 });
 
-test("compressed and archived possible children give compressed_log and are not read", async (t) => {
+test("compressed and archived logs of a thread and its children are found", NEEDS_ZSTD, async (t) => {
+  const { rollout, find } = fixture(t);
+  const paths = [
+    rollout(1, { packed: true }),
+    rollout(2, { packed: true, parent: uuid(1) }),
+    rollout(3, { archived: true, parent: uuid(1) }),
+    rollout(4, { archived: true, packed: true, parent: uuid(2) }),
+  ];
+  const found = session(await find(uuid(1)));
+  assert.deepEqual(pathsOf(found), [...paths].sort());
+  assert.deepEqual([codes(found), found.folder, found.archiveNotSearched], [[], "app", false]);
+});
+
+test("an archived plain log is read, also on a Node with no zstd", async (t) => {
+  const { rollout, find } = fixture(t);
+  const paths = [rollout(1, { archived: true }), rollout(2, { archived: true, parent: uuid(1) })];
+  for (const argument of [uuid(1), null]) {
+    const found = session(await find(argument, { zstd: null }));
+    assert.deepEqual([pathsOf(found), codes(found)], [[...paths].sort(), []], String(argument));
+  }
+});
+
+test("with no zstd a compressed child gives compressed_log, and a compressed root is unreadable for that reason", async (t) => {
   const { rollout, find } = fixture(t);
   const root = rollout(1);
   rollout(2, { packed: true, parent: uuid(1) });
-  rollout(3, { archived: true, parent: uuid(1) });
-  const found = session(await find(uuid(1)));
-  assert.deepEqual(pathsOf(found), [root]);
-  assert.deepEqual(codes(found), [["compressed_log", 2]]);
-  assert.equal(found.archiveNotSearched, false);
+  rollout(3, { archived: true, packed: true, parent: uuid(1) });
+  const found = session(await find(uuid(1), { zstd: null }));
+  assert.deepEqual([pathsOf(found), codes(found)], [[root], [["compressed_log", 2]]]);
+  rollout(4, { packed: true });
+  rollout(5, { archived: true, packed: true });
+  for (const n of [4, 5]) {
+    const error = failure(await find(uuid(n), { zstd: null }));
+    assert.deepEqual([error.code, error.compressed], ["session_unreadable", true]);
+  }
 });
 
-test("a session with only compressed or archived logs is unreadable for that reason", async (t) => {
+test("with no ID the first row of a compressed log gives its folder and its main thread", NEEDS_ZSTD, async (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1, { mtime: ago(50) });
+  rollout(2, { packed: true, mtime: ago(10) });
+  rollout(3, { packed: true, session: uuid(2), parent: uuid(2), mtime: ago(1) });
+  const found = session(await find(null));
+  assert.deepEqual([chosen(found), found.folder], [["codex", codexId(2), "folder"], "app"]);
+});
+
+test("a damaged compressed log gives no first row", NEEDS_ZSTD, async (t) => {
+  const { rollout, find, write } = fixture(t);
+  rollout(1);
+  const child = rollout(2, { packed: true, parent: uuid(1) });
+  write(child, Buffer.from(pack("x".repeat(100))).subarray(0, 12));
+  assert.deepEqual(codes(session(await find(uuid(1)))), [["unreadable_file", 1]]);
+  const error = failure(await find(uuid(2)));
+  assert.deepEqual([error.code, error.compressed], ["session_unreadable", false]);
+});
+
+test("at most 8 first rows of children are read at one time, and their order does not change", NEEDS_ZSTD, async (t) => {
   const { rollout, find } = fixture(t);
-  rollout(1, { packed: true });
-  rollout(2, { archived: true });
-  for (const n of [1, 2]) {
-    const error = failure(await find(uuid(n)));
-    assert.deepEqual([error.code, error.compressed], ["session_unreadable", true]);
+  rollout(1);
+  // Files of different sizes, so that the reads do not end in the order of their start.
+  for (let n = 2; n <= 30; n += 1) {
+    const meta = { type: "session_meta", payload: { id: uuid(n), session_id: uuid(1), long: "x".repeat((n % 7) * 9_000) } };
+    rollout(n, { packed: true, text: `${JSON.stringify(meta)}\n` });
+  }
+  let live = 0;
+  let most = 0;
+  const counted = ((options) => {
+    const decoder = zlib.createZstdDecompress(options);
+    live += 1;
+    most = Math.max(most, live);
+    const destroy = decoder.destroy.bind(decoder);
+    let open = true;
+    decoder.destroy = (error?: Error) => {
+      if (open) live -= 1;
+      open = false;
+      return destroy(error);
+    };
+    return decoder;
+  }) satisfies typeof zlib.createZstdDecompress;
+  const atOnce = session(await find(uuid(1), { zstd: counted }));
+  assert.ok(most > 1 && most <= 8, `most ${most}`);
+  const oneByOne = session(await find(uuid(1), { limits: { childReads: 1 } }));
+  assert.equal(atOnce.files.length, 30);
+  assert.deepEqual(filesOf(atOnce), filesOf(oneByOne));
+});
+
+test("a plain file that cannot be read leaves its compressed copy, with unreadable_file", NEEDS_ZSTD, async (t) => {
+  for (const spoil of ["link", "closed"] as const) {
+    const { rollout, find, box, lead } = fixture(t);
+    lead(9, { mtime: ago(90) });
+    const packed = [rollout(1, { packed: true }), rollout(2, { packed: true, parent: uuid(1) })];
+    const plain = [rollout(1), rollout(2, { parent: uuid(1) })];
+    const healthy = session(await find(uuid(1)));
+    assert.deepEqual([pathsOf(healthy), codes(healthy)], [[...plain].sort(), []]);
+    for (const path of plain) {
+      if (spoil === "closed") chmodSync(path, 0o000);
+      else {
+        renameSync(path, box.path(`moved-${path.slice(-44)}`));
+        symlinkSync(box.path("nowhere"), path);
+      }
+    }
+    const found = session(await find(uuid(1)));
+    assert.deepEqual([pathsOf(found), codes(found)], [[...packed].sort(), [["unreadable_file", 2]]], spoil);
+    // With no ID, a log that cannot be opened stops the choice. A link is passed over for the copy.
+    if (spoil === "closed") assert.equal(failure(await find(null)).code, "search_incomplete");
+    else assert.deepEqual(pathsOf(session(await find(null))), [...packed].sort());
   }
 });
 
@@ -531,7 +627,7 @@ test("a folder with no session gives at most 10 last sessions of all folders", a
   rollout(20, { mtime: ago(1) });
   rollout(21, { session: uuid(20), parent: uuid(20), mtime: ago(3) });
   rollout(22, { packed: true, mtime: ago(100) });
-  const error = failure(await find(null, { cwd: box.path("work", "empty") }));
+  const error = failure(await find(null, { cwd: box.path("work", "empty"), zstd: null }));
   // The compressed log is newer than no match, so the search is not complete.
   assert.deepEqual([error.code, error.sessions.length], ["search_incomplete", 10]);
   assert.deepEqual(error.sessions.slice(0, 2), [
@@ -569,7 +665,7 @@ test("a log newer than the best match that cannot be read stops the choice", asy
   rollout(2, { packed: true, mtime: ago(60) });
   assert.equal(session(await find(null)).id, claudeId(1));
   rollout(3, { packed: true, mtime: ago(10) });
-  assert.equal(failure(await find(null)).code, "search_incomplete");
+  assert.equal(failure(await find(null, { zstd: null })).code, "search_incomplete");
   const closed = fixture(t);
   closed.lead(1, { mtime: ago(50) });
   chmodSync(closed.lead(2), 0o000);
@@ -583,6 +679,16 @@ test("a newer log whose head the byte limit cut stops the choice: its folder is 
     codex: (f: ReturnType<typeof fixture>) => f.rollout(2, {
       text: `${JSON.stringify({ type: "session_meta", payload: { id: uuid(2), base_instructions: long, cwd: f.cwd } })}\n`,
     }),
+    compressed: (f: ReturnType<typeof fixture>) => f.rollout(2, {
+      packed: true,
+      text: `${JSON.stringify({ type: "session_meta", payload: { id: uuid(2), base_instructions: long, cwd: f.cwd } })}\n`,
+    }),
+    // Frames with no data pass the limit of the packed bytes before the first row comes.
+    emptyFrames: (f: ReturnType<typeof fixture>) => {
+      const path = f.rollout(2, { packed: true });
+      const empty = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+      f.write(path, Buffer.concat(Array.from({ length: 17_000 }, () => empty)));
+    },
   };
   for (const [agent, write] of Object.entries(cut)) {
     const older = fixture(t);
