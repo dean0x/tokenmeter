@@ -998,7 +998,7 @@ export class Store {
     return false;
   }
 
-  // As in applyClaude, the largest output and earliest slot win. Only proxy
+  // As in applyClaude, decideDuplicate merges two rows of a reply. Only proxy
   // keys can match an adjacent UTC day. Look only at rows eligible for backfill.
   backfillClaude(key: string, incoming: DedupeEntry): void {
     const route = routeOfClaudeKey(key);
@@ -1023,11 +1023,11 @@ export class Store {
       if (this.#hasKeyRoom()) this.#oldClaude.set(ownKey, incoming);
       return;
     }
-    const replace = incoming[OUTPUT_INDEX] > existing[OUTPUT_INDEX];
-    const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
-    if (!replace && !move) return;
+    const { outcome, entry } = decideDuplicate(existing, incoming);
+    if (outcome === "repeat") return;
+    const move = outcome !== "replaced";
     if (move && heldKey !== ownKey) this.#oldClaude.delete(heldKey);
-    this.#oldClaude.set(move ? ownKey : heldKey, mergeEntries(existing, incoming, replace, move));
+    this.#oldClaude.set(move ? ownKey : heldKey, entry);
   }
 
   // Codex, as applyCodex does: one count for each key, at its earliest slot. An
@@ -1284,8 +1284,8 @@ export class Store {
     if (route === "cursor") this.#cursorDayFull += 1;
     return true;
   }
-  // Claude-format rows: one entry per key and UTC day. The largest output wins;
-  // the earliest slot (with its folder key) wins. The key sets the route.
+  // Claude-format rows: one entry per key and UTC day, merged by
+  // decideDuplicate. The key sets the route.
   // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
   // proxy key also matches its entry in the UTC day before or after: the reply
   // counts once. An earlier slot on the row's own day takes the entry there.
@@ -1308,13 +1308,11 @@ export class Store {
       this.#captureClaude(key, day, "added", prepared.value, capture);
       return this.#applied("added", incoming, prepared.value);
     }
-    const replace = incoming[OUTPUT_INDEX] > existing[OUTPUT_INDEX];
-    const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
-    if (!replace && !move) {
+    const { outcome, entry: merged } = decideDuplicate(existing, incoming);
+    if (outcome === "repeat") {
       this.#captureClaude(key, heldDay, "repeat", existing, capture);
       return this.#applied("repeat", incoming, prepared.value);
     }
-    const merged = mergeEntries(existing, incoming, replace, move);
     const fitted = this.#foldEntry(route, merged);
     if (!fitted.ok) return fitted;
     const swapped = this.#swapTokens(route, existing, fitted.value);
@@ -1329,8 +1327,7 @@ export class Store {
       this.#claudeDirty.add(heldDay);
     }
     this.#claudeDirty.add(mergedDay);
-    const outcome = move ? (replace ? "replaced_moved" : "moved") : "replaced";
-    if (move) this.#claudeMade.get(heldDay)?.delete(key);
+    if (outcome !== "replaced") this.#claudeMade.get(heldDay)?.delete(key);
     this.#captureClaude(key, mergedDay, outcome, fitted.value, capture);
     return this.#applied(outcome, merged, fitted.value);
   }
@@ -1642,6 +1639,21 @@ function completeStoppedFlush(dataDir: string, deps: FsDeps): Result<readonly st
   if (journal.value === null) return ok([]);
   const done = applyJournal(dataDir, journal.value);
   return done.ok ? ok(journal.value.renames.map((rename) => rename.target)) : fromCommit(done.error);
+}
+
+export interface DuplicateDecision {
+  readonly outcome: Extract<Applied, "repeat" | "replaced" | "moved" | "replaced_moved">;
+  readonly entry: DedupeEntry;
+}
+
+// Two rows of one Claude reply count once: the largest output wins, and the
+// earliest slot (with its folder key) wins. A "repeat" changes nothing.
+export function decideDuplicate(existing: DedupeEntry, incoming: DedupeEntry): DuplicateDecision {
+  const replace = incoming[OUTPUT_INDEX] > existing[OUTPUT_INDEX];
+  const move = incoming[SLOT_INDEX] < existing[SLOT_INDEX];
+  if (!replace && !move) return { outcome: "repeat", entry: existing };
+  const outcome = move ? (replace ? "replaced_moved" : "moved") : "replaced";
+  return { outcome, entry: mergeEntries(existing, incoming, replace, move) };
 }
 
 // The counted values come from the row with the larger output (`replace`), and

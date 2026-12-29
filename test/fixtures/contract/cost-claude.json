@@ -1,0 +1,117 @@
+{
+  "schema": "tokenmeter.v1",
+  "ok": true,
+  "data": {
+    "session": {
+      "id": "6283cbdc27fa",
+      "agent": "claude",
+      "folder": "webapp",
+      "root": null,
+      "started_at": 1793700000000,
+      "last_reply_at": 1793700240000,
+      "selected_by": "argument"
+    },
+    "requests": 3,
+    "tokens": {
+      "input": 400000,
+      "cache_write_5m": 40000,
+      "cache_write_1h": 20000,
+      "cache_read": 1700000,
+      "output": 45000
+    },
+    "cost_usd": 2.05,
+    "unpriced": 0,
+    "partial": true,
+    "can_be_too_high": false,
+    "reasons": [
+      {
+        "code": "web_calls",
+        "count": 1
+      }
+    ],
+    "basis": "logged_requests",
+    "claude_code_total_higher_pct": {
+      "usual": 4,
+      "worst": 68
+    },
+    "models": [
+      {
+        "model": "claude-opus-5-6",
+        "requests": 2,
+        "tokens": {
+          "input": 200000,
+          "cache_write_5m": 40000,
+          "cache_write_1h": 20000,
+          "cache_read": 700000,
+          "output": 15000
+        },
+        "cost_usd": 1.6,
+        "unpriced": 0
+      },
+      {
+        "model": "claude-haiku-4-5",
+        "requests": 1,
+        "tokens": {
+          "input": 200000,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 1000000,
+          "output": 30000
+        },
+        "cost_usd": 0.45,
+        "unpriced": 0
+      }
+    ],
+    "lead": {
+      "requests": 2,
+      "tokens": {
+        "input": 200000,
+        "cache_write_5m": 40000,
+        "cache_write_1h": 20000,
+        "cache_read": 700000,
+        "output": 15000
+      },
+      "cost_usd": 1.6,
+      "unpriced": 0,
+      "compact": {
+        "requests": 1,
+        "tokens": {
+          "input": 100000,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 200000,
+          "output": 5000
+        },
+        "cost_usd": 0.54,
+        "unpriced": 0
+      }
+    },
+    "subagents": {
+      "count": 1,
+      "requests": 1,
+      "tokens": {
+        "input": 200000,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0,
+        "cache_read": 1000000,
+        "output": 30000
+      },
+      "cost_usd": 0.45,
+      "unpriced": 0
+    },
+    "copied_replies": 0,
+    "other_session": null,
+    "week_shares": [
+      {
+        "agent": "claude",
+        "pct": 5,
+        "reason": null
+      }
+    ],
+    "prices": {
+      "rule": 1,
+      "read_on": "2026-12-29",
+      "unit": "USD"
+    }
+  }
+}

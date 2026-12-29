@@ -53,6 +53,7 @@ import {
   type StatuslineQuota,
   readQuotaSamples,
   recordStatuslineQuota,
+  storeAppServerReading,
 } from "../src/quota.ts";
 import { writeProviderLimits } from "../src/limits-store.ts";
 import { refresh } from "../src/refresh.ts";
@@ -62,9 +63,10 @@ import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistor
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
 import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
+import { shortIdOf } from "../src/sessions.ts";
 import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type PricesJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
-import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories } from "./helpers.ts";
+import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, refusedHistories, runGuardedBin } from "./helpers.ts";
 import { TIMING_RUNS, judgeTiming, measurePaired, writeBaselineScript } from "./timing.ts";
 import { grokCanaryReply, writeFakeGrok } from "./fixtures/fake-agy.mjs";
 
@@ -6177,4 +6179,475 @@ test("TP-29: a snapshot with Devin use has no Devin ID in its lists and no new c
   for (const list of ["routes", "routes_extra", "provider_estimates", "provider_queue", "subscriptions"]) {
     assert.equal(JSON.stringify(after.data[list] ?? []).includes("devin"), false, list);
   }
+});
+
+// ---------------------------------------------------------------------------
+// cost, and usage with a session
+// ---------------------------------------------------------------------------
+
+const costId = (n: number): string => `abcdef00-1111-4222-8333-${String(n).padStart(12, "0")}`;
+const COST_AT = new Date(NOW - HOUR_MS).toISOString();
+const BY_ID_HINT = "No log of this session is in the log folders. The agent can have deleted it, or the ID is wrong.";
+const HERE_HINT = "No session of this folder was found. Give the ID of a session.";
+const BAD_ID_HINT = "Give a full session ID, or the 12 characters that tokenmeter sessions shows.";
+
+// Tokens of one request. `input` of a Codex record includes the cached ones.
+interface Use {
+  readonly input?: number;
+  readonly write5m?: number;
+  readonly write1h?: number;
+  readonly read?: number;
+  readonly output?: number;
+  readonly tool?: string;
+}
+
+const claudeUse = (use: Use): object => ({
+  input_tokens: use.input ?? 1000, output_tokens: use.output ?? 100,
+  cache_creation_input_tokens: (use.write5m ?? 0) + (use.write1h ?? 0), cache_read_input_tokens: use.read ?? 0,
+  cache_creation: { ephemeral_1h_input_tokens: use.write1h ?? 0 },
+});
+
+const costReply = (name: string, cwd: string, use: Use = {}): object => ({
+  type: "assistant", timestamp: COST_AT, cwd, requestId: `req_${name}`,
+  message: {
+    id: `msg_01${name}`, model: "claude-sonnet-5-6", usage: claudeUse(use),
+    content: use.tool === undefined ? [] : [{ type: "tool_use", name: use.tool, id: `toolu_${name}`, input: {} }],
+  },
+});
+
+const jsonLines = (rows: readonly object[]): string => rows.map((row) => `${JSON.stringify(row)}\n`).join("");
+
+// The logs stand in the default folders under the sandbox home.
+function costWorld(t: TestContext) {
+  const sb = makeSandbox(t);
+  const cwd = sb.path("work", "webapp");
+  mkdirSync(cwd, { recursive: true });
+  const claudeRoot = join(sb.home, ".claude", "projects");
+  const codexRoot = join(sb.home, ".codex", "sessions");
+  const folderOf = (n: number, root = claudeRoot, project = cwd) => join(root, folderKey(project), costId(n));
+  const run = async (args: readonly string[], env: Record<string, string> = {}, io: Partial<CliIo> = {}) =>
+    cliText(sb, args, { io: { env: { ...sb.env, ...env }, cwd: () => cwd, ...io } });
+  return {
+    sb, cwd, claudeRoot, codexRoot, folderOf, run,
+    async json(args: readonly string[], env?: Record<string, string>, io?: Partial<CliIo>) {
+      const result = await run([...args, "--format", "json"], env, io);
+      return { ...result, env: JSON.parse(result.text) as Envelope & { readonly error: { readonly sessions?: unknown } } };
+    },
+    lead(n: number, rows: readonly object[] = [costReply(`a${n}`, cwd)], options: { root?: string; project?: string } = {}) {
+      const project = options.project ?? cwd;
+      const head = { type: "user", cwd: project, timestamp: COST_AT };
+      put(`${folderOf(n, options.root, project)}.jsonl`, jsonLines([head, ...rows]));
+    },
+    rollout(n: number, records: readonly (readonly [string, Use])[] = [], options: { parent?: number; model?: string; packed?: boolean } = {}) {
+      const meta = {
+        id: costId(n), session_id: costId(options.parent ?? n), cwd, cli_version: "0.160.0",
+        parent_thread_id: options.parent === undefined ? undefined : costId(options.parent),
+      };
+      const rows = records.map(([response, use]) => ({
+        timestamp: COST_AT, type: "token_usage_record",
+        payload: {
+          thread_id: costId(n), response_id: response, model: options.model ?? "gpt-6.1-sol",
+          usage: { input_tokens: use.input, cached_input_tokens: use.read ?? 0, output_tokens: use.output, total_tokens: (use.input ?? 0) + (use.output ?? 0) },
+        },
+      }));
+      const name = `rollout-2026-11-03T10-00-00-${costId(n)}.jsonl${options.packed === true ? ".zst" : ""}`;
+      put(join(codexRoot, "2026", "11", "03", name), jsonLines([{ timestamp: COST_AT, type: "session_meta", payload: meta }, ...rows]));
+    },
+  };
+}
+
+test("cost takes a full ID in either case or the short ID, and usage with an ID gives the same bytes", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  const id = costId(1);
+  for (const format of [[], ["--format", "json"], ["--format", "text", "--claude-root", w.claudeRoot]]) {
+    const full = await w.run(["cost", id, ...format]);
+    assert.equal(full.code, 0, full.text);
+    for (const other of [["cost", id.toUpperCase()], ["cost", shortIdOf("claude", id)], ["usage", id]]) {
+      assert.deepEqual(await w.run([...other, ...format]), full, other.join(" "));
+    }
+  }
+  assert.match((await w.run(["cost", id])).text, /^Session [0-9a-f]{12} cost <\$0\.01\./);
+  assert.equal((await w.json(["cost", id])).env.data.session.selected_by, "argument");
+});
+
+test("usage with no ID stays as it is, and a flag of cost is still a usage error there", async (t) => {
+  const w = makeWorld(t);
+  seedFixtures(w);
+  await collectOk(w);
+  assert.ok(Array.isArray((await dataOf(w, "usage")).subscriptions));
+  for (const flag of [["--claude-root", w.claude], ["--codex-root", w.codex], ["--format", "json"]]) {
+    const run = await cli(w, ["usage", ...flag]);
+    assert.equal(run.code, 2, run.text);
+    assert.equal(run.env.error.hint, `${errorRecord("usage_error").hint} Run tokenmeter --help.`);
+  }
+});
+
+test("with no ID the variable of a session chooses it, before the folder", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  w.rollout(2, [["r1", { input: 1000, output: 100 }]]);
+  for (const name of ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]) {
+    const run = await w.json(["cost"], { [name]: costId(2) });
+    assert.deepEqual([run.env.data.session.id, run.env.data.session.selected_by], [shortIdOf("codex", costId(2)), "environment"], name);
+  }
+  const claude = await w.json(["cost"], { CLAUDE_CODE_SESSION_ID: costId(1) });
+  assert.deepEqual([claude.env.data.session.agent, claude.env.data.session.selected_by], ["claude", "environment"]);
+});
+
+test("with no current folder cost shows the session of a given ID or of the variable, and else a list", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  assert.equal((await w.json(["cost"])).env.data.session.selected_by, "folder");
+  const deleted: Partial<CliIo> = { cwd: () => assert.fail("the folder is deleted") };
+  // An io with no cwd at all, as other callers of runCli have it.
+  const absent: Partial<CliIo> = {};
+  Object.defineProperty(absent, "cwd", { value: undefined, enumerable: true });
+  for (const io of [deleted, absent]) {
+    const none = await w.json(["cost"], {}, io);
+    assert.equal(none.code, 1, none.text);
+    assert.deepEqual([none.env.error.code, none.env.error.hint], ["session_not_found", HERE_HINT]);
+    assert.equal((none.env.error.sessions as unknown[]).length, 1);
+    assert.equal((await w.run(["cost", costId(1)], {}, io)).code, 0);
+    const { session } = (await w.json(["cost"], { CLAUDE_CODE_SESSION_ID: costId(1) }, io)).env.data;
+    assert.deepEqual([session.id, session.selected_by], [shortIdOf("claude", costId(1)), "environment"]);
+  }
+});
+
+test("a folder with no session lists the 10 last sessions and exits 1", async (t) => {
+  const w = costWorld(t);
+  for (let n = 1; n <= 12; n += 1) w.lead(n, undefined, { project: w.sb.path("work", `other${n}`) });
+  const json = await w.json(["cost"]);
+  assert.equal(json.code, 1, json.text);
+  assert.equal((json.env.error.sessions as unknown[]).length, 10);
+  const text = await w.run(["cost"]);
+  assert.equal(text.code, 1);
+  assert.ok(text.text.startsWith(`${HERE_HINT}\n\nThe last sessions on this computer:\nAgent        ID`), text.text);
+  assert.equal(text.text.split("\n").filter((line) => line.startsWith("Claude Code  ")).length, 10);
+});
+
+test("a failure with a list writes it in error.sessions, with these fields only", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  w.rollout(1);
+  const row = (agent: "claude" | "codex") =>
+    `{"id":"${shortIdOf(agent, costId(1))}","agent":"${agent}","folder":"webapp","last_write_at":${NOW - HOUR_MS}}`;
+  const run = await w.run(["cost", costId(1), "--format", "json"]);
+  assert.equal(run.code, 1);
+  assert.equal(run.text, `{"schema":"tokenmeter.v1","ok":false,"error":{"code":"session_ambiguous","hint":`
+    + `"Claude Code and Codex both give a session ID here, so tokenmeter chooses none. Give the ID of one session.",`
+    + `"sessions":[${row("claude")},${row("codex")}]}}\n`);
+});
+
+test("a log root comes from the flag, else the variable, else the home folder", async (t) => {
+  const w = costWorld(t);
+  const replies = (count: number) => Array.from({ length: count }, (_, at) => costReply(`r${at}`, w.cwd));
+  const variable = w.sb.path("variable");
+  const flag = w.sb.path("flag");
+  w.lead(1, replies(1));
+  w.lead(1, replies(2), { root: join(variable, "projects") });
+  w.lead(1, replies(3), { root: flag });
+  const requests = async (args: readonly string[], env?: Record<string, string>) =>
+    (await w.json(["cost", costId(1), ...args], env)).env.data.requests;
+  const env = { CLAUDE_CONFIG_DIR: variable };
+  assert.deepEqual([await requests([]), await requests([], env), await requests(["--claude-root", flag], env)], [1, 2, 3]);
+});
+
+test("a relative log root variable is unusable and reads no home log, unless the other root has the ID", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  w.rollout(2, [["r1", { input: 1000, output: 100 }]]);
+  for (const env of [{ CLAUDE_CONFIG_DIR: "relative" }, { CODEX_HOME: "relative" }]) {
+    assert.equal((await w.json(["cost"], env)).env.error.code, "log_root_unusable");
+  }
+  assert.equal((await w.json(["cost", costId(1)], { CLAUDE_CONFIG_DIR: "relative" })).env.error.code, "log_root_unusable");
+  assert.equal((await w.json(["cost", costId(2)], { CLAUDE_CONFIG_DIR: "relative" })).code, 0);
+  assert.equal((await w.json(["cost", costId(1)], { CODEX_HOME: w.sb.path("nowhere") })).code, 0);
+});
+
+test("an answer with a lower bound exits 0", async (t) => {
+  const w = costWorld(t);
+  w.lead(1, [costReply("a", w.cwd, { tool: "WebSearch" })]);
+  const run = await w.run(["cost", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  assert.match(run.text, /^Session [0-9a-f]{12} cost at least <\$0\.01\./);
+});
+
+test("each failure of cost has its code, hint and exit code, in text and in JSON", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  w.rollout(2, [], { packed: true });
+  const linked = w.sb.path("linked-target");
+  put(linked, "{}\n");
+  // A linked lead log stands alone in its root: a newer one stops the choice of a search with no ID there.
+  const unsafe = w.sb.path("unsafe-root");
+  mkdirSync(join(unsafe, folderKey(w.cwd)), { recursive: true });
+  symlinkSync(linked, `${w.folderOf(3, unsafe)}.jsonl`);
+  const kimi = join(w.sb.home, ".kimi-code", "sessions", "wd_work_aabbccddeeff", `session_${costId(4)}`, "agents", "main");
+  put(join(kimi, "wire.jsonl"), "{}\n");
+  // The Kimi reader takes private files only.
+  chmodSync(join(kimi, "wire.jsonl"), 0o600);
+  const empty = w.sb.path("empty-root");
+  mkdirSync(empty);
+  // A linked project folder is not read, so a search that found nothing is not complete.
+  const hidden = w.sb.path("linked-root");
+  mkdirSync(hidden);
+  symlinkSync(empty, join(hidden, "-work-hidden"));
+  const both = { CLAUDE_CODE_SESSION_ID: costId(1), CODEX_THREAD_ID: costId(2) };
+  const broken: Partial<CliIo> = { deps: { ...DEPS, nowMs: () => { throw new Error(CANARY); } } };
+  const absent = costId(99);
+  const nowhere = { cwd: () => w.sb.path("work") };
+  interface Case {
+    readonly args: readonly string[];
+    readonly code: string;
+    readonly hint: string;
+    readonly env?: Record<string, string>;
+    readonly io?: Partial<CliIo>;
+    readonly list?: true;
+  }
+  const cases: readonly Case[] = [
+    { args: ["cost", CANARY], code: "usage_error", hint: BAD_ID_HINT },
+    { args: ["cost", ""], code: "usage_error", hint: BAD_ID_HINT },
+    { args: ["cost"], env: { CLAUDE_CODE_SESSION_ID: CANARY }, code: "usage_error",
+      hint: "A session variable of Claude Code or Codex does not hold a session ID. Give the ID of the session." },
+    { args: ["cost", absent], code: "session_not_found", hint: BY_ID_HINT },
+    { args: ["cost", absent, "--claude-root", empty], code: "session_not_found",
+      hint: `${BY_ID_HINT} A flag, CLAUDE_CONFIG_DIR or CODEX_HOME sets the folder, so tokenmeter searched only that folder.` },
+    // A compressed log would leave the search of the folder incomplete.
+    { args: ["cost", "--codex-root", empty], io: nowhere, code: "session_not_found", hint: HERE_HINT, list: true },
+    { args: ["cost"], env: both, code: "session_ambiguous", list: true,
+      hint: "Claude Code and Codex both give a session ID here, so tokenmeter chooses none. Give the ID of one session." },
+    { args: ["cost", absent, "--claude-root", hidden], code: "search_incomplete", list: true,
+      hint: "tokenmeter could not search all logs, so it can not name the session. The session can still exist." },
+    { args: ["cost", absent, "--claude-root", CANARY], code: "log_root_unusable",
+      hint: "A log folder from a flag, CLAUDE_CONFIG_DIR or CODEX_HOME is not an absolute path to a folder. tokenmeter used no other folder." },
+    { args: ["cost", costId(3), "--claude-root", unsafe], code: "session_unreadable",
+      hint: "The log of this session exists, but tokenmeter could not read it or refused it as not safe." },
+    { args: ["cost", costId(2)], code: "session_unreadable",
+      hint: "The cost of this session is not known. Its log is compressed or archived, and this version of tokenmeter can not read it yet." },
+    { args: ["cost", shortIdOf("kimi", costId(4))], code: "agent_not_supported",
+      hint: "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet." },
+    { args: ["cost", costId(1)], io: broken, code: "internal_error", hint: errorRecord("internal_error").hint },
+  ];
+  for (const { args, code, hint, env, io, list } of cases) {
+    const label = `${code} ${args.join(" ")}`;
+    const exit = code === "usage_error" ? 2 : 1;
+    const json = await w.json(args, env, io);
+    const { sessions, ...error } = json.env.error;
+    assert.deepEqual([json.code, json.env.ok, error, Array.isArray(sessions)], [exit, false, { code, hint }, list === true], label);
+    const text = await w.run(args, env, io);
+    assert.equal(text.code, exit, label);
+    // A hint wraps at 80 columns, and the list comes after an empty line.
+    assert.equal((text.text.split("\n\n")[0] ?? "").trimEnd().replaceAll("\n", " "), hint, label);
+    for (const out of [json.text, text.text]) assert.ok(!out.includes(CANARY) && !out.includes(w.sb.root), label);
+  }
+});
+
+test("a bad format value and a second session are usage errors", async (t) => {
+  const w = costWorld(t);
+  for (const args of [["cost", "--format", "table"], ["usage", costId(1), "--format", "xml"]]) {
+    const run = await w.run(args);
+    assert.deepEqual([run.code, JSON.parse(run.text).error], [2, errorRecord("usage_error")], args.join(" "));
+  }
+  for (const args of [["cost", costId(1), costId(2)], ["usage", costId(1), costId(2)], ["cost", "--week-start", "mon"]]) {
+    const run = await w.run(args);
+    assert.deepEqual([run.code, JSON.parse(run.text).error.code], [2, "usage_error"], args.join(" "));
+  }
+});
+
+// Two equal Claude sessions, collected with a week at 10 percent: each one used 5.
+async function shareWorld(t: TestContext) {
+  const w = costWorld(t);
+  w.lead(1);
+  w.lead(2);
+  const world: World = { sb: w.sb, claude: w.claudeRoot, codex: w.codexRoot };
+  recordPoints(world, 5, 10);
+  await collectOk(world);
+  return {
+    ...w,
+    async shares(args: readonly string[] = [], env?: Record<string, string>) {
+      const run = await w.json(["cost", costId(1), ...args], env);
+      assert.equal(run.code, 0, run.text);
+      return run.env.data.week_shares as { agent: string; pct: number | null; reason: string | null }[];
+    },
+  };
+}
+
+test("the answer has the share of one week, in percent of the calibration of the snapshot", async (t) => {
+  const w = await shareWorld(t);
+  const [share] = await w.shares();
+  assert.ok(share !== undefined && share.pct !== null && Math.abs(share.pct - 5) < 1e-6, JSON.stringify(share));
+  assert.deepEqual([share.agent, share.reason], ["claude", null]);
+  assert.match((await w.run(["cost", costId(1)])).text, /\nAbout 5% of one Claude week, at the rate of this week\.\n/);
+  const state = () => [readdirSync(w.sb.root, { recursive: true }).sort(), folderState(w.sb.dataDir)];
+  const before = state();
+  await w.shares();
+  assert.deepEqual(state(), before);
+});
+
+test("a log root that is not the default one hides the share, and the cost still shows", async (t) => {
+  const w = await shareWorld(t);
+  const other = w.sb.path("other");
+  w.lead(1, undefined, { root: join(other, "projects") });
+  const hidden = [{ agent: "claude", pct: null, reason: "other_log_folder" }];
+  assert.deepEqual(await w.shares(["--claude-root", join(other, "projects")]), hidden);
+  assert.deepEqual(await w.shares([], { CLAUDE_CONFIG_DIR: other }), hidden);
+  assert.ok((await w.run(["cost", costId(1), "--claude-root", join(other, "projects")])).text
+    .includes("\nShare of the week: not known. The log folder is not the default one.\n"));
+  // The default folder by another name keeps the share, and so does another folder of the other agent.
+  for (const [args, env] of [
+    [["--claude-root", `${w.claudeRoot}/`], {}],
+    [[], { CLAUDE_CONFIG_DIR: join(w.sb.home, ".claude", ".") }],
+    [["--codex-root", other], {}],
+  ] as const) {
+    const [share] = await w.shares(args, env);
+    assert.equal(share?.reason, null, JSON.stringify([args, env]));
+  }
+});
+
+test("a missing, linked or damaged data folder hides only the share, and no folder is made", async (t) => {
+  const w = await shareWorld(t);
+  const total = (await w.json(["cost", costId(1)])).env.data.cost_usd as number;
+  const expect = async (reason: string, args: readonly string[] = []) => {
+    const run = await w.json(["cost", costId(1), ...args]);
+    assert.deepEqual([run.code, run.env.data.cost_usd, run.env.data.week_shares], [0, total, [{ agent: "claude", pct: null, reason }]], reason);
+  };
+  const missing = w.sb.path("no-data");
+  await expect("not_collected", ["--data-dir", missing]);
+  assert.equal(existsSync(missing), false);
+  const empty = w.sb.path("empty-data");
+  mkdirSync(empty, { mode: 0o700 });
+  await expect("not_collected", ["--data-dir", empty]);
+  const link = w.sb.path("linked-data");
+  symlinkSync(w.sb.dataDir, link);
+  await expect("data_unreadable", ["--data-dir", link]);
+  writeFileSync(join(w.sb.dataDir, STATUS_FILE), "{ damaged");
+  await expect("data_unreadable");
+  assert.ok((await w.run(["cost", costId(1)])).text.includes("\nShare of the week: not known. The saved data could not be read.\n"));
+});
+
+test("a calibration that is not ready, or saved prices of another rule, give not_ready", async (t) => {
+  const w = await shareWorld(t);
+  const path = join(w.sb.dataDir, STATUS_FILE);
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  saved.data.prices.rule += 1;
+  writeFileSync(path, JSON.stringify(saved));
+  assert.deepEqual(await w.shares(), [{ agent: "claude", pct: null, reason: "not_ready" }]);
+  // No rate limit of Codex was seen, so its calibration is not ready.
+  w.rollout(3, [["r1", { input: 1000, output: 100 }]]);
+  const codex = await w.json(["cost", costId(3)]);
+  assert.deepEqual(codex.env.data.week_shares, [{ agent: "codex", pct: null, reason: "not_ready" }]);
+  assert.ok((await w.run(["cost", costId(3)])).text.includes("\nShare of the week: not known. There is not enough data yet.\n"));
+});
+
+// The words of each line, so that the column widths do not matter here.
+const wordsOf = (text: string): string[] => text.split("\n").map((line) => line.trim().replace(/ +/g, " "));
+
+test("a Claude session with a subagent and a compact gives its numbers in text and in JSON", async (t) => {
+  const w = costWorld(t);
+  w.lead(1, [costReply("a", w.cwd, { input: 100_000, write5m: 10_000, write1h: 20_000, read: 50_000, output: 4200 })]);
+  put(join(w.folderOf(1), "subagents", "agent-x.jsonl"), jsonLines([costReply("b", w.cwd, { input: 150_000, output: 20_000 })]));
+  const call = (uuid: string, parentUuid: string | null, part: object): object =>
+    ({ type: "attachment", uuid, parentUuid, timestamp: COST_AT, cwd: w.cwd, attachment: { type: "model_call", source: "compact", ...part } });
+  put(join(w.folderOf(1), "subagents", "model-calls", "calls.jsonl.record"), jsonLines([
+    call("sent", null, { sent: { model: "claude-sonnet-5-6" } }),
+    call("came", "sent", { came: { requestId: "req_compact", usage: claudeUse({ input: 100_000, read: 50_000, output: 12_200 }) } }),
+  ]));
+
+  const run = await w.run(["cost", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const id = shortIdOf("claude", costId(1));
+  const lines = wordsOf(run.text);
+  assert.deepEqual(lines.slice(0, 2), [`Session ${id} cost $1.18.`, `Claude Code ${id}, folder webapp.`]);
+  for (const line of [
+    "Main session 2 200k 30k 100k 16.4k $0.68",
+    "of that, compacts 1 100k 0 50k 12.2k $0.33",
+    "Subagents (1) 1 150k 0 0 20k $0.50",
+    "Total 3 350k 30k 100k 36.4k $1.18",
+    "claude-sonnet-5-6 3 350k 30k 100k 36.4k $1.18",
+    "Share of the week: not known. Run tokenmeter collect first.",
+  ]) assert.ok(lines.includes(line), `${line}\n${run.text}`);
+
+  const { data } = (await w.json(["cost", costId(1)])).env;
+  assert.deepEqual([data.requests, data.tokens, data.cost_usd, data.partial, data.reasons], [
+    3, { input: 350_000, cache_write_5m: 10_000, cache_write_1h: 20_000, cache_read: 100_000, output: 36_400 }, 1.179, false, [],
+  ]);
+  assert.deepEqual([data.lead.cost_usd, data.lead.compact.cost_usd, data.subagents.count, data.subagents.cost_usd], [0.679, 0.327, 1, 0.5]);
+  assert.deepEqual(data.week_shares, [{ agent: "claude", pct: null, reason: "not_collected" }]);
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("a Codex session with a child gives its numbers in text and in JSON", async (t) => {
+  const w = costWorld(t);
+  w.rollout(1, [["r1", { input: 100_000, read: 40_000, output: 10_000 }]]);
+  w.rollout(2, [["r2", { input: 100_000, output: 12_000 }]], { parent: 1, model: "gpt-6-luna" });
+
+  const run = await w.run(["usage", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const id = shortIdOf("codex", costId(1));
+  const lines = wordsOf(run.text);
+  assert.deepEqual(lines.slice(0, 2), [`Session ${id} cost $0.24.`, `Codex ${id}, folder webapp.`]);
+  for (const line of [
+    "Main session 1 60k 0 40k 10k $0.22",
+    "Subagents (1) 1 100k 0 0 12k $0.02",
+    "Total 2 160k 0 40k 22k $0.24",
+    "gpt-6.1-sol 1 60k 0 40k 10k $0.22",
+    "gpt-6-luna 1 100k 0 0 12k $0.02",
+  ]) assert.ok(lines.includes(line), `${line}\n${run.text}`);
+  assert.ok(!run.text.includes("Claude Code"), run.text);
+
+  const { data } = (await w.json(["cost", costId(1)])).env;
+  assert.deepEqual([data.session.agent, data.requests, data.cost_usd, data.lead.cost_usd, data.subagents.count, data.subagents.cost_usd],
+    ["codex", 2, 0.24, 0.224, 1, 0.016]);
+  assert.equal(data.claude_code_total_higher_pct, null);
+});
+
+test("bin cost as a child process takes the session of the folder that it starts in", (t) => {
+  const w = costWorld(t);
+  // The child has the real clock, so its log is one hour old by that clock.
+  const written = Date.now() - HOUR_MS;
+  put(`${w.folderOf(1)}.jsonl`, jsonLines([{ ...costReply("a", w.cwd), timestamp: new Date(written).toISOString() }]), written);
+  const env = { ...w.sb.env, CODEX_HOME: join(w.sb.home, ".codex") };
+  for (const [variables, selectedBy] of [[{}, "folder"], [{ CLAUDE_CODE_SESSION_ID: costId(1) }, "environment"]] as const) {
+    const child = runGuardedBin(["cost", "--format", "json"], { ...env, ...variables }, "", [], w.cwd);
+    assert.deepEqual([child.status, child.stderr], [0, ""], child.stdout);
+    const { session } = (JSON.parse(child.stdout) as Envelope).data;
+    assert.deepEqual([session.id, session.selected_by], [shortIdOf("claude", costId(1)), selectedBy]);
+  }
+});
+
+test("a Claude session with Codex replies through the proxy has one share for each subscription", async (t) => {
+  const w = costWorld(t);
+  const proxy = (name: string): object => ({ type: "assistant", timestamp: COST_AT, cwd: w.cwd,
+    message: { id: `resp_${name}`, model: "gpt-6.1-sol", usage: claudeUse({ input: 100_000, output: 10_000 }) } });
+  // Two equal sessions, so the first one has one half of each week.
+  w.lead(1, [costReply("a", w.cwd), proxy("a")]);
+  w.lead(2, [costReply("b", w.cwd), proxy("b")]);
+  const world: World = { sb: w.sb, claude: w.claudeRoot, codex: w.codexRoot };
+  recordPoints(world, 5, 10);
+  assert.ok(storeAppServerReading(w.sb.dataDir, [
+    { window: "week", at: NOW, usedPercent: 20, resetsAt: WEEK_RESET, reached: false },
+  ], DEPS).ok);
+  await collectOk(world);
+  const run = await w.json(["cost", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const shares = run.env.data.week_shares as { agent: string; pct: number; reason: string | null }[];
+  assert.deepEqual(shares.map(({ agent, pct, reason }) => [agent, Math.round(pct * 1e6) / 1e6, reason]),
+    [["claude", 5, null], ["codex", 10, null]]);
+});
+
+test("a Kimi search that is not complete gives search_incomplete for an ID that no log has", async (t) => {
+  const w = costWorld(t);
+  w.lead(1);
+  const wire = join(w.sb.home, ".kimi-code", "sessions", "wd_work_aabbccddeeff", `session_${costId(4)}`, "agents", "main", "wire.jsonl");
+  put(wire, "{}\n");
+  chmodSync(wire, 0o600);
+  const failure = async () => {
+    const run = await w.json(["cost", costId(99)]);
+    return [run.code, run.env.error.code];
+  };
+  assert.deepEqual(await failure(), [1, "session_not_found"]);
+  // The Kimi reader takes private files only, so it can not look into this one.
+  chmodSync(wire, 0o644);
+  assert.deepEqual(await failure(), [1, "search_incomplete"]);
 });

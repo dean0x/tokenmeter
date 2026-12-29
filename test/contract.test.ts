@@ -39,17 +39,17 @@ function agyReply(remaining: number) {
   };
 }
 
-async function runBytes(box: Sandbox, args: readonly string[], input?: string): Promise<string> {
+async function runBytes(box: Sandbox, args: readonly string[], input?: string, env: NodeJS.ProcessEnv = box.env): Promise<string> {
   const stdout: string[] = [];
   const code = await runCli(args, { stdin: Readable.from(input === undefined ? [] : [input]), stdout: { write: (text) => stdout.push(text) },
-    stderr: { write: () => assert.fail("Unexpected diagnostic") }, env: box.env, homeDir: box.home, platform: "linux",
+    stderr: { write: () => assert.fail("Unexpected diagnostic") }, env, homeDir: box.home, platform: "linux",
     deps: DEPS, zone: { offsetMs: () => 0 }, locale: "en-US", budget: DEFAULT_BUDGET });
   assert.equal(code, 0, args[0]);
   return stdout.join("");
 }
 
-async function run(box: Sandbox, args: readonly string[]): Promise<unknown> {
-  return JSON.parse(await runBytes(box, args));
+async function run(box: Sandbox, args: readonly string[], env?: NodeJS.ProcessEnv): Promise<unknown> {
+  return JSON.parse(await runBytes(box, args, undefined, env));
 }
 
 function hud(env: NodeJS.ProcessEnv) {
@@ -332,6 +332,133 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
   for (const route of ["claude", "proxy", "codex", "cursor", "kimi"]) assert.ok(buckets.includes(`|${route}|`), route);
   return hashes;
 }
+
+// Fixed IDs, so the short IDs in the fixtures do not change.
+const costUuid = (n: number): string => `22222222-3333-4444-8555-${String(n).padStart(12, "0")}`;
+const COST_CWD = "/work/webapp";
+const costAt = (minute: number): string => new Date(NOW - 2 * HOUR + minute * 60_000).toISOString();
+
+function putLog(path: string, rows: readonly object[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+  utimesSync(path, (NOW - HOUR) / 1_000, (NOW - HOUR) / 1_000);
+}
+
+// Collect the logs and give the answer of cost for the first session.
+async function costAnswer(box: Sandbox, id: string) {
+  const env = { ...box.env, CODEX_HOME: join(box.home, ".codex") };
+  await run(box, ["collect"], env);
+  const reply = await run(box, ["cost", id, "--format", "json"], env);
+  const data = asRow(asRow(reply)?.data);
+  const shares = data?.week_shares;
+  assert.ok(data !== null && Array.isArray(shares), JSON.stringify(reply));
+  return { reply, data, share: asRow(shares[0]) };
+}
+
+interface ClaudeUse {
+  readonly input?: number;
+  readonly write5m?: number;
+  readonly write1h?: number;
+  readonly read?: number;
+  readonly output: number;
+}
+
+function claudeRow(name: string, minute: number, model: string, use: ClaudeUse, content: readonly object[] = []): object {
+  return { type: "assistant", timestamp: costAt(minute), cwd: COST_CWD, requestId: `req_${name}`, message: {
+    id: `msg_01${name}`, model, content, usage: {
+      input_tokens: use.input ?? 0, output_tokens: use.output, cache_read_input_tokens: use.read ?? 0,
+      cache_creation_input_tokens: (use.write5m ?? 0) + (use.write1h ?? 0),
+      cache_creation: { ephemeral_1h_input_tokens: use.write1h ?? 0 },
+    },
+  } };
+}
+
+// Dollars per million tokens: Opus 4 in, 5 and 8 write, 0.20 read, 20 out. Haiku 1 in, 0.10 read, 5 out.
+test("the cost of a Claude session with a compact, a subagent, a web call and a week share matches its fixture", async (t) => {
+  const box = makeSandbox(t);
+  const project = join(box.home, ".claude", "projects", "-work-webapp");
+  const session = join(project, costUuid(1));
+  const head = { type: "user", cwd: COST_CWD, timestamp: costAt(0) };
+  putLog(`${session}.jsonl`, [head, claudeRow("lead", 1, "claude-opus-5-6",
+    { input: 100_000, write5m: 40_000, write1h: 20_000, read: 500_000, output: 10_000 },
+    [{ type: "tool_use", name: "WebSearch", id: "toolu_1", input: {} }])]);
+  putLog(join(session, "subagents", "model-calls", "calls.jsonl.record"), [
+    { type: "attachment", uuid: "sent", parentUuid: null, timestamp: costAt(2), cwd: COST_CWD,
+      attachment: { type: "model_call", source: "compact", sent: { model: "claude-opus-5-6" } } },
+    { type: "attachment", uuid: "came", parentUuid: "sent", timestamp: costAt(3), cwd: COST_CWD,
+      attachment: { type: "model_call", source: "compact", came: { requestId: "req_compact",
+        usage: { input_tokens: 100_000, cache_read_input_tokens: 200_000, output_tokens: 5_000 } } } },
+  ]);
+  putLog(join(session, "subagents", "agent-a.jsonl"),
+    [claudeRow("sub", 4, "claude-haiku-4-5", { input: 200_000, read: 1_000_000, output: 30_000 })]);
+  // Another session with the same weighted use, so this one has one half of the 10 percent.
+  putLog(join(project, `${costUuid(2)}.jsonl`), [head, claudeRow("other", 5, "claude-opus-5-6", { output: 102_500 })]);
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  const quota = parseStatusline(JSON.stringify({ rate_limits: {
+    five_hour: { used_percentage: 5, resets_at: FIVE_RESET / 1_000 },
+    seven_day: { used_percentage: 10, resets_at: WEEK_RESET / 1_000 },
+  } }), NOW);
+  assert.ok(quota.ok);
+  assert.ok(recordStatuslineQuota(box.dataDir, quota.value, NOW, DEPS).ok);
+
+  const { reply, data, share } = await costAnswer(box, costUuid(1));
+  const lead = asRow(data.lead);
+  assert.deepEqual([data.cost_usd, lead?.cost_usd, asRow(lead?.compact)?.cost_usd, asRow(data.subagents)?.cost_usd],
+    [2.05, 1.6, 0.54, 0.45]);
+  assert.ok(typeof share?.pct === "number" && Math.abs(share.pct - 5) < 1e-6, JSON.stringify(share));
+  assertGolden("cost-claude", reply);
+});
+
+interface CodexUse {
+  readonly input: number;
+  readonly cached?: number;
+  readonly write?: number;
+  readonly output: number;
+}
+
+// Each request has its usage record, which cost counts, and its token count event, which collect counts.
+function codexLog(id: string, model: string, requests: readonly CodexUse[], main = id): object[] {
+  const total = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+  const rows = requests.flatMap((use, index) => {
+    const usage = { input_tokens: use.input, cached_input_tokens: use.cached ?? 0, cache_write_input_tokens: use.write ?? 0,
+      output_tokens: use.output, total_tokens: use.input + use.output };
+    total.input_tokens += usage.input_tokens;
+    total.cached_input_tokens += usage.cached_input_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.total_tokens += usage.total_tokens;
+    const timestamp = costAt(index + 1);
+    return [
+      { timestamp, type: "token_usage_record", payload: { thread_id: id, response_id: `resp_${id}_${index}`, model, usage } },
+      { timestamp, type: "event_msg", payload: { type: "token_count", info: { last_token_usage: usage, total_token_usage: { ...total } } } },
+    ];
+  });
+  const meta = { id, session_id: main, parent_thread_id: main === id ? undefined : main, cwd: COST_CWD, cli_version: "0.160.0" };
+  return [{ timestamp: costAt(0), type: "session_meta", payload: meta }, { type: "turn_context", payload: { model } }, ...rows];
+}
+
+// Dollars per million tokens: Sol 2 in, 2.50 write, 0.10 read, 10 out, and above 272,000 prompt tokens
+// 4, 5, 0.20 and 15. Luna 0.10 in, 0.50 out.
+test("the cost of a Codex session with a child, a long request and a week share matches its fixture", async (t) => {
+  const box = makeSandbox(t);
+  const day = join(box.home, ".codex", "sessions", "2026", "11", "03");
+  const put = (id: string, rows: readonly object[]) => putLog(join(day, `rollout-2026-11-03T10-00-00-${id}.jsonl`), rows);
+  put(costUuid(3), codexLog(costUuid(3), "gpt-6.1-sol", [
+    { input: 272_000, cached: 72_000, write: 40_000, output: 10_000 },
+    { input: 272_001, cached: 72_001, output: 10_000 },
+  ]));
+  put(costUuid(4), codexLog(costUuid(4), "gpt-6-luna", [{ input: 100_000, output: 20_000 }], costUuid(3)));
+  // Another thread with the same weighted use, so this session has one half of the 20 percent.
+  put(costUuid(5), codexLog(costUuid(5), "gpt-6.1-sol", [{ input: 517_201, cached: 1, output: 0 }]));
+  mkdirSync(box.dataDir, { mode: 0o700 });
+  assert.ok(storeAppServerReading(box.dataDir, [
+    { window: "week", at: NOW, usedPercent: 20, resetsAt: WEEK_RESET, reached: false },
+  ], DEPS).ok);
+
+  const { reply, data, share } = await costAnswer(box, costUuid(3));
+  assert.deepEqual([data.cost_usd, asRow(data.lead)?.cost_usd, asRow(data.subagents)?.cost_usd], [1.5116, 1.4916, 0.02]);
+  assert.ok(typeof share?.pct === "number" && Math.abs(share.pct - 10) < 1e-6, JSON.stringify(share));
+  assertGolden("cost-codex", reply);
+});
 
 // Change a pinned hash only when its reply or file changes on purpose.
 test("commands and stored files without Devin match the pinned hashes", async (t) => {

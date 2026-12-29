@@ -16,7 +16,7 @@ const FLAGS = {
   "--week-start": { value: "<day>", text: "First day of the week: sun, mon, tue, wed, thu, fri or sat." },
   "--backfill-ms": { value: "<ms>", text: "Time budget of the backfill, from 1000 to 600000 milliseconds." },
   "--min-age": { value: "<seconds>", text: "Skip the pass if the last good collect is not older than this." },
-  "--format": { value: "<format>", text: "Output format: json (default) or table." },
+  "--format": { value: "<format>", text: "Output format. sessions: json (default) or table. cost: text (default) or json." },
 } as const satisfies Readonly<Record<`--${string}`, FlagInfo>>;
 
 export type FlagName = keyof typeof FLAGS;
@@ -33,8 +33,17 @@ const ROOT_FLAGS = ["--data-dir", "--claude-root", "--codex-root", "--cursor-roo
 export const COMMANDS = {
   collect: { text: "Read new log lines and update the data folder.", flags: [...ROOT_FLAGS, "--backfill-ms", "--min-age"] },
   status: { text: "Print limits, use and estimates from the last collect.", flags: ["--data-dir", "--week-start"] },
-  usage: { text: "Print the same as status, with more models.", flags: ["--data-dir", "--week-start"] },
+  usage: {
+    args: "[<session>]",
+    text: "Print the same as status, with more models. With <session>, it is the same as cost <session>.",
+    flags: ["--data-dir", "--week-start"],
+  },
   sessions: { text: "Show the context use of recent sessions.", flags: ["--claude-root", "--codex-root", "--format"] },
+  cost: {
+    args: "[<session>]",
+    text: "Show what one session cost at API list prices. With no <session>: the session that runs it, or the newest of this folder.",
+    flags: ["--data-dir", "--claude-root", "--codex-root", "--format"],
+  },
   tasks: { text: "Print the tasks with their shares of the week.", flags: ["--data-dir"] },
   "tasks sync": { text: "Replace the task windows and open items that have no source. Reads JSON from stdin.", flags: ["--data-dir"] },
   "tasks sync-source": {

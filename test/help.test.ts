@@ -19,6 +19,7 @@ const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
   status: ["--data-dir", "--week-start"],
   usage: ["--data-dir", "--week-start"],
   sessions: ["--claude-root", "--codex-root", "--format"],
+  cost: ["--data-dir", "--claude-root", "--codex-root", "--format"],
   tasks: ["--data-dir"],
   "tasks sync": ["--data-dir"],
   "tasks sync-source": ["--data-dir"],
@@ -103,6 +104,16 @@ test("the help of a command also works after its complete words and flags", asyn
   assert.match(config.text, /\brepo_tags\b/);
   assert.deepEqual(await run(["config", "repo_tags", "on", "--help"]), config);
   assert.deepEqual(rowsOf((await run(["tasks", "--help"])).text, "Related commands"), ["tasks sync", "tasks sync-source <name>"]);
+});
+
+test("the help shows the optional session and the true format values of sessions and cost", async () => {
+  const format = "Output format. sessions: json (default) or table. cost: text (default) or json.";
+  for (const command of ["cost", "sessions"]) assert.ok((await run([command, "--help"])).text.includes(format), command);
+  for (const command of ["cost", "usage"]) {
+    assert.ok((await run([command, "--help"])).text.startsWith(`Usage: tokenmeter ${command} [<session>] [flags]\n`), command);
+  }
+  // usage with a session is cost, so it takes the flags of cost.
+  assert.deepEqual(await run(["usage", "0123456789ab", "--help"]), await run(["cost", "--help"]));
 });
 
 test("--version and -v print only the version of package.json", async () => {

@@ -33,10 +33,11 @@ export function observeStarts<T>(
 }
 
 export function probeStarts(
-  box: Sandbox, command: "hud" | "record" | "sessions" | "status" | "statusline" | "usage", env: NodeJS.ProcessEnv, input = "",
+  box: Sandbox, command: "cost" | "hud" | "record" | "sessions" | "status" | "statusline" | "usage", env: NodeJS.ProcessEnv, input = "",
+  args: readonly string[] = [],
 ): { readonly stdout: string; readonly starts: readonly unknown[] } {
   const { result: child, starts } = observeStarts(box, command, (preload) =>
-    spawnSync(process.execPath, [preload, BIN, command], { env, input, encoding: "utf8", timeout: 2_000 }));
+    spawnSync(process.execPath, [preload, BIN, command, ...args], { env, input, encoding: "utf8", timeout: 2_000 }));
   assert.ifError(child.error);
   assert.equal(child.status, 0, child.stdout + child.stderr);
   assert.equal(child.stderr, "");

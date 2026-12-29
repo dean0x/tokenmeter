@@ -73,3 +73,7 @@ jobs:
           "$bin" status > status.json || status_exit=$?
           test "$status_exit" -eq 1
           jq -se 'length == 1 and all(.[]; .schema == "tokenmeter.v1" and .ok == false and .error.code == "not_collected")' status.json
+          cost_exit=0
+          "$bin" cost --format json --claude-root "$smoke/claude" --codex-root "$smoke/codex" > cost.json || cost_exit=$?
+          test "$cost_exit" -eq 1
+          jq -se 'length == 1 and all(.[]; .schema == "tokenmeter.v1" and .ok == false and .error.code == "session_not_found")' cost.json

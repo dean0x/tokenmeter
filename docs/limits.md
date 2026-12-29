@@ -29,7 +29,7 @@ tokenmeter does not store, log or refresh the token. It does not read Kimi confi
 Kimi requests do not use `HTTPS_PROXY`. If Node network diagnostics are on, the refresh skips the request.
 The wallet balance does not appear in the output.
 
-`status`, `usage`, `record`, `statusline` and `sessions` start no process. `hud` can start one detached `refresh` per call.
+`status`, `usage`, `record`, `statusline`, `sessions` and `cost` start no process. `hud` can start one detached `refresh` per call.
 The [security policy](../SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
 tokenmeter does not report or store session messages. `record` still copies its stdin to stdout.
@@ -102,7 +102,7 @@ Run `tokenmeter config kimi_limits off` to stop new Kimi attempts.
 Run `tokenmeter config grok_limits off` to stop new Grok attempts.
 
 For current provider limits, call `tokenmeter hud` on each poll. A call can start a refresh, and a later poll can read its result.
-`status` and `usage` read the saved values. These commands and `sessions` start no process.
+`status` and `usage` read the saved values. These commands, `sessions` and `cost` start no process.
 
 ## The pool
 
@@ -235,3 +235,76 @@ The known model IDs are `kimi-code/k3.1-pro` and `kimi-code/kimi-for-coding`. Ot
 The reader does not store session text. Direct use has no task folder.
 Task history can retain raw Kimi totals from relay rows with a task folder.
 
+## The cost of one session
+
+These limits apply to [`tokenmeter cost`](commands.md#the-cost-of-one-session), also as `tokenmeter usage <session>`.
+
+### How exact the number is
+
+For Claude Code, the total of Claude Code itself is higher.
+It is higher usually by about 4%, in the worst case we saw by 68% (a session with much web research).
+If one Claude Code process writes more than one session, for example a fork, the total of Claude Code includes all of them.
+`cost` shows only the one session, so the difference can then be much larger.
+For Codex, the token sum is equal to the total of Codex in 195 of 196 threads.
+Requests that no log lists, probably permission checks, are missing.
+
+### Prices
+
+The dollars are API list prices of the date in the answer. An old session also gets these prices.
+With a subscription, you do not pay this amount.
+The prices were read on 2026-12-29 from the price pages of Anthropic and OpenAI.
+They ship with tokenmeter. It does not fetch prices.
+
+- Each request gets its own price. A long request has a higher price for all its tokens.
+  This applies to OpenAI models above 272,000 input tokens, and to Claude Haiku 5.5 above 100,000.
+  These counts include cache reads and cache writes.
+- For `gpt-5.5`, the price page says that the long price applies to the full session. `cost` uses it for each request.
+- The Codex log does not give the lifetime of a cache write. `cost` uses the 30-minute price.
+  `gpt-5.5` has no price for a cache write, so `cost` uses its input price.
+- A model with no list price shows `unknown`. `cost` uses no price of another model.
+  A model name that ends in a date of the form `-YYYY-MM-DD` also shows `unknown`.
+- `cost` has no price for fast mode, US residency, the Priority tier or the Flex tier.
+  It uses the standard price. The answer then says "at least", or "about" for the Flex tier.
+- A web search has a fee of 0.01 USD. `cost` does not add it. For a Codex web search, the answer gives no sign.
+
+### Known limits
+
+- This version can not read a compressed or archived Codex log.
+- A Claude Code compact request with no model name, or with a non-Claude model, shows no tokens: the answer says "at least" and counts it under "log rows could not be used".
+- A fork of a Claude Code session starts with copied replies. They do not count, and the answer shows their number.
+  An old version of Claude Code (we saw 2.1.296) does not mark them. They then count in the fork also.
+- Claude Code writes compacts to its log from version 2.1.339. Older compacts are missing, and the answer gives no sign.
+- A Codex log before 0.153.0 does not show the compacts. A pre-release of 0.153.0 counts as older.
+- A log row above 1 MiB is not read, so the answer says "at least".
+- One answer reads at most 4 GiB of logs and 500,000 replies, and stops after 30 seconds. The answer then says "at least".
+- A missing subagent file is not visible.
+- A compact request that the log also lists as a normal reply counts two times. We found no such case.
+- The web call count is the number of tool calls, not of requests.
+- With no `<session>`, the command can miss a session in a renamed or very long project folder. An ID always works.
+- With no `<session>`, a newer log whose first 64 KiB do not show its folder stops the choice.
+- With no `<session>`, a newer log that is a link stops the choice. The time of the link counts, not the time of its target.
+- With no `<session>`, a linked project folder is refused. The answer can then name an older session as the newest one.
+- With no `<session>`, a project folder with more than 5,000 names stops the search (`search_incomplete`).
+
+### The difference from `tasks`
+
+| Point | `cost` | `tasks` |
+|---|---|---|
+| Unit | One session with its subagents | A span of time in a folder. Parallel tasks split it. |
+| Compacts | Counted | Counted. Compacts from before 0.18.2 can be missing. |
+| Long requests | Higher API price in the dollars | No higher price in `weighted` |
+
+Thus `cost` can show more tokens and a larger share than `tasks` for the same work.
+The dollars of `cost` include the higher API price of long Codex requests. The shares do not.
+For compacts from before 0.18.2, see [Claude logs](data.md#claude-logs) and the [changelog](../CHANGELOG.md).
+
+### Other agents
+
+`cost` gives no cost for these agents. For the ID of a Kimi session, it says so (`agent_not_supported`).
+
+| Agent | What its local log permits | Why `cost` does not support it |
+|---|---|---|
+| Kimi | Tokens and a model name for each request | We found no public list price for the name `kimi-for-coding` |
+| Gemini CLI | Tokens and a model for each answer | Side requests, for example compression, are not in the log |
+| Grok Build | Totals for each turn and model, and a dollar value of the service | No row for each request, so the price step at 200,000 tokens is not visible. Use `grok usage <session-id>`. |
+| Devin CLI | A local store that the vendor does not document | No stable format and no clear list price |

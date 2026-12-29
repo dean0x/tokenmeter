@@ -1,0 +1,508 @@
+// The files of one session, for `cost`. It lists the log folders and compares names, so no
+// path is ever built from a given ID. It starts no process and writes nothing. The caller
+// gives the environment, the folders, the flags and the clock.
+
+import { dirname, join, resolve } from "node:path";
+import {
+  CLAUDE_CALLS_FILE, CLAUDE_CALLS_FOLDER, SUBAGENTS_FOLDER,
+  enterFolder, listFolder, makeFinder, openRoot, type Finder,
+} from "./collect.ts";
+import { MAX_ENTRIES_PER_FOLDER, err, ok, type Result } from "./core.ts";
+import { lstatEntry, type FsDeps, type FsError } from "./fsafe.ts";
+import { shortIdOf, uuidOfName } from "./sessions.ts";
+import { readClaudeHead, readCodexHead, type CodexHead } from "./sources.ts";
+import { DAY_MS } from "./store.ts";
+
+export const SEARCH_LIMITS = {
+  // Names in one folder.
+  names: MAX_ENTRIES_PER_FOLDER,
+  projects: 5_000,
+  codexNames: 20_000,
+  subagentFiles: 5_000,
+  childFiles: 5_000,
+  childMs: 1_000,
+  // The walk of the folders of one agent.
+  walkMs: 10_000,
+  // The search for the newest session of the current folder.
+  folderReads: 300,
+  folderMs: 1_000,
+  // The newest Claude sessions whose subagent logs count as their writes.
+  subagentLeads: 5,
+  listRows: 10,
+} as const;
+export type SearchLimits = Readonly<Record<keyof typeof SEARCH_LIMITS, number>>;
+
+const JSONL = ".jsonl";
+// The most parents that a child is followed up.
+const CHAIN_STEPS = 32;
+const ROLLOUT = /^(rollout-.*?)\.jsonl(\.zst)?$/s;
+const ROLLOUT_DAY = /^rollout-(\d{4})-(\d{2})-(\d{2})T/;
+const DAY_FOLDERS = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
+
+export type CostAgent = "claude" | "codex";
+
+export interface SearchInput {
+  // The given value, or null.
+  readonly argument: string | null;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  // Null: the shell stands in a folder that is gone.
+  readonly cwd: string | null;
+  readonly homeDir: string;
+  // The --claude-root and --codex-root flags.
+  readonly claudeRoot: string | null;
+  readonly codexRoot: string | null;
+}
+
+// One file to count. The path and the thread ID are for the count only, never for output.
+export interface SessionLog {
+  readonly path: string;
+  // The thread of the file in lower case. A Claude file has the ID of its session.
+  readonly uuid: string;
+  readonly role: "lead" | "subagent";
+  readonly kind: "log" | "compact_requests";
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly dev: number;
+  readonly ino: number;
+  // The first row of a Codex file, or null.
+  readonly head: CodexHead | null;
+}
+
+// What the finder itself could not give. A file in `files` is for the reader to judge.
+export interface CostReason {
+  readonly code: "unreadable_file" | "search_limit" | "compressed_log";
+  readonly count: number | null;
+}
+
+export interface SessionFiles {
+  readonly agent: CostAgent;
+  readonly id: string;
+  readonly folder: string | null;
+  // The short ID of the main session, when this one is a child of it.
+  readonly root: string | null;
+  // Lead files first, then the compact requests, then the subagents or children.
+  readonly files: readonly SessionLog[];
+  readonly reasons: readonly CostReason[];
+  // The two causes of search_limit, which the text names apart.
+  readonly archiveNotSearched: boolean;
+  readonly searchCut: boolean;
+}
+
+export interface Match {
+  readonly agent: CostAgent;
+  // As the file name has it.
+  readonly uuid: string;
+}
+
+// The logs of the session exist, but none of its lead files can be read.
+export interface Unreadable {
+  // They are compressed or archived.
+  readonly compressed: boolean;
+}
+
+// What a walk refused and whether a limit cut it.
+interface Faults {
+  refused: number;
+  cut: boolean;
+}
+
+export interface Walk {
+  readonly deps: FsDeps;
+  readonly limits: SearchLimits;
+  readonly heads: Map<string, Result<CodexHead | null, FsError>>;
+}
+
+interface ClaudeLead {
+  // As the name has it, for the short ID.
+  readonly uuid: string;
+  readonly path: string;
+}
+
+interface CodexFile {
+  readonly uuid: string;
+  readonly path: string;
+  // The day of the name, in days since 1970.
+  readonly day: number | null;
+  // Compressed or archived: this version does not read it.
+  readonly packed: boolean;
+}
+
+interface Root {
+  readonly path: string;
+  // A flag or a variable gave it.
+  readonly set: boolean;
+}
+
+export interface Index {
+  readonly leads: readonly ClaudeLead[];
+  // Keyed by the thread ID in lower case.
+  readonly threads: ReadonlyMap<string, readonly CodexFile[]>;
+  readonly claude: Faults;
+  readonly codex: Faults;
+  // A root that is not an absolute path to a folder.
+  readonly unusable: Readonly<Record<CostAgent, boolean>>;
+}
+
+interface Files {
+  readonly files: readonly SessionLog[];
+  readonly faults: Faults;
+  readonly compressed: number;
+  // The thread above a child, as the names have it.
+  readonly main: string | null;
+}
+
+type Clock = Finder["clock"];
+
+// One deadline for the whole walk of one agent.
+function clockOf({ deps, limits }: Walk): Clock {
+  return { nowMs: deps.nowMs, deadlineMs: deps.nowMs() + limits.walkMs };
+}
+
+// One step of a walk, on a finder with its own counters.
+function probe<T>(walk: Walk, clock: Clock, faults: Faults, maxEntries: number, run: (finder: Finder) => T): T {
+  const finder = makeFinder(0, maxEntries, walk.limits.names, clock, false, walk.deps.uid);
+  const value = run(finder);
+  faults.refused += finder.skippedLinks + (finder.cappedFolders === 0 && finder.unavailable.size > 0 ? 1 : 0);
+  faults.cut ||= finder.cappedFolders > 0 || finder.halted.size > 0;
+  return value;
+}
+
+export type Stat = Pick<SessionLog, "size" | "mtimeMs" | "dev" | "ino">;
+
+// Null: gone, a folder, or refused. A link or an entry that cannot be checked is refused.
+export function statLog(path: string, faults: Faults): Stat | null {
+  const info = lstatEntry(path);
+  if (!info.ok) {
+    if (info.error.code !== "not_found") faults.refused += 1;
+    return null;
+  }
+  if (info.value.isDirectory()) return null;
+  if (!info.value.isFile()) {
+    faults.refused += 1;
+    return null;
+  }
+  const { size, mtimeMs, dev, ino } = info.value;
+  return { size, mtimeMs, dev, ino };
+}
+
+function logOf(
+  path: string, uuid: string, stat: Stat, role: SessionLog["role"], head: CodexHead | null = null,
+  kind: SessionLog["kind"] = "log",
+): SessionLog {
+  return { path, uuid: uuid.toLowerCase(), role, kind, head, ...stat };
+}
+
+function walkClaude(walk: Walk, real: string, faults: Faults): ClaudeLead[] {
+  const clock = clockOf(walk);
+  const projects = probe(walk, clock, faults, walk.limits.projects, (finder) => listFolder(finder, "claude", real));
+  const leads: ClaudeLead[] = [];
+  for (const project of [...projects].sort()) {
+    if (clock.nowMs() >= clock.deadlineMs) {
+      faults.cut = true;
+      break;
+    }
+    const path = join(real, project);
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
+      if (!enterFolder(finder, "claude", real, path)) return;
+      for (const name of listFolder(finder, "claude", path)) {
+        const uuid = name.endsWith(JSONL) ? uuidOfName("claude", name.slice(0, -JSONL.length)) : null;
+        if (uuid !== null) leads.push({ uuid, path: join(path, name) });
+      }
+    });
+  }
+  return leads;
+}
+
+function dayOf(name: string): number | null {
+  const match = ROLLOUT_DAY.exec(name);
+  return match === null ? null : Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / DAY_MS;
+}
+
+// The day folders, newest first, so that a cut walk misses only the oldest.
+function walkCodex(walk: Walk, root: Root, archive: string | null, faults: Faults): Map<string, CodexFile[]> {
+  const threads = new Map<string, CodexFile[]>();
+  const clock = clockOf(walk);
+  let names = 0;
+  const take = (folder: string, listed: readonly string[], archived: boolean): void => {
+    for (const name of [...listed].sort().reverse()) {
+      const match = ROLLOUT.exec(name);
+      const uuid = match === null ? null : uuidOfName("codex", match[1] ?? "");
+      if (match === null || uuid === null) continue;
+      if (names >= walk.limits.codexNames) {
+        faults.cut = true;
+        return;
+      }
+      names += 1;
+      const key = uuid.toLowerCase();
+      const files = threads.get(key) ?? [];
+      files.push({ uuid, path: join(folder, name), day: dayOf(name), packed: archived || match[2] !== undefined });
+      threads.set(key, files);
+    }
+  };
+  const { real } = openRoot(root.path);
+  if (real !== null) {
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
+      let folders = [real];
+      for (const pattern of DAY_FOLDERS) {
+        folders = folders.flatMap((folder) => listFolder(finder, "codex", folder)
+          .filter((name) => pattern.test(name)).sort().reverse()
+          .map((name) => join(folder, name))
+          .filter((path) => enterFolder(finder, "codex", real, path)));
+      }
+      for (const folder of folders) take(folder, listFolder(finder, "codex", folder), false);
+    });
+  }
+  if (archive === null) return threads;
+  const archived = openRoot(archive);
+  if (archived.state === "unsafe") faults.refused += 1;
+  const folder = archived.real;
+  if (folder !== null) probe(walk, clock, faults, walk.limits.names, (finder) => take(folder, listFolder(finder, "codex", folder), true));
+  return threads;
+}
+
+// The order is flag, variable, home. A bad value is used as it is: it never falls back.
+function rootOf(flag: string | null, variable: string | undefined, below: string, home: string): Root {
+  if (flag !== null) return { path: flag, set: true };
+  if (variable !== undefined && variable !== "") return { path: join(variable, below), set: true };
+  return { path: home, set: false };
+}
+
+export function rootsOf(
+  input: Pick<SearchInput, "env" | "homeDir" | "claudeRoot" | "codexRoot">,
+): { readonly claude: Root; readonly codex: Root } {
+  const { env, homeDir } = input;
+  return {
+    claude: rootOf(input.claudeRoot, env["CLAUDE_CONFIG_DIR"], "projects", join(homeDir, ".claude", "projects")),
+    codex: rootOf(input.codexRoot, env["CODEX_HOME"], "sessions", join(homeDir, ".codex", "sessions")),
+  };
+}
+
+export function indexOf(walk: Walk, input: SearchInput): Index {
+  const roots = rootsOf(input);
+  const claude: Faults = { refused: 0, cut: false };
+  const codex: Faults = { refused: 0, cut: false };
+  const claudeRoot = openRoot(roots.claude.path);
+  const codexState = openRoot(roots.codex.path).state;
+  // The archive is beside the session folder. A flag names one folder only.
+  const archive = input.codexRoot === null && codexState !== "unsafe"
+    ? join(dirname(resolve(roots.codex.path)), "archived_sessions") : null;
+  return {
+    leads: claudeRoot.real === null ? [] : walkClaude(walk, claudeRoot.real, claude),
+    threads: codexState === "unsafe" ? new Map() : walkCodex(walk, roots.codex, archive, codex),
+    claude,
+    codex,
+    unusable: { claude: claudeRoot.state === "unsafe", codex: codexState === "unsafe" },
+  };
+}
+
+export function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
+  const faults: Faults = { refused: 0, cut: false };
+  const main: SessionLog[] = [];
+  const compacts: SessionLog[] = [];
+  const clock = clockOf(walk);
+  const subagents: SessionLog[] = [];
+  for (const lead of leads) {
+    const stat = statLog(lead.path, faults);
+    if (stat !== null) main.push(logOf(lead.path, lead.uuid, stat, "lead"));
+    // The folder of the session is beside its lead file, with the listed name.
+    const session = lead.path.slice(0, -JSONL.length);
+    const root = dirname(dirname(lead.path));
+    probe(walk, clock, faults, walk.limits.names, (finder) => {
+      const folder = join(session, SUBAGENTS_FOLDER);
+      if (!enterFolder(finder, "claude", root, session) || !enterFolder(finder, "claude", root, folder)) return;
+      for (const name of [...listFolder(finder, "claude", folder)].sort()) {
+        if (!name.endsWith(JSONL)) continue;
+        if (subagents.length >= walk.limits.subagentFiles) {
+          faults.cut = true;
+          break;
+        }
+        const path = join(folder, name);
+        const found = statLog(path, faults);
+        if (found !== null) subagents.push(logOf(path, lead.uuid, found, "subagent"));
+      }
+      const calls = join(folder, CLAUDE_CALLS_FOLDER);
+      if (!enterFolder(finder, "claude", root, calls)) return;
+      const path = join(calls, CLAUDE_CALLS_FILE);
+      const found = statLog(path, faults);
+      if (found !== null) compacts.push(logOf(path, lead.uuid, found, "lead", null, "compact_requests"));
+    });
+  }
+  return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0, main: null };
+}
+
+export function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
+  const known = walk.heads.get(path) ?? readCodexHead(path, stat, walk.deps);
+  walk.heads.set(path, known);
+  return known;
+}
+
+interface Child {
+  readonly file: CodexFile;
+  readonly stat: Stat;
+  readonly head: CodexHead | null;
+}
+
+// A child names the root as its session, or a known member of the tree as its parent.
+function membersOf(root: string, children: readonly Child[]): ReadonlySet<string> {
+  const members = new Set([root]);
+  // Each pass adds a member or ends the loop.
+  for (let grown = true; grown; ) {
+    grown = false;
+    for (const { file, head } of children) {
+      const uuid = file.uuid.toLowerCase();
+      const parent = head?.parentThreadId?.toLowerCase();
+      if (members.has(uuid) || (head?.sessionId?.toLowerCase() !== root && (parent === undefined || !members.has(parent)))) continue;
+      members.add(uuid);
+      grown = true;
+    }
+  }
+  return members;
+}
+
+function codexChildren(walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults): Omit<Files, "main"> {
+  const children: Child[] = [];
+  const deadline = walk.deps.nowMs() + walk.limits.childMs;
+  let examined = 0;
+  let compressed = 0;
+  for (const [uuid, files] of index.threads) {
+    if (uuid === root) continue;
+    for (const file of files) {
+      // A child cannot start before its root. One day of slack covers local time.
+      if (firstDay !== null && file.day !== null && file.day < firstDay - 1) continue;
+      if (file.packed) {
+        compressed += 1;
+        continue;
+      }
+      if (faults.cut || examined >= walk.limits.childFiles || walk.deps.nowMs() >= deadline) {
+        faults.cut = true;
+        continue;
+      }
+      examined += 1;
+      const stat = statLog(file.path, faults);
+      if (stat === null) continue;
+      const head = headOf(walk, file.path, stat);
+      children.push({ file, stat, head: head.ok ? head.value : null });
+    }
+  }
+  const members = membersOf(root, children);
+  const files: SessionLog[] = [];
+  for (const { file, stat, head } of children) {
+    if (members.has(file.uuid.toLowerCase())) files.push(logOf(file.path, file.uuid, stat, "subagent", head));
+    // A file with no readable first row could be a child.
+    else if (head === null) faults.refused += 1;
+  }
+  return { files, faults, compressed };
+}
+
+// The thread that the first row of a file puts above its own thread, or null.
+function parentOf(uuid: string, head: CodexHead | null): string | null {
+  return [head?.sessionId, head?.parentThreadId].find((id) => typeof id === "string" && id.toLowerCase() !== uuid) ?? null;
+}
+
+// The first readable first row of a thread.
+function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
+  for (const file of index.threads.get(thread) ?? []) {
+    const stat = file.packed ? null : statLog(file.path, { refused: 0, cut: false });
+    const head = stat === null ? null : headOf(walk, file.path, stat);
+    if (head?.ok === true && head.value !== null) return head.value;
+  }
+  return null;
+}
+
+// The main thread of a child, as high as the first rows name it. Null for a main thread.
+export function mainOf(walk: Walk, index: Index, thread: string): string | null {
+  const seen = new Set([thread]);
+  let main: string | null = null;
+  let current = thread;
+  for (let step = 0; step < CHAIN_STEPS; step += 1) {
+    const above = parentOf(current, threadHead(walk, index, current));
+    if (above === null || seen.has(above.toLowerCase())) break;
+    main = above;
+    current = above.toLowerCase();
+    seen.add(current);
+  }
+  // As the file name has it, when the log is there: the short ID uses that form.
+  return main === null ? null : index.threads.get(current)?.[0]?.uuid ?? main;
+}
+
+function codexFiles(walk: Walk, index: Index, thread: string): Files {
+  const faults: Faults = { refused: 0, cut: false };
+  const own = index.threads.get(thread) ?? [];
+  const main: SessionLog[] = [];
+  let compressed = 0;
+  for (const file of own) {
+    if (file.packed) {
+      compressed += 1;
+      continue;
+    }
+    const stat = statLog(file.path, faults);
+    if (stat === null) continue;
+    const head = headOf(walk, file.path, stat);
+    main.push(logOf(file.path, file.uuid, stat, "lead", head.ok ? head.value : null));
+  }
+  if (main.length === 0) return { files: [], faults, compressed, main: null };
+  // A child shows only its own thread.
+  const above = mainOf(walk, index, thread);
+  if (above !== null) return { files: main, faults, compressed, main: above };
+  const days = own.map((file) => file.day);
+  const firstDay = days.every((day) => day !== null) ? Math.min(...days) : null;
+  const children = codexChildren(walk, index, thread, firstDay, faults);
+  return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed, main: null };
+}
+
+function reasonsOf(faults: Faults, compressed: number, archiveNotSearched: boolean): CostReason[] {
+  const reasons: CostReason[] = [];
+  if (faults.refused > 0) reasons.push({ code: "unreadable_file", count: faults.refused });
+  if (faults.cut || archiveNotSearched) reasons.push({ code: "search_limit", count: null });
+  if (compressed > 0) reasons.push({ code: "compressed_log", count: compressed });
+  return reasons;
+}
+
+// A log that the head reader refuses cannot be counted either.
+function claudeFolder(walk: Walk, lead: readonly SessionLog[]): Result<string | null, "unreadable"> {
+  let readable = false;
+  for (const file of lead) {
+    const head = readClaudeHead(file.path, file, walk.deps);
+    if (!head.ok) continue;
+    if (head.value.folder !== null) return ok(head.value.folder);
+    readable = true;
+  }
+  return readable ? ok(null) : err("unreadable");
+}
+
+export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<SessionFiles, Unreadable> {
+  const { agent, uuid } = match;
+  const key = uuid.toLowerCase();
+  const { files, faults, compressed, main } = agent === "claude"
+    ? claudeFiles(walk, index.leads.filter((lead) => lead.uuid.toLowerCase() === key))
+    : codexFiles(walk, index, key);
+  const lead = files.filter((file) => file.role === "lead" && file.kind === "log");
+  let folder: string | null = null;
+  if (agent === "claude") {
+    const label = claudeFolder(walk, lead);
+    if (!label.ok) return err({ compressed: false });
+    folder = label.value;
+  } else {
+    if (!lead.some((file) => walk.heads.get(file.path)?.ok === true)) {
+      return err({ compressed: lead.length === 0 && compressed > 0 });
+    }
+    folder = lead.find((file) => file.head !== null)?.head?.folder ?? null;
+  }
+  const archiveNotSearched = agent === "codex" && input.codexRoot !== null;
+  // A cut walk of its own agent can have missed files of this session. A refused entry gives a sign for Codex only:
+  // for Claude Code it is most often the project folder of other work.
+  const all: Faults = {
+    refused: faults.refused + (agent === "codex" ? index.codex.refused : 0),
+    cut: faults.cut || index[agent].cut,
+  };
+  return ok({
+    agent,
+    id: shortIdOf(agent, uuid),
+    folder,
+    root: main === null ? null : shortIdOf(agent, main),
+    files,
+    reasons: reasonsOf(all, compressed, archiveNotSearched),
+    archiveNotSearched,
+    searchCut: all.cut,
+  });
+}

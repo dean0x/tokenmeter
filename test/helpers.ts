@@ -59,14 +59,14 @@ export function installSuiteGuard(): (expected: number, probe: () => Promise<unk
 
 // Run the CLI directly. Do not pass the preload through NODE_OPTIONS.
 export function runGuardedBin(
-  args: readonly string[], env: NodeJS.ProcessEnv, input = "", preloads: readonly string[] = [],
+  args: readonly string[], env: NodeJS.ProcessEnv, input = "", preloads: readonly string[] = [], cwd?: string,
 ) {
   assertChildEnv(env);
   assert.notEqual(args[0], "hud", "Use an injected HUD launcher instead of a guarded bin child");
   const bin = join(REPO_ROOT, "bin", "tokenmeter.js");
   return spawnSync(process.execPath, guardedNodeArgs([...preloads, bin, ...args]), {
     env: { ...env, NODE_OPTIONS: "", TOKENMETER_TEST_NET_GUARD: "1" },
-    input, encoding: "utf8", timeout: 8_000, maxBuffer: 4 * 1024 * 1024,
+    input, cwd, encoding: "utf8", timeout: 8_000, maxBuffer: 4 * 1024 * 1024,
   });
 }
 

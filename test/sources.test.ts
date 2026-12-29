@@ -1,8 +1,8 @@
 import "./isolate.ts";
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Result,
@@ -11,6 +11,7 @@ import {
   rawTokens,
   routeOfClaudeKey,
 } from "../src/core.ts";
+import { defaultDeps } from "../src/fsafe.ts";
 import { type Row, type RowScan, readRows } from "../src/lines.ts";
 import {
   CODEX_INITIAL_STATE,
@@ -25,7 +26,7 @@ import {
   stepCodexRow,
 } from "../src/sources.ts";
 import * as sources from "../src/sources.ts";
-import { installSuiteGuard } from "./helpers.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -1298,4 +1299,175 @@ test("claude calls: an answer that can not be counted safely gives a reason", ()
   // A relay writes its own record of the reply, so another model must not count here.
   assert.deepEqual(parseCalls(sentRow("s", "gpt-9-test"), cameRow("s")), { ok: false, error: "bad_model" });
   assert.deepEqual(parseCalls(sentRow("s"), cameRow("s", { usage: { ...COMPACT_USAGE, output_tokens: -1 } })), { ok: false, error: "bad_token" });
+});
+
+// ---------------------------------------------------------------------------
+// Readers for the cost of one session
+// ---------------------------------------------------------------------------
+
+test("folder label: only the last part stays, and each unsafe character becomes a question mark", () => {
+  for (const [cwd, label] of [
+    ["/work/alpha", "alpha"],
+    ["/work/my_app-2.1", "my_app-2.1"],
+    ["C:\\work\\beta", "beta"],
+    ["C:\\work/mixed\\gamma", "gamma"],
+    ["/work/alpha/", "alpha"],
+    ["plain", "plain"],
+    ["/work/a\u001b[31mb", "a??31mb"],
+    ["/work/two\nlines", "two?lines"],
+    ["/work/x\u009by", "x?y"],
+    ["/work/x\u202Ey", "x?y"],
+    ["/work/caf\u00e9 bar", "caf??bar"],
+    // A surrogate pair is one character, and so is a half of a pair.
+    ["/work/a\u{1F600}b", "a?b"],
+    ["/work/a\ud800b", "a?b"],
+    [`/work/${"n".repeat(300)}`, "n".repeat(64)],
+    [`/work/${"\u{1F600}".repeat(100)}`, "?".repeat(64)],
+  ] as const) {
+    assert.equal(sources.folderLabel(cwd), label, JSON.stringify(cwd));
+  }
+  for (const cwd of ["", "/", "\\\\", undefined, null, 7, ["/work/alpha"], { cwd: "/work/alpha" }]) {
+    assert.equal(sources.folderLabel(cwd), null, JSON.stringify(cwd));
+  }
+});
+
+const sideRow = (extra: Row = {}, message: Row = {}): Row => ({ type: "assistant", message, ...extra });
+const NO_SIDE = { forkedFrom: null, requestSession: null, fast: false, usGeo: false, webCallIds: [], webCallUnread: false };
+const toolUse = (name: unknown, id: unknown, extra: Row = {}): Row => ({ type: "tool_use", name, id, ...extra });
+
+test("claude side: a row gives its fork source, request session, fast speed, US geo and web tool call IDs", () => {
+  const content = [
+    { type: "text", text: CANARY }, toolUse("WebSearch", "toolu_1"), toolUse("Bash", "toolu_2"), toolUse("WebFetch", "toolu_3"),
+  ];
+  const row = sideRow({ forkedFrom: { sessionId: "session-a", messageUuid: CANARY }, requestSessionId: "session-b" },
+    { content, usage: { speed: "fast", inference_geo: "us" } });
+  assert.deepEqual(sources.readClaudeSide(row),
+    { forkedFrom: "session-a", requestSession: "session-b", fast: true, usGeo: true, webCallIds: ["toolu_1", "toolu_3"], webCallUnread: false });
+  assert.deepEqual(sources.readClaudeSide(sideRow({}, { content: [], usage: { speed: "standard", inference_geo: "global" } })), NO_SIDE);
+});
+
+test("claude side: the reader never reads the input of a tool call", () => {
+  const block = toolUse("WebFetch", "toolu_1");
+  Object.defineProperty(block, "input", { get: () => assert.fail("the input was read"), enumerable: true });
+  assert.deepEqual(sources.readClaudeSide(sideRow({}, { content: [block] })), { ...NO_SIDE, webCallIds: ["toolu_1"] });
+});
+
+test("claude side: a field of the wrong type is absent", () => {
+  for (const row of [
+    {}, sideRow({ forkedFrom: "session-a" }), sideRow({ forkedFrom: { sessionId: 7 } }), sideRow({ forkedFrom: ["session-a"] }),
+    sideRow({ forkedFrom: { sessionId: "has space" } }), sideRow({ requestSessionId: 7 }), sideRow({ requestSessionId: "has space" }), { message: "text" }, { message: [] },
+    sideRow({}, { usage: "fast" }), sideRow({}, { usage: { speed: ["fast"], inference_geo: { us: true } } }),
+    sideRow({}, { usage: { speed: "FAST", inference_geo: "US" } }), sideRow({}, { content: "WebSearch" }),
+    sideRow({}, { content: [null, 7, "WebSearch", ["WebSearch"], toolUse(["WebSearch"], "toolu_1"), { type: "text", name: "WebSearch", id: "toolu_1" }] }),
+  ] as const) {
+    assert.deepEqual(sources.readClaudeSide(row), NO_SIDE, JSON.stringify(row));
+  }
+});
+
+test("claude side: a web tool call with no usable ID is marked, because it can not be counted", () => {
+  for (const id of [undefined, 7, "has space", "n".repeat(129)]) {
+    assert.deepEqual(sources.readClaudeSide(sideRow({}, { content: [toolUse("WebSearch", id)] })), { ...NO_SIDE, webCallUnread: true });
+  }
+});
+
+test("codex: a usage record gives the thread that made it, or null", () => {
+  assert.equal(sources.readCodexThreadId({ payload: { thread_id: "thread-a" } }), "thread-a");
+  for (const row of [{}, { payload: "thread-a" }, { payload: {} }, { payload: { thread_id: 7 } }, { payload: { thread_id: "has space" } }]) {
+    assert.equal(sources.readCodexThreadId(row), null, JSON.stringify(row));
+  }
+});
+
+test("codex: applied thread settings give the Priority or Flex tier, and nothing else does", () => {
+  const settings = (tier: unknown, type = "thread_settings_applied", rowType = "event_msg"): Row =>
+    ({ type: rowType, payload: { type, thread_settings: { model: "gpt-6.1-sol", service_tier: tier } } });
+  assert.equal(sources.readCodexTier(settings("priority")), "priority");
+  assert.equal(sources.readCodexTier(settings("flex")), "flex");
+  for (const row of [
+    settings("default"), settings(undefined), settings(["priority"]), settings("priority", "user_message"),
+    settings("priority", "thread_settings_applied", "response_item"), {}, { type: "event_msg", payload: null },
+    { type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: "priority" } },
+  ]) {
+    assert.equal(sources.readCodexTier(row), null, JSON.stringify(row));
+  }
+});
+
+const HEAD_BYTES = 64 * 1024;
+const headDeps = { ...defaultDeps(), nowMs: () => NOW };
+
+function logFile(t: TestContext, rows: readonly unknown[], name = "log.jsonl") {
+  const box = makeSandbox(t);
+  const path = box.path(name);
+  writeFileSync(path, rows.map((row) => (typeof row === "string" ? row : JSON.stringify(row)) + "\n").join(""));
+  const { dev, ino } = lstatSync(path);
+  return { path, identity: { dev, ino }, box };
+}
+
+const filler = (bytes: number) => ({ type: "user", text: "x".repeat(bytes) });
+
+test("claude head: the first folder and the first valid time may come from different rows", (t) => {
+  const { path, identity } = logFile(t, [
+    "not json", { type: "summary", cwd: 7, timestamp: "never" }, { cwd: "", timestamp: AT_ISO },
+    { cwd: "/work/al pha" }, { cwd: "/work/beta", timestamp: "2026-11-03T09:00:00.000Z" },
+  ]);
+  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: "/work/al pha", folder: "al?pha", at: AT_MS, cut: false });
+});
+
+test("claude head: a folder after the first 64 KiB is not usable, and the head says that the limit cut it", (t) => {
+  const { path, identity } = logFile(t, [{ timestamp: AT_ISO }, filler(HEAD_BYTES), { cwd: "/work/late" }]);
+  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: null, folder: null, at: AT_MS, cut: true });
+  // A small log with no folder was read whole.
+  const small = logFile(t, [{ timestamp: AT_ISO }]);
+  assert.equal(must(sources.readClaudeHead(small.path, small.identity, headDeps)).cut, false);
+});
+
+test("head readers refuse a replaced file and a link", (t) => {
+  const { path, identity, box } = logFile(t, [{ type: "session_meta", cwd: "/work/alpha", payload: {} }]);
+  const link = box.path("link.jsonl");
+  symlinkSync(path, link);
+  for (const read of [sources.readClaudeHead, sources.readCodexHead]) {
+    assert.equal(read(path, { dev: identity.dev, ino: identity.ino + 1 }, headDeps).ok, false);
+    assert.equal(read(link, identity, headDeps).ok, false);
+  }
+});
+
+const headRow = (payload: Row, extra: Row = {}): Row => ({ type: "session_meta", timestamp: AT_ISO, payload, ...extra });
+
+test("codex head: the first row gives the IDs, the version, the folder and the time", (t) => {
+  const { path, identity } = logFile(t, [
+    headRow({
+      id: "thread-child", session_id: "thread-root", parent_thread_id: "thread-parent", forked_from_id: "thread-old",
+      cli_version: "0.153.0-alpha.1", cwd: "/work/alpha", base_instructions: CANARY,
+    }),
+    // A copy of the parent history holds the session_meta of the parent.
+    headRow({ id: "thread-parent", session_id: "thread-root", cli_version: "0.999.0", cwd: "/work/other" }),
+  ]);
+  assert.deepEqual(must(sources.readCodexHead(path, identity, headDeps)), {
+    id: "thread-child", sessionId: "thread-root", parentThreadId: "thread-parent", forkedFromId: "thread-old",
+    cliVersion: "0.153.0-alpha.1", cwd: "/work/alpha", folder: "alpha", at: AT_MS,
+  });
+});
+
+test("codex head: a field of the wrong type is absent", (t) => {
+  const { path, identity } = logFile(t, [
+    headRow({ id: 7, session_id: ["a"], parent_thread_id: {}, forked_from_id: "has space", cli_version: 1, cwd: false }, { timestamp: 5 }),
+  ]);
+  assert.deepEqual(must(sources.readCodexHead(path, identity, headDeps)), {
+    id: null, sessionId: null, parentThreadId: null, forkedFromId: null, cliVersion: null, cwd: null, folder: null, at: null,
+  });
+});
+
+test("codex head: a first row that is not a readable session_meta gives no head", (t) => {
+  const meta = headRow({ id: "thread-a" });
+  const long = "x".repeat(HEAD_BYTES);
+  for (const rows of [
+    [], ["not json", meta], [{ type: "turn_context", payload: {} }, meta], [{ type: "session_meta", payload: "text" }, meta],
+    [{ type: "turn_context", payload: {} }, filler(HEAD_BYTES)],
+  ]) {
+    const { path, identity } = logFile(t, rows);
+    assert.equal(must(sources.readCodexHead(path, identity, headDeps)), null);
+    assert.equal(must(sources.isCodexHeadCut(path, identity, headDeps)), false);
+  }
+  const { path, identity } = logFile(t, [headRow({ id: "thread-a", base_instructions: long }), meta]);
+  assert.equal(must(sources.readCodexHead(path, identity, headDeps)), null);
+  assert.equal(must(sources.isCodexHeadCut(path, identity, headDeps)), true);
 });

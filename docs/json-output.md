@@ -96,10 +96,17 @@ tokenmeter status
 tokenmeter usage
 tokenmeter tasks sync < tasks.json
 tokenmeter estimate < items.json
+tokenmeter cost --format json
 ```
 
 `status` answers from the last result in well under 3 seconds. It never reads the logs.
 Check `ok` and `schema` before you use `data`.
+A failure of [the cost of one session](#the-cost-of-one-session) has one of these codes in `error.code`, or `usage_error` or `internal_error`:
+`session_not_found`, `session_ambiguous`, `search_incomplete`, `log_root_unusable`, `session_unreadable` and `agent_not_supported`.
+The exit code is 2 for `usage_error` and 1 for every other code.
+`session_ambiguous`, `search_incomplete`, and `session_not_found` for the current folder also have `error.sessions`.
+It is a list of at most 10 of `{id, agent, folder, last_write_at}`. `folder` and `last_write_at` can be `null`.
+[Errors and empty states](commands.md#errors-and-empty-states) tells what each code means.
 The names of the fields are in snake_case. Times are in milliseconds since 1970.
 
 Match subscriptions by `id`, not by `label`.
@@ -355,6 +362,94 @@ Each list loses its oldest rows first.
 Each count is 0 when the budget leaves out no rows. Rows outside the fixed count caps do not count.
 In the largest cases, the 950 KiB limit can also omit old weeks. `periods.cut.weeks` counts those rows.
 A week or month row omits extra family names after the first 16. `periods.cut` does not count those names.
+
+## The cost of one session
+
+`tokenmeter cost [<session>] --format json` and `tokenmeter usage <session> --format json` give this `data`.
+See [the command](commands.md#the-cost-of-one-session) and [its limits](limits.md#the-cost-of-one-session).
+
+A group has these fields:
+
+- `requests`: the number of requests, as an integer.
+- `tokens`: the integers `input`, `cache_write_5m`, `cache_write_1h`, `cache_read` and `output`.
+- `cost_usd`: dollars with at most 6 decimals, or `null` if the cost is not known. A cost that is not known is never 0.
+- `unpriced`: the number of requests with no list price.
+
+`data` has the group fields for the total of the session, and these fields:
+
+| Field of `data` | Value |
+|---|---|
+| `session.id`, `session.agent` | A 12-character hexadecimal ID. `claude` or `codex`. |
+| `session.folder` | The last part of the folder name, or `null`. |
+| `session.root` | For a Codex subagent, the short ID of its main session. Otherwise `null`. |
+| `session.started_at`, `session.last_reply_at` | The start and the last counted request, or `null`. |
+| `session.selected_by` | `argument`, `environment` or `folder`. |
+| `partial` | `true` if a part of the use is missing. |
+| `can_be_too_high` | `true` if the number can be too high. |
+| `reasons` | A list of `{code, count}`. `count` is an integer, or `null` if there is no number. |
+| `basis` | `logged_requests`. |
+| `claude_code_total_higher_pct` | `{usual, worst}` for Claude Code, or `null` for Codex. |
+| `models` | A list of `{model}` with the group fields, highest cost first. It names at most 16 models. One more row, `other models`, has the rest. |
+| `lead` | The group of the main session, with `compact`. `compact` is the group of its compacts, or `null`. |
+| `subagents` | The group of the subagents, with their `count`. |
+| `copied_replies` | The number of replies copied from another session. They do not count. |
+| `other_session` | `{id, agent, last_write_at}` of another session of the folder, or `null`. |
+| `week_shares` | A list of `{agent, pct, reason}`, one for each subscription with use. `pct` or `reason` is `null`. |
+| `prices` | `{rule, read_on, unit}`: the price rule, the date of the prices and `USD`. |
+
+`week_shares[].reason` is `not_collected`, `not_ready`, `other_log_folder` or `data_unreadable`.
+`not_ready` means that there is not enough data yet. `other_log_folder` means that the log folder is not the default one.
+
+`reasons` has these codes, in this order. The codes `other_session_rows` and `lower_price` set `can_be_too_high`.
+All other codes set `partial`.
+
+| Code | Meaning |
+|---|---|
+| `web_calls` | `WebSearch` and `WebFetch` calls of Claude Code. The log has no token count for them. |
+| `compact_without_usage` | Compact requests with no token count. |
+| `unknown_price` | Requests with no list price. |
+| `extra_price` | Requests in fast mode or with US residency (Claude Code), or in the Priority tier (Codex). |
+| `relayed_replies` | Cursor or Devin replies through Subswitch. They do not count. |
+| `bad_rows` | Log rows that could not be used, for example damaged rows or rows above 1 MiB. |
+| `unreadable_file` | Log files or folders that could not be read, for example a link or a file of another user. |
+| `search_limit` | Not all folders were searched. With `--codex-root`, each Codex answer has this code. |
+| `read_limit` | A byte, time or reply limit stopped the count. |
+| `compressed_log` | Compressed or archived logs that could not be read. |
+| `old_log_format` | An old Codex log that does not show the compacts. |
+| `other_session_rows` | An old Codex log that can include use of the session that it came from. |
+| `lower_price` | Requests in the Flex tier. |
+
+An example, formatted on more than one line:
+
+```json
+{"schema":"tokenmeter.v1","ok":true,"data":{
+  "session":{"id":"5f2c9a7d01be","agent":"claude","folder":"webapp","root":null,
+    "started_at":1798535520000,"last_reply_at":1798544820000,"selected_by":"environment"},
+  "requests":236,
+  "tokens":{"input":110000,"cache_write_5m":800000,"cache_write_1h":500000,"cache_read":30000000,"output":120000},
+  "cost_usd":13.2,"unpriced":0,"partial":true,"can_be_too_high":false,
+  "reasons":[{"code":"web_calls","count":2}],"basis":"logged_requests",
+  "claude_code_total_higher_pct":{"usual":4,"worst":68},
+  "models":[
+    {"model":"claude-opus-5-6","requests":96,
+      "tokens":{"input":50000,"cache_write_5m":0,"cache_write_1h":500000,"cache_read":20300000,"output":65000},
+      "cost_usd":9.56,"unpriced":0},
+    {"model":"claude-sonnet-5-6","requests":140,
+      "tokens":{"input":60000,"cache_write_5m":800000,"cache_write_1h":0,"cache_read":9700000,"output":55000},
+      "cost_usd":3.64,"unpriced":0}],
+  "lead":{"requests":96,
+    "tokens":{"input":50000,"cache_write_5m":0,"cache_write_1h":500000,"cache_read":20300000,"output":65000},
+    "cost_usd":9.56,"unpriced":0,
+    "compact":{"requests":2,
+      "tokens":{"input":10000,"cache_write_5m":0,"cache_write_1h":0,"cache_read":300000,"output":5000},
+      "cost_usd":0.2,"unpriced":0}},
+  "subagents":{"count":3,"requests":140,
+    "tokens":{"input":60000,"cache_write_5m":800000,"cache_write_1h":0,"cache_read":9700000,"output":55000},
+    "cost_usd":3.64,"unpriced":0},
+  "copied_replies":0,"other_session":null,
+  "week_shares":[{"agent":"claude","pct":1.5,"reason":null}],
+  "prices":{"rule":1,"read_on":"2026-12-29","unit":"USD"}}}
+```
 
 ## Time
 

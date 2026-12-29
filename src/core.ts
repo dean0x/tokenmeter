@@ -34,6 +34,13 @@ export const ERROR_CODES = [
   "root_missing",
   "lock_held",
   "history_changed",
+  // The codes of cost and of usage with a session. No saved file holds one.
+  "session_not_found",
+  "session_ambiguous",
+  "search_incomplete",
+  "log_root_unusable",
+  "session_unreadable",
+  "agent_not_supported",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -43,7 +50,8 @@ export interface ErrorRecord {
   readonly hint: string;
 }
 
-// One fixed hint per code. A hint never holds input text.
+// One fixed hint per code. A hint never holds input text. cost has a more exact
+// hint for some cases of a code.
 const ERROR_HINTS: Readonly<Record<ErrorCode, string>> = {
   node_too_old: "Node 22.0 or newer is required.",
   usage_error: "The command or a flag is not valid.",
@@ -57,6 +65,13 @@ const ERROR_HINTS: Readonly<Record<ErrorCode, string>> = {
   root_missing: "The source folder does not exist yet.",
   lock_held: "Another tokenmeter process holds the lock. Nothing was changed.",
   history_changed: "A task history file changed during this collect. tokenmeter did not replace that file, and no task is lost. The next collect reads the new file.",
+  session_not_found: "No log of this session is in the log folders. The agent can have deleted it, or the ID is wrong.",
+  session_ambiguous: "Claude Code and Codex both give a session ID here, so tokenmeter chooses none. Give the ID of one session.",
+  search_incomplete: "tokenmeter could not search all logs, so it can not name the session. The session can still exist.",
+  log_root_unusable: "A log folder from a flag, CLAUDE_CONFIG_DIR or CODEX_HOME is not an absolute path to a folder. "
+    + "tokenmeter used no other folder.",
+  session_unreadable: "The log of this session exists, but tokenmeter could not read it or refused it as not safe.",
+  agent_not_supported: "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet.",
 };
 
 export function errorRecord(code: ErrorCode): ErrorRecord {

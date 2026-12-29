@@ -56,6 +56,8 @@ For the first version, check the provenance once (see "Verify"). If it is not th
 
 1. Compare the table in `src/prices.ts` with the [Claude pricing page](https://platform.claude.com/docs/en/about-claude/pricing) and the [Codex rate card](https://learn.chatgpt.com/docs/pricing).
    Set each `readOn` date to the date of its check. If the table changes, increase `PRICE_RULE` and update the price table test.
+   Compare the dollar prices of the same file with the Claude pricing page and the [OpenAI pricing page](https://developers.openai.com/api/docs/pricing). They include the long-prompt steps and `USD_ONLY_ROWS`.
+   Set `COST_PRICE_READ_ON` to the date of this check. If a dollar price or a step changes, increase `COST_PRICE_RULE` and update the dollar price test.
 2. Change the version in `package.json` and `package-lock.json` through a pull request to `main`.
    Add the version entry to `CHANGELOG.md` in the same pull request.
 3. Make a fresh clone of the repository. Use Node 22.18 or newer.

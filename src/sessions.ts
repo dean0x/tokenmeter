@@ -37,11 +37,12 @@ const PREFILTER = { claude: ['"usage"'], codex: ['"token_count"'], kimi: ['"usag
 const UUID_SHAPE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const UUID_PATTERNS = {
   claude: new RegExp(`^(${UUID_SHAPE})$`, "i"),
-  codex: new RegExp(`^rollout-.*?(${UUID_SHAPE})$`, "is"),
+  // A second file of one thread adds "_" and a rollout ID after the thread ID.
+  codex: new RegExp(`^rollout-.*?(${UUID_SHAPE})(?:_${UUID_SHAPE})?$`, "is"),
   kimi: new RegExp(`^session_(${UUID_SHAPE})$`),
 };
 
-type LogProvider = keyof typeof FINDERS;
+export type LogProvider = keyof typeof FINDERS;
 type SessionProvider = { [Id in RegistryId]: (typeof SESSION_SOURCES)[Id] extends "not_listed" ? never : Id }[RegistryId];
 type SessionState = (typeof SESSION_STATES)[number];
 type SessionReason = (typeof SESSION_REASONS)[number];
@@ -209,11 +210,20 @@ function recentUsage(file: SessionFile, read: ReturnType<typeof tailReader>): Re
   return ok({ usage: grown.value.usage, skippedLong: first.value.skippedLong || grown.value.skippedLong });
 }
 
+// The UUID in the name of a log, given without the file ending.
+export function uuidOfName(provider: LogProvider, stem: string): string | null {
+  return UUID_PATTERNS[provider].exec(stem)?.[1] ?? null;
+}
+
+export function shortIdOf(provider: LogProvider, uuid: string): string {
+  return createHash("sha256").update(`${provider}\0${uuid}`).digest("hex").slice(0, 12);
+}
+
 function sessionId(file: SessionFile): string | null {
   const provider = file.provider;
   const stem = provider === "kimi" ? basename(dirname(dirname(dirname(file.path)))) : basename(file.path, ".jsonl");
-  const uuid = UUID_PATTERNS[provider].exec(stem)?.[1];
-  return uuid === undefined ? null : createHash("sha256").update(`${provider}\0${uuid}`).digest("hex").slice(0, 12);
+  const uuid = uuidOfName(provider, stem);
+  return uuid === null ? null : shortIdOf(provider, uuid);
 }
 
 function sessionRow(file: SessionFile, result: Result<TailRead, ReadFailure>, now: number): SessionRow {

@@ -19,6 +19,7 @@
 //   --version     the package version, as plain text
 //
 // Help and version read no input and do not touch the data folder.
+// cost, and usage with a session, print text unless --format asks for JSON.
 // JSON output uses one envelope: {schema, ok, data} or
 // {schema, ok:false, error:{code, hint}}. The hints are fixed. Exit code: 0 for
 // ok, 2 for usage_error, 1 for any other error. Only a config write prints its
@@ -59,6 +60,11 @@ import {
   isFlagName,
   renderHelp,
 } from "./commands.ts";
+import { type SessionCost, countSessionCost } from "./cost.ts";
+import { type CostAgent, type SearchInput, rootsOf as logRootsOf } from "./cost-files.ts";
+import { type FindFailure, SEARCH_VARIABLES, findCostSession } from "./cost-session.ts";
+import { type CostError, type ShareReason, type WeekShare, costData, costError, costErrorText, costText } from "./cost-text.ts";
+import { pctOfWeek } from "./estimator.ts";
 import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, type ConfigKey, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
@@ -180,19 +186,29 @@ export interface CliIo {
   // The locale that sets the first day of the week when no flag does. Defaults to
   // the locale of the process.
   readonly locale?: string;
+  // The current folder, for cost with no session. It can throw: a shell can stand in a deleted folder.
+  readonly cwd?: () => string;
 }
 
 const EXIT_ERROR = 1;
 const EXIT_USAGE = 2;
 
+// Some failures of cost also list sessions, for the person to choose one.
+type Failure = ErrorRecord & Pick<CostError, "sessions">;
+
+const exitOf = (code: ErrorCode): number => code === "usage_error" ? EXIT_USAGE : EXIT_ERROR;
+
+function errorBody({ code, hint, sessions }: Failure): Failure {
+  return sessions === undefined ? { code, hint } : { code, hint, sessions };
+}
+
 // Write the JSON result and return its exit code.
-function emit(out: CliOutput, result: Result<unknown, ErrorRecord>): number {
+function emit(out: CliOutput, result: Result<unknown, Failure>): number {
   const body = result.ok
     ? { schema: SCHEMA_ID, ok: true, data: result.value }
-    : { schema: SCHEMA_ID, ok: false, error: { code: result.error.code, hint: result.error.hint } };
+    : { schema: SCHEMA_ID, ok: false, error: errorBody(result.error) };
   out.write(`${JSON.stringify(body)}\n`);
-  if (result.ok) return 0;
-  return result.error.code === "usage_error" ? EXIT_USAGE : EXIT_ERROR;
+  return result.ok ? 0 : exitOf(result.error.code);
 }
 
 function fail(code: ErrorCode): Result<never, ErrorRecord> {
@@ -239,11 +255,12 @@ interface SwitchUpdate {
 
 // The bin runs these commands without this module. Only their help comes from here.
 type BinCommand = "hud" | "refresh";
-type PlainCommand = Exclude<CommandName, "config" | "tasks sync-source" | BinCommand>;
+type PlainCommand = Exclude<CommandName, "config" | "cost" | "tasks sync-source" | BinCommand>;
 
 type Command =
   | { readonly command: "config"; readonly update: SwitchUpdate | null }
   | { readonly command: "tasks sync-source"; readonly source: string }
+  | { readonly command: "cost"; readonly session: string | null }
   | { readonly command: PlainCommand };
 type Request =
   | Command
@@ -253,7 +270,7 @@ type Parsed = Request & { readonly flags: ReadonlyMap<string, string> };
 
 // A command of two words, for example "tasks sync", is never one argument.
 function isPlainWord(word: string): word is PlainCommand {
-  return isCommandName(word) && !word.includes(" ") && word !== "hud" && word !== "refresh";
+  return isCommandName(word) && !word.includes(" ") && word !== "cost" && word !== "hud" && word !== "refresh";
 }
 
 function commandOf(words: readonly string[]): Command | null {
@@ -272,6 +289,8 @@ function commandOf(words: readonly string[]): Command | null {
     if (second === undefined) return { command: "tasks" };
     return second === "sync" ? { command: "tasks sync" } : null;
   }
+  // usage with a session is cost of that session, and takes the flags of cost.
+  if (first === "cost" || (first === "usage" && second !== undefined)) return { command: "cost", session: second ?? null };
   return second === undefined && isPlainWord(first) ? { command: first } : null;
 }
 
@@ -939,19 +958,108 @@ function configCommand(ctx: Ctx, update: SwitchUpdate | null): Result<unknown, E
 // Entry points
 // ---------------------------------------------------------------------------
 
-function formatOf(ctx: Ctx): Result<"json" | "table", ErrorRecord> {
-  const format = ctx.flags.get("--format") ?? "json";
-  return format === "json" || format === "table" ? ok(format) : fail("usage_error");
+// The first format of a command is its default.
+function formatOf<F extends string>(ctx: Ctx, formats: readonly [F, F]): Result<F, ErrorRecord> {
+  const flag = ctx.flags.get("--format") ?? formats[0];
+  const format = formats.find((name) => name === flag);
+  return format === undefined ? fail("usage_error") : ok(format);
 }
 
 function sessionsCommand(ctx: Ctx): number {
   const { stdout, deps } = ctx.io;
-  const format = formatOf(ctx);
+  const format = formatOf(ctx, ["json", "table"]);
   if (!format.ok) return emit(stdout, format);
   const result = readSessions(sessionRootsOf(ctx), deps);
   if (!result.ok || format.value === "json") return emit(stdout, result);
   stdout.write(`${renderSessions(result.value, result.value.at)}\n`);
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cost
+// ---------------------------------------------------------------------------
+
+type CostFormat = "text" | "json";
+
+// Null when it is not known.
+function currentFolder(io: CliIo): string | null {
+  try {
+    return io.cwd?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// The finder gets only the variables that it reads.
+function searchInputOf(ctx: Ctx, argument: string | null, cwd: string | null): SearchInput {
+  const { env, homeDir } = ctx.io;
+  return {
+    argument,
+    cwd,
+    homeDir,
+    env: Object.fromEntries(SEARCH_VARIABLES.map((name) => [name, env[name]])),
+    claudeRoot: ctx.flags.get("--claude-root") ?? null,
+    codexRoot: ctx.flags.get("--codex-root") ?? null,
+  };
+}
+
+// The calibration belongs to the use in the default log folder of the agent. For
+// logs of another folder it says nothing. The data folder is only read.
+function shareCalibrations(ctx: Ctx, agent: CostAgent): Result<ReturnType<typeof calibrationsOf>, ShareReason> {
+  const { homeDir } = ctx.io;
+  const searched = logRootsOf(searchInputOf(ctx, null, null))[agent].path;
+  const usual = logRootsOf({ env: {}, homeDir, claudeRoot: null, codexRoot: null })[agent].path;
+  if (resolve(searched) !== resolve(usual)) return err("other_log_folder");
+  const loaded = loadData(ctx);
+  if (!loaded.ok) return err(loaded.error.code === "not_collected" ? "not_collected" : "data_unreadable");
+  return ok(calibrationsOf(loaded.value.data));
+}
+
+// One share of the week for each subscription with use in the session.
+function weekSharesOf(ctx: Ctx, session: SessionCost): WeekShare[] {
+  if (session.weighted.length === 0) return [];
+  const calibrations = shareCalibrations(ctx, session.agent);
+  return session.weighted.map(({ agent, units }): WeekShare => {
+    if (!calibrations.ok) return { agent, pct: null, reason: calibrations.error };
+    const pct = pctOfWeek(calibrations.value[agent], units);
+    return pct === null ? { agent, pct, reason: "not_ready" } : { agent, pct, reason: null };
+  });
+}
+
+function costInternalError(out: CliOutput, format: CostFormat): number {
+  if (format === "json") return emit(out, fail("internal_error"));
+  out.write(`${errorRecord("internal_error").hint}\n`);
+  return EXIT_ERROR;
+}
+
+function costFailure(ctx: Ctx, format: CostFormat, failure: FindFailure): number {
+  const { stdout, deps } = ctx.io;
+  if (format === "json") return emit(stdout, err(costError(failure)));
+  const text = costErrorText(failure, deps.nowMs());
+  if (!text.ok) return costInternalError(stdout, format);
+  stdout.write(`${text.value}\n`);
+  return exitOf(failure.code);
+}
+
+// Reads logs and saved data. It writes no file and starts no process.
+async function costCommand(ctx: Ctx, argument: string | null): Promise<number> {
+  const { stdout, deps, zone } = ctx.io;
+  const format = formatOf(ctx, ["text", "json"]);
+  if (!format.ok) return emit(stdout, format);
+  try {
+    const found = findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps);
+    if (!found.ok) return costFailure(ctx, format.value, found.error);
+    const session = await countSessionCost(found.value, deps);
+    const shares = weekSharesOf(ctx, session);
+    if (format.value === "json") return emit(stdout, ok(costData(session, shares)));
+    const text = costText(session, shares, zone);
+    if (!text.ok) return costInternalError(stdout, format.value);
+    stdout.write(`${text.value}\n`);
+    return 0;
+  } catch {
+    // An unexpected failure also follows the format, with no message text.
+    return costInternalError(stdout, format.value);
+  }
 }
 
 function versionCommand(out: CliOutput): number {
@@ -995,6 +1103,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
     if (command === "config") return emit(io.stdout, configCommand({ io, flags }, parsed.value.update));
     if (command === "sessions") return sessionsCommand({ io, flags });
+    if (command === "cost") return await costCommand({ io, flags }, parsed.value.session);
     if (command === "tasks sync-source") return emit(io.stdout, await tasksSyncCommand({ io, flags }, parsed.value.source));
     return emit(io.stdout, await HANDLERS[command]({ io, flags }));
   } catch {
@@ -1013,6 +1122,7 @@ function processIo(): CliIo {
     deps: defaultDeps(),
     zone: localZone(),
     budget: DEFAULT_BUDGET,
+    cwd: () => process.cwd(),
   };
 }
 

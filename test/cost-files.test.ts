@@ -1,0 +1,657 @@
+import "./isolate.ts";
+
+import assert from "node:assert/strict";
+import { chmodSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { folderKey } from "../src/core.ts";
+import * as costFiles from "../src/cost-files.ts";
+import * as costSession from "../src/cost-session.ts";
+import { defaultDeps } from "../src/fsafe.ts";
+import { shortIdOf } from "../src/sessions.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+
+installSuiteGuard();
+
+const NOW = Date.UTC(2026, 10, 18, 12);
+const MINUTE = 60_000;
+const DEPS = { ...defaultDeps(), nowMs: () => NOW };
+const uuid = (n: number): string => `abcdef00-1111-4222-8333-${String(n).padStart(12, "0")}`;
+
+interface Rollout {
+  readonly day?: string;
+  readonly cwd?: string;
+  readonly session?: string;
+  readonly parent?: string;
+  // The second file of a thread has a rollout ID after the thread ID.
+  readonly second?: string;
+  readonly packed?: boolean;
+  readonly archived?: boolean;
+  readonly mtime?: number;
+  readonly text?: string;
+}
+
+interface Search {
+  readonly env?: Readonly<Record<string, string>>;
+  readonly cwd?: string;
+  readonly claudeRoot?: string;
+  readonly codexRoot?: string;
+  readonly limits?: Partial<costFiles.SearchLimits>;
+  readonly nowMs?: () => number;
+}
+
+function fixture(t: TestContext) {
+  const box = makeSandbox(t);
+  const cwd = box.path("work", "app");
+  mkdirSync(cwd, { recursive: true });
+  const claudeRoot = join(box.home, ".claude", "projects");
+  const codexRoot = join(box.home, ".codex", "sessions");
+  const write = (path: string, text: string, mtime = NOW): string => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text, { mode: 0o600 });
+    utimesSync(path, mtime / 1000, mtime / 1000);
+    return path;
+  };
+  const row = (folder: string | undefined): string => `${JSON.stringify({ type: "user", cwd: folder })}\n`;
+  const sessionFolder = (n: number, project = cwd) => join(claudeRoot, folderKey(project), uuid(n));
+  return {
+    box, cwd, claudeRoot, codexRoot, write, sessionFolder,
+    lead(n: number, options: { cwd?: string; project?: string; mtime?: number; text?: string } = {}) {
+      const folder = options.cwd ?? cwd;
+      return write(`${sessionFolder(n, options.project ?? folder)}.jsonl`, options.text ?? row(folder), options.mtime);
+    },
+    subagent(n: number, name: string, mtime = NOW) {
+      return write(join(sessionFolder(n), "subagents", `${name}.jsonl`), row(cwd), mtime);
+    },
+    calls(n: number) {
+      return write(join(sessionFolder(n), "subagents", "model-calls", "calls.jsonl.record"), "{}\n");
+    },
+    rollout(n: number, options: Rollout = {}) {
+      const day = options.day ?? "2026-11-18";
+      const second = options.second === undefined ? "" : `_${options.second}`;
+      const name = `rollout-${day}T10-00-00-${uuid(n)}${second}.jsonl${options.packed === true ? ".zst" : ""}`;
+      const folder = options.archived === true
+        ? join(dirname(codexRoot), "archived_sessions") : join(codexRoot, ...day.split("-"));
+      const meta = {
+        type: "session_meta",
+        payload: {
+          id: uuid(n), session_id: options.session ?? uuid(n), parent_thread_id: options.parent,
+          cwd: options.cwd ?? cwd, cli_version: "0.160.0",
+        },
+      };
+      return write(join(folder, name), options.text ?? `${JSON.stringify(meta)}\n`, options.mtime);
+    },
+    find(argument: string | null, search: Search = {}) {
+      return costSession.findCostSession({
+        argument, env: search.env ?? {}, cwd: search.cwd ?? cwd, homeDir: box.home,
+        claudeRoot: search.claudeRoot ?? null, codexRoot: search.codexRoot ?? null,
+      }, { ...DEPS, nowMs: search.nowMs ?? DEPS.nowMs }, { ...costFiles.SEARCH_LIMITS, ...search.limits });
+    },
+  };
+}
+
+function session(result: ReturnType<typeof costSession.findCostSession>) {
+  assert.ok(result.ok, result.ok ? "" : result.error.code);
+  return result.value;
+}
+
+function failure(result: ReturnType<typeof costSession.findCostSession>) {
+  assert.ok(!result.ok, "expected a failure");
+  return result.error;
+}
+
+const filesOf = (found: costSession.CostSession) => found.files.map((file) => [file.role, file.kind, file.path]);
+const pathsOf = (found: costSession.CostSession) => found.files.map((file) => file.path).sort();
+const codes = (found: costSession.CostSession) => found.reasons.map((reason) => [reason.code, reason.count]);
+
+test("a Claude session gives its lead, its compact requests and its subagents, by either ID form", (t) => {
+  const { lead, subagent, calls, find } = fixture(t);
+  const main = lead(1);
+  const second = subagent(1, "agent-b");
+  const first = subagent(1, "agent-a");
+  const record = calls(1);
+  lead(2);
+  const byUuid = session(find(uuid(1).toUpperCase()));
+  assert.deepEqual(filesOf(byUuid), [
+    ["lead", "log", main], ["lead", "compact_requests", record], ["subagent", "log", first], ["subagent", "log", second],
+  ]);
+  assert.deepEqual([byUuid.agent, byUuid.id, byUuid.folder, byUuid.root, byUuid.selectedBy],
+    ["claude", shortIdOf("claude", uuid(1)), "app", null, "argument"]);
+  assert.deepEqual(byUuid.reasons, []);
+  assert.ok(byUuid.files.every((file) => file.uuid === uuid(1) && file.ino > 0 && file.size > 0));
+  assert.deepEqual(session(find(shortIdOf("claude", uuid(1)))), byUuid);
+});
+
+test("all Claude lead files with the same ID belong to the session", (t) => {
+  const { lead, find, box } = fixture(t);
+  const here = lead(1);
+  const there = lead(1, { cwd: box.path("work", "other") });
+  assert.deepEqual(pathsOf(session(find(uuid(1)))), [here, there].sort());
+});
+
+test("both files of a reverted Codex thread belong to it", (t) => {
+  const { rollout, find } = fixture(t);
+  const first = rollout(1);
+  const second = rollout(1, { second: uuid(9), day: "2026-11-19" });
+  const found = session(find(shortIdOf("codex", uuid(1))));
+  assert.deepEqual([found.agent, found.id, found.folder], ["codex", shortIdOf("codex", uuid(1)), "app"]);
+  assert.deepEqual(pathsOf(found), [first, second].sort());
+  assert.ok(found.files.every((file) => file.role === "lead" && file.head?.cliVersion === "0.160.0"));
+});
+
+test("Codex children count from any later day folder, by the root ID or by a parent ID", (t) => {
+  const { rollout, find } = fixture(t);
+  const root = rollout(1);
+  const byRoot = rollout(2, { day: "2026-11-20", session: uuid(1) });
+  const byParent = rollout(3, { day: "2026-11-21", parent: uuid(1) });
+  const grandchild = rollout(4, { day: "2026-11-22", parent: uuid(3) });
+  const dayBefore = rollout(5, { day: "2026-11-17", parent: uuid(1) });
+  rollout(6, { day: "2026-11-16", parent: uuid(1) });
+  rollout(7, { session: uuid(8), parent: uuid(8) });
+  const found = session(find(uuid(1)));
+  assert.deepEqual(pathsOf(found), [root, byRoot, byParent, grandchild, dayBefore].sort());
+  assert.equal(found.files.filter((file) => file.role === "subagent").length, 4);
+  assert.equal(found.files[0]?.path, root);
+  assert.deepEqual(found.reasons, []);
+});
+
+test("a value that is not an ID stops before any folder is read", (t) => {
+  const { find } = fixture(t);
+  const bad = ["../x", `../${uuid(1)}`, `${uuid(1)}/..`, `${uuid(1)}.jsonl`, `${uuid(1)}\n`, "abc", "0123456789abc", "g".repeat(12)];
+  for (const value of bad) {
+    // A relative root would give log_root_unusable if the finder looked at it.
+    const error = failure(find(value, { claudeRoot: "relative", codexRoot: "relative" }));
+    assert.deepEqual([error.code, error.selectedBy, error.sessions], ["usage_error", "argument", []], JSON.stringify(value));
+  }
+});
+
+test("an unknown ID is deleted only after a complete search, and a set folder is named", (t) => {
+  const { lead, find, claudeRoot, codexRoot } = fixture(t);
+  lead(1);
+  const plain = failure(find(uuid(2)));
+  assert.deepEqual([plain.code, plain.selectedBy, plain.setFolder], ["session_not_found", "argument", false]);
+  assert.equal(failure(find(uuid(2), { claudeRoot, codexRoot })).setFolder, true);
+});
+
+test("a linked subagents folder or Codex day folder gives unreadable_file", (t) => {
+  const { lead, rollout, find, sessionFolder, codexRoot, box } = fixture(t);
+  lead(1);
+  const outside = box.path("outside");
+  mkdirSync(outside);
+  mkdirSync(sessionFolder(1), { recursive: true });
+  symlinkSync(outside, join(sessionFolder(1), "subagents"));
+  assert.deepEqual(codes(session(find(uuid(1)))), [["unreadable_file", 1]]);
+  rollout(2);
+  symlinkSync(outside, join(codexRoot, "2026", "11", "19"));
+  assert.deepEqual(codes(session(find(uuid(2)))), [["unreadable_file", 1]]);
+});
+
+test("a linked folder of another project gives no sign, but hides a session that was not found", (t) => {
+  const { lead, find, claudeRoot, box } = fixture(t);
+  lead(1);
+  const outside = box.path("outside");
+  mkdirSync(outside);
+  symlinkSync(outside, join(claudeRoot, "-another-project"));
+  assert.deepEqual(session(find(uuid(1))).reasons, []);
+  assert.equal(failure(find(uuid(2))).code, "search_incomplete");
+});
+
+test("a lead file that is a link is refused, and a linked second lead gives a sign", (t) => {
+  const { lead, find, sessionFolder, box } = fixture(t);
+  const elsewhere = box.path("work", "other");
+  const target = lead(1, { cwd: elsewhere });
+  const moved = box.path("target.jsonl");
+  renameSync(target, moved);
+  mkdirSync(dirname(sessionFolder(1)), { recursive: true });
+  symlinkSync(moved, `${sessionFolder(1)}.jsonl`);
+  assert.equal(failure(find(uuid(1))).code, "session_unreadable");
+  renameSync(moved, target);
+  assert.deepEqual(codes(session(find(uuid(1)))), [["unreadable_file", 1]]);
+});
+
+test("a folder above its name limit gives search_incomplete, never deleted", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  for (const n of [1, 2, 3]) lead(n);
+  assert.equal(failure(find(uuid(9), { limits: { names: 2 } })).code, "search_incomplete");
+  for (const n of [4, 5, 6]) rollout(n);
+  assert.equal(failure(find(uuid(9), { limits: { codexNames: 2 } })).code, "search_incomplete");
+});
+
+test("a cut walk of the Claude project folders gives search_limit, because a second lead file can be missing", (t) => {
+  const { lead, find, box } = fixture(t);
+  const elsewhere = box.path("work", "other");
+  lead(1);
+  for (const n of [1, 2, 3]) lead(n, { cwd: elsewhere });
+  assert.deepEqual(codes(session(find(uuid(1)))), []);
+  const found = session(find(uuid(1), { limits: { names: 2 } }));
+  assert.deepEqual([codes(found), found.searchCut], [[["search_limit", null]], true]);
+});
+
+test("more subagent files than the limit give search_limit", (t) => {
+  const { lead, subagent, find } = fixture(t);
+  lead(1);
+  subagent(1, "agent-a");
+  subagent(1, "agent-b");
+  const found = session(find(uuid(1), { limits: { subagentFiles: 1 } }));
+  assert.equal(found.files.length, 2);
+  assert.deepEqual(codes(found), [["search_limit", null]]);
+  assert.equal(found.searchCut, true);
+});
+
+test("a cut search for children gives search_limit, by the file limit and by the time limit", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  rollout(2, { parent: uuid(1) });
+  rollout(3, { parent: uuid(1) });
+  const byFiles = session(find(uuid(1), { limits: { childFiles: 1 } }));
+  assert.deepEqual([byFiles.files.length, codes(byFiles), byFiles.searchCut], [2, [["search_limit", null]], true]);
+  let now = NOW;
+  const byTime = session(find(uuid(1), { limits: { childMs: 1 }, nowMs: () => (now += 1) }));
+  assert.deepEqual([byTime.files.length, codes(byTime)], [1, [["search_limit", null]]]);
+});
+
+test("a possible child with no readable first row gives unreadable_file", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  rollout(2, { text: '{"type":"session_meta"' });
+  assert.deepEqual(codes(session(find(uuid(1)))), [["unreadable_file", 1]]);
+});
+
+test("compressed and archived possible children give compressed_log and are not read", (t) => {
+  const { rollout, find } = fixture(t);
+  const root = rollout(1);
+  rollout(2, { packed: true, parent: uuid(1) });
+  rollout(3, { archived: true, parent: uuid(1) });
+  const found = session(find(uuid(1)));
+  assert.deepEqual(pathsOf(found), [root]);
+  assert.deepEqual(codes(found), [["compressed_log", 2]]);
+  assert.equal(found.archiveNotSearched, false);
+});
+
+test("a session with only compressed or archived logs is unreadable for that reason", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1, { packed: true });
+  rollout(2, { archived: true });
+  for (const n of [1, 2]) {
+    const error = failure(find(uuid(n)));
+    assert.deepEqual([error.code, error.compressed], ["session_unreadable", true]);
+  }
+});
+
+test("with a Codex root flag the archive is not searched, and the answer says so", (t) => {
+  const { rollout, find, codexRoot } = fixture(t);
+  rollout(1);
+  rollout(2, { archived: true, parent: uuid(1) });
+  const found = session(find(uuid(1), { codexRoot }));
+  assert.deepEqual(codes(found), [["search_limit", null]]);
+  assert.deepEqual([found.archiveNotSearched, found.searchCut], [true, false]);
+});
+
+test("CLAUDE_CONFIG_DIR and CODEX_HOME give the log roots, and a flag wins over them", (t) => {
+  const { write, find, box, claudeRoot, lead } = fixture(t);
+  const config = box.path("config");
+  const moved = write(join(config, "projects", "-p", `${uuid(1)}.jsonl`), "{}\n");
+  const env = { CLAUDE_CONFIG_DIR: config };
+  assert.deepEqual(pathsOf(session(find(uuid(1), { env }))), [moved]);
+  const home = lead(1);
+  assert.deepEqual(pathsOf(session(find(uuid(1), { env, claudeRoot }))), [home]);
+});
+
+test("a root that is not an absolute folder gives log_root_unusable, unless the other root has the ID", (t) => {
+  const { lead, rollout, find, write, box } = fixture(t);
+  lead(1);
+  rollout(2);
+  const file = write(box.path("not-a-folder"), "x");
+  const unusable = [
+    { env: { CLAUDE_CONFIG_DIR: "relative" } }, { env: { CODEX_HOME: "relative" } }, { claudeRoot: "" }, { codexRoot: file },
+  ];
+  for (const search of unusable) assert.equal(failure(find(uuid(9), search)).code, "log_root_unusable", JSON.stringify(search));
+  assert.equal(session(find(uuid(2), { env: { CLAUDE_CONFIG_DIR: "relative" } })).agent, "codex");
+  assert.equal(session(find(uuid(1), { env: { CODEX_HOME: "relative" } })).agent, "claude");
+});
+
+test("a Kimi ID is named as not supported, and a cut Kimi search is not a deleted session", (t) => {
+  const { find, write, box } = fixture(t);
+  const wire = (n: number) => write(
+    join(box.home, ".kimi-code", "sessions", "wd_work_aabbccddeeff", `session_${uuid(n)}`, "agents", "main", "wire.jsonl"), "{}\n");
+  wire(1);
+  assert.equal(failure(find(shortIdOf("kimi", uuid(1)))).code, "agent_not_supported");
+  assert.equal(failure(find(uuid(2))).code, "session_not_found");
+  for (let n = 3; n < 260; n += 1) wire(n);
+  assert.equal(failure(find(uuid(999))).code, "search_incomplete");
+});
+
+test("a short ID never matches a file name by its text", (t) => {
+  const { lead, find } = fixture(t);
+  lead(1, { mtime: NOW - MINUTE });
+  assert.equal(failure(find(uuid(1).slice(-12))).code, "session_not_found");
+});
+
+test("one deadline bounds the walk of all project folders of Claude Code", (t) => {
+  const { lead, find, box } = fixture(t);
+  for (let n = 1; n <= 12; n += 1) lead(n, { cwd: box.path("work", `p${n}`) });
+  let now = NOW;
+  const error = failure(find(uuid(99), { limits: { walkMs: 8 }, nowMs: () => (now += 1) }));
+  assert.equal(error.code, "search_incomplete");
+});
+
+test("a child thread as argument shows only that thread and names its main session", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  const child = rollout(2, { session: uuid(1), parent: uuid(1) });
+  rollout(3, { session: uuid(1), parent: uuid(2) });
+  rollout(4, { archived: true, parent: uuid(2) });
+  rollout(5, { text: "no newline" });
+  const found = session(find(uuid(2)));
+  assert.deepEqual(pathsOf(found), [child]);
+  assert.deepEqual([found.id, found.root], [shortIdOf("codex", uuid(2)), shortIdOf("codex", uuid(1))]);
+  assert.deepEqual(found.reasons, []);
+});
+
+test("the main session of a child is the top of its parents, also when a log is gone", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  rollout(2, { parent: uuid(1) });
+  rollout(3, { parent: uuid(2) });
+  rollout(5, { parent: uuid(4) });
+  assert.equal(session(find(uuid(3))).root, shortIdOf("codex", uuid(1)));
+  assert.equal(session(find(uuid(5))).root, shortIdOf("codex", uuid(4)));
+});
+
+const ago = (minutes: number): number => NOW - minutes * MINUTE;
+const claudeId = (n: number) => shortIdOf("claude", uuid(n));
+const codexId = (n: number) => shortIdOf("codex", uuid(n));
+const chosen = (found: costSession.CostSession) => [found.agent, found.id, found.selectedBy];
+
+test("a Claude variable selects its session before a newer one of the folder", (t) => {
+  const { lead, find } = fixture(t);
+  lead(1, { mtime: ago(5) });
+  lead(2);
+  const found = session(find(null, { env: { CLAUDE_CODE_SESSION_ID: uuid(1).toUpperCase() } }));
+  assert.deepEqual(chosen(found), ["claude", claudeId(1), "environment"]);
+});
+
+test("CODEX_SESSION_ID comes before CODEX_THREAD_ID, and an empty variable is not set", (t) => {
+  const { rollout, find } = fixture(t);
+  rollout(1);
+  rollout(2);
+  const both = session(find(null, { env: { CODEX_SESSION_ID: uuid(1), CODEX_THREAD_ID: uuid(2) } }));
+  assert.deepEqual(chosen(both), ["codex", codexId(1), "environment"]);
+  const thread = session(find(null, { env: { CODEX_SESSION_ID: "", CODEX_THREAD_ID: uuid(2), CLAUDE_CODE_SESSION_ID: "" } }));
+  assert.deepEqual(chosen(thread), ["codex", codexId(2), "environment"]);
+});
+
+test("with no ID the newest session of the folder is used, by either agent", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1, { mtime: ago(90) });
+  rollout(2, { mtime: ago(60) });
+  assert.deepEqual(chosen(session(find(null))), ["codex", codexId(2), "folder"]);
+  lead(3, { mtime: ago(45) });
+  assert.deepEqual(chosen(session(find(null))), ["claude", claudeId(3), "folder"]);
+});
+
+test("with no argument a Codex child gives its root, from the folder and from the variable", (t) => {
+  const { rollout, find } = fixture(t);
+  const root = rollout(1, { mtime: ago(50) });
+  const child = rollout(2, { session: uuid(1), parent: uuid(1), mtime: ago(1) });
+  for (const env of [{}, { CODEX_THREAD_ID: uuid(2) }]) {
+    const found = session(find(null, { env }));
+    assert.deepEqual([found.id, found.root, pathsOf(found)], [codexId(1), null, [root, child].sort()]);
+  }
+});
+
+test("a child whose main log is gone is shown alone and names its main session", (t) => {
+  const { rollout, find } = fixture(t);
+  const child = rollout(2, { session: uuid(1), parent: uuid(1) });
+  for (const env of [{}, { CODEX_THREAD_ID: uuid(2) }]) {
+    const found = session(find(null, { env }));
+    assert.deepEqual([found.id, found.root, pathsOf(found)], [codexId(2), codexId(1), [child]]);
+  }
+});
+
+test("a variable session with no write for 30 minutes gives the newest session of the folder", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  const env = { CLAUDE_CODE_SESSION_ID: uuid(1) };
+  lead(1, { mtime: ago(120) });
+  lead(2, { mtime: ago(180) });
+  const alone = session(find(null, { env }));
+  assert.deepEqual([alone.idle, alone.otherSession], [false, null]);
+  rollout(3, { mtime: ago(60) });
+  const found = session(find(null, { env }));
+  assert.deepEqual([found.id, found.idle], [claudeId(1), true]);
+  assert.deepEqual(found.otherSession, { id: codexId(3), agent: "codex", last_write_at: ago(60) });
+});
+
+test("another session of the folder with a write in the last 30 minutes is named, not for a given ID", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  lead(1);
+  lead(2, { mtime: ago(31) });
+  lead(4, { cwd: box.path("work", "other") });
+  assert.equal(session(find(null)).otherSession, null);
+  rollout(3, { mtime: ago(29) });
+  const other = { id: codexId(3), agent: "codex", last_write_at: ago(29) };
+  for (const env of [{}, { CLAUDE_CODE_SESSION_ID: uuid(1) }]) {
+    const found = session(find(null, { env }));
+    assert.deepEqual([found.id, found.idle, found.otherSession], [claudeId(1), false, other]);
+  }
+  assert.equal(session(find(uuid(1))).otherSession, null);
+});
+
+test("a bad variable stops, and an argument makes the variables not count", (t) => {
+  const { lead, find } = fixture(t);
+  lead(1);
+  const bad = [
+    { CLAUDE_CODE_SESSION_ID: "../x" }, { CLAUDE_CODE_SESSION_ID: claudeId(1) },
+    { CODEX_SESSION_ID: "x", CODEX_THREAD_ID: uuid(1) }, { CLAUDE_CODE_SESSION_ID: uuid(1), CODEX_THREAD_ID: "x" },
+  ];
+  for (const env of bad) {
+    const error = failure(find(null, { env }));
+    assert.deepEqual([error.code, error.selectedBy], ["usage_error", "environment"], JSON.stringify(env));
+    assert.equal(session(find(uuid(1), { env })).selectedBy, "argument");
+  }
+  assert.deepEqual([failure(find("")).code, failure(find("")).selectedBy], ["usage_error", "argument"]);
+});
+
+test("a variable ID with no log gives session_not_found and never the newest session", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1);
+  rollout(2);
+  for (const env of [{ CLAUDE_CODE_SESSION_ID: uuid(9) }, { CODEX_THREAD_ID: uuid(9) }, { CODEX_THREAD_ID: uuid(1) }]) {
+    const error = failure(find(null, { env }));
+    assert.deepEqual([error.code, error.selectedBy, error.sessions], ["session_not_found", "environment", []]);
+  }
+});
+
+test("a variable search that was not complete gives search_incomplete with the last sessions", (t) => {
+  const { lead, find, claudeRoot, box } = fixture(t);
+  lead(1);
+  const outside = box.path("outside");
+  mkdirSync(outside);
+  symlinkSync(outside, join(claudeRoot, "-another-project"));
+  const error = failure(find(null, { env: { CLAUDE_CODE_SESSION_ID: uuid(9) } }));
+  assert.deepEqual([error.code, error.sessions.map((row) => row.id)], ["search_incomplete", [claudeId(1)]]);
+});
+
+test("two variables give session_ambiguous with both sessions and no choice", (t) => {
+  const { lead, find } = fixture(t);
+  lead(1, { mtime: ago(3) });
+  const error = failure(find(null, { env: { CLAUDE_CODE_SESSION_ID: uuid(1), CODEX_THREAD_ID: uuid(2) } }));
+  assert.equal(error.code, "session_ambiguous");
+  assert.deepEqual(error.sessions, [
+    { id: claudeId(1), agent: "claude", folder: "app", last_write_at: ago(3) },
+    { id: codexId(2), agent: "codex", folder: null, last_write_at: null },
+  ]);
+});
+
+test("two folders with the same project name do not mix", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  const first = box.path("work", "one", "app");
+  const second = box.path("work", "two", "app");
+  lead(1, { cwd: first, mtime: ago(50) });
+  rollout(2, { cwd: second, mtime: ago(1) });
+  assert.equal(session(find(null, { cwd: first })).id, claudeId(1));
+  assert.equal(session(find(null, { cwd: second })).id, codexId(2));
+});
+
+test("the project folder name is only a filter: the cwd of the log decides", (t) => {
+  const { lead, find, cwd, box } = fixture(t);
+  lead(1, { mtime: ago(50) });
+  lead(2, { cwd: box.path("work-app"), project: cwd });
+  assert.equal(session(find(null)).id, claudeId(1));
+});
+
+test("a session with no usable cwd is not selected, and a later first cwd row counts", (t) => {
+  const { lead, rollout, find, cwd } = fixture(t);
+  lead(1, { mtime: ago(50), text: `{"type":"summary"}\n${JSON.stringify({ type: "user", cwd })}\n` });
+  lead(2, { text: '{"type":"summary"}\n' });
+  rollout(3, { text: "not a row\n", mtime: ago(1) });
+  assert.equal(session(find(null)).id, claudeId(1));
+});
+
+test("the current folder also matches as its real path", (t) => {
+  const { lead, find, cwd, box } = fixture(t);
+  lead(1);
+  const link = box.path("link");
+  symlinkSync(cwd, link);
+  assert.equal(session(find(null, { cwd: link })).id, claudeId(1));
+});
+
+test("a subagent write makes its session the newest, among the 5 newest leads", (t) => {
+  const { lead, subagent, find } = fixture(t);
+  for (let n = 1; n <= 6; n += 1) lead(n, { mtime: ago(40 + n) });
+  subagent(6, "agent-a", ago(1));
+  assert.equal(session(find(null)).id, claudeId(1));
+  subagent(5, "agent-a", ago(2));
+  assert.equal(session(find(null)).id, claudeId(5));
+});
+
+test("a folder with no session gives at most 10 last sessions of all folders", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  for (let n = 1; n <= 9; n += 1) lead(n, { mtime: ago(n * 2) });
+  rollout(20, { mtime: ago(1) });
+  rollout(21, { session: uuid(20), parent: uuid(20), mtime: ago(3) });
+  rollout(22, { packed: true, mtime: ago(100) });
+  const error = failure(find(null, { cwd: box.path("work", "empty") }));
+  // The compressed log is newer than no match, so the search is not complete.
+  assert.deepEqual([error.code, error.sessions.length], ["search_incomplete", 10]);
+  assert.deepEqual(error.sessions.slice(0, 2), [
+    { id: codexId(20), agent: "codex", folder: "app", last_write_at: ago(1) },
+    { id: claudeId(1), agent: "claude", folder: "app", last_write_at: ago(2) },
+  ]);
+  assert.equal(new Set(error.sessions.map((row) => row.id)).size, 10);
+});
+
+test("a folder with no session and a complete search gives session_not_found", (t) => {
+  const { lead, find, box } = fixture(t);
+  const empty = box.path("work", "empty");
+  assert.deepEqual([failure(find(null)).code, failure(find(null)).sessions], ["session_not_found", []]);
+  lead(1);
+  const error = failure(find(null, { cwd: empty }));
+  assert.deepEqual([error.code, error.selectedBy, error.sessions.map((row) => row.id)],
+    ["session_not_found", "folder", [claudeId(1)]]);
+});
+
+test("a cut search with no ID names no newest session", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  lead(1, { mtime: ago(50) });
+  rollout(2, { cwd: box.path("work", "other"), mtime: ago(1) });
+  let now = NOW;
+  const cuts: readonly Search[] = [
+    { limits: { folderReads: 1 } }, { limits: { folderMs: 1 }, nowMs: () => (now += 1) }, { limits: { codexNames: 0 } },
+  ];
+  for (const search of cuts) assert.equal(failure(find(null, search)).code, "search_incomplete", JSON.stringify(search.limits));
+  assert.equal(session(find(null)).id, claudeId(1));
+});
+
+test("a log newer than the best match that cannot be read stops the choice", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1, { mtime: ago(50) });
+  rollout(2, { packed: true, mtime: ago(60) });
+  assert.equal(session(find(null)).id, claudeId(1));
+  rollout(3, { packed: true, mtime: ago(10) });
+  assert.equal(failure(find(null)).code, "search_incomplete");
+  const closed = fixture(t);
+  closed.lead(1, { mtime: ago(50) });
+  chmodSync(closed.lead(2), 0o000);
+  assert.equal(failure(closed.find(null)).code, "search_incomplete");
+});
+
+test("a newer log whose head the byte limit cut stops the choice: its folder is not known", (t) => {
+  const long = "x".repeat(70_000);
+  const cut = {
+    claude: (f: ReturnType<typeof fixture>) => f.lead(2, { text: `${JSON.stringify({ type: "user", long, cwd: f.cwd })}\n` }),
+    codex: (f: ReturnType<typeof fixture>) => f.rollout(2, {
+      text: `${JSON.stringify({ type: "session_meta", payload: { id: uuid(2), base_instructions: long, cwd: f.cwd } })}\n`,
+    }),
+  };
+  for (const [agent, write] of Object.entries(cut)) {
+    const older = fixture(t);
+    older.lead(1, { mtime: ago(50) });
+    write(older);
+    assert.equal(failure(older.find(null)).code, "search_incomplete", agent);
+    const only = fixture(t);
+    write(only);
+    assert.equal(failure(only.find(null)).code, "search_incomplete", agent);
+  }
+});
+
+test("a large log with a readable head, or a complete first row of another type, does not stop the choice", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  const long = `${JSON.stringify({ type: "user", text: "x".repeat(70_000) })}\n`;
+  lead(1, { mtime: ago(50) });
+  rollout(2, { text: `{"type":"turn_context"}\n${long}` });
+  lead(3, { project: box.path("work", "app"), text: `${JSON.stringify({ type: "user", cwd: box.path("work-app") })}\n${long}` });
+  assert.equal(session(find(null)).id, claudeId(1));
+});
+
+test("a newer log that is a link stops the choice by the time of the link, in the current folder only", (t) => {
+  // Puts the file elsewhere and a link in its place, each with its own time.
+  const linkAt = (f: ReturnType<typeof fixture>, path: string, linked: number) => {
+    const moved = f.box.path("moved.jsonl");
+    renameSync(path, moved);
+    symlinkSync(moved, path);
+    lutimesSync(path, linked / 1000, linked / 1000);
+  };
+  const logs = {
+    claude: (f: ReturnType<typeof fixture>, mtime: number) => f.lead(2, { mtime }),
+    codex: (f: ReturnType<typeof fixture>, mtime: number) => f.rollout(2, { mtime }),
+  };
+  for (const [agent, write] of Object.entries(logs)) {
+    const newer = fixture(t);
+    newer.lead(1, { mtime: ago(50) });
+    linkAt(newer, write(newer, ago(90)), ago(10));
+    assert.equal(failure(newer.find(null)).code, "search_incomplete", agent);
+    const older = fixture(t);
+    older.lead(1, { mtime: ago(50) });
+    linkAt(older, write(older, ago(1)), ago(60));
+    assert.equal(session(older.find(null)).id, claudeId(1), agent);
+    const only = fixture(t);
+    linkAt(only, write(only, ago(90)), ago(10));
+    const error = failure(only.find(null));
+    assert.deepEqual([error.code, error.sessions], ["search_incomplete", [
+      { id: shortIdOf(agent as "claude" | "codex", uuid(2)), agent, folder: null, last_write_at: ago(10) },
+    ]]);
+  }
+  const elsewhere = fixture(t);
+  elsewhere.lead(1, { mtime: ago(50) });
+  linkAt(elsewhere, elsewhere.lead(2, { cwd: elsewhere.box.path("work", "other") }), ago(10));
+  assert.equal(session(elsewhere.find(null)).id, claudeId(1));
+});
+
+test("with no ID a log folder that is not usable gives log_root_unusable", (t) => {
+  const { lead, find } = fixture(t);
+  lead(1);
+  const error = failure(find(null, { env: { CODEX_HOME: "relative" } }));
+  assert.deepEqual([error.code, error.selectedBy], ["log_root_unusable", "folder"]);
+});
+
+test("an ID that both agents have gives session_ambiguous and no choice", (t) => {
+  const { lead, rollout, find } = fixture(t);
+  lead(1, { mtime: ago(3) });
+  rollout(1, { mtime: ago(2) });
+  const error = failure(find(uuid(1)));
+  assert.deepEqual([error.code, error.selectedBy], ["session_ambiguous", "argument"]);
+  assert.deepEqual(error.sessions.map((row) => [row.agent, row.id]), [["codex", codexId(1)], ["claude", claudeId(1)]]);
+  // Each short ID names one of the two.
+  assert.equal(session(find(claudeId(1))).agent, "claude");
+});

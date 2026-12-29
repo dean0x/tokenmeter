@@ -68,6 +68,7 @@ import {
   crossDayClaudeKeys,
   dayName,
   dayOfSlot,
+  decideDuplicate,
   dedupeFileName,
   horizonStartMs,
   loadBucketMonth,
@@ -3356,4 +3357,20 @@ test("claude compact: a link in place of the folder is not followed", (t) => {
   symlinkSync(target, dirname(callsFile(w, "sess-1")));
   const report = passOk(w);
   assert.deepEqual([report.files, report.skippedLinks], [0, 1]);
+});
+
+test("a second row of a reply takes the larger output, and the earlier slot with its folder", () => {
+  const held: DedupeEntry = [10, "claude-opus-5-6", "folder-a", 1, 2, 3, 4, 100];
+  const row = (slot: number, output: number): DedupeEntry => [slot, "claude-sonnet-5-6", "folder-b", 5, 6, 7, 8, output];
+  for (const [incoming, outcome, entry] of [
+    [row(10, 100), "repeat", held],
+    [row(11, 99), "repeat", held],
+    [row(11, 101), "replaced", [10, "claude-sonnet-5-6", "folder-a", 5, 6, 7, 8, 101]],
+    [row(9, 100), "moved", [9, "claude-opus-5-6", "folder-b", 1, 2, 3, 4, 100]],
+    [row(9, 101), "replaced_moved", [9, "claude-sonnet-5-6", "folder-b", 5, 6, 7, 8, 101]],
+  ] as const) {
+    const before = [[...held], [...incoming]];
+    assert.deepEqual(decideDuplicate(held, incoming), { outcome, entry }, outcome);
+    assert.deepEqual([held, incoming], before, "an entry changed");
+  }
 });

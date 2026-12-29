@@ -5,13 +5,14 @@ Run `tokenmeter <command> --help` to see the flags of one command.
 Run `tokenmeter --version` or `tokenmeter -v` to see the version.
 Help and version print plain text and exit with code 0. They do not open, create or read the data folder.
 
-Except for `record`, `statusline` and `sessions --format table`, every public command prints one line of JSON:
+Except for `record`, `statusline`, `sessions --format table` and the text of [`cost`](#the-cost-of-one-session), every public command prints one line of JSON:
 
 ```json
 {"schema":"tokenmeter.v1","ok":true,"data":{}}
 ```
 
-On an error, the line is `{"schema":"tokenmeter.v1","ok":false,"error":{"code":"...","hint":"..."}}`.
+On an error, a JSON line is `{"schema":"tokenmeter.v1","ok":false,"error":{"code":"...","hint":"..."}}`.
+The text format of `cost` prints an error as text.
 The hint is a fixed text. It never holds input text.
 The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 
@@ -21,6 +22,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `cursor`, `devin`, `together` and `proxy_other`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
+| `tokenmeter cost [<session>]` | Shows [what one session cost](#the-cost-of-one-session) at API list prices. `tokenmeter usage <session>` does the same. |
 | `tokenmeter tasks sync` | Replaces unsourced task windows and open items from stdin. |
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. It shows at most the 8 newest finished tasks and the 20 newest running tasks. |
@@ -44,11 +46,13 @@ The write drops all other unknown keys. It replaces an invalid private config fi
 If another process holds `config.lock`, the command reports `lock_held` and makes no change.
 
 `collect` and `doctor` take `--claude-root`, `--codex-root` and `--cursor-root`.
+`sessions` and `cost` take `--claude-root` and `--codex-root`.
 The Claude and Codex defaults are `~/.claude/projects` and `~/.codex/sessions`.
 See [Cursor through subswitch](limits.md#cursor-through-subswitch) for the Cursor root rule.
 The Devin root has no flag. See [Devin through Subswitch](limits.md#devin-through-subswitch).
 Every public command except `record`, `statusline`, `hud` and `sessions` takes `--data-dir`.
-`status` and `usage` also take `--week-start`. See [Days, weeks and months](json-output.md#days-weeks-and-months).
+`cost` reads the data folder only for the share of the week.
+`status` and `usage` with no session also take `--week-start`. See [Days, weeks and months](json-output.md#days-weeks-and-months).
 An unknown command or flag gives `usage_error`. Its hint names `tokenmeter --help`.
 A task sync can also write one warning line to stderr for a folder collision. See [The folder match](estimates.md#the-folder-match).
 
@@ -88,6 +92,118 @@ The total read budget is 16 MiB. A partial result exits 0.
 Use `--claude-root` or `--codex-root` to set an absolute log root.
 The command ignores `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. It has no `--kimi-root` flag.
 It does not read or write the data folder. It starts no process and makes no network call.
+
+## The cost of one session
+
+`tokenmeter cost [<session>]` shows what one Claude Code or Codex session cost at API list prices.
+`tokenmeter usage <session>` does the same, with the flags of `cost`.
+The default output is text for a person. Use `--format json` for a script: see [the JSON fields](json-output.md#the-cost-of-one-session).
+
+The command reads the logs when you run it, and it saves nothing.
+Only the share of the week needs the saved data of `tokenmeter collect`.
+
+### Which session it shows
+
+The command uses the first of these:
+
+1. `<session>`: the full session ID, or the 12 characters that `tokenmeter sessions` shows.
+   The ID of a Codex subagent shows only that subagent.
+2. The session variable of the agent that runs the command.
+   Claude Code sets `CLAUDE_CODE_SESSION_ID`. For Codex, `CODEX_SESSION_ID` counts first, then `CODEX_THREAD_ID`.
+   An empty variable is not set. If a Codex variable names a subagent, the command shows its main session.
+   If a Claude Code variable and a Codex variable have a value, the command chooses no session.
+   It never goes on to the newest session of the folder.
+3. The newest session of the current folder, by the last write to its logs, subagents included.
+
+A session belongs to the current folder only if its log says that it started in exactly this folder.
+A parent folder or a subfolder does not count. The command compares with the current folder and with its real path.
+
+With rule 2 or 3, the answer can also name another session of the folder that was active in the last 30 minutes.
+If the session of the variable had no new row for 30 minutes, the answer can name a newer session of the folder.
+
+If in doubt, the command names no session and gives an error.
+With no `<session>` and no variable, a newer compressed or archived Codex log causes this, also if it is of another folder.
+A newer log whose first rows are too large to show its folder causes this too.
+So does a newer log that is a link. The time of the link itself counts.
+Then give the ID.
+
+### Log folders
+
+| Agent | The folder that `cost` searches, in this order |
+|---|---|
+| Claude Code | `--claude-root`, then `$CLAUDE_CONFIG_DIR/projects`, then `~/.claude/projects` |
+| Codex | `--codex-root`, then `$CODEX_HOME/sessions`, then `~/.codex/sessions` |
+
+A set folder has no fallback. If a flag or a variable sets a folder, the command does not search the default folder.
+This differs from `sessions`, which ignores these two variables.
+A relative path, or a path that is not a folder, gives `log_root_unusable`.
+A set folder that does not exist has no session.
+
+For Codex, the command also looks for logs in `archived_sessions`, beside the session folder. It can not read them.
+With `--codex-root`, it does not look there, and each Codex answer says "at least".
+
+### The answer
+
+```text
+The session of this agent cost at least $13.20.
+Claude Code 5f2c9a7d01be, folder webapp.
+Started 2026-12-29 09:12. Last reply 2026-12-29 11:47.
+API list prices of 2026-12-29. This is not a bill.
+
+                      Requests   Input Cache write Cache read  Output       Cost
+Main session                96     50k        500k      20.3M     65k      $9.56
+  of that, compacts          2     10k           0       300k      5k      $0.20
+Subagents (3)              140     60k        800k       9.7M     55k      $3.64
+Total                      236    110k        1.3M        30M    120k     $13.20
+
+claude-opus-5-6             96     50k        500k      20.3M     65k      $9.56
+claude-sonnet-5-6          140     60k        800k       9.7M     55k      $3.64
+
+About 1.5% of one Claude week, at the rate of this week.
+
+At least, because:
+- 2 web calls: the log does not show the tokens that they used.
+
+Claude Code's own total is higher: usually by about 4%, in the worst case we saw
+by 68% (a session with much web research).
+```
+
+- "at least" means that a part of the use is missing. "about" means that the number can also be too high.
+  The lines below `At least, because:` or `Not exact, because:` give the reasons.
+- "compacts" are the requests that shorten a long conversation. They are part of the main session.
+- A model with no list price shows `unknown`, never 0. If no request has a price, the total is not known.
+- The share of the week needs the saved data of a `collect` and logs in the default log folder. If not known, a line says why.
+- Times are local. A column can differ by one cent from its total.
+
+### What it does not count
+
+- The tokens of the `WebSearch` and `WebFetch` tool calls of Claude Code. The log has no token count for them.
+- The fee of a web search.
+- The replies of Cursor or Devin through Subswitch.
+- The requests that no log lists, probably permission checks.
+- A session that another agent started as its own process. It is a separate session: run `cost` for it too.
+- Compressed or archived Codex logs. This version can not read them.
+- Sessions of Kimi, Gemini CLI, Grok Build and Devin CLI. See [the other agents](limits.md#other-agents).
+
+See [the limits of `cost`](limits.md#the-cost-of-one-session) for how exact the number is and which prices it uses.
+
+### Errors and empty states
+
+A failure prints a fixed hint. Some failures also list the last sessions, or the sessions that match.
+The exit code is 2 for `usage_error` and 1 for every other error.
+
+| State | JSON code | What it means |
+|---|---|---|
+| The ID, a session variable or `--format` is not valid | `usage_error` | Give a full session ID, or the 12 characters that `tokenmeter sessions` shows. |
+| No log of the session of the ID or of the variable | `session_not_found` | The agent can have deleted the log, or the ID is wrong. With a set log folder, the command searched only that folder. |
+| No session of the current folder | `session_not_found` | The output lists the last sessions on this computer. Give one ID. |
+| The variables of Claude Code and Codex both have a value, or the ID matches a session of each | `session_ambiguous` | Give the ID of one session. |
+| The search is not complete | `search_incomplete` | A limit, or a log that could not be read, stopped the search. The session can still exist. |
+| A log folder is not usable | `log_root_unusable` | Correct the flag or the variable. |
+| The log exists, but tokenmeter can not read it or refuses it | `session_unreadable` | For a compressed or archived log, the hint says so. |
+| The ID is of a Kimi session | `agent_not_supported` | tokenmeter can not calculate its cost. |
+| The session has no reply yet | ok | The cost is $0.00, and the text has no table. |
+| The share of the week is not known | ok | A line gives the reason. The cost stays. |
 
 ## Error and empty states
 
