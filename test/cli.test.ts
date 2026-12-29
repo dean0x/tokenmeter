@@ -6536,3 +6536,65 @@ test("a calibration that is not ready, or saved prices of another rule, give not
   assert.deepEqual(codex.env.data.week_shares, [{ agent: "codex", pct: null, reason: "not_ready" }]);
   assert.ok((await w.run(["cost", costId(3)])).text.includes("\nShare of the week: not known. There is not enough data yet.\n"));
 });
+
+// The words of each line, so that the column widths do not matter here.
+const wordsOf = (text: string): string[] => text.split("\n").map((line) => line.trim().replace(/ +/g, " "));
+
+test("a Claude session with a subagent and a compact gives its numbers in text and in JSON", async (t) => {
+  const w = costWorld(t);
+  w.lead(1, [costReply("a", w.cwd, { input: 100_000, write5m: 10_000, write1h: 20_000, read: 50_000, output: 4200 })]);
+  put(join(w.folderOf(1), "subagents", "agent-x.jsonl"), jsonLines([costReply("b", w.cwd, { input: 150_000, output: 20_000 })]));
+  const call = (uuid: string, parentUuid: string | null, part: object): object =>
+    ({ type: "attachment", uuid, parentUuid, timestamp: COST_AT, cwd: w.cwd, attachment: { type: "model_call", source: "compact", ...part } });
+  put(join(w.folderOf(1), "subagents", "model-calls", "calls.jsonl.record"), jsonLines([
+    call("sent", null, { sent: { model: "claude-sonnet-5-6" } }),
+    call("came", "sent", { came: { requestId: "req_compact", usage: claudeUse({ input: 100_000, read: 50_000, output: 12_200 }) } }),
+  ]));
+
+  const run = await w.run(["cost", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const id = shortIdOf("claude", costId(1));
+  const lines = wordsOf(run.text);
+  assert.deepEqual(lines.slice(0, 2), [`Session ${id} cost $1.18.`, `Claude Code ${id}, folder webapp.`]);
+  for (const line of [
+    "Main session 2 200k 30k 100k 16.4k $0.68",
+    "of that, compacts 1 100k 0 50k 12.2k $0.33",
+    "Subagents (1) 1 150k 0 0 20k $0.50",
+    "Total 3 350k 30k 100k 36.4k $1.18",
+    "claude-sonnet-5-6 3 350k 30k 100k 36.4k $1.18",
+    "Share of the week: not known. Run tokenmeter collect first.",
+  ]) assert.ok(lines.includes(line), `${line}\n${run.text}`);
+
+  const { data } = (await w.json(["cost", costId(1)])).env;
+  assert.deepEqual([data.requests, data.tokens, data.cost_usd, data.partial, data.reasons], [
+    3, { input: 350_000, cache_write_5m: 10_000, cache_write_1h: 20_000, cache_read: 100_000, output: 36_400 }, 1.179, false, [],
+  ]);
+  assert.deepEqual([data.lead.cost_usd, data.lead.compact.cost_usd, data.subagents.count, data.subagents.cost_usd], [0.679, 0.327, 1, 0.5]);
+  assert.deepEqual(data.week_shares, [{ agent: "claude", pct: null, reason: "not_collected" }]);
+  assert.equal(existsSync(w.sb.dataDir), false);
+});
+
+test("a Codex session with a child gives its numbers in text and in JSON", async (t) => {
+  const w = costWorld(t);
+  w.rollout(1, [["r1", { input: 100_000, read: 40_000, output: 10_000 }]]);
+  w.rollout(2, [["r2", { input: 100_000, output: 12_000 }]], { parent: 1, model: "gpt-6-luna" });
+
+  const run = await w.run(["usage", costId(1)]);
+  assert.equal(run.code, 0, run.text);
+  const id = shortIdOf("codex", costId(1));
+  const lines = wordsOf(run.text);
+  assert.deepEqual(lines.slice(0, 2), [`Session ${id} cost $0.24.`, `Codex ${id}, folder webapp.`]);
+  for (const line of [
+    "Main session 1 60k 0 40k 10k $0.22",
+    "Subagents (1) 1 100k 0 0 12k $0.02",
+    "Total 2 160k 0 40k 22k $0.24",
+    "gpt-6.1-sol 1 60k 0 40k 10k $0.22",
+    "gpt-6-luna 1 100k 0 0 12k $0.02",
+  ]) assert.ok(lines.includes(line), `${line}\n${run.text}`);
+  assert.ok(!run.text.includes("Claude Code"), run.text);
+
+  const { data } = (await w.json(["cost", costId(1)])).env;
+  assert.deepEqual([data.session.agent, data.requests, data.cost_usd, data.lead.cost_usd, data.subagents.count, data.subagents.cost_usd],
+    ["codex", 2, 0.24, 0.224, 1, 0.016]);
+  assert.equal(data.claude_code_total_higher_pct, null);
+});
