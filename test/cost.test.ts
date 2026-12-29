@@ -369,15 +369,17 @@ test("the byte, time and reply limits each give read_limit", async (t) => {
   lead(reply("a"), reply("b"));
   subagent("x", reply("c"), reply("d"));
   let now = NOW;
-  const cases: readonly Options[] = [
-    { limits: { bytes: 400 } },
-    { limits: { replies: 3 } },
+  // One budget for the whole answer: the next log gets only what the lead left.
+  const cases: readonly (Options & { readonly requests?: number })[] = [
+    { limits: { bytes: 400 }, requests: 0 },
+    { limits: { replies: 3 }, requests: 3 },
     { limits: { ms: 5 }, deps: { ...DEPS, nowMs: () => (now += 2) } },
   ];
-  for (const options of cases) {
+  for (const { requests, ...options } of cases) {
     const answer = await count(options);
     assert.deepEqual([reasons(answer), answer.partial], [{ read_limit: null }, true], JSON.stringify(options.limits));
-    assert.ok(answer.total.requests < 4);
+    if (requests === undefined) assert.ok(answer.total.requests < 4);
+    else assert.equal(answer.total.requests, requests, JSON.stringify(options.limits));
   }
   assert.equal((await count()).total.requests, 4);
 });
