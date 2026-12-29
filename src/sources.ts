@@ -873,8 +873,13 @@ function readAt(value: unknown, nowMs: number): number | null {
   return at.ok ? at.value : null;
 }
 
+export interface ClaudeHead extends LogHead {
+  // The byte limit ended the read before a row with the folder.
+  readonly cut: boolean;
+}
+
 // A transcript has no one head row: each value comes from the first row that has it.
-export function readClaudeHead(path: string, identity: FileIdentity, deps: FsDeps = defaultDeps()): Result<LogHead, FsError> {
+export function readClaudeHead(path: string, identity: FileIdentity, deps: FsDeps = defaultDeps()): Result<ClaudeHead, FsError> {
   const now = deps.nowMs();
   let cwd: string | null = null;
   let at: number | null = null;
@@ -882,7 +887,7 @@ export function readClaudeHead(path: string, identity: FileIdentity, deps: FsDep
     cwd ??= readCwd(row["cwd"]);
     at ??= readAt(row["timestamp"], now);
   }, deps);
-  return read.ok ? ok({ cwd, folder: folderLabel(cwd), at }) : read;
+  return read.ok ? ok({ cwd, folder: folderLabel(cwd), at, cut: cwd === null && read.value.size > HEAD_BYTES }) : read;
 }
 
 function codexHeadOf(row: Row, nowMs: number): CodexHead | null {
@@ -909,4 +914,11 @@ export function readCodexHead(path: string, identity: FileIdentity, deps: FsDeps
     head = codexHeadOf(row, deps.nowMs());
   }, deps);
   return read.ok ? ok(head) : read;
+}
+
+// The first row did not end inside HEAD_BYTES, so a null head says nothing about it.
+export function isCodexHeadCut(path: string, identity: FileIdentity, deps: FsDeps = defaultDeps()): Result<boolean, FsError> {
+  const read = readRows(path, { offset: 0, maxBytes: HEAD_BYTES, firstLineOnly: true, identity }, () => undefined, deps);
+  // The offset moves only to the end of a complete line.
+  return read.ok ? ok(read.value.offset === 0 && read.value.size > HEAD_BYTES) : read;
 }

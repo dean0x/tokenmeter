@@ -1409,12 +1409,15 @@ test("claude head: the first folder and the first valid time may come from diffe
     "not json", { type: "summary", cwd: 7, timestamp: "never" }, { cwd: "", timestamp: AT_ISO },
     { cwd: "/work/al pha" }, { cwd: "/work/beta", timestamp: "2026-11-03T09:00:00.000Z" },
   ]);
-  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: "/work/al pha", folder: "al?pha", at: AT_MS });
+  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: "/work/al pha", folder: "al?pha", at: AT_MS, cut: false });
 });
 
-test("claude head: a folder after the first 64 KiB is not a usable folder", (t) => {
+test("claude head: a folder after the first 64 KiB is not usable, and the head says that the limit cut it", (t) => {
   const { path, identity } = logFile(t, [{ timestamp: AT_ISO }, filler(HEAD_BYTES), { cwd: "/work/late" }]);
-  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: null, folder: null, at: AT_MS });
+  assert.deepEqual(must(sources.readClaudeHead(path, identity, headDeps)), { cwd: null, folder: null, at: AT_MS, cut: true });
+  // A small log with no folder was read whole.
+  const small = logFile(t, [{ timestamp: AT_ISO }]);
+  assert.equal(must(sources.readClaudeHead(small.path, small.identity, headDeps)).cut, false);
 });
 
 test("head readers refuse a replaced file and a link", (t) => {
@@ -1455,11 +1458,16 @@ test("codex head: a field of the wrong type is absent", (t) => {
 
 test("codex head: a first row that is not a readable session_meta gives no head", (t) => {
   const meta = headRow({ id: "thread-a" });
+  const long = "x".repeat(HEAD_BYTES);
   for (const rows of [
     [], ["not json", meta], [{ type: "turn_context", payload: {} }, meta], [{ type: "session_meta", payload: "text" }, meta],
-    [headRow({ id: "thread-a", base_instructions: "x".repeat(HEAD_BYTES) }), meta],
+    [{ type: "turn_context", payload: {} }, filler(HEAD_BYTES)],
   ]) {
     const { path, identity } = logFile(t, rows);
     assert.equal(must(sources.readCodexHead(path, identity, headDeps)), null);
+    assert.equal(must(sources.isCodexHeadCut(path, identity, headDeps)), false);
   }
+  const { path, identity } = logFile(t, [headRow({ id: "thread-a", base_instructions: long }), meta]);
+  assert.equal(must(sources.readCodexHead(path, identity, headDeps)), null);
+  assert.equal(must(sources.isCodexHeadCut(path, identity, headDeps)), true);
 });

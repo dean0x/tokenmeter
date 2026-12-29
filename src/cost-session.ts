@@ -11,7 +11,7 @@ import {
 import { err, folderKey, ok, type Result } from "./core.ts";
 import { attemptFs, defaultDeps, type FsDeps } from "./fsafe.ts";
 import { LIVE_WINDOW_MS, shortIdOf, uuidOfName } from "./sessions.ts";
-import { readClaudeHead, type LogHead } from "./sources.ts";
+import { isCodexHeadCut, readClaudeHead, type LogHead } from "./sources.ts";
 
 const SHORT_ID = /^[0-9a-f]{12}$/i;
 // The first variable with a value counts. An empty one is not set.
@@ -159,13 +159,21 @@ function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
   return { walk, input, index, cwds, projects, entries: entriesOf(walk, index, projects) };
 }
 
-// The head of one log of a session. An error: no log of it can be read.
+// The head of one log of a session. An error: no log of it can be read, or the byte limit
+// cut the head, so its folder is not known.
 function headFor(walk: Walk, entry: Entry, projects: ReadonlySet<string> | null): Result<LogHead | null, "unreadable"> {
   const log = entry.agent === "codex" || projects === null
     ? entry.logs[0] : entry.logs.find(({ path }) => projects.has(projectOf(path)));
   if (log === undefined) return err("unreadable");
-  const head = entry.agent === "claude" ? readClaudeHead(log.path, log.stat, walk.deps) : headOf(walk, log.path, log.stat);
-  return head.ok ? ok(head.value) : err("unreadable");
+  if (entry.agent === "claude") {
+    const head = readClaudeHead(log.path, log.stat, walk.deps);
+    return head.ok && !head.value.cut ? ok(head.value) : err("unreadable");
+  }
+  const head = headOf(walk, log.path, log.stat);
+  if (!head.ok) return err("unreadable");
+  if (head.value !== null) return ok(head.value);
+  const cut = isCodexHeadCut(log.path, log.stat, walk.deps);
+  return cut.ok && !cut.value ? ok(null) : err("unreadable");
 }
 
 // With no given ID a Codex child stands for its main thread, when that one has logs.
@@ -177,7 +185,7 @@ function mainMatch(walk: Walk, index: Index, match: Match): Match {
 
 interface Searched {
   readonly hit: (Match & { readonly writtenAt: number }) | null;
-  // False: a limit, or a log that cannot be read, stopped the search before a hit.
+  // False: a limit, or a log whose folder cannot be read, stopped the search before a hit.
   readonly complete: boolean;
 }
 

@@ -576,6 +576,34 @@ test("a log newer than the best match that cannot be read stops the choice", (t)
   assert.equal(failure(closed.find(null)).code, "search_incomplete");
 });
 
+test("a newer log whose head the byte limit cut stops the choice: its folder is not known", (t) => {
+  const long = "x".repeat(70_000);
+  const cut = {
+    claude: (f: ReturnType<typeof fixture>) => f.lead(2, { text: `${JSON.stringify({ type: "user", long, cwd: f.cwd })}\n` }),
+    codex: (f: ReturnType<typeof fixture>) => f.rollout(2, {
+      text: `${JSON.stringify({ type: "session_meta", payload: { id: uuid(2), base_instructions: long, cwd: f.cwd } })}\n`,
+    }),
+  };
+  for (const [agent, write] of Object.entries(cut)) {
+    const older = fixture(t);
+    older.lead(1, { mtime: ago(50) });
+    write(older);
+    assert.equal(failure(older.find(null)).code, "search_incomplete", agent);
+    const only = fixture(t);
+    write(only);
+    assert.equal(failure(only.find(null)).code, "search_incomplete", agent);
+  }
+});
+
+test("a large log with a readable head, or a complete first row of another type, does not stop the choice", (t) => {
+  const { lead, rollout, find, box } = fixture(t);
+  const long = `${JSON.stringify({ type: "user", text: "x".repeat(70_000) })}\n`;
+  lead(1, { mtime: ago(50) });
+  rollout(2, { text: `{"type":"turn_context"}\n${long}` });
+  lead(3, { project: box.path("work", "app"), text: `${JSON.stringify({ type: "user", cwd: box.path("work-app") })}\n${long}` });
+  assert.equal(session(find(null)).id, claudeId(1));
+});
+
 test("with no ID a log folder that is not usable gives log_root_unusable", (t) => {
   const { lead, find } = fixture(t);
   lead(1);
