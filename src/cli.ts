@@ -1047,7 +1047,7 @@ async function costCommand(ctx: Ctx, argument: string | null): Promise<number> {
   const format = formatOf(ctx, ["text", "json"]);
   if (!format.ok) return emit(stdout, format);
   try {
-    const found = findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps);
+    const found = await findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps);
     if (!found.ok) return costFailure(ctx, format.value, found.error);
     const session = await countSessionCost(found.value, deps);
     const shares = weekSharesOf(ctx, session);

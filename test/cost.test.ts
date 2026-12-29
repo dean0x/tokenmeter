@@ -96,8 +96,8 @@ function fixture(t: TestContext) {
   };
   const sessionFolder = join(claudeRoot, folderKey(cwd), uuid(1));
   const head = { type: "user", cwd, timestamp: iso(AT - MINUTE) };
-  const find = (options: Options = {}) => {
-    const found = findCostSession({
+  const find = async (options: Options = {}) => {
+    const found = await findCostSession({
       argument: options.argument ?? uuid(1), env: {}, cwd, homeDir: box.home, claudeRoot: null, codexRoot: null,
     }, DEPS, { ...SEARCH_LIMITS, ...options.search });
     assert.ok(found.ok, found.ok ? "" : found.error.code);
@@ -111,7 +111,7 @@ function fixture(t: TestContext) {
       write(join(sessionFolder, "subagents", `agent-${name}.jsonl`), lines(rows)),
     calls: (...rows: readonly Row[]) => write(join(sessionFolder, "subagents", "model-calls", "calls.jsonl.record"), lines(rows)),
     async count(options: Options = {}) {
-      const session = find(options);
+      const session = await find(options);
       options.between?.();
       return cost.countSessionCost(session, options.deps ?? DEPS, { ...cost.COUNT_LIMITS, ...options.limits });
     },

@@ -164,7 +164,9 @@ function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
 
 // The head of one log of a session. An error: no log of it can be read, or the byte limit
 // cut the head, so its folder is not known.
-function headFor(walk: Walk, entry: Entry, projects: ReadonlySet<string> | null): Result<LogHead | null, "unreadable"> {
+async function headFor(
+  walk: Walk, entry: Entry, projects: ReadonlySet<string> | null,
+): Promise<Result<LogHead | null, "unreadable">> {
   const log = entry.logs.find(({ path, stat }) =>
     stat !== null && (entry.agent === "codex" || projects === null || projects.has(projectOf(path))));
   if (log === undefined || log.stat === null) return err("unreadable");
@@ -172,7 +174,7 @@ function headFor(walk: Walk, entry: Entry, projects: ReadonlySet<string> | null)
     const head = readClaudeHead(log.path, log.stat, walk.deps);
     return head.ok && !head.value.cut ? ok(head.value) : err("unreadable");
   }
-  const head = headOf(walk, log.path, log.stat);
+  const head = await headOf(walk, log.path, log.stat);
   if (!head.ok) return err("unreadable");
   if (head.value !== null) return ok(head.value);
   const cut = isCodexHeadCut(log.path, log.stat, walk.deps);
@@ -180,9 +182,9 @@ function headFor(walk: Walk, entry: Entry, projects: ReadonlySet<string> | null)
 }
 
 // With no given ID a Codex child stands for its main thread, when that one has logs.
-function mainMatch(walk: Walk, index: Index, match: Match): Match {
+async function mainMatch(walk: Walk, index: Index, match: Match): Promise<Match> {
   if (match.agent !== "codex") return match;
-  const main = mainOf(walk, index, match.uuid.toLowerCase());
+  const main = await mainOf(walk, index, match.uuid.toLowerCase());
   return main !== null && index.threads.has(main.toLowerCase()) ? { agent: "codex", uuid: main } : match;
 }
 
@@ -193,7 +195,9 @@ interface Searched {
 }
 
 // The newest session of the current folder, down to `oldest`, that is not `skip`.
-function searchFolder({ walk, index, entries, cwds, projects }: Folder, oldest: number, skip: string | null): Searched {
+async function searchFolder(
+  { walk, index, entries, cwds, projects }: Folder, oldest: number, skip: string | null,
+): Promise<Searched> {
   if (cwds.size === 0) return { hit: null, complete: true };
   const deadline = walk.deps.nowMs() + walk.limits.folderMs;
   let reads = 0;
@@ -202,69 +206,76 @@ function searchFolder({ walk, index, entries, cwds, projects }: Folder, oldest: 
     if (!inProjects(entry, projects)) continue;
     if (reads >= walk.limits.folderReads || walk.deps.nowMs() >= deadline) return { hit: null, complete: false };
     reads += 1;
-    const head = headFor(walk, entry, projects);
+    const head = await headFor(walk, entry, projects);
     if (!head.ok) return { hit: null, complete: false };
     const cwd = head.value?.cwd ?? null;
     if (cwd === null || !cwds.has(cwd)) continue;
-    const match = mainMatch(walk, index, entry);
+    const match = await mainMatch(walk, index, entry);
     if (keyOf(match) !== skip) return { hit: { ...match, writtenAt: entry.writtenAt }, complete: true };
   }
   return { hit: null, complete: true };
 }
 
-function rowOf({ walk, index, entries }: Folder, entry: Entry): ListedSession {
-  const match = mainMatch(walk, index, entry);
-  const head = headFor(walk, entries.find((other) => keyOf(other) === keyOf(match)) ?? entry, null);
+async function rowOf({ walk, index, entries }: Folder, entry: Entry): Promise<ListedSession> {
+  const match = await mainMatch(walk, index, entry);
+  const head = await headFor(walk, entries.find((other) => keyOf(other) === keyOf(match)) ?? entry, null);
   const folder = head.ok ? head.value?.folder ?? null : null;
   return { id: shortIdOf(match.agent, match.uuid), agent: match.agent, folder, last_write_at: entry.writtenAt };
 }
 
 // The last sessions of all folders. Only these rows need a read.
-function listOf(folder: Folder): ListedSession[] {
+async function listOf(folder: Folder): Promise<ListedSession[]> {
   const { listRows, folderReads } = folder.walk.limits;
   const rows = new Map<string, ListedSession>();
   for (const entry of folder.entries.slice(0, folderReads)) {
     if (rows.size >= listRows) break;
-    const row = rowOf(folder, entry);
+    const row = await rowOf(folder, entry);
     const key = `${row.agent} ${row.id}`;
     if (!rows.has(key)) rows.set(key, row);
   }
   return [...rows.values()];
 }
 
-function otherOf(folder: Folder, session: SessionFiles, match: Match, rule: CostSession["selectedBy"]):
-  Pick<CostSession, "otherSession" | "idle"> {
+async function otherOf(folder: Folder, session: SessionFiles, match: Match, rule: CostSession["selectedBy"]):
+  Promise<Pick<CostSession, "otherSession" | "idle">> {
   const none = { otherSession: null, idle: false };
   const liveFrom = folder.walk.deps.nowMs() - LIVE_WINDOW_MS;
   const lastWrite = Math.max(...session.files.map((file) => file.mtimeMs));
   const idle = rule === "environment" && lastWrite < liveFrom;
   // "The newest one" needs a complete walk. An active one is a fact of its own.
   if (idle && (folder.index.claude.cut || folder.index.codex.cut)) return none;
-  const { hit } = searchFolder(folder, idle ? lastWrite : liveFrom, keyOf(match));
+  const { hit } = await searchFolder(folder, idle ? lastWrite : liveFrom, keyOf(match));
   if (hit === null) return none;
   return { idle, otherSession: { id: shortIdOf(hit.agent, hit.uuid), agent: hit.agent, last_write_at: hit.writtenAt } };
 }
 
 // The session of the ID in a variable, or of the folder.
-function choose(folder: Folder, match: Match, selectedBy: "environment" | "folder"): Chosen {
-  const session = sessionOf(folder.walk, folder.input, folder.index, match);
+async function choose(folder: Folder, match: Match, selectedBy: "environment" | "folder"): Promise<Chosen> {
+  const session = await sessionOf(folder.walk, folder.input, folder.index, match);
   if (!session.ok) return fail("session_unreadable", { selectedBy, ...session.error });
-  return ok({ ...session.value, selectedBy, ...otherOf(folder, session.value, match, selectedBy) });
+  return ok({ ...session.value, selectedBy, ...await otherOf(folder, session.value, match, selectedBy) });
 }
 
-function byId(walk: Walk, input: SearchInput, ref: Ref): Chosen {
+// One row after the other, so that the reads of the first rows stay few.
+async function rowsOf(folder: Folder, entries: readonly Entry[]): Promise<ListedSession[]> {
+  const rows: ListedSession[] = [];
+  for (const entry of entries) rows.push(await rowOf(folder, entry));
+  return rows;
+}
+
+async function byId(walk: Walk, input: SearchInput, ref: Ref): Promise<Chosen> {
   const index = indexOf(walk, input);
   const found = matchesOf(index, ref);
   const [first] = found;
-  const listed = (): ListedSession[] => listOf(folderOf(walk, input, index));
+  const listed = (): Promise<ListedSession[]> => listOf(folderOf(walk, input, index));
   if (found.length > 1) {
     const folder = folderOf(walk, input, index);
     const keys = new Set(found.map(keyOf));
-    return fail("session_ambiguous", { sessions: folder.entries.filter((entry) => keys.has(keyOf(entry)))
-      .slice(0, walk.limits.listRows).map((entry) => rowOf(folder, entry)) });
+    const same = folder.entries.filter((entry) => keys.has(keyOf(entry))).slice(0, walk.limits.listRows);
+    return fail("session_ambiguous", { sessions: await rowsOf(folder, same) });
   }
   if (first !== undefined) {
-    const session = sessionOf(walk, input, index, first);
+    const session = await sessionOf(walk, input, index, first);
     if (!session.ok) return fail("session_unreadable", session.error);
     return ok({ ...session.value, selectedBy: "argument", otherSession: null, idle: false });
   }
@@ -274,7 +285,7 @@ function byId(walk: Walk, input: SearchInput, ref: Ref): Chosen {
   const { claude, codex } = index;
   // "Not found" means deleted, so it needs a complete search.
   if (kimi === "incomplete" || claude.cut || codex.cut || claude.refused + codex.refused > 0) {
-    return fail("search_incomplete", { sessions: listed() });
+    return fail("search_incomplete", { sessions: await listed() });
   }
   const roots = rootsOf(input);
   return fail("session_not_found", { setFolder: roots.claude.set || roots.codex.set });
@@ -293,7 +304,7 @@ function variablesOf(env: SearchInput["env"]): Variable[] {
 }
 
 // Never goes on to the newest session of the folder.
-function byVariables(walk: Walk, input: SearchInput, variables: readonly Variable[]): Chosen {
+async function byVariables(walk: Walk, input: SearchInput, variables: readonly Variable[]): Promise<Chosen> {
   const selectedBy = "environment";
   const given: Match[] = [];
   for (const { agent, value } of variables) {
@@ -305,37 +316,40 @@ function byVariables(walk: Walk, input: SearchInput, variables: readonly Variabl
   const folder = folderOf(walk, input, index);
   const [first] = given;
   if (first === undefined || given.length > 1) {
-    const sessions = given.map((match): ListedSession => {
+    const sessions: ListedSession[] = [];
+    for (const match of given) {
       const entry = folder.entries.find((other) => keyOf(other) === keyOf(match));
-      return entry === undefined
+      sessions.push(entry === undefined
         ? { id: shortIdOf(match.agent, match.uuid), agent: match.agent, folder: null, last_write_at: null }
-        : rowOf(folder, entry);
-    });
+        : await rowOf(folder, entry));
+    }
     return fail("session_ambiguous", { selectedBy, sessions });
   }
   const match = matchesOf(index, { uuid: first.uuid }).find((found) => found.agent === first.agent);
-  if (match !== undefined) return choose(folder, mainMatch(walk, index, match), selectedBy);
+  if (match !== undefined) return choose(folder, await mainMatch(walk, index, match), selectedBy);
   if (index.unusable[first.agent]) return fail("log_root_unusable", { selectedBy });
   const faults = index[first.agent];
-  if (faults.cut || faults.refused > 0) return fail("search_incomplete", { selectedBy, sessions: listOf(folder) });
+  if (faults.cut || faults.refused > 0) return fail("search_incomplete", { selectedBy, sessions: await listOf(folder) });
   return fail("session_not_found", { selectedBy, setFolder: rootsOf(input)[first.agent].set });
 }
 
-function byFolder(walk: Walk, input: SearchInput): Chosen {
+async function byFolder(walk: Walk, input: SearchInput): Promise<Chosen> {
   const selectedBy = "folder";
   const index = indexOf(walk, input);
   if (index.unusable.claude || index.unusable.codex) return fail("log_root_unusable", { selectedBy });
   const folder = folderOf(walk, input, index);
   const { claude, codex } = index;
-  const { hit, complete } = searchFolder(folder, -Infinity, null);
+  const { hit, complete } = await searchFolder(folder, -Infinity, null);
   // A cut walk can miss a newer session.
   const incomplete = !complete || claude.cut || codex.cut;
   if (!incomplete && hit !== null) return choose(folder, hit, selectedBy);
   const code = incomplete || claude.refused + codex.refused > 0 ? "search_incomplete" : "session_not_found";
-  return fail(code, { selectedBy, sessions: listOf(folder) });
+  return fail(code, { selectedBy, sessions: await listOf(folder) });
 }
 
-export function findCostSession(input: SearchInput, deps: FsDeps = defaultDeps(), limits: SearchLimits = SEARCH_LIMITS): Chosen {
+export async function findCostSession(
+  input: SearchInput, deps: FsDeps = defaultDeps(), limits: SearchLimits = SEARCH_LIMITS,
+): Promise<Chosen> {
   const walk: Walk = { deps, limits, heads: new Map() };
   if (input.argument !== null) {
     const ref = parseRef(input.argument, true);

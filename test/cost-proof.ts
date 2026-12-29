@@ -61,7 +61,7 @@ function median(values: readonly number[]): number {
 }
 
 async function countOf(folders: Folders, id: string): Promise<Result<{ session: CostSession; cost: SessionCost }, string>> {
-  const found = findCostSession({
+  const found = await findCostSession({
     argument: id, env: {}, cwd: folders.home, homeDir: folders.home, claudeRoot: folders.claude, codexRoot: folders.codex,
   });
   if (!found.ok) return err(found.error.code);

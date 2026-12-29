@@ -109,7 +109,7 @@ interface Faults {
 export interface Walk {
   readonly deps: FsDeps;
   readonly limits: SearchLimits;
-  readonly heads: Map<string, Result<CodexHead | null, FsError>>;
+  readonly heads: Map<string, Promise<Result<CodexHead | null, FsError>>>;
 }
 
 interface ClaudeLead {
@@ -330,8 +330,8 @@ export function claudeFiles(walk: Walk, leads: readonly ClaudeLead[]): Files {
   return { files: main.length === 0 ? [] : [...main, ...compacts, ...subagents], faults, compressed: 0, main: null };
 }
 
-export function headOf(walk: Walk, path: string, stat: Stat): Result<CodexHead | null, FsError> {
-  const known = walk.heads.get(path) ?? readCodexHead(path, stat, walk.deps);
+export function headOf(walk: Walk, path: string, stat: Stat): Promise<Result<CodexHead | null, FsError>> {
+  const known = walk.heads.get(path) ?? Promise.resolve(readCodexHead(path, stat, walk.deps));
   walk.heads.set(path, known);
   return known;
 }
@@ -359,7 +359,9 @@ function membersOf(root: string, children: readonly Child[]): ReadonlySet<string
   return members;
 }
 
-function codexChildren(walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults): Omit<Files, "main"> {
+async function codexChildren(
+  walk: Walk, index: Index, root: string, firstDay: number | null, faults: Faults,
+): Promise<Omit<Files, "main">> {
   const children: Child[] = [];
   const deadline = walk.deps.nowMs() + walk.limits.childMs;
   let examined = 0;
@@ -380,7 +382,7 @@ function codexChildren(walk: Walk, index: Index, root: string, firstDay: number 
       examined += 1;
       const stat = statLog(file.path, faults);
       if (stat === null) continue;
-      const head = headOf(walk, file.path, stat);
+      const head = await headOf(walk, file.path, stat);
       children.push({ file, stat, head: head.ok ? head.value : null });
     }
   }
@@ -400,22 +402,22 @@ function parentOf(uuid: string, head: CodexHead | null): string | null {
 }
 
 // The first readable first row of a thread.
-function threadHead(walk: Walk, index: Index, thread: string): CodexHead | null {
+async function threadHead(walk: Walk, index: Index, thread: string): Promise<CodexHead | null> {
   for (const file of index.threads.get(thread) ?? []) {
     const stat = file.packed ? null : statLog(file.path, { refused: 0, cut: false });
-    const head = stat === null ? null : headOf(walk, file.path, stat);
+    const head = stat === null ? null : await headOf(walk, file.path, stat);
     if (head?.ok === true && head.value !== null) return head.value;
   }
   return null;
 }
 
 // The main thread of a child, as high as the first rows name it. Null for a main thread.
-export function mainOf(walk: Walk, index: Index, thread: string): string | null {
+export async function mainOf(walk: Walk, index: Index, thread: string): Promise<string | null> {
   const seen = new Set([thread]);
   let main: string | null = null;
   let current = thread;
   for (let step = 0; step < CHAIN_STEPS; step += 1) {
-    const above = parentOf(current, threadHead(walk, index, current));
+    const above = parentOf(current, await threadHead(walk, index, current));
     if (above === null || seen.has(above.toLowerCase())) break;
     main = above;
     current = above.toLowerCase();
@@ -425,7 +427,7 @@ export function mainOf(walk: Walk, index: Index, thread: string): string | null 
   return main === null ? null : index.threads.get(current)?.[0]?.uuid ?? main;
 }
 
-function codexFiles(walk: Walk, index: Index, thread: string): Files {
+async function codexFiles(walk: Walk, index: Index, thread: string): Promise<Files> {
   const faults: Faults = { refused: 0, cut: false };
   const own = index.threads.get(thread) ?? [];
   const main: SessionLog[] = [];
@@ -437,16 +439,16 @@ function codexFiles(walk: Walk, index: Index, thread: string): Files {
     }
     const stat = statLog(file.path, faults);
     if (stat === null) continue;
-    const head = headOf(walk, file.path, stat);
+    const head = await headOf(walk, file.path, stat);
     main.push(logOf(file.path, file.uuid, stat, "lead", head.ok ? head.value : null));
   }
   if (main.length === 0) return { files: [], faults, compressed, main: null };
   // A child shows only its own thread.
-  const above = mainOf(walk, index, thread);
+  const above = await mainOf(walk, index, thread);
   if (above !== null) return { files: main, faults, compressed, main: above };
   const days = own.map((file) => file.day);
   const firstDay = days.every((day) => day !== null) ? Math.min(...days) : null;
-  const children = codexChildren(walk, index, thread, firstDay, faults);
+  const children = await codexChildren(walk, index, thread, firstDay, faults);
   return { files: [...main, ...children.files], faults, compressed: compressed + children.compressed, main: null };
 }
 
@@ -470,12 +472,14 @@ function claudeFolder(walk: Walk, lead: readonly SessionLog[]): Result<string | 
   return readable ? ok(null) : err("unreadable");
 }
 
-export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: Match): Result<SessionFiles, Unreadable> {
+export async function sessionOf(
+  walk: Walk, input: SearchInput, index: Index, match: Match,
+): Promise<Result<SessionFiles, Unreadable>> {
   const { agent, uuid } = match;
   const key = uuid.toLowerCase();
   const { files, faults, compressed, main } = agent === "claude"
     ? claudeFiles(walk, index.leads.filter((lead) => lead.uuid.toLowerCase() === key))
-    : codexFiles(walk, index, key);
+    : await codexFiles(walk, index, key);
   const lead = files.filter((file) => file.role === "lead" && file.kind === "log");
   let folder: string | null = null;
   if (agent === "claude") {
@@ -483,9 +487,8 @@ export function sessionOf(walk: Walk, input: SearchInput, index: Index, match: M
     if (!label.ok) return err({ compressed: false });
     folder = label.value;
   } else {
-    if (!lead.some((file) => walk.heads.get(file.path)?.ok === true)) {
-      return err({ compressed: lead.length === 0 && compressed > 0 });
-    }
+    const heads = await Promise.all(lead.map((file) => headOf(walk, file.path, file)));
+    if (!heads.some((head) => head.ok)) return err({ compressed: lead.length === 0 && compressed > 0 });
     folder = lead.find((file) => file.head !== null)?.head?.folder ?? null;
   }
   const archiveNotSearched = agent === "codex" && input.codexRoot !== null;
