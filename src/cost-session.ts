@@ -71,7 +71,8 @@ interface Folder {
   readonly index: Index;
   // Newest write first.
   readonly entries: readonly Entry[];
-  // A Codex log that the walk named is gone: Codex can have packed it since, and it can be the newest.
+  // A Codex log that the walk named is gone, or its time cannot be read. Codex can have packed it since,
+  // and it can be the newest, also when another copy of it is there.
   readonly gone: boolean;
   // The current folder as given and as its real path, and the project folder names of both.
   // Empty with no current folder.
@@ -147,12 +148,8 @@ function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Pic
   };
   for (const { uuid, path } of index.leads) add({ agent: "claude", uuid }, path, false);
   for (const files of index.threads.values()) {
-    for (const copies of copiesOf(files)) {
-      let kept = false;
-      for (const file of copies) {
-        if (add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.compressed)) kept = true;
-      }
-      gone ||= !kept;
+    for (const file of copiesOf(files).flat()) {
+      if (!add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.compressed)) gone = true;
     }
   }
   const entries = [...found.values()].sort(newestWrite);

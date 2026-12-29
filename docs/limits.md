@@ -288,6 +288,8 @@ They ship with tokenmeter. It does not fetch prices.
 - With no `<session>`, a newer log that is a link stops the choice. The time of the link counts, not the time of its target.
 - With no `<session>`, a linked project folder is refused. The answer can then name an older session as the newest one.
 - With no `<session>`, a project folder with more than 5,000 names stops the search (`search_incomplete`).
+- With no `<session>`, a Codex log that goes away during the search, or whose time can not be read, stops the search (`search_incomplete`).
+  If Codex compresses the newest log while its folder is listed, the answer can in rare cases name an older session.
 
 ### The difference from `tasks`
 

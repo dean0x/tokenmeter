@@ -482,6 +482,14 @@ test("a log that Codex packs during the search never leaves an older session as 
       right: ["search_incomplete", "session_unreadable"],
     },
     {
+      // An older copy of the same log stays in the archive.
+      others: (f) => {
+        f.lead(2, { mtime: ago(50) });
+        f.rollout(3, { archived: true, packed: true, mtime: ago(200) });
+      },
+      right: ["search_incomplete", "session_unreadable"],
+    },
+    {
       others: (f) => {
         f.lead(1, { mtime: ago(90) });
         f.lead(2, { mtime: ago(50) });
