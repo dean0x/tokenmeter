@@ -71,6 +71,8 @@ interface Folder {
   readonly index: Index;
   // Newest write first.
   readonly entries: readonly Entry[];
+  // A Codex log that the walk named is gone: Codex can have packed it since, and it can be the newest.
+  readonly gone: boolean;
   // The current folder as given and as its real path, and the project folder names of both.
   // Empty with no current folder.
   readonly cwds: ReadonlySet<string>;
@@ -125,24 +127,32 @@ function inProjects(entry: Entry, projects: ReadonlySet<string>): boolean {
   return entry.agent === "codex" || entry.logs.some((log) => projects.has(projectOf(log.path)));
 }
 
-function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Entry[] {
+function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Pick<Folder, "entries" | "gone"> {
   const found = new Map<string, Entry>();
-  const add = (match: Match, path: string, compressed: boolean): void => {
+  let gone = false;
+  // False: nothing with this path can be checked.
+  const add = (match: Match, path: string, compressed: boolean): boolean => {
     const faults = { refused: 0, cut: false };
     const stat = statLog(path, faults);
+    const own = stat === null ? lstatEntry(path) : null;
+    if (own?.ok === false) return false;
     // A refused log is never read, but it can be the newest. A link gives its own time.
-    const own = faults.refused > 0 ? lstatEntry(path) : null;
-    const writtenAt = stat?.mtimeMs ?? (own?.ok === true ? own.value.mtimeMs : null);
-    if (writtenAt === null) return;
+    const writtenAt = stat?.mtimeMs ?? (faults.refused > 0 && own !== null ? own.value.mtimeMs : null);
+    if (writtenAt === null) return true;
     const entry = found.get(keyOf(match)) ?? { ...match, writtenAt, logs: [] };
     entry.writtenAt = Math.max(entry.writtenAt, writtenAt);
     entry.logs.push({ path, compressed, stat: canRead(walk, { compressed }) ? stat : null });
     found.set(keyOf(match), entry);
+    return true;
   };
   for (const { uuid, path } of index.leads) add({ agent: "claude", uuid }, path, false);
   for (const files of index.threads.values()) {
-    for (const file of copiesOf(files).flat()) {
-      add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.compressed);
+    for (const copies of copiesOf(files)) {
+      let kept = false;
+      for (const file of copies) {
+        if (add({ agent: "codex", uuid: files[0]?.uuid ?? file.uuid }, file.path, file.compressed)) kept = true;
+      }
+      gone ||= !kept;
     }
   }
   const entries = [...found.values()].sort(newestWrite);
@@ -154,7 +164,7 @@ function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Ent
     const { files } = claudeFiles(walk, index.leads.filter((lead) => lead.uuid === entry.uuid));
     entry.writtenAt = Math.max(entry.writtenAt, ...files.map((file) => file.mtimeMs));
   }
-  return entries.sort(newestWrite);
+  return { entries: entries.sort(newestWrite), gone };
 }
 
 function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
@@ -163,7 +173,7 @@ function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
   const real = cwd !== null && isAbsolute(cwd) ? attemptFs(() => realpathSync.native(cwd)) : null;
   const cwds = new Set([...(cwd === null ? [] : [cwd]), ...(real?.ok === true ? [real.value] : [])]);
   const projects = new Set([...cwds].map(folderKey));
-  return { walk, input, index, cwds, projects, entries: entriesOf(walk, index, projects) };
+  return { walk, input, index, cwds, projects, ...entriesOf(walk, index, projects) };
 }
 
 // The head of one log of a session. An error: no log of it can be read, or the byte limit
@@ -249,7 +259,7 @@ async function otherOf(folder: Folder, session: SessionFiles, match: Match, rule
   const lastWrite = Math.max(...session.files.map((file) => file.mtimeMs));
   const idle = rule === "environment" && lastWrite < liveFrom;
   // "The newest one" needs a complete walk. An active one is a fact of its own.
-  if (idle && (folder.index.claude.cut || folder.index.codex.cut)) return none;
+  if (idle && (folder.gone || folder.index.claude.cut || folder.index.codex.cut)) return none;
   const { hit } = await searchFolder(folder, idle ? lastWrite : liveFrom, keyOf(match));
   if (hit === null) return none;
   return { idle, otherSession: { id: shortIdOf(hit.agent, hit.uuid), agent: hit.agent, last_write_at: hit.writtenAt } };
@@ -346,8 +356,8 @@ async function byFolder(walk: Walk, input: SearchInput): Promise<Chosen> {
   const folder = folderOf(walk, input, index);
   const { claude, codex } = index;
   const { hit, complete } = await searchFolder(folder, -Infinity, null);
-  // A cut walk can miss a newer session.
-  const incomplete = !complete || claude.cut || codex.cut;
+  // A cut walk, or a log that is gone since, can miss a newer session.
+  const incomplete = !complete || folder.gone || claude.cut || codex.cut;
   if (!incomplete && hit !== null) return choose(folder, hit, selectedBy);
   const code = incomplete || claude.refused + codex.refused > 0 ? "search_incomplete" : "session_not_found";
   return fail(code, { selectedBy, sessions: await listOf(folder) });

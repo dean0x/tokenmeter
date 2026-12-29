@@ -1,7 +1,9 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, lutimesSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import * as zlib from "node:zlib";
@@ -464,6 +466,61 @@ test("a thread with one plain and one compressed file has both, or compressed_lo
   assert.deepEqual([pathsOf(both), codes(both)], [[first, second].sort(), []]);
   const one = session(await find(uuid(1), { zstd: null }));
   assert.deepEqual([pathsOf(one), codes(one)], [[first], [["compressed_log", 1]]]);
+});
+
+test("a log that Codex packs during the search never leaves an older session as the newest one", NEEDS_ZSTD, async (t) => {
+  const env = { CLAUDE_CODE_SESSION_ID: uuid(1) };
+  // Each case: the other logs, the variables, and the answers that are right beside the packed session.
+  const cases: readonly { others: (f: ReturnType<typeof fixture>) => void; env?: Search["env"]; right: readonly unknown[] }[] = [
+    { others: () => {}, right: ["search_incomplete", "session_unreadable"] },
+    { others: (f) => f.lead(2, { mtime: ago(50) }), right: ["search_incomplete", "session_unreadable"] },
+    {
+      others: (f) => {
+        f.lead(2, { mtime: ago(50) });
+        f.rollout(3, { second: uuid(9), day: "2026-11-17", mtime: ago(90) });
+      },
+      right: ["search_incomplete", "session_unreadable"],
+    },
+    {
+      others: (f) => {
+        f.lead(1, { mtime: ago(90) });
+        f.lead(2, { mtime: ago(50) });
+      },
+      env, right: [null],
+    },
+  ];
+  for (const [at, { others, env: variables, right }] of cases.entries()) {
+    const f = fixture(t);
+    others(f);
+    // The archive is listed after the day folders, so the clock is also read between that and the time check.
+    f.rollout(8, { archived: true, cwd: f.box.path("work", "other"), mtime: ago(200) });
+    const plain = f.rollout(3, { mtime: ago(40) });
+    const text = readFileSync(plain, "utf8");
+    const answerOf = async (packAt: number) => {
+      f.write(plain, text, ago(40));
+      rmSync(`${plain}.zst`, { force: true });
+      let calls = 0;
+      const nowMs = (): number => {
+        if (calls === packAt) {
+          f.write(`${plain}.zst`, pack(text), ago(40));
+          rmSync(plain);
+        }
+        calls += 1;
+        return NOW;
+      };
+      const found = await f.find(null, { env: variables ?? {}, nowMs });
+      const answer = !found.ok ? found.error.code : variables === undefined ? found.value.id : found.value.otherSession?.id ?? null;
+      return { answer, calls };
+    };
+    const { answer: whole, calls } = await answerOf(-1);
+    assert.equal(whole, codexId(3), `case ${at}`);
+    const answers = [];
+    for (let packAt = 0; packAt < calls; packAt += 1) answers.push((await answerOf(packAt)).answer);
+    for (const [packAt, answer] of answers.entries()) {
+      assert.ok(answer === whole || right.includes(answer), `case ${at}, clock call ${packAt}: ${answer}`);
+    }
+    assert.ok(answers.includes(right[0] as string | null), `case ${at}: the log was never gone`);
+  }
 });
 
 test("an idle session of the variable names no newest session after a cut walk", async (t) => {
