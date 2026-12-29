@@ -60,10 +60,11 @@ import {
   isFlagName,
   renderHelp,
 } from "./commands.ts";
-import { countSessionCost } from "./cost.ts";
-import type { SearchInput } from "./cost-files.ts";
+import { type SessionCost, countSessionCost } from "./cost.ts";
+import { type CostAgent, type SearchInput, rootsOf as logRootsOf } from "./cost-files.ts";
 import { type CostSession, type FindFailure, SEARCH_VARIABLES, findCostSession } from "./cost-session.ts";
-import { type CostError, costData, costError, costErrorText, costText } from "./cost-text.ts";
+import { type CostError, type ShareReason, type WeekShare, costData, costError, costErrorText, costText } from "./cost-text.ts";
+import { pctOfWeek } from "./estimator.ts";
 import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, type ConfigKey, type SwitchSetting } from "./config.ts";
 import {
   type CollectBudget,
@@ -1011,6 +1012,29 @@ function sessionSearch(ctx: Ctx, argument: string | null): Result<CostSession, F
   return findCostSession(searchInputOf(ctx, argument, cwd ?? ""), ctx.io.deps);
 }
 
+// The calibration belongs to the use in the default log folder of the agent. For
+// logs of another folder it says nothing. The data folder is only read.
+function shareCalibrations(ctx: Ctx, agent: CostAgent): Result<ReturnType<typeof calibrationsOf>, ShareReason> {
+  const { homeDir } = ctx.io;
+  const searched = logRootsOf(searchInputOf(ctx, null, ""))[agent].path;
+  const usual = logRootsOf({ env: {}, homeDir, claudeRoot: null, codexRoot: null })[agent].path;
+  if (resolve(searched) !== resolve(usual)) return err("other_log_folder");
+  const loaded = loadData(ctx);
+  if (!loaded.ok) return err(loaded.error.code === "not_collected" ? "not_collected" : "data_unreadable");
+  return ok(calibrationsOf(loaded.value.data));
+}
+
+// One share of the week for each subscription with use in the session.
+function weekSharesOf(ctx: Ctx, session: SessionCost): WeekShare[] {
+  if (session.weighted.length === 0) return [];
+  const calibrations = shareCalibrations(ctx, session.agent);
+  return session.weighted.map(({ agent, units }): WeekShare => {
+    if (!calibrations.ok) return { agent, pct: null, reason: calibrations.error };
+    const pct = pctOfWeek(calibrations.value[agent], units);
+    return pct === null ? { agent, pct, reason: "not_ready" } : { agent, pct, reason: null };
+  });
+}
+
 function costInternalError(out: CliOutput, format: CostFormat): number {
   if (format === "json") return emit(out, fail("internal_error"));
   out.write(`${errorRecord("internal_error").hint}\n`);
@@ -1035,8 +1059,9 @@ async function costCommand(ctx: Ctx, argument: string | null): Promise<number> {
     const found = sessionSearch(ctx, argument);
     if (!found.ok) return costFailure(ctx, format.value, found.error);
     const session = await countSessionCost(found.value, deps);
-    if (format.value === "json") return emit(stdout, ok(costData(session, [])));
-    const text = costText(session, [], zone);
+    const shares = weekSharesOf(ctx, session);
+    if (format.value === "json") return emit(stdout, ok(costData(session, shares)));
+    const text = costText(session, shares, zone);
     if (!text.ok) return costInternalError(stdout, format.value);
     stdout.write(`${text.value}\n`);
     return 0;

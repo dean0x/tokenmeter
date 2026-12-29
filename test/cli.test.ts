@@ -6451,3 +6451,88 @@ test("a bad format value and a second session are usage errors", async (t) => {
     assert.deepEqual([run.code, JSON.parse(run.text).error.code], [2, "usage_error"], args.join(" "));
   }
 });
+
+// Two equal Claude sessions, collected with a week at 10 percent: each one used 5.
+async function shareWorld(t: TestContext) {
+  const w = costWorld(t);
+  w.lead(1);
+  w.lead(2);
+  const world: World = { sb: w.sb, claude: w.claudeRoot, codex: w.codexRoot };
+  recordPoints(world, 5, 10);
+  await collectOk(world);
+  return {
+    ...w,
+    async shares(args: readonly string[] = [], env?: Record<string, string>) {
+      const run = await w.json(["cost", costId(1), ...args], env);
+      assert.equal(run.code, 0, run.text);
+      return run.env.data.week_shares as { agent: string; pct: number | null; reason: string | null }[];
+    },
+  };
+}
+
+test("the answer has the share of one week, in percent of the calibration of the snapshot", async (t) => {
+  const w = await shareWorld(t);
+  const [share] = await w.shares();
+  assert.ok(share !== undefined && share.pct !== null && Math.abs(share.pct - 5) < 1e-6, JSON.stringify(share));
+  assert.deepEqual([share.agent, share.reason], ["claude", null]);
+  assert.match((await w.run(["cost", costId(1)])).text, /\nAbout 5% of one Claude week, at the rate of this week\.\n/);
+  const state = () => [readdirSync(w.sb.root, { recursive: true }).sort(), folderState(w.sb.dataDir)];
+  const before = state();
+  await w.shares();
+  assert.deepEqual(state(), before);
+});
+
+test("a log root that is not the default one hides the share, and the cost still shows", async (t) => {
+  const w = await shareWorld(t);
+  const other = w.sb.path("other");
+  w.lead(1, undefined, { root: join(other, "projects") });
+  const hidden = [{ agent: "claude", pct: null, reason: "other_log_folder" }];
+  assert.deepEqual(await w.shares(["--claude-root", join(other, "projects")]), hidden);
+  assert.deepEqual(await w.shares([], { CLAUDE_CONFIG_DIR: other }), hidden);
+  assert.ok((await w.run(["cost", costId(1), "--claude-root", join(other, "projects")])).text
+    .includes("\nShare of the week: not known. The log folder is not the default one.\n"));
+  // The default folder by another name keeps the share, and so does another folder of the other agent.
+  for (const [args, env] of [
+    [["--claude-root", `${w.claudeRoot}/`], {}],
+    [[], { CLAUDE_CONFIG_DIR: join(w.sb.home, ".claude", ".") }],
+    [["--codex-root", other], {}],
+  ] as const) {
+    const [share] = await w.shares(args, env);
+    assert.equal(share?.reason, null, JSON.stringify([args, env]));
+  }
+});
+
+test("a missing, linked or damaged data folder hides only the share, and no folder is made", async (t) => {
+  const w = await shareWorld(t);
+  const total = (await w.json(["cost", costId(1)])).env.data.cost_usd as number;
+  const expect = async (reason: string, args: readonly string[] = []) => {
+    const run = await w.json(["cost", costId(1), ...args]);
+    assert.deepEqual([run.code, run.env.data.cost_usd, run.env.data.week_shares], [0, total, [{ agent: "claude", pct: null, reason }]], reason);
+  };
+  const missing = w.sb.path("no-data");
+  await expect("not_collected", ["--data-dir", missing]);
+  assert.equal(existsSync(missing), false);
+  const empty = w.sb.path("empty-data");
+  mkdirSync(empty, { mode: 0o700 });
+  await expect("not_collected", ["--data-dir", empty]);
+  const link = w.sb.path("linked-data");
+  symlinkSync(w.sb.dataDir, link);
+  await expect("data_unreadable", ["--data-dir", link]);
+  writeFileSync(join(w.sb.dataDir, STATUS_FILE), "{ damaged");
+  await expect("data_unreadable");
+  assert.ok((await w.run(["cost", costId(1)])).text.includes("\nShare of the week: not known. The saved data could not be read.\n"));
+});
+
+test("a calibration that is not ready, or saved prices of another rule, give not_ready", async (t) => {
+  const w = await shareWorld(t);
+  const path = join(w.sb.dataDir, STATUS_FILE);
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  saved.data.prices.rule += 1;
+  writeFileSync(path, JSON.stringify(saved));
+  assert.deepEqual(await w.shares(), [{ agent: "claude", pct: null, reason: "not_ready" }]);
+  // No rate limit of Codex was seen, so its calibration is not ready.
+  w.rollout(3, [["r1", { input: 1000, output: 100 }]]);
+  const codex = await w.json(["cost", costId(3)]);
+  assert.deepEqual(codex.env.data.week_shares, [{ agent: "codex", pct: null, reason: "not_ready" }]);
+  assert.ok((await w.run(["cost", costId(3)])).text.includes("\nShare of the week: not known. There is not enough data yet.\n"));
+});
