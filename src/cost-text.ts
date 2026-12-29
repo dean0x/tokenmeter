@@ -280,8 +280,8 @@ const REASON_LINES: Readonly<Record<ReasonCode, ReasonLines>> = {
     ...(searchCut || !archiveNotSearched ? ["- Not all folders were searched."] : []),
   ],
   read_limit: () => ["- A read limit stopped the count, so a part of the use is missing."],
-  compressed_log: (count) => counted(count, "compressed or archived log could not be read.",
-    "compressed or archived logs could not be read."),
+  compressed_log: (count) => counted(count, "compressed log could not be read.",
+    "compressed logs could not be read."),
   old_log_format: () => ["- The log has an old format that does not show the compact requests."],
   other_session_rows: () => ["- The number can include use of the session that this one came from."],
   lower_price: (count) => counted(count, "request has a lower price (Flex) that tokenmeter does not know.",
@@ -328,8 +328,7 @@ const BAD_ID = "Give a full session ID, or the 12 characters that tokenmeter ses
 const BAD_VARIABLE = "A session variable of Claude Code or Codex does not hold a session ID. Give the ID of the session.";
 const SET_FOLDER = "A flag, CLAUDE_CONFIG_DIR or CODEX_HOME sets the folder, so tokenmeter searched only that folder.";
 const NOT_FOUND_HERE = "No session of this folder was found. Give the ID of a session.";
-const COMPRESSED = "The cost of this session is not known. Its log is compressed or archived, "
-  + "and this version of tokenmeter can not read it yet.";
+const COMPRESSED = "The log of this session is compressed. Node 22.15 or newer can read it.";
 
 function hintOf({ code, selectedBy, setFolder, compressed }: FindFailure): string {
   const usual = errorRecord(code).hint;

@@ -6428,7 +6428,7 @@ test("each failure of cost has its code, hint and exit code, in text and in JSON
     { args: ["cost", costId(3), "--claude-root", unsafe], code: "session_unreadable",
       hint: "The log of this session exists, but tokenmeter could not read it or refused it as not safe." },
     { args: ["cost", costId(2)], io: { zstd: null }, code: "session_unreadable",
-      hint: "The cost of this session is not known. Its log is compressed or archived, and this version of tokenmeter can not read it yet." },
+      hint: "The log of this session is compressed. Node 22.15 or newer can read it." },
     { args: ["cost", shortIdOf("kimi", costId(4))], code: "agent_not_supported",
       hint: "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet." },
     { args: ["cost", costId(1)], io: broken, code: "internal_error", hint: errorRecord("internal_error").hint },
