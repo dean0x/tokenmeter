@@ -1332,17 +1332,17 @@ test("folder label: only the last part stays, and each unsafe character becomes 
 });
 
 const sideRow = (extra: Row = {}, message: Row = {}): Row => ({ type: "assistant", message, ...extra });
-const NO_SIDE = { forkedFrom: null, fast: false, usGeo: false, webCallIds: [], webCallUnread: false };
+const NO_SIDE = { forkedFrom: null, requestSession: null, fast: false, usGeo: false, webCallIds: [], webCallUnread: false };
 const toolUse = (name: unknown, id: unknown, extra: Row = {}): Row => ({ type: "tool_use", name, id, ...extra });
 
-test("claude side: a row gives its fork source, fast speed, US geo and web tool call IDs", () => {
+test("claude side: a row gives its fork source, request session, fast speed, US geo and web tool call IDs", () => {
   const content = [
     { type: "text", text: CANARY }, toolUse("WebSearch", "toolu_1"), toolUse("Bash", "toolu_2"), toolUse("WebFetch", "toolu_3"),
   ];
-  const row = sideRow({ forkedFrom: { sessionId: "session-a", messageUuid: CANARY } },
+  const row = sideRow({ forkedFrom: { sessionId: "session-a", messageUuid: CANARY }, requestSessionId: "session-b" },
     { content, usage: { speed: "fast", inference_geo: "us" } });
   assert.deepEqual(sources.readClaudeSide(row),
-    { forkedFrom: "session-a", fast: true, usGeo: true, webCallIds: ["toolu_1", "toolu_3"], webCallUnread: false });
+    { forkedFrom: "session-a", requestSession: "session-b", fast: true, usGeo: true, webCallIds: ["toolu_1", "toolu_3"], webCallUnread: false });
   assert.deepEqual(sources.readClaudeSide(sideRow({}, { content: [], usage: { speed: "standard", inference_geo: "global" } })), NO_SIDE);
 });
 
@@ -1355,7 +1355,7 @@ test("claude side: the reader never reads the input of a tool call", () => {
 test("claude side: a field of the wrong type is absent", () => {
   for (const row of [
     {}, sideRow({ forkedFrom: "session-a" }), sideRow({ forkedFrom: { sessionId: 7 } }), sideRow({ forkedFrom: ["session-a"] }),
-    sideRow({ forkedFrom: { sessionId: "has space" } }), { message: "text" }, { message: [] },
+    sideRow({ forkedFrom: { sessionId: "has space" } }), sideRow({ requestSessionId: 7 }), sideRow({ requestSessionId: "has space" }), { message: "text" }, { message: [] },
     sideRow({}, { usage: "fast" }), sideRow({}, { usage: { speed: ["fast"], inference_geo: { us: true } } }),
     sideRow({}, { usage: { speed: "FAST", inference_geo: "US" } }), sideRow({}, { content: "WebSearch" }),
     sideRow({}, { content: [null, 7, "WebSearch", ["WebSearch"], toolUse(["WebSearch"], "toolu_1"), { type: "text", name: "WebSearch", id: "toolu_1" }] }),

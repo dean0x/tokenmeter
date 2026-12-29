@@ -259,6 +259,8 @@ export function parseClaudeContext(row: Row): Result<ClaudeContext, SkipReason> 
 export interface ClaudeSide {
   // The session that the row was copied from.
   readonly forkedFrom: string | null;
+  // The session that made the request. Claude Code writes it on a row that it copies into a fork.
+  readonly requestSession: string | null;
   readonly fast: boolean;
   readonly usGeo: boolean;
   readonly webCallIds: readonly string[];
@@ -279,6 +281,7 @@ export function readClaudeSide(row: Row): ClaudeSide {
     .map((block) => readId(block?.["id"]));
   return {
     forkedFrom: readId(asRow(row["forkedFrom"])?.["sessionId"]),
+    requestSession: readId(row["requestSessionId"]),
     fast: usage?.["speed"] === "fast",
     usGeo: usage?.["inference_geo"] === "us",
     webCallIds: ids.filter((id) => id !== null),

@@ -238,6 +238,8 @@ function costClaudeLead(at: string): string {
     costReply("creation", at, {}, { usage: { input_tokens: 1, output_tokens: 1, cache_creation: CANARY } }),
     costReply("fork", at, { forkedFrom: { sessionId: `fork-${CANARY}`, messageUuid: CANARY } }),
     costReply("forktext", at, { forkedFrom: { sessionId: CANARY_TEXT } }),
+    costReply("asked", at, { requestSessionId: `asked-${CANARY}` }),
+    costReply("askedtext", at, { requestSessionId: CANARY_TEXT }),
     costReply("relay", at, {}, { id: `${CURSOR_ROUTE_ID_PREFIX}${CANARY}` }),
     costReply("cwd", at, { cwd: { [CANARY]: 1 } }),
   ];
@@ -1987,7 +1989,7 @@ test("cost shows no marker of a log field, a file name or a folder name, for Cla
   // The answers come from rows that were read, else a clean output would prove nothing.
   const read = async (id: string) => costRead((await runCost(w, ["cost", id, "--format", "json"])).stdout);
   const lead = await read(COST_CLAUDE);
-  assert.deepEqual([lead.folder, lead.copied, lead.subagents, lead.models], ["webapp", 1, 1, ["claude-sonnet-5-6", "other"]]);
+  assert.deepEqual([lead.folder, lead.copied, lead.subagents, lead.models], ["webapp", 2, 1, ["claude-sonnet-5-6", "other"]]);
   for (const code of ["web_calls", "unknown_price", "relayed_replies", "bad_rows"]) assert.ok(lead.reasons.includes(code), code);
   const thread = await read(COST_CODEX);
   assert.deepEqual([thread.folder, thread.subagents, thread.models], ["webapp", 1, ["gpt-6.1-sol", "other"]]);

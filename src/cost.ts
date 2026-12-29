@@ -221,7 +221,8 @@ function readClaudeFile(tally: Tally, file: SessionLog): void {
     // The parser of compact requests learns the model from earlier rows, so it gets each row.
     const parsed = parse(row, tally.nowMs);
     const side = readClaudeSide(row);
-    if (side.forkedFrom !== null && side.forkedFrom.toLowerCase() !== file.uuid) {
+    // The ID of a subagent log is the ID of its lead session.
+    if ([side.forkedFrom, side.requestSession].some((id) => id !== null && id.toLowerCase() !== file.uuid)) {
       if (parsed.ok) note(tally, tally.copied, parsed.value.key);
       return;
     }

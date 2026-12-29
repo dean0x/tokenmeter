@@ -31,6 +31,7 @@ interface Reply {
   readonly read?: number;
   readonly output?: number;
   readonly forkedFrom?: string;
+  readonly requestSession?: string;
   readonly speed?: string;
   readonly geo?: string;
   // A tool call is a name and an ID.
@@ -44,6 +45,7 @@ function reply(name: string, of: Reply = {}): Row {
   return {
     type: "assistant", timestamp: iso(of.at ?? AT), cwd: "/work/app", requestId: `req_${name}`,
     ...(of.forkedFrom === undefined ? {} : { forkedFrom: { sessionId: of.forkedFrom } }),
+    ...(of.requestSession === undefined ? {} : { requestSessionId: of.requestSession }),
     message: {
       id: `msg_01${name}`, model: of.model ?? "claude-sonnet-5-6",
       content: (of.tools ?? []).map(([tool, id]) => ({ type: "tool_use", name: tool, id, input: { query: "PRIVATE" } })),
@@ -159,6 +161,24 @@ test("replies that were copied from another session do not count, and their numb
   );
   const answer = await count();
   assert.deepEqual([answer.total.requests, answer.copiedReplies, answer.reasons], [2, 2, []]);
+  assert.equal(answer.startedAt, AT - MINUTE);
+});
+
+test("a fork counts only its own replies, also when a copy has no tokens but an old cache write", async (t) => {
+  const { lead, subagent, count } = fixture(t);
+  const first = uuid(2);
+  const old = AT - 600 * MINUTE;
+  const emptied = reply("b", { requestSession: first, at: old, input: 0, output: 0, write1h: 2000 });
+  const usage = (emptied["message"] as Row)["usage"] as Row;
+  usage["cache_creation_input_tokens"] = 0;
+  lead(
+    reply("a", { requestSession: first, at: old, tools: [["WebSearch", "toolu_old"]] }), emptied,
+    reply("c", { requestSession: uuid(1).toUpperCase() }), reply("d"),
+  );
+  subagent("x", reply("e", { requestSession: uuid(1) }), reply("f", { requestSession: first, at: old }));
+  const answer = await count();
+  assert.deepEqual([answer.lead.requests, answer.subagents.requests, answer.copiedReplies, answer.reasons], [2, 1, 3, []]);
+  assert.deepEqual([answer.total.tokens.input, answer.total.tokens.cacheWrite1h], [3000, 0]);
   assert.equal(answer.startedAt, AT - MINUTE);
 });
 
