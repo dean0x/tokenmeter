@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.19.0 (2026-12-29)
+
+- New command: `tokenmeter cost [<session>]`. It shows what one Claude Code or Codex session cost at API list prices. This is not a bill. `tokenmeter usage <session>` does the same.
+- With no `<session>`, an agent that runs the command gets its own session. If not, you get the newest session of the current folder.
+- The answer shows the tokens and the dollars. It shows the main session and the subagents apart, and each model. With the saved data of `collect`, it also shows the share of one week.
+- The answer is text for a person. `--format json` gives JSON for a script.
+- If a part of the use is missing, the answer says "at least" and gives the reason. A model with no list price shows `unknown`, never 0.
+- The command reads logs and saved data only. It writes no file and uses no network. It needs no proxy and no key.
+- It reads compressed and archived Codex logs too. A compressed log needs Node 22.15 or newer.
+- For Claude Code, the total of Claude Code itself is higher: usually by about 4%, in the worst case we saw by 68% (a session with much web research).
+- For Codex, 193 threads had a total of their own. The token sum of 192 of them is equal to that total. The other one is a fork that a person made. Also, 200 of 200 threads give the same answer from the compressed logs as from the plain ones.
+- **`cost` can show more than `tasks` for the same work.** `cost` counts one session with its subagents, and `tasks` counts a span of time in a folder.
+  `collect` and `tasks` do not read compressed Codex logs, and compacts from before 0.18.2 can be missing there. The [limits page](docs/limits.md#the-cost-of-one-session) has the details.
+- For scripts: `sessions --format json` gives a new `id` for the second file of a reverted Codex thread. It is now the `id` of the thread, so two files can have the same `id`. All other IDs stay.
+
 ## 0.18.2 (2026-12-29)
 
 - `status`, `usage` and `tasks` now count the requests that shorten a long conversation (compacts), for Claude Code and for Codex. Before, they showed too few tokens for a session with a compact.
