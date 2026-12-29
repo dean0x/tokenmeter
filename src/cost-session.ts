@@ -70,6 +70,7 @@ interface Folder {
   // Newest write first.
   readonly entries: readonly Entry[];
   // The current folder as given and as its real path, and the project folder names of both.
+  // Empty with no current folder.
   readonly cwds: ReadonlySet<string>;
   readonly projects: ReadonlySet<string>;
 }
@@ -151,8 +152,9 @@ function entriesOf(walk: Walk, index: Index, projects: ReadonlySet<string>): Ent
 
 function folderOf(walk: Walk, input: SearchInput, index: Index): Folder {
   // Only the current folder is resolved, never a path from a log.
-  const real = isAbsolute(input.cwd) ? attemptFs(() => realpathSync.native(input.cwd)) : null;
-  const cwds = new Set([input.cwd, ...(real?.ok === true ? [real.value] : [])]);
+  const { cwd } = input;
+  const real = cwd !== null && isAbsolute(cwd) ? attemptFs(() => realpathSync.native(cwd)) : null;
+  const cwds = new Set([...(cwd === null ? [] : [cwd]), ...(real?.ok === true ? [real.value] : [])]);
   const projects = new Set([...cwds].map(folderKey));
   return { walk, input, index, cwds, projects, entries: entriesOf(walk, index, projects) };
 }
@@ -181,6 +183,7 @@ interface Searched {
 
 // The newest session of the current folder, down to `oldest`, that is not `skip`.
 function searchFolder({ walk, index, entries, cwds, projects }: Folder, oldest: number, skip: string | null): Searched {
+  if (cwds.size === 0) return { hit: null, complete: true };
   const deadline = walk.deps.nowMs() + walk.limits.folderMs;
   let reads = 0;
   for (const entry of entries) {

@@ -62,7 +62,7 @@ import {
 } from "./commands.ts";
 import { type SessionCost, countSessionCost } from "./cost.ts";
 import { type CostAgent, type SearchInput, rootsOf as logRootsOf } from "./cost-files.ts";
-import { type CostSession, type FindFailure, SEARCH_VARIABLES, findCostSession } from "./cost-session.ts";
+import { type FindFailure, SEARCH_VARIABLES, findCostSession } from "./cost-session.ts";
 import { type CostError, type ShareReason, type WeekShare, costData, costError, costErrorText, costText } from "./cost-text.ts";
 import { pctOfWeek } from "./estimator.ts";
 import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, type ConfigKey, type SwitchSetting } from "./config.ts";
@@ -991,7 +991,7 @@ function currentFolder(io: CliIo): string | null {
 }
 
 // The finder gets only the variables that it reads.
-function searchInputOf(ctx: Ctx, argument: string | null, cwd: string): SearchInput {
+function searchInputOf(ctx: Ctx, argument: string | null, cwd: string | null): SearchInput {
   const { env, homeDir } = ctx.io;
   return {
     argument,
@@ -1003,20 +1003,11 @@ function searchInputOf(ctx: Ctx, argument: string | null, cwd: string): SearchIn
   };
 }
 
-// A given ID needs no current folder. Without one there is no session of this folder.
-function sessionSearch(ctx: Ctx, argument: string | null): Result<CostSession, FindFailure> {
-  const cwd = currentFolder(ctx.io);
-  if (argument === null && cwd === null) {
-    return err({ code: "session_not_found", selectedBy: "folder", setFolder: false, compressed: false, sessions: [] });
-  }
-  return findCostSession(searchInputOf(ctx, argument, cwd ?? ""), ctx.io.deps);
-}
-
 // The calibration belongs to the use in the default log folder of the agent. For
 // logs of another folder it says nothing. The data folder is only read.
 function shareCalibrations(ctx: Ctx, agent: CostAgent): Result<ReturnType<typeof calibrationsOf>, ShareReason> {
   const { homeDir } = ctx.io;
-  const searched = logRootsOf(searchInputOf(ctx, null, ""))[agent].path;
+  const searched = logRootsOf(searchInputOf(ctx, null, null))[agent].path;
   const usual = logRootsOf({ env: {}, homeDir, claudeRoot: null, codexRoot: null })[agent].path;
   if (resolve(searched) !== resolve(usual)) return err("other_log_folder");
   const loaded = loadData(ctx);
@@ -1056,7 +1047,7 @@ async function costCommand(ctx: Ctx, argument: string | null): Promise<number> {
   const format = formatOf(ctx, ["text", "json"]);
   if (!format.ok) return emit(stdout, format);
   try {
-    const found = sessionSearch(ctx, argument);
+    const found = findCostSession(searchInputOf(ctx, argument, currentFolder(ctx.io)), deps);
     if (!found.ok) return costFailure(ctx, format.value, found.error);
     const session = await countSessionCost(found.value, deps);
     const shares = weekSharesOf(ctx, session);

@@ -6294,7 +6294,7 @@ test("with no ID the variable of a session chooses it, before the folder", async
   assert.deepEqual([claude.env.data.session.agent, claude.env.data.session.selected_by], ["claude", "environment"]);
 });
 
-test("with no current folder cost with no ID fails, and a given ID still works", async (t) => {
+test("with no current folder cost shows the session of a given ID or of the variable, and else a list", async (t) => {
   const w = costWorld(t);
   w.lead(1);
   assert.equal((await w.json(["cost"])).env.data.session.selected_by, "folder");
@@ -6305,9 +6305,11 @@ test("with no current folder cost with no ID fails, and a given ID still works",
   for (const io of [deleted, absent]) {
     const none = await w.json(["cost"], {}, io);
     assert.equal(none.code, 1, none.text);
-    assert.deepEqual(none.env.error, { code: "session_not_found", hint: HERE_HINT, sessions: [] });
-    assert.equal((await w.run(["cost"], {}, io)).text, `${HERE_HINT}\n`);
+    assert.deepEqual([none.env.error.code, none.env.error.hint], ["session_not_found", HERE_HINT]);
+    assert.equal((none.env.error.sessions as unknown[]).length, 1);
     assert.equal((await w.run(["cost", costId(1)], {}, io)).code, 0);
+    const { session } = (await w.json(["cost"], { CLAUDE_CODE_SESSION_ID: costId(1) }, io)).env.data;
+    assert.deepEqual([session.id, session.selected_by], [shortIdOf("claude", costId(1)), "environment"]);
   }
 });
 

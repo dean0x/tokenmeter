@@ -45,7 +45,8 @@ export interface SearchInput {
   // The given value, or null.
   readonly argument: string | null;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly cwd: string;
+  // Null: the shell stands in a folder that is gone.
+  readonly cwd: string | null;
   readonly homeDir: string;
   // The --claude-root and --codex-root flags.
   readonly claudeRoot: string | null;
