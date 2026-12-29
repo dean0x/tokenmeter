@@ -2,7 +2,7 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { TokenRecord } from "../src/core.ts";
+import { errorRecord, type TokenRecord } from "../src/core.ts";
 import type { CostGroup, Reason, ReasonCode, SessionCost } from "../src/cost.ts";
 import type { FindFailure, ListedSession } from "../src/cost-session.ts";
 import * as view from "../src/cost-text.ts";
@@ -519,6 +519,13 @@ test("each failure has the fixed hint of its case", () => {
     assertFits(text);
     assert.equal(text.replaceAll("\n", " "), hint);
   }
+});
+
+test("each new failure code has its usual hint in the shared table", () => {
+  const codes = [
+    "session_not_found", "session_ambiguous", "search_incomplete", "log_root_unusable", "session_unreadable", "agent_not_supported",
+  ] as const;
+  for (const code of codes) assert.equal(errorRecord(code).hint, view.costError(failure({ code, selectedBy: "argument" })).hint, code);
 });
 
 test("only the three codes with a list carry the sessions", () => {

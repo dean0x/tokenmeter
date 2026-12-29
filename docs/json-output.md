@@ -100,6 +100,8 @@ tokenmeter estimate < items.json
 
 `status` answers from the last result in well under 3 seconds. It never reads the logs.
 Check `ok` and `schema` before you use `data`.
+A failure of the cost of one session has one of these codes in `error.code`, or `usage_error` or `internal_error`:
+`session_not_found`, `session_ambiguous`, `search_incomplete`, `log_root_unusable`, `session_unreadable` and `agent_not_supported`.
 The names of the fields are in snake_case. Times are in milliseconds since 1970.
 
 Match subscriptions by `id`, not by `label`.

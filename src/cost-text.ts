@@ -1,7 +1,7 @@
 // The answer of `cost`: the JSON data and the text for a person. It reads and writes no file.
 // Both take their values from the count and the finder, which hold no path and no full ID.
 
-import { err, ok, type Result, type TokenRecord } from "./core.ts";
+import { err, errorRecord, ok, type Result, type TokenRecord } from "./core.ts";
 import type { CostGroup, Reason, ReasonCode, SessionCost } from "./cost.ts";
 import type { CostAgent } from "./cost-files.ts";
 import type { FindFailure, ListedSession, OtherSession } from "./cost-session.ts";
@@ -323,37 +323,26 @@ export interface CostError {
   readonly sessions?: readonly ListedSession[];
 }
 
+// The hints of the cases that the usual hint of a code does not fit.
 const BAD_ID = "Give a full session ID, or the 12 characters that tokenmeter sessions shows.";
 const BAD_VARIABLE = "A session variable of Claude Code or Codex does not hold a session ID. Give the ID of the session.";
-const NOT_FOUND_BY_ID = "No log of this session is in the log folders. The agent can have deleted it, or the ID is wrong.";
 const SET_FOLDER = "A flag, CLAUDE_CONFIG_DIR or CODEX_HOME sets the folder, so tokenmeter searched only that folder.";
 const NOT_FOUND_HERE = "No session of this folder was found. Give the ID of a session.";
-const AMBIGUOUS = "Claude Code and Codex both give a session ID here, so tokenmeter chooses none. Give the ID of one session.";
-const INCOMPLETE = "tokenmeter could not search all logs, so it can not name the session. The session can still exist.";
-const BAD_ROOT = "A log folder from a flag, CLAUDE_CONFIG_DIR or CODEX_HOME is not an absolute path to a folder. "
-  + "tokenmeter used no other folder.";
-const UNREADABLE = "The log of this session exists, but tokenmeter could not read it or refused it as not safe.";
 const COMPRESSED = "The cost of this session is not known. Its log is compressed or archived, "
   + "and this version of tokenmeter can not read it yet.";
-const KIMI = "This is a Kimi session. tokenmeter can not calculate the cost of a Kimi session yet.";
 
 function hintOf({ code, selectedBy, setFolder, compressed }: FindFailure): string {
+  const usual = errorRecord(code).hint;
   switch (code) {
     case "usage_error":
       return selectedBy === "environment" ? BAD_VARIABLE : BAD_ID;
     case "session_not_found":
       if (selectedBy === "folder") return NOT_FOUND_HERE;
-      return setFolder ? `${NOT_FOUND_BY_ID} ${SET_FOLDER}` : NOT_FOUND_BY_ID;
-    case "session_ambiguous":
-      return AMBIGUOUS;
-    case "search_incomplete":
-      return INCOMPLETE;
-    case "log_root_unusable":
-      return BAD_ROOT;
+      return setFolder ? `${usual} ${SET_FOLDER}` : usual;
     case "session_unreadable":
-      return compressed ? COMPRESSED : UNREADABLE;
-    case "agent_not_supported":
-      return KIMI;
+      return compressed ? COMPRESSED : usual;
+    default:
+      return usual;
   }
 }
 
