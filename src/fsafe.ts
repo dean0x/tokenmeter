@@ -472,6 +472,11 @@ export function isOwnSharedFile(info: OwnerInfo, uid: number): boolean {
   return isOwnFile(info, uid, GROUP_WORLD_NON_READ);
 }
 
+// A folder of this user that no one else can write. Use lstat to reject links.
+export function isOwnedFolder(info: Pick<Stats, "isDirectory" | "uid" | "mode">, uid: number): boolean {
+  return info.isDirectory() && info.uid === uid && (info.mode & GROUP_WORLD_WRITE) === 0;
+}
+
 // A file that passes `isOwnPrivateFile`, the byte cap and any exact mode check.
 // Anything else is a failure code, never an error text.
 export function readOwnFile(path: string, capBytes: number, deps: FsDeps, exactMode?: number): Result<string, FileFailure> {

@@ -10,7 +10,7 @@
 // The pass refreshes its lock while it works. It checks that it still holds the
 // lock right before the write: a lock that another pass took over writes nothing.
 
-import { type Stats, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   BACKFILL_BUDGET_BYTES,
@@ -40,6 +40,7 @@ import {
   defaultDeps,
   isOwnPrivateFile,
   isOwnSharedFile,
+  isOwnedFolder,
   lstatEntry,
   listDir,
   readStrictText,
@@ -327,10 +328,6 @@ export function openRoot(root: string | null): OpenedRoot {
 // What a collect would find at the root: the doctor looks at it without a scan.
 export function rootStateOf(root: string | null): RootState {
   return openRoot(root).state;
-}
-
-function isOwnedFolder(info: Stats, uid: number): boolean {
-  return info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0;
 }
 
 function ownedFolderState(path: string, uid: number, onLink?: () => void): RootState {
