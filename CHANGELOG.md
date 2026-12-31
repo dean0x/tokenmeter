@@ -5,6 +5,14 @@
 - `collect` no longer reads the Cursor and Devin usage files of Subswitch. The Cursor and Devin use that your data folder already holds stays and still shows.
 - A Cursor or Devin row shows only where there is stored use. With no stored use, you see no Cursor or Devin row.
 - **For scripts:** the flag `--cursor-root` is gone. `collect --cursor-root` and `doctor --cursor-root` are now usage errors, like each unknown flag. Remove the flag from your scripts and schedules.
+- `collect` now counts the tokens of Grok Build, from the sessions that it saved on this computer. You need no setup and no other tool. `status` and `usage` show them by model, day, week and month.
+- **The totals of past days can change one time.** The first `collect` reads your old Grok sessions, so totals can go up. Grok use that was in two places now counts once, so a total can go down.
+- Grok use in the Grok files and in the Claude log (a run through a proxy) counts once: for each local day, the larger count shows. The Grok entry says how many tokens were left out.
+- **For scripts, new fields:** `rolling.providers` can have a `grok` entry with `left_out`, `note` and `uncounted`. `periods` gives `left_out` and `note` for Grok. `doctor` gives `roots.grok` and `grok.files`.
+- **For scripts, changes:** the Grok row in `limits` also shows with use and no current value, with `state: "unknown"`, and its `use_d30` has numbers. The Devin row in `limits` has no `scope`, `root` and `last_limit`.
+- **For scripts, what goes:** `doctor` has no `roots.cursor` and `roots.devin`, `provider_estimates` has no `cursor` rows, and `sessions` has no `cursor` provider. The counters have no `cursor_estimates`, `cursor_day_full` and `cursor_ports_capped`.
+- Some Grok use can be missing, and the 2.x format of Grok Build was not checked on real files. The [limits page](docs/limits.md#known-limits-of-grok) names each known limit.
+- If you go back to 0.19.0, its `periods` add both Grok counts. See the [data page](docs/data.md#go-back-to-0190).
 
 ## 0.19.0 (2026-12-29)
 

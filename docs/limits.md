@@ -15,10 +15,11 @@ Each enabled folder has its own schedule, so two folders can make twice as many 
 
 `grok_limits` is on by default. Only `refresh` can run `grok --version` and `grok usage --json`.
 It attempts `grok usage --json` at most once per hour per data folder.
-`grok` contacts its own service with its own sign-in. tokenmeter opens no file in `~/.grok`.
+`grok` contacts its own service with its own sign-in. For the Grok files that `collect` reads, see [Grok Build](#grok-build).
 Each data folder has its own hourly schedule, so two folders can make twice as many `grok` calls.
 `grok` runs with `/` as its working folder, so tokenmeter does not start it in a repo.
 tokenmeter does not give `GROK_HOME` to `grok`, so `grok` reads only its default home.
+Thus `GROK_HOME` changes the token count and not the limits.
 
 `kimi_limits` is off by default. Only `refresh` reads a Kimi credential file when you turn it on.
 It checks `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`.
@@ -33,7 +34,9 @@ The wallet balance does not appear in the output.
 The [security policy](../SECURITY.md#what-tokenmeter-reads-and-contacts) lists the local data sources and the programs that tokenmeter can start.
 
 tokenmeter does not report or store session messages. `record` still copies its stdin to stdout.
-The Kimi reader keeps only timestamps, token counts and fixed model IDs. No Kimi session text, `agy` reply text or `grok` reply text reaches the output or store.
+The Kimi reader keeps only timestamps, token counts and fixed model IDs.
+The Grok reader keeps only times, token counts, model names and hashed keys.
+No Kimi or Grok session text, `agy` reply text or `grok` reply text reaches the output or store.
 
 ## Provider limits and refresh
 
@@ -53,10 +56,13 @@ Kimi uses the pools `main` and `code`. HUD windows have no `source` or `forecast
 `outcome` is the result of the last attempt. `state` tells you if the saved value is current.
 
 Grok has one pool, `main`, with a `week` or `month` window. Grok limits do not supply task estimates or a weight in the combined pool.
-tokenmeter counts no Grok tokens.
-`status`, `usage` and `hud` have a Grok row only with a current value. Without one, they show no row and no error.
+For Grok tokens, see [Grok Build](#grok-build).
+`hud` has a Grok row only with a current value. Without one, it shows no row and no error.
 Thus `hud` has no Grok row with `reason: "off"`.
-One failure hides the row until the next good call. The row is also away while a call runs.
+`status` and `usage` have a Grok row in `limits` with a current value, or with Grok use in the last 30 days.
+With use and no current value, the row has `state: "unknown"`, a `reason` and an empty `windows` list.
+With `grok_limits` off, the row of Grok use has `has_limit: false`.
+One failure hides the `hud` row until the next good call. It is also away while a call runs.
 `doctor` gives the outcome of the last attempt in `data.limits.grok`.
 There, `error` can mean that `grok` is not signed in. The next attempt can take up to one hour.
 After `shape`, `old`, `bad_percent` or `unsupported`, the next attempt can take up to 24 hours.
@@ -132,89 +138,143 @@ For each other weighted provider, it adds the weight times the task delta. If th
 A combined pool with missing or bad weights is separate.
 `tokenmeter doctor` shows `pool.reason`: `pool_weights_missing`, `pool_weights_bad`, or `pool_mode_bad` for an unknown mode.
 
-## Cursor through Subswitch
+## Token counts by agent
 
-`collect` reads Cursor usage from subswitch 0.10.0 or newer. It adds tokens by model and local day.
-A model name with other characters than letters, digits, `.`, `_` and `-` counts as `other`.
-The root is `--cursor-root` if set. Otherwise it is `$XDG_CACHE_HOME/subswitch/cursor-usage` if `XDG_CACHE_HOME` is absolute.
-The default is `~/.cache/subswitch/cursor-usage`. A relative `XDG_CACHE_HOME` has no effect.
-Use folders that you own for the root, its parent and each port.
-These folders must not be links or allow group or other writes.
-`doctor` shows the current Cursor root state in `roots.cursor`. If the root is missing, `collect` has no Cursor source.
+| Agent | Files that `collect` reads | Does its maker document the format? | What is missing |
+|---|---|---|---|
+| Claude Code | Transcripts under `~/.claude/projects`, or under `--claude-root` | No. Its docs say that the entry format is internal and changes between versions. | Claude Desktop transcripts and use on other machines |
+| Codex | `rollout-*.jsonl` under `~/.codex/sessions`, or under `--codex-root` | We found no format document. Its source code is public. | Compressed and archived logs. Use on other machines shows only in the account total. |
+| Kimi | `wire.jsonl` of the main agent. See [Direct Kimi use](#direct-kimi-use). | No. Its docs name the file, not its records. | Agents other than `main`, and another `KIMI_CODE_HOME` |
+| Grok Build | `usage.json` and `summary.json` of each session. See [Grok Build](#grok-build). | No. The source of 1.x is public. We found none for 2.x. | See [Known limits of Grok](#known-limits-of-grok). |
+| Gemini | No file of its own. Replies through a local proxy count from the Claude log. | No file is read. | All use that does not go through a proxy |
+| Cursor | None | No file is read. | All new use. See [Cursor and Devin](#cursor-and-devin). |
+| Devin CLI | None | No. Its local store has no format document. | All new use. See [Cursor and Devin](#cursor-and-devin). |
 
-Before the first `collect` that reads Cursor data, run `tokenmeter doctor`.
-Make sure that `roots.cursor` is `scanned`.
-If the root is unsafe on that first run, the backfill sets the Cursor mark but reads no Cursor lines. Then the backfill counts as cut.
-Later runs do not count lines from before the store horizon, even after you fix the folder.
+## Grok Build
 
-Each port folder can hold `cursor-usage.jsonl` and seven rotated files, `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`.
-Each usage file must be a regular file that you own. It must have no group or other permissions and exactly one hard link.
-`collect` skips files that fail these checks and counts them in `unreadable`. For symbolic links, it uses `skipped_links` instead.
-`collect` checks at most 64 ports. It accepts files up to 4 MiB and lines up to 4 KiB.
-It counts estimates unless the run ends with an error. A run with an error counts only if it reports actual, nonzero usage.
-The `cursor_estimates` counter shows new estimate rows. `cursor_day_full` and `cursor_ports_capped` show skips at the day and port caps.
+`collect` counts the tokens that Grok Build saved on this computer. It needs no setup and no switch.
+`grok_limits` does not change this count.
 
-A run ID counts once per UTC date. With no run ID, two byte-equal lines in the same port count as one.
-If you copy a port folder to a different port, lines without run IDs can count twice.
-Cursor tokens do not count toward tasks. Cursor IDE use and direct Cursor CLI use are outside this count.
+### What `collect` reads
 
-## Devin through Subswitch
+The Grok home is `GROK_HOME` if it is an absolute path. Otherwise it is `~/.grok`.
+Give a scheduled `collect` the same `GROK_HOME` as Grok Build.
+A session is a folder in `sessions/<group>/<id>/` or in `agent-host/sessions/<id>/`. Other tools find the sessions of Grok Build 2.x in the second place.
+`collect` opens `usage.json` for the counts and `summary.json` for the kind of the session.
+[Grok Build files](../SECURITY.md#grok-build-files) gives the file checks.
 
-`collect` reads the Devin usage records that Subswitch 0.17.0 or newer writes. It counts the prompts by model and local day.
-Devin gives no full token count today. Thus the prompts are the number to track, and most token numbers are missing or estimated.
-Only use through Subswitch counts. tokenmeter reads no file of Devin itself.
-The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if `XDG_CACHE_HOME` is absolute. Otherwise it is `~/.cache/subswitch/devin-usage`.
-If the folder does not exist, no earlier `collect` read it and no Devin use is stored, the output shows no Devin entry.
+### What counts
 
-The folder, file, port and line rules are the same as for Cursor. The files are `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`.
-`doctor` shows the current state in `roots.devin`. If it is `unsafe`, `collect` reads no Devin record.
-The first `collect` with a usable folder also runs the backfill for Devin.
+- Each entry of `turns` in `usage.json` counts. The sum in `session` does not count.
+- `modelUsage` splits a turn by model. A turn without it counts under `primaryModelId`.
+- A model name with other characters than letters, digits, `.`, `_` and `-` counts as `other`. A turn with no model name does too.
+- The input includes the cached input. The output includes the reasoning.
+- The time of a turn is its `endedAt`.
+- A turn counts one time by model and local day. A forked copy, a second read and one session in both places add nothing.
+- If a saved turn grows, the larger count replaces the smaller one.
+- `collect` reads a `usage.json` again when its size or time changes.
+- Grok tokens have no dollar price, and they do not count toward tasks.
 
-Each prompt counts once per UTC date, also if it ended with an error or a limit. A record with an unknown source or outcome does not count.
-If a limit stops Devin before Subswitch sends the prompt, no prompt counts. The limit still shows in `last_limit`.
-The Devin entry in `periods` and `rolling`, and `use_d30` in `limits`, have these fields:
+### Subagents
+
+The turns of a session include the use of its subagents.
+Thus `collect` skips a session that `summary.json` marks as a subagent (`grok_subagent`).
+A session under `sessions/` with no kind is your own session.
+If `collect` can not tell the kind of a session, it counts the session and sets the sign `uncounted` (`grok_no_mark`).
+If that session is a subagent, its use counts two times.
+
+### One count of Grok use
+
+Grok use can be in two places: the files of Grok Build, and the Claude log, for a run through a proxy.
+The two share no ID. In the Claude log, Grok use is a `claude` or `proxy` row whose model name, after a vendor part, starts with `grok`.
+
+For each local day, tokenmeter compares input plus output of the two counts.
+The larger count shows as `grok`, and the smaller one is in no total. A tie keeps the count of Grok Build.
+With no Grok Build use on a day, the use from the Claude log shows as `grok`.
+The rule applies to `rolling`, `periods`, `models`, `subscriptions[].tokens` and each total.
+
+The `grok` entry says what the rule did:
+
+- `left_out` has the tokens of the smaller counts, as `in` and `out`. Both are 0 when nothing is left out.
+- `note` is a sentence about the left-out tokens or about a count that can be too low. Otherwise it is `null`.
+
+Both counts stay stored. Tasks, calibration and forecasts read the rows of the Claude log as they are.
+
+### When the count can be too low
+
+`rolling` has `uncounted: true` on the `grok` entry of each window that holds the time of a sign.
+`periods` and `limits` have no `uncounted`.
+`collect` and `doctor` show the code in `counters.skipped`.
+
+| Case | Code |
+|---|---|
+| Grok marks its count as incomplete, or the split by model is less than its turn | `grok_incomplete` |
+| `usage.json` does not have the known form | `grok_bad_file` |
+| A turn can not be read | `bad_field`, `bad_token`, `bad_time` |
+| A session has no subagent mark | `grok_no_mark` |
+| A turn from before the store horizon that tokenmeter did not read before | `grok_too_old` |
+| One day has too many turns | `grok_day_full` |
+| Two copies of a turn differ: one splits it by model, one does not | `grok_other_form` |
+| A file or folder is refused or can not be read | The counters `unreadable` or `skipped_links` |
+| A session still has no `usage.json` 24 hours after the last change of its folder | None |
+| The Grok home is `unsafe`, or the scan stopped at a limit | None |
+| The first read of old sessions stopped before its end | None |
+
+For `grok_no_mark`, the count can also be too high.
+The sign has the time of the session. For an unsafe home or a stopped scan, it has the time of the `collect`.
+A skipped subagent sets no sign.
+
+### Check the source
+
+`doctor` shows `roots.grok` as `scanned`, `missing` or `unsafe`.
+If it is not `missing`, `grok.files` is the number of `usage.json` files that the store follows.
+These are files inside the store horizon. `grok.files` is `null` if the store can not be read.
+
+### Known limits of Grok
+
+- The format of Grok Build 2.x was not checked on real files. Its maker does not document it.
+- The format of Grok Build 1.x comes from its public source.
+- Turns that were stopped or killed, and calls that shorten a chat, are not saved by Grok.
+- A subagent that ends after the turn of its parent can be missing.
+- Months before September 2026 can be too low, because older Grok sessions can have no `usage.json`.
+- The store horizon is 7 days before the start of the current month, in UTC.
+  After the first read, a `usage.json` that is older than the horizon before any `collect` reads it gives no count and no sign.
+- An old session that you copy in after the first read gives no count for its old turns.
+  If the first read found old turns, those of the copy also give no sign.
+- A fork that was made before a turn grew can count that turn two times.
+- Two turns that end in the same millisecond with the same model count as one.
+- A change of the time zone can move use to another day.
+- A day with more than 40 model names can show Grok use two times.
+- The same is true for a Grok name that the store folded into `other`.
+- A proxy can write a guess in the Claude log. If it is larger than the count of Grok, the guess shows.
+- A proxy that calls the Grok service itself shares a day with Grok Build. Then only the larger count shows.
+- Only one Grok home is read. The Grok desktop app and runs in the cloud are not counted.
+- Version 0.19.0 adds both Grok counts in `periods`. See [Go back to 0.19.0](data.md#go-back-to-0190).
+
+## Cursor and Devin
+
+tokenmeter makes no new counts for Cursor or Devin.
+Cursor keeps no usable token counts on the computer. Devin CLI has a local store without a format document, and tokenmeter does not read it.
+
+Cursor and Devin use that your data folder holds stays. It shows in each window and period that has its date.
+With no stored use, there is no Cursor or Devin row.
+`limits` has a Devin row only with stored use in `d30`. Its `state` is `unknown`, with the reason `no_percent`.
+
+A stored Devin entry in `periods`, `rolling` and `use_d30` has these fields:
 
 - `prompts` is the number of prompts. `prompts_by_model` splits it by model family.
   A day keeps up to 16 model names, and each list shows up to 16. If there are more, `other` holds the rest.
-- `prompts_without_count` is the number of prompts with no Devin token count in the numbers. Their tokens are missing or are an estimate.
-- `note` says in words that Devin gives no full token count. It is `null` if `prompts_without_count` is 0 and no sign below is on.
-  `periods` has no `uncounted`, so its `note` does not show that sign. Compare `last_uncounted_at` with the period.
-- `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `limits` has no `raw`. A total of all providers does not include missing tokens.
+- `prompts_without_count` is the number of prompts with no Devin token count. Their tokens are missing or are an estimate.
+- `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `use_d30` has no `raw`. A total of all providers does not include missing tokens.
+- `estimated` is `true` if the number includes estimates, or if tokenmeter can not exclude them.
+  A model name that ends in `:estimate` holds an estimate.
+- `uncounted` (in `rolling` and `use_d30`) is `true` if the number can be too low.
+- `note` says in words that Devin gives no full token count. It is `null` if there is no missing, estimated or uncounted use.
 
-These rules decide which tokens count:
+The Devin row in `limits` also has `last_uncounted_at`: the last known time for which use is possibly not in full in the number. It is `null` if no such time is known.
 
-- A record with `source: "acp"` adds tokens only if its `countScope` is `prompt`. Without it, the counts are the last ones that Devin sent, most likely for only one of the model requests in the prompt.
-  The record adds no tokens, and `collect` counts it in `devin_no_scope`. Subswitch does not write this scope today.
-- A record with `source: "estimate"` has an estimate that Subswitch makes from the length of the text. It is not a count from Devin. It counts under the model name with `:estimate` at the end, for example `swe:estimate`. A program that shows the name to a person writes "swe (estimate)". tokenmeter prints model names only in JSON.
-- An estimate for a prompt that ended with an error or a limit adds no tokens. `collect` counts it in `devin_error`.
-- If a record has cache counts, its total decides if the input includes them. If the total cannot decide, tokenmeter subtracts the cache from the input and sets the sign `uncounted`.
-  A cache above the input cannot be a part of it. Then the input stays as it is, and only a total that does not agree sets the sign.
-- tokenmeter never adds thought tokens. If a record has more thought tokens than output, or a total above the counted sum, it sets `uncounted`.
-
-Two signs tell you how far to trust a Devin number:
-
-- `estimated` is `true` if the number includes estimates, or if tokenmeter cannot exclude them.
-- `uncounted` is `true` if the number can be too low. The sign can also be on for a number that is complete.
-
-These cases set `uncounted`:
-
-- A record in the window has use that is not in the number, or possibly not in full. An optional count that is not valid also has this effect.
-- `collect` could not use a line. If the line has no usable time, the file time applies.
-- `collect` first read a record after its date left the store horizon, or the backfill did not read all old records.
-- `collect` built a lost `days.json` again. Prompts from before the store horizon come back only from logs that still exist.
-  If the folder is missing or unsafe at that time, the next `collect` with a usable folder reads these logs.
-- The folder is unsafe, or the last `collect` could not read all of it. Examples are a refused file or port folder, too many ports and a byte limit.
-  Then the sign is on in each window until a later `collect` can read everything. `collect` shows this state in `devin_unread`.
-
-`last_uncounted_at` is the last known time for which use is possibly not in full in the number. It can be a file time. It is `null` if no such time is known.
-A past week or month can be too low if `last_uncounted_at` is on or after its start.
-
-`last_limit` has the last limit that Devin reported: `at` is its time. `retry_at` is that time plus the wait that Devin suggested, or `null` without a wait of 1 to 86,400 whole seconds.
-`null` in `last_limit` means that no limit is stored. It does not mean that no limit applies.
-The record does not say when the limit ends. You can try again after `retry_at`, but the limit can still apply.
-The Subswitch record has no percent of the Devin limit. Thus the state is always `unknown`, with the reason `no_percent`.
-
-A Devin reply with no record does not count. Devin tokens do not count toward tasks.
+Replies in the Claude log with an ID that starts with `msg_cursor_` or `msg_devin_` are not counted.
+`collect` counts them as `cursor_route` and `devin_route`. `status` shows no sign for them, and `cost` names them.
 For Devin replies that versions up to 0.14.0 counted as `proxy` use, see [After an update](data.md#devin).
 
 ## Direct Kimi use

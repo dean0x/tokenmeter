@@ -8,6 +8,7 @@ Model-scoped weekly limits (Opus, Sonnet) and Claude Desktop transcripts do not.
 The Claude quota comes from the status line, with `record` or `statusline`.
 `collect` reads Claude `.jsonl` transcripts and Codex `rollout-*.jsonl` session logs at the roots in [Commands](commands.md).
 It also reads `<session>/subagents/model-calls/calls.jsonl.record`, where Claude Code from 2.1.339 writes the requests that shorten a conversation (compacts).
+For the files of Kimi and Grok Build, see [Token counts by agent](limits.md#token-counts-by-agent).
 A compact counts one time, as a request of its session. Only a compact with a Claude model and a token count in the log counts.
 A Codex compact counts from Codex 0.153.0. Older logs do not show the use of a compact.
 It gets Codex quota from the session logs. The [refresh](limits.md#provider-limits-and-refresh) can also read current limits from Codex.
@@ -68,8 +69,8 @@ Other rows without `requestId` can count as `proxy` if the ID and model name are
 The model name must not start with `claude-` or `gpt-`, and must not be `other`.
 For these proxy rows, `collect` skips shared IDs such as `msg_codex` as `shared_id`.
 It skips names of more than 64 characters as `bad_model`. A native row with a long model name counts under `other`.
-It skips IDs that start with `msg_cursor_` as `cursor_route`. The Cursor usage log supplies the count instead.
-It skips IDs that start with `msg_devin_` as `devin_route`. The Devin usage log supplies the count instead.
+It skips IDs that start with `msg_cursor_` as `cursor_route`, and with `msg_devin_` as `devin_route`. These replies do not count.
+A row with a model name that starts with `grok`, after a vendor part, is Grok use. See [One count of Grok use](limits.md#one-count-of-grok-use).
 
 Within the store horizon, a proxy reply counts once across adjacent UTC dates. The earliest slot and the largest output apply.
 A copy two or more UTC dates after the earliest row can count again.
@@ -153,11 +154,12 @@ If `snapshot_rule` differs from `rule`, `status` still shows the saved estimates
 `periods`, `rolling` and `unlisted` already use the new table. Claude and Codex `estimate` show basis `none` until `collect` saves a new snapshot.
 Use one version per data folder. Two versions can cause repeated collects.
 
-The top-level `routes` list has totals for `proxy`, `cursor` and direct `kimi` use, separate from `subscriptions`.
+The top-level `routes` list has totals for `proxy` and direct `kimi` use, separate from `subscriptions`.
+It has `cursor` only with stored Cursor use.
 It includes all families, not only those in `models`. Each `root` shows the state at the last `collect`.
-Proxy uses the Claude log root. Cursor uses the subswitch usage root. Kimi uses the Kimi sessions root.
+Proxy uses the Claude log root. Kimi uses the Kimi sessions root. The `root` of Cursor is `skipped`.
 In `status.json`, `routes` contains only Proxy and Cursor. `routes_extra` contains Kimi.
-Devin is in neither list. Its use is in `periods`, `rolling` and `limits`.
+Devin and Grok are in neither list. Their use is in `periods`, `rolling` and `limits`.
 Proxy, Cursor and Kimi use the last seven days for their status week. Claude and Codex use their quota weeks when available.
 The status family week adds each route's own week.
 The `periods` lists use the same local calendar week for all routes.
@@ -176,16 +178,23 @@ Check `collect.at` for the age of the data. `complete` does not tell you how rec
 All `rolling` totals come from log day rows only, including Codex totals.
 The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
-- `providers` lists `claude`, `codex`, `cursor`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
-  If tokenmeter knows a Devin folder or Devin use, `devin` comes after `kimi`. Its entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
+- `providers` lists `claude`, `codex`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
+  With stored use in the window, `cursor` comes after `codex`, and `devin` comes after `kimi`.
+  `grok` comes before `together`, with Grok use or a Grok sign in the window.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
-  tokenmeter does not count Grok tokens, so `rolling` has no `grok` entry.
+- The `devin` entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
+- The `grok` entry also has `left_out`, `note` and `uncounted`:
+  - `left_out` is `{in, out}`: the Grok tokens of the smaller counts, which are in no total. See [One count of Grok use](limits.md#one-count-of-grok-use).
+  - `note` is `"For each day, the larger Grok count shows and the smaller one is left out."` if `left_out` is not zero.
+    Otherwise it is `"The Grok count can be too low."` if `uncounted` is `true`, else `null`.
+  - `uncounted` is `true` if the count of the window can be too low. See [When the count can be too low](limits.md#when-the-count-can-be-too-low).
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
 - `models` lists up to 16 families by weighted tokens, largest first. Claude and Codex use model prices for this order. Ties go in name order.
   Each row has `model` (the family name), `raw`, `in` and `out`. `models_other.count` counts the available families that did not fit.
 - `rolling_error` is `null` when `rolling` is present. On a days file fault, see [Error and empty states](commands.md#error-and-empty-states).
 
-The split of the `proxy` route is a guess by model name. It ignores case and uses the first match:
+The split of the `proxy` route is a guess by model name. Grok use is not in it: it counts under `grok`.
+The split ignores case and uses the first match:
 
 | Model name | Provider ID |
 |---|---|
@@ -201,8 +210,8 @@ Each provider's `cache_hit_rate` is `raw.cache_read / in`, or `null` if `in` is 
 For Devin, it is also `null` if a counted record in the window does not give its cache reads for sure. Then the rate is not known.
 If a proxy reports cache reads as input, those reads do not count toward the hit rate.
 
-`limits` lists providers in the same order as `providers`. `use_d30` is the provider's `{in, out}` from `d30`, or `null` if `rolling` is `null`.
-`grok` is not in `providers`. In `limits`, it comes after `kimi` and `devin`, and before `together`.
+`limits` lists providers in the same order as `providers`. `use_d30` is the provider's `{in, out}` from `d30`.
+It is `null` if `rolling` is `null` or has no entry for the provider.
 
 - Claude and Codex have `has_limit: true`. They appear if they have nonzero `d30` use or at least one known quota window.
   Each known window (`five_hour` or `seven_day`) has `pct`, `resets_at`, `at` and `source` (`record`, `rollouts` or `appserver`).
@@ -224,12 +233,14 @@ If a proxy reports cache reads as input, those reads do not count toward the hit
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"reset_between"` after a reset, also if the used percent falls by more than two points before the reset time. The forecast comes back with the second sample after the reset, at least 10 minutes later.
   The reason is `"negative"` if the used percent falls by one or two points in the same reset period.
-- Devin appears if tokenmeter knows a Devin folder or Devin use. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
-  It also has `scope: "subswitch_only"`, `root`, `last_limit` and `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
-  See [Devin through Subswitch](limits.md#devin-through-subswitch).
-- Grok appears only with a current value. Its switch `grok_limits` is on by default.
-  Its row has `has_limit: true`, `use_d30: null`, `state: "known"`, `reason: null`, `last_good_at`, `plan` and `windows`.
+- Devin appears only with stored use in `d30`. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
+  It also has `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
+  See [Cursor and Devin](limits.md#cursor-and-devin).
+- Grok appears with a current value or with use in `d30`. Its switch `grok_limits` is on by default.
+  With a current value, its row has `has_limit: true`, `state: "known"`, `reason: null`, `last_good_at`, `plan` and `windows`.
   It has one pool, `main`, with a `week` or `month` window. The window fields and forecasts are those of the other provider windows.
+  With use and no current value, its row has `has_limit: true`, `state: "unknown"`, a `reason` and `windows: []`.
+  With the switch off, a row with use has only `id`, `has_limit: false` and `use_d30`.
   See [Provider limits and refresh](limits.md#provider-limits-and-refresh).
 - Cursor, Together and other proxy use have no limit source. They appear only with nonzero `d30` use.
   Their entries have only `id`, `has_limit: false` and `use_d30`.
@@ -265,11 +276,11 @@ A folder-attributed Kimi relay row also counts for Kimi task estimates. Direct K
 
 ### Provider estimates
 
-`provider_estimates` has up to five rows per open item: `claude`, `codex`, `cursor`, `gemini` and `kimi`.
+`provider_estimates` has up to four rows per open item: `claude`, `codex`, `gemini` and `kimi`.
 `spent` is the cost so far in the open window for the item. Rows with unit `pct` have `spent: null`.
 The row with the largest `spent` has `main: true` and comes first. For this choice, `null` counts as zero.
 
-Claude and Codex use transcript tokens. Cursor has no task estimate basis.
+Claude and Codex use transcript tokens. Cursor, Devin and Grok have no task estimate basis.
 Read `unit` on every estimate and queue row. Kimi can change units between reads.
 Kimi uses percent if it has a current, usable `main`/`week` limit and fewer than five finished relay tasks with costs.
 Then its estimates use `pct` and its queue uses `pct_window`. Otherwise both use `weighted_tokens`.
@@ -303,7 +314,7 @@ The normal scan does not change a day older than that horizon. A route's first b
 If you change the time zone, the days already stored keep their dates. New rows use the new zone.
 Damage to `days.json` gives `store_corrupt` in `collect`, a newer version gives `store_newer`, as for every other store file.
 If only `days.json` is damaged, delete that one file. The next `collect` builds it again with the backfill. The other store files stay as they are.
-Old Devin prompts can be lost. See [Devin through Subswitch](limits.md#devin-through-subswitch).
+Old Devin prompts can be lost, because `collect` reads no Devin log. See [Cursor and Devin](limits.md#cursor-and-devin).
 
 ### The periods of status and usage
 
@@ -330,7 +341,8 @@ A row has these fields:
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
 - `current`: `true` when now is inside the row. A current row is never full. Its totals are the totals so far.
 - `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
-  The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. See [Devin through Subswitch](limits.md#devin-through-subswitch).
+  The `grok` entry also has `left_out` and `note`, as in [`rolling`](#rolling-windows-providers-and-limits). A period has no `uncounted`.
+  The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. See [Cursor and Devin](limits.md#cursor-and-devin).
   If a route name is `total`, its own entry uses `route:total`.
 - `models`: the totals by family name, largest first. A family can combine models from more than one route.
   A day row has at most 40 families. A week or month row has at most 16. `subs` totals include all models.
@@ -409,7 +421,7 @@ All other codes set `partial`.
 | `compact_without_usage` | Compact requests with no token count. |
 | `unknown_price` | Requests with no list price. |
 | `extra_price` | Requests in fast mode or with US residency (Claude Code), or in the Priority tier (Codex). |
-| `relayed_replies` | Cursor or Devin replies through Subswitch. They do not count. |
+| `relayed_replies` | Replies with an ID that starts with `msg_cursor_` or `msg_devin_`. They do not count. |
 | `bad_rows` | Log rows that could not be used, for example damaged rows or rows above 1 MiB. |
 | `unreadable_file` | Log files or folders that could not be read, for example a link or a file of another user. |
 | `search_limit` | Not all folders were searched. With `--codex-root`, each Codex answer has this code. |
