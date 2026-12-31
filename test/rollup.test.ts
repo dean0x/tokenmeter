@@ -35,7 +35,7 @@ import { defaultDeps } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { tokensFromColumns } from "../src/prices.ts";
 import { rollingOf } from "../src/rolling.ts";
-import { DEVIN_NOTE, type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
+import { DEVIN_NOTE, GROK_LEFT_OUT_NOTE, type PeriodRowJson, type PeriodsInput, type PeriodsJson, type Weekday, firstWeekdayOf, periodsOf } from "../src/rollup.ts";
 import { GUIDE_SIZE } from "../src/estimator.ts";
 import type { ProviderEstimate } from "../src/provider-estimates.ts";
 import { STATUS_FILE, type EstimateJson, type ModelJson, readSnapshot, writeSnapshot } from "../src/status.ts";
@@ -860,4 +860,35 @@ test("the first day of the week comes from the locale; a locale that is not vali
   assert.equal(firstWeekdayOf("de-DE"), "mon");
   assert.equal(firstWeekdayOf("en-GB"), "mon");
   assert.equal(firstWeekdayOf("not a locale!"), "sun");
+});
+
+test("days, weeks and months add the larger Grok count of each day, back to the oldest month", () => {
+  const rows = rowsOf([
+    ["2025-10-31", "grok", "grok-4", [50, 0, 0, 0, 5]], ["2025-10-31", "claude", "grok-4", [20, 0, 0, 0, 2]],
+    ["2026-11-09", "grok", "grok-4", [100, 0, 0, 0, 10]], ["2026-11-09", "proxy", "x-ai/grok-4", [30, 0, 0, 0, 3]],
+    ["2026-11-10", "grok", "grok-4", [10, 0, 0, 0, 1]], ["2026-11-10", "claude", "grok-4", [200, 0, 0, 0, 20]],
+    ["2026-11-10", "claude", "opus", [7, 0, 0, 0, 1]],
+    ["2026-11-11", "proxy", "grok-4", [8, 0, 0, 0, 2]],
+  ]);
+  const before = JSON.stringify(rows.toJson());
+
+  const out = periodsOf(inputOf(rows));
+
+  const grok = (row: PeriodRowJson | undefined) => {
+    const entry = row?.subs["grok"];
+    return entry !== undefined && "left_out" in entry ? [entry.in, entry.out, entry.left_out, entry.note] : undefined;
+  };
+  const left = (input: number, output: number) => ({ in: input, out: output });
+  const at = (list: readonly PeriodRowJson[], start: string) => list.find((row) => row.start === start);
+  assert.deepEqual(grok(at(out.days, "2026-11-09")), [100, 10, left(30, 3), GROK_LEFT_OUT_NOTE]);
+  assert.deepEqual(grok(at(out.days, "2026-11-10")), [200, 20, left(10, 1), GROK_LEFT_OUT_NOTE]);
+  assert.deepEqual(grok(at(out.days, "2026-11-11")), [8, 2, left(0, 0), null]);
+  assert.equal(at(out.days, "2026-11-08")?.subs["grok"], undefined);
+  assert.deepEqual(grok(at(out.weeks, "2026-11-08")), [308, 32, left(40, 4), GROK_LEFT_OUT_NOTE]);
+  assert.deepEqual(grok(at(out.months, "2026-11-01")), [308, 32, left(40, 4), GROK_LEFT_OUT_NOTE]);
+  assert.deepEqual(grok(at(out.months, "2025-10-01")), [50, 5, left(20, 2), GROK_LEFT_OUT_NOTE]);
+  const day = at(out.days, "2026-11-10");
+  assert.deepEqual([day?.subs.total.in, day?.subs.claude.in, day?.models["grok-4"]?.in], [207, 7, 200]);
+  assert.deepEqual(day?.models["grok-4"]?.routes, { grok: [200, 20] });
+  assert.equal(JSON.stringify(rows.toJson()), before);
 });
