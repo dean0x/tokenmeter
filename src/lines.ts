@@ -5,7 +5,7 @@
 // The offset moves only to the end of the last newline.
 
 import { readSync } from "node:fs";
-import { CHUNK_BYTES, LINE_CAP_BYTES, type Result, err, ok } from "./core.ts";
+import { CHUNK_BYTES, DEVIN_LINE_CAP_BYTES, LINE_CAP_BYTES, type Result, err, ok } from "./core.ts";
 import {
   type FsDeps,
   type FsError,
@@ -28,6 +28,8 @@ export interface LineOptions {
   readonly strict?: boolean;
   // Override the default cap for a strict read.
   readonly strictFileCapBytes?: number;
+  // A strict read permits group and world read, for a file that another tool writes as 0644.
+  readonly sharedRead?: boolean;
   // Byte cap before decode. Omitted means LINE_CAP_BYTES.
   readonly lineCap?: number;
   // A line is delivered only if it holds at least one of these substrings.
@@ -95,7 +97,7 @@ function isCount(value: number | undefined): boolean {
 export function hasValidLimits(options: Pick<LineOptions, "maxBytes" | "stopAtMs" | "lineCap">): boolean {
   const { maxBytes, stopAtMs, lineCap } = options;
   if (!isCount(maxBytes) || (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs))) return false;
-  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= LINE_CAP_BYTES);
+  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= DEVIN_LINE_CAP_BYTES);
 }
 
 // False: the path now names another file than the one that the search found.
@@ -237,7 +239,9 @@ export function readLines(
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
   if (!isCount(options.offset) || !hasValidLimits(options)) return err(BAD_INPUT);
-  const opened = options.strict ? openStrictRead(path, deps, options.strictFileCapBytes) : openRegularRead(path, deps);
+  const opened = options.strict
+    ? openStrictRead(path, deps, options.strictFileCapBytes, options.sharedRead)
+    : openRegularRead(path, deps);
   if (!opened.ok) return opened;
   try {
     if (!isSameFile(opened.value, options.identity)) return err({ code: "unsafe_file", sys: null });
