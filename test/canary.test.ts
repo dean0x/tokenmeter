@@ -22,6 +22,7 @@ import { basename, delimiter, dirname, join, relative, resolve } from "node:path
 import { Readable } from "node:stream";
 import { CURSOR_ROUTE_ID_PREFIX, ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
+import { COMMANDS, isCommandName, renderHelp } from "../src/commands.ts";
 import { REASON_CODES } from "../src/cost.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
@@ -2148,6 +2149,29 @@ test("README and docs: they name every command, every error code and the limits 
   // The second use names no program: the status line command is a placeholder.
   assert.ok(text.includes("{ tokenmeter record 2>/dev/null || cat; } | { <your status line command>; }"));
   assert.ok(text.includes("tokenmeter collect"), "the schedule line");
+});
+
+// The tool whose usage files an earlier build read. A text that names it now sends
+// a reader to a source that tokenmeter does not have.
+const OLD_TOOL = /subswitch/i;
+
+test("no source, help text, README, security page or docs page names the old tool", () => {
+  const help = [null, ...Object.keys(COMMANDS).filter(isCommandName)]
+    .map((topic): readonly [string, string] => [`help ${topic ?? ""}`, renderHelp(topic)]);
+  const groups = [
+    readAll(filesUnder(join(REPO, "src"))), help, readAll([join(REPO, "README.md")]),
+    readAll([join(REPO, "SECURITY.md")]), readAll(filesUnder(join(REPO, "docs"))),
+  ];
+  for (const group of groups) assert.ok(group.length > 0 && group.every(([, text]) => text !== ""), "there is text to read");
+
+  assert.deepEqual(groups.flat().filter(([, text]) => OLD_TOOL.test(text)).map(([name]) => name), []);
+
+  // A released entry says what its release did, so it stays as it is. Above the last
+  // of them, one line may name the tool: a user of its folders must know what stopped.
+  const changelog = readFileSync(join(REPO, "CHANGELOG.md"), "utf8");
+  const released = changelog.indexOf("\n## 0.19.0 ");
+  assert.ok(released > 0, "the changelog has the 0.19.0 entry");
+  assert.ok(changelog.slice(0, released).split("\n").filter((line) => OLD_TOOL.test(line)).length <= 1);
 });
 
 test("the docs and the 0.4.0 notes describe proxy counts, the re-read and the mixed source", () => {
