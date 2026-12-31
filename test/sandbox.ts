@@ -10,10 +10,12 @@ const MAX_ANCESTOR_STEPS = 256;
 
 const REQUIRED_CHILD_PATHS = ["HOME", "TOKENMETER_DATA_DIR"] as const;
 const SCRATCH_PATHS = ["XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "TMPDIR"] as const;
-const PROVIDER_PATHS = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "GROK_HOME"] as const;
+// Each names a place of Devin. A test that keeps one can read a real store.
+const DEVIN_PATHS = ["DEVIN_SESSIONS_DIR", "XDG_DATA_HOME"] as const;
+const PROVIDER_PATHS = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "GROK_HOME", ...DEVIN_PATHS] as const;
 // A shell inside an agent sets these. They choose a log folder or a session, so no test keeps them.
 export const SHELL_AGENT_VARIABLES = [
-  "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "GROK_HOME",
+  "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "GROK_HOME", ...DEVIN_PATHS,
 ] as const;
 
 function isWithin(base: string, candidate: string): boolean {
