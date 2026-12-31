@@ -496,7 +496,8 @@ export function parseGrokUsage(text: string, nowMs: number): Result<GrokUsage, "
     }
     const seen = (named.get(name) ?? 0) + 1;
     named.set(name, seen);
-    const read = readGrokTurn(row, seen === 1 ? name : `${name}#${seen}`, nowMs);
+    // The count goes first: a real name starts with its kind, so no file can hold a made one.
+    const read = readGrokTurn(row, seen === 1 ? name : `#${seen}:${name}`, nowMs);
     if (!read.ok) {
       skipped.push({ code: read.error, at: end });
       continue;

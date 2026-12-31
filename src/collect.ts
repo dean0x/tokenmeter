@@ -1246,7 +1246,7 @@ function scanGrok(pass: Pass, file: Candidate & { readonly provider: "grok" }): 
       return done;
     }
     for (const outcome of applied.value) {
-      if (outcome === "day_full" || outcome === "other_form") lost(`grok_${outcome}`, turn.at);
+      if (outcome === "day_full" || outcome === "other_form" || outcome === "name_reused") lost(`grok_${outcome}`, turn.at);
       else noteApplied(pass.tally, outcome);
     }
   }

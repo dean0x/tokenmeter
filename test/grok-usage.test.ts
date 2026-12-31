@@ -179,7 +179,7 @@ test("a repeated turn name in one file stays a turn of its own", () => {
 
   const usage = parsed(body([{ ...turn, endedAt: ENDED }, { ...turn, endedAt: "2026-11-21T10:00:00Z" }]));
 
-  assert.deepEqual(usage.turns.map(({ ref }) => ref), ["n:1", "n:1#2"]);
+  assert.deepEqual(usage.turns.map(({ ref }) => ref), ["n:1", "#2:n:1"]);
 });
 
 test("a file that is cut, not JSON or with no list of turns is refused", () => {
@@ -290,6 +290,23 @@ for (const split of [true, false]) {
     assert.equal(stored(w.dataDir).length, split ? 1 : 2);
   });
 }
+
+test("a used turn name is reported once for the whole turn", (t) => {
+  const w = world(t);
+  const store = w.open();
+  apply(store, "session-a", storeTurn("2026-11-20T10:00:00Z", { "grok-a": [100, 10], "grok-b": [50, 5] }));
+
+  const other = apply(store, "session-a", storeTurn("2026-11-20T11:00:00Z", { "grok-a": [200, 20], "grok-b": [20, 2] }));
+  const older = apply(store, "session-a", storeTurn("2026-11-20T09:00:00Z", { "grok-a": [10, 1], "grok-b": [1, 1] }));
+  must(store.flush());
+
+  assert.deepEqual(other, ["added", "added", "name_reused"]);
+  assert.deepEqual(older, ["repeat", "repeat", "name_reused"]);
+  assert.deepEqual(stored(w.dataDir), [
+    "2026-11-20T10:00 grok grok-a:100/10", "2026-11-20T10:00 grok grok-b:50/5",
+    "2026-11-20T11:00 grok grok-a:200/20", "2026-11-20T11:00 grok grok-b:20/2",
+  ]);
+});
 
 test("a model name such as constructor is a name like any other", (t) => {
   const w = world(t);
@@ -431,6 +448,7 @@ for (const two of [false, true]) {
     }
     w.run();
 
+    assert.equal(w.uncountedAt(), null);
     assert.deepEqual(w.days(), expected(300));
     assert.deepEqual(storedSlots(w.dataDir), Object.keys(uses(1)).map((model) => `${DAY_ONE.slice(0, 16)} ${model}`));
   });
@@ -452,6 +470,7 @@ for (const two of [false, true]) {
       }
 
       assert.deepEqual(w.days(), expected(300));
+      assert.equal(w.uncountedAt(), null);
     });
   }
 }
@@ -483,6 +502,7 @@ test("a grown turn, later turns, and forks from before and after the growth coun
   w.run();
 
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 347/35", "11-20 grok|grok-b 20/2"]);
+  assert.equal(w.uncountedAt(), null);
 });
 
 test("one session in both places with growth counts once", (t) => {
@@ -499,6 +519,7 @@ test("one session in both places with growth counts once", (t) => {
   w.run();
 
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+  assert.equal(w.uncountedAt(), null);
 });
 
 test("a turn that grows past midnight stays on its first day", (t) => {
@@ -512,6 +533,155 @@ test("a turn that grows past midnight stays on its first day", (t) => {
 
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
   assert.equal(report.bucketUnderflow, 0);
+  assert.equal(w.uncountedAt(), null);
+});
+
+const TEN = DAY_ONE;
+const ELEVEN = "2026-11-20T11:00:00.000Z";
+const NOON = "2026-11-20T12:00:00.000Z";
+
+// The counted, replaced and repeated rows of a pass, and its turns with a used name.
+function tallies({ rows }: ReturnType<ReturnType<typeof grokRun>["run"]>): number[] {
+  return [rows.counted, rows.replaced, rows.repeats, rows.skipped["grok_name_reused"] ?? 0];
+}
+
+test("a smaller turn under a used name counts, and sets the sign at its end", (t) => {
+  const w = grokRun(t);
+  const kept = turn(1, TEN, { [A]: [5, 1] });
+  w.session("one", { turns: [kept, turn(2, ELEVEN, { [A]: [1000, 100] })] });
+  w.run();
+  w.session("one", { turns: [kept, turn(2, NOON, { [A]: [300, 30] })] });
+
+  const report = w.run();
+
+  assert.deepEqual(tallies(report), [1, 0, 1, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 1305/131"]);
+  assert.equal(w.uncountedAt(), Date.parse(NOON));
+});
+
+test("a later turn under a used name with one smaller column does not replace the first", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, TEN, { [A]: [1000, 100] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, ELEVEN, { [A]: [3000, 30] })] });
+
+  const report = w.run();
+
+  assert.deepEqual(tallies(report), [1, 0, 0, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 4000/130"]);
+  assert.equal(w.uncountedAt(), Date.parse(ELEVEN));
+});
+
+for (const [days, secondEnd, grownEnd, expected] of [
+  ["one day", ELEVEN, NOON, (second: number) => [`11-20 grok|grok-a ${100 + second}/${10 + second / 10}`]],
+  ["two days", "2026-11-22T10:00:00.000Z", "2026-11-22T11:00:00.000Z",
+    (second: number) => ["11-20 grok|grok-a 100/10", `11-22 grok|grok-a ${second}/${second / 10}`]],
+] as const) {
+  test(`a turn name follows the second turn of a file when the first one leaves it (${days})`, (t) => {
+    const w = grokRun(t);
+    const second = turn(1, secondEnd, { [A]: [500, 50] });
+    w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10] }), second] });
+    w.run();
+    w.session("one", { turns: [second] });
+
+    const alone = w.run();
+
+    assert.deepEqual(tallies(alone), [0, 0, 1, 0]);
+    assert.deepEqual(w.days(), expected(500));
+    w.session("one", { turns: [turn(1, grownEnd, { [A]: [700, 70] })] });
+
+    const grown = w.run();
+
+    assert.deepEqual(tallies(grown), [0, 1, 0, 0]);
+    assert.deepEqual(w.days(), expected(700));
+    assert.equal(w.uncountedAt(), null);
+  });
+}
+
+test("a split turn with one smaller model is another turn for each model, and then grows", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10], [B]: [50, 5] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, ELEVEN, { [A]: [200, 20], [B]: [20, 2] })] });
+
+  const reused = w.run();
+
+  assert.deepEqual(tallies(reused), [2, 0, 0, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30", "11-20 grok|grok-b 70/7"]);
+  assert.equal(w.uncountedAt(), Date.parse(ELEVEN));
+  w.session("one", { turns: [turn(1, NOON, { [A]: [250, 25], [B]: [30, 3] })] });
+
+  const grown = w.run();
+
+  assert.deepEqual(tallies(grown), [0, 2, 0, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 350/35", "11-20 grok|grok-b 80/8"]);
+  assert.equal(w.uncountedAt(), Date.parse(ELEVEN));
+});
+
+test("an earlier and smaller state that was not read is not counted and sets the sign at its end", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, ELEVEN, { [A]: [300, 30] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10] })], host: true });
+
+  const older = w.run();
+
+  assert.deepEqual(tallies(older), [0, 0, 1, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+  assert.equal(w.uncountedAt(), Date.parse(TEN));
+  w.session("one", { turns: [turn(1, NOON, { [A]: [400, 40] })] });
+
+  const grown = w.run();
+
+  assert.deepEqual(tallies(grown), [0, 1, 0, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 400/40"]);
+  assert.equal(w.uncountedAt(), Date.parse(TEN));
+});
+
+for (const stopped of [false, true]) {
+  test(`a turn name that moved to another day leads the growth there${stopped ? " after a stopped commit" : ""}`, (t) => {
+    const w = grokRun(t);
+    const later = "2026-11-22T10:00:00.000Z";
+    w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10] })] });
+    w.run();
+    w.session("one", { turns: [turn(1, later, { [A]: [40, 4] })] });
+    const fromDisk = fs.renameSync;
+    const target = join(w.dataDir, "grok-dedupe-2026-11-22.json");
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (stopped && to === target) throw Object.assign(new Error("commit stopped"), { code: "EACCES" });
+      return fromDisk(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(collect(w.input(), DEPS).ok, !stopped);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    w.run();
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10", "11-22 grok|grok-a 40/4"]);
+    assert.equal(w.uncountedAt(), Date.parse(later));
+    w.session("one", { turns: [turn(1, "2026-11-22T11:00:00.000Z", { [A]: [60, 6] })] });
+
+    const grown = w.run();
+
+    assert.deepEqual(tallies(grown), [0, 1, 0, 0]);
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10", "11-22 grok|grok-a 60/6"]);
+    assert.equal(w.uncountedAt(), Date.parse(later));
+  });
+}
+
+test("a second turn name does not take the name of a real turn", (t) => {
+  const w = grokRun(t);
+  const named = (turnId: string, endedAt: string, input: number): Fields =>
+    ({ ...turn(1, endedAt, { [A]: [input, input / 10] }), turnId });
+  w.session("one", { turns: [named("x", TEN, 100), named("x", ELEVEN, 200), named("x#2", NOON, 300)] });
+
+  const report = w.run();
+
+  assert.deepEqual(tallies(report), [3, 0, 0, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 600/60"]);
+  assert.equal(w.uncountedAt(), null);
 });
 
 test("turns with the same number in two sessions are two turns", (t) => {
@@ -955,6 +1125,39 @@ test("an old turn that the first read took sets no sign when a later pass reache
   assert.deepEqual(w.days(), [`${stamp(OLD).slice(5, 10)} grok|grok-a 140/14`]);
   assert.equal(w.uncountedAt(), null);
 });
+
+test("the other form of a turn that took a used name counts nothing after the first day left the horizon", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, "2026-11-23T10:00:00.000Z", { [A]: [100, 10] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, "2026-11-25T10:00:00.000Z", { [A]: [40, 4] })] });
+  w.run();
+  const end = "2026-11-26T10:00:00.000Z";
+  const whole = { turnNumber: 1, endedAt: end, primaryModelId: A, ...counts(90, 9) };
+  w.session("one", { turns: [whole], atMs: NEXT_MONTH - 1000 });
+
+  const report = runAt(w, NEXT_MONTH);
+
+  assert.deepEqual([report.rows.counted, report.rows.skipped["grok_other_form"]], [0, 1]);
+  assert.deepEqual(w.days(), ["11-23 grok|grok-a 100/10", "11-25 grok|grok-a 40/4"]);
+  assert.equal(w.uncountedAt(), Date.parse(end));
+});
+
+for (const [name, otherEnd, input, sum] of [
+  ["counts another turn under a used name", OLD + 3_600_000, 300, "1300/130"],
+  ["does not count an older copy", OLD - 3_600_000, 300, "1000/100"],
+] as const) {
+  test(`the first read of turns before the horizon ${name}, and sets the sign at its end`, (t) => {
+    const w = grokRun(t);
+    w.session("one", { turns: [turn(1, stamp(OLD), { [A]: [1000, 100] })], atMs: NOW - 1000 });
+    w.session("one", { turns: [turn(1, stamp(otherEnd), { [A]: [input, input / 10] })], host: true, atMs: NOW - 2000 });
+
+    w.run();
+
+    assert.deepEqual(w.days(), [`${stamp(OLD).slice(5, 10)} grok|grok-a ${sum}`]);
+    assert.equal(w.uncountedAt(), otherEnd);
+  });
+}
 
 test("a cap on the files of one pass lets the next pass read the rest, newest first", (t) => {
   const w = grokRun(t);
