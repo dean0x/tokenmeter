@@ -21,6 +21,7 @@ const ROW_MAX_BYTES = 8 * 1024 * 1024;
 const PATH_MAX_CHARS = 4096;
 const REQUEST_MAX_BYTES = 64 * 1024;
 const BUSY_MS = 100;
+const WAL_HEADER_BYTES = 32;
 
 // ---------------------------------------------------------------------------
 // The request
@@ -87,6 +88,9 @@ function filesOf(path: string, uid: number): Result<Files, DevinHelperState> {
 
 const hasContent = (info: Stats | null): boolean => info !== null && info.size > 0;
 
+// A -wal of only its header holds no row.
+const walHasRows = (wal: Stats | null): boolean => wal !== null && wal.size > WAL_HEADER_BYTES;
+
 // True when a page that was just read can be taken. An immutable read has no lock,
 // so the main file must be as it was, with no write next to it. An open database
 // with a -wal can grow, but it must stay the same file.
@@ -95,7 +99,7 @@ function stillReadable(path: string, uid: number, before: Stats, immutable: bool
   if (!now.ok || hasContent(now.value.journal)) return false;
   const { db, wal } = now.value;
   if (db.dev !== before.dev || db.ino !== before.ino) return false;
-  return !immutable || (db.size === before.size && db.mtimeMs === before.mtimeMs && !hasContent(wal));
+  return !immutable || (db.size === before.size && db.mtimeMs === before.mtimeMs && !walHasRows(wal));
 }
 
 // ---------------------------------------------------------------------------
@@ -239,9 +243,11 @@ export function readDevinDb(request: DevinRequest, deps: DevinReadDeps, emit: (l
   const marks = { db: markOf(before), wal: wal === null ? null : markOf(wal) };
   // A journal with content holds a write that did not end. An immutable read would give wrong rows.
   if (hasContent(journal)) return { ...NOT_READ, state: "journal", ...marks };
+  // Never open an empty file: the open removes the -wal next to it.
+  if (before.size === 0) return { ...NOT_READ, state: "format", ...marks };
   // With a -wal, only the -shm lets a read see its rows and write nothing.
-  if (hasContent(wal) && shm === null) return { ...NOT_READ, state: "wal_no_shm", ...marks };
-  const immutable = !hasContent(wal);
+  if (walHasRows(wal) && shm === null) return { ...NOT_READ, state: "wal_no_shm", ...marks };
+  const immutable = !walHasRows(wal);
   // Never a plain mode=ro: on a closed database it makes files, on an open one it writes the -shm.
   const url = `${pathToFileURL(path).href}?${immutable ? "immutable=1" : "mode=ro&readonly_shm=1"}`;
   const readable = (): boolean => stillReadable(path, deps.uid, before, immutable);

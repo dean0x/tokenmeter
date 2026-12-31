@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import childProcess, { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync,
+  writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, extname, join } from "node:path";
@@ -169,6 +170,58 @@ test("a -wal with content and no -shm stops the read and no file changes", async
   const result = unchanged(dirname(path), () => read(path));
   assert.equal(result.state, "wal_no_shm");
   assert.deepEqual([result.replies, result.refused, result.lastRow, result.done], [[], [], null, false]);
+});
+
+// The rows of BASE are in the main file. The -wal and the -shm are those of a crash.
+async function crashedDb(t: TestContext): Promise<string> {
+  const box = makeSandbox(t);
+  const path = dbPath(box);
+  makeDevinDb(path, BASE);
+  await stopWriter(await startWriter(t, box, "hold", path));
+  return path;
+}
+
+for (const shm of ["with a", "with no"] as const) {
+  test(`a database of 0 bytes with a full -wal ${shm} -shm is not opened and no file changes`, async (t) => {
+    const path = await crashedDb(t);
+    if (shm === "with no") rmSync(`${path}-shm`);
+    truncateSync(path, 0);
+    const walBytes = sizeOf(`${path}-wal`) ?? 0;
+    assert.ok(walBytes > 33);
+    const result = unchanged(dirname(path), () => read(path));
+    assert.equal(result.state, "format");
+    assert.deepEqual([result.replies, result.refused, result.lastRow, result.done], [[], [], null, false]);
+    assert.deepEqual([result.db?.size, result.wal?.size], [0, walBytes]);
+  });
+
+  test(`a -wal of only its header ${shm} -shm counts as empty: all rows at once and no file changes`, async (t) => {
+    const path = await crashedDb(t);
+    if (shm === "with no") rmSync(`${path}-shm`);
+    truncateSync(`${path}-wal`, 32);
+    const startedAt = performance.now();
+    const result = unchanged(dirname(path), () => read(path));
+    assert.ok(performance.now() - startedAt < 5_000, "the read waited for the -wal");
+    assert.deepEqual([result.state, result.done, result.wal?.size], ["ok", true, 32]);
+    assert.deepEqual(keysOf(result), hashesOf(...BASE_IDS));
+  });
+}
+
+test("a -wal of 33 bytes with no -shm stops the read and no file changes", async (t) => {
+  const path = await crashedDb(t);
+  rmSync(`${path}-shm`);
+  truncateSync(`${path}-wal`, 33);
+  const result = unchanged(dirname(path), () => read(path));
+  assert.equal(result.state, "wal_no_shm");
+  assert.deepEqual([result.replies, result.done], [[], false]);
+});
+
+test("a database of 0 bytes with a -journal with content gives the state \"journal\" and no file changes", (t) => {
+  const path = dbPath(makeSandbox(t));
+  makeDevinDb(path);
+  truncateSync(path, 0);
+  writeFileSync(`${path}-journal`, "made", { mode: 0o600 });
+  const result = unchanged(dirname(path), () => read(path));
+  assert.equal(result.state, "journal");
 });
 
 // The SQLite manual does not name readonly_shm. The read of an open database stands
@@ -413,12 +466,23 @@ test("a delete and VACUUM between two pages drops the next page, and no row is w
   assert.deepEqual([end.state, end.lastRow, end.done], ["changed", 500, false]);
 });
 
-test("a -wal with content that appears between two pages drops the next page", (t) => {
+const appearing = (path: string, walBytes: number): DevinReadDeps =>
+  inProcess({ afterPage: () => writeFileSync(`${path}-wal`, new Uint8Array(walBytes), { mode: 0o600 }) });
+
+test("a -wal of more than its header that appears between two pages drops the next page", (t) => {
   const path = dbPath(makeSandbox(t));
   makeDevinDb(path, many(700));
-  const { end, rows } = readHere(path, inProcess({ afterPage: () => writeFileSync(`${path}-wal`, "made", { mode: 0o600 }) }));
+  const { end, rows } = readHere(path, appearing(path, 33));
   assert.deepEqual(rows, range(1, 500));
   assert.deepEqual([end.state, end.done], ["changed", false]);
+});
+
+test("a -wal of only a header that appears between two pages does not stop the read", (t) => {
+  const path = dbPath(makeSandbox(t));
+  makeDevinDb(path, many(700));
+  const { end, rows } = readHere(path, appearing(path, 32));
+  assert.deepEqual(rows, range(1, 700));
+  assert.deepEqual([end.state, end.done], ["ok", true]);
 });
 
 test("a database that is replaced between two pages of an open read drops the next page", async (t) => {
