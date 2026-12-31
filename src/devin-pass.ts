@@ -4,7 +4,7 @@
 // count is new, it is left out and the sign says that the sums can be too low.
 
 import { DEVIN_LINE_CAP_BYTES, type Result, SLOT_MS, asRow, familyOf, ok } from "./core.ts";
-import { isDateName, localDateOf } from "./days.ts";
+import { type DayRows, isDateName, localDateOf } from "./days.ts";
 import { type DevinLog, listDevinLogs, readDevinLog } from "./devin-folder.ts";
 import {
   DEVIN_MAX_BUDGET_MS, type DevinCounts, type DevinFileMark, type DevinRead, type DevinReply, type DevinStart,
@@ -150,6 +150,22 @@ function parseMark(value: unknown): SavedMark {
     if (store !== null) stores[key] = store;
   }
   return { done: typeof row["done"] === "boolean" ? row["done"] : true, oldUse: parseOldUse(row), stores };
+}
+
+// The state of each store as the last pass left it, by the key of its path. A
+// saved part that cannot be read gives none.
+export function devinStatesOf(rows: DayRows): ReadonlyMap<string, DevinStoreState> {
+  const { stores } = parseMark(rows.field("devin", "native"));
+  return new Map(Object.entries(stores).map(([key, { state }]) => [key, state]));
+}
+
+// When the stores have more than one reason, the first of these stands for all.
+const REASONS = ["format", "unsafe", "unreadable", "node_old", "backlog"] as const satisfies readonly DevinStoreState[];
+export type DevinReason = (typeof REASONS)[number];
+
+export function devinReasonOf(states: ReadonlyMap<string, DevinStoreState>): DevinReason | null {
+  const found = new Set(states.values());
+  return REASONS.find((reason) => found.has(reason)) ?? null;
 }
 
 // ---------------------------------------------------------------------------

@@ -435,7 +435,8 @@ export const snapshotRoute = {
   grok: "none",
 } as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
 
-// No build reads the use of these now. A row of one of them shows only stored use.
+// Tools with no limits and no estimates. A row of one of them shows only with
+// stored use, or for Devin with a reason why its data is not all read.
 export const storedOnlyIds: ReadonlySet<string> = new Set<RegistryId>(["cursor", "devin"]);
 
 export function providerOf(route: RouteId, rawModel: string): ViewId {

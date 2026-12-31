@@ -3,6 +3,7 @@ import { type CollectState, forecastFrom, projectForecast } from "./analysis.ts"
 import type { SwitchSetting } from "./config.ts";
 import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type LimitId, type LimitWindow, type RefreshableId, type ViewId, isTranscriptId, providerOf, storedOnlyIds, viewIds } from "./core.ts";
 import { type DayRows, type DayTotals, localDateOf, oneGrokCount, shiftDate, topModels, zeroColumns } from "./days.ts";
+import { type DevinReason, devinReasonOf, devinStatesOf } from "./devin-pass.ts";
 import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
 import { HOUR_MS, type Zone } from "./periods.ts";
 import { costOf } from "./prices.ts";
@@ -33,6 +34,8 @@ interface DevinProviderJson extends DevinUseJson {
   readonly cache_hit_rate: number | null;
   // The sum can be too low.
   readonly uncounted: boolean;
+  // Why Devin's own data is not all read now. The same in each window.
+  readonly reason: DevinReason | null;
 }
 
 interface GrokProviderJson extends GrokUseJson {
@@ -102,6 +105,7 @@ export function rollingOf({ rows, zone, nowMs, collect, devinUnread = false }: R
   const cutThrough = rows.cutThrough;
   const { uncountedAt, cacheUnknownAt } = rows.timesOf("devin", nowMs);
   const grokUncountedAt = rows.timesOf("grok", nowMs).uncountedAt;
+  const devinReason = devinReasonOf(devinStatesOf(rows));
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
     const holds = (at: number | null): boolean => at !== null && localDateOf(zone, at) >= start;
@@ -122,7 +126,9 @@ export function rollingOf({ rows, zone, nowMs, collect, devinUnread = false }: R
       const relay = proxy.get(id);
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
       const unused = columns.every((value) => value === 0) && (id !== "devin" || sum.devinPrompts.size === 0);
-      if (unused && storedOnlyIds.has(id)) return [];
+      // A reason shows the Devin entry also with no use.
+      const reason = id === "devin" ? devinReason : null;
+      if (unused && storedOnlyIds.has(id) && reason === null) return [];
       // A user with no Grok use and no Grok sign has no Grok entry.
       const grokUncounted = id === "grok" && holds(grokUncountedAt);
       if (unused && id === "grok" && !grokUncounted) return [];
@@ -131,8 +137,10 @@ export function rollingOf({ rows, zone, nowMs, collect, devinUnread = false }: R
       const cache_hit_rate = counts.in === 0 ? null : counts.raw.cache_read / counts.in;
       if (id === "grok") return [{ id, ...grokUseJson(counts, sum, grokUncounted), cache_hit_rate, uncounted: grokUncounted }];
       if (id !== "devin") return [{ id, ...counts, cache_hit_rate }];
-      const uncounted = devinUnread || holds(uncountedAt);
-      return [{ id, ...devinUseJson(sum, uncounted), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate, uncounted }];
+      const uncounted = reason !== null || devinUnread || holds(uncountedAt);
+      return [{
+        id, ...devinUseJson(sum, uncounted, reason), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate, uncounted, reason,
+      }];
     });
     const models = topModels(sum.models, familyWeight, MODEL_LIMIT)
       .map(([model, family]) => ({ model, ...totalJson(family.total, familyWeight(model, family)) }));
@@ -246,7 +254,7 @@ function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, 
   };
 }
 
-// The row shows only stored use.
+// Devin gives no percent: the row shows its use.
 function devinLimit({ id, raw: _raw, cache_hit_rate: _rate, ...use }: DevinProviderJson, uncountedAt: number | null): DevinLimitJson {
   return {
     id, has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [], use_d30: use,

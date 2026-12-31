@@ -37,6 +37,7 @@ import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.t
 import {
   type DayRows, type DayTotals, type LeftOut, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, oneGrokCount, shiftDate, topModels, topPrompts, zeroColumns,
 } from "./days.ts";
+import type { DevinReason } from "./devin-pass.ts";
 import { type Zone, localDayStart } from "./periods.ts";
 import { type PriceRoute, costOf, costOfFamily, isPriceRoute, tokensFromColumns } from "./prices.ts";
 import { type TokenColumnsJson, tokensJson } from "./status.ts";
@@ -98,8 +99,17 @@ export interface DevinUseJson {
   readonly note: string | null;
 }
 
+// For prompts that an earlier build saved: not each of them has a count.
 export const DEVIN_NOTE =
   "Devin gives no full token count. The numbers here can be missing, too low or an estimate.";
+const DEVIN_UNCOUNTED_NOTE = "The Devin count can be too low.";
+const DEVIN_REASON_NOTES: Readonly<Record<DevinReason, string>> = {
+  format: "Devin's data has a form that Token Meter does not know.",
+  unsafe: "A Devin file or folder is not safe to read.",
+  unreadable: "Token Meter can not read all of Devin's data.",
+  node_old: "Devin's database needs Node 22.15 or later (23.10 or later in line 23).",
+  backlog: "collect has not read all Devin use yet.",
+};
 
 export const GROK_LEFT_OUT_NOTE = "For each day, the larger Grok count shows and the smaller one is left out.";
 export const GROK_UNCOUNTED_NOTE = "The Grok count can be too low. In rare cases, it can be too high.";
@@ -258,7 +268,10 @@ export function addDevinPrompts(sum: Sum, prompts: ReadonlyMap<string, PromptCou
 }
 
 // `uncounted` says that the caller knows of use that is possibly not in the sum.
-export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, uncounted = false): DevinUseJson {
+// `reason` says why Devin's own data is not all read now.
+export function devinUseJson(
+  { routes, devinEstimated, devinPrompts }: Sum, uncounted = false, reason: DevinReason | null = null,
+): DevinUseJson {
   const columns = routes.get("devin") ?? NO_COLUMNS;
   const counts = totalJson(columns, costOf("devin", columns));
   const byModel = topPrompts(devinPrompts);
@@ -273,7 +286,8 @@ export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, unco
     ...(unknown ? { raw: null, in: null, out: null } : counts),
     estimated: devinEstimated, prompts, prompts_without_count: withoutCount,
     prompts_by_model: Object.fromEntries(byModel.map(([model, count]) => [model, count.prompts])),
-    note: withoutCount > 0 || devinEstimated || uncounted ? DEVIN_NOTE : null,
+    note: reason !== null ? DEVIN_REASON_NOTES[reason]
+      : withoutCount > 0 || devinEstimated ? DEVIN_NOTE : uncounted ? DEVIN_UNCOUNTED_NOTE : null,
   };
 }
 
