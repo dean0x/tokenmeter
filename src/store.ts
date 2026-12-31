@@ -828,6 +828,16 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
   return ok({ inHorizon, grokPast, expired, holdsDevin });
 }
 
+// Doctor only: the count of the Grok usage files that the ledger holds.
+export function grokFileCount(dataDir: string, deps: FsDeps = defaultDeps()): Result<number, StoreError> {
+  const saved = readJson(dataDir, LEDGER_FILE, FILE_CAPS.ledger, deps);
+  if (!saved.ok) return saved;
+  if (saved.value === undefined) return ok(0);
+  const ledger = parseLedger(saved.value);
+  if (!ledger.ok) return ledger;
+  return ok([...ledger.value.values()].filter((entry) => !("unread" in entry) && entry.provider === GROK).length);
+}
+
 // Doctor only: how many native Claude keys sit in more than one day file. A
 // restamped fork across days counts twice; the real-data check expects 0.
 export function crossDayClaudeKeys(

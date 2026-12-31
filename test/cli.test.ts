@@ -874,6 +874,29 @@ test("doctor reports only the switch, last attempt, outcome and state for Kimi",
   assert.deepEqual(run.env.data.limits.kimi, { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" });
 });
 
+test("doctor counts the Grok usage files and gives their skip codes, with no path of a session", async (t) => {
+  const w = makeWorld(t);
+  const without = await cli(w, ["collect"]);
+  assert.equal(without.code, 0, without.text);
+  assert.equal("grok" in (await dataOf(w, "doctor")), false);
+
+  const session = (id: string, usage: string): void => {
+    const folder = join(w.sb.home, ".grok", "sessions", "made-up-group", id);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "usage.json"), usage, { mode: 0o644 });
+    writeFileSync(join(folder, "summary.json"), "{}", { mode: 0o644 });
+  };
+  session("made-up-session-one", JSON.stringify({ turns: [] }));
+  session("made-up-session-two", "{");
+  const collected = await cli(w, ["collect"]);
+  assert.equal(collected.code, 0, collected.text);
+
+  const doctor = await dataOf(w, "doctor");
+
+  assert.deepEqual([doctor.roots.grok, doctor.grok, doctor.counters.skipped.grok_bad_file], ["scanned", { files: 2 }, 1]);
+  assert.equal(JSON.stringify(doctor).includes("made-up-"), false);
+});
+
 test("a data folder of an earlier version with Cursor limits on loads and shows no Cursor limit", async (t) => {
   const w = makeWorld(t);
   const config = JSON.stringify({ version: 1, app_server: "on", cursor_limits: "on", gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });

@@ -140,6 +140,7 @@ import {
   STORE_FILE,
   type StoreError,
   crossDayClaudeKeys,
+  grokFileCount,
   fileKeyOf,
   horizonStartMs,
   loadDayRows,
@@ -921,6 +922,8 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 
   const snap = snapshot.value;
   const roots = rootsOf(ctx);
+  const grokRoot = localRootStateOf(roots.grok ?? null, deps.uid);
+  const grokFiles = grokFileCount(dataDir, deps);
   const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
@@ -935,8 +938,10 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       claude: rootStateOf(roots.claude),
       codex: rootStateOf(roots.codex),
       kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
-      grok: localRootStateOf(roots.grok ?? null, deps.uid),
+      grok: grokRoot,
     },
+    // A user with no Grok folder sees no Grok counts. Null says that the ledger is not readable.
+    ...(grokRoot === "missing" ? {} : { grok: { files: grokFiles.ok ? grokFiles.value : null } }),
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
       windows: tasks.value.windows.length,
