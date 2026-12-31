@@ -145,6 +145,34 @@ test("an incomplete flag, or models that do not add up to their turn, mark the f
   assert.deepEqual(parsed(body([{ ...more, modelUsage: { "grok-a": counts(100, 10) } }])).incomplete, [at]);
 });
 
+test("a total above input and output, or reasoning above the output, marks a turn or a model as incomplete", () => {
+  const figures = counts(100, 20, 50, 10);
+  const turn = { turnNumber: 1, endedAt: ENDED, ...figures };
+  const read = (ofTurn: Fields, ofModel: Fields): GrokUsage =>
+    parsed(body([{ ...turn, ...ofTurn, modelUsage: { "grok-a": { ...figures, ...ofModel } } }]));
+  const full = read({}, {});
+  const marked: readonly Fields[] = [
+    { totalTokens: 121 }, { reasoningTokens: 21 },
+    // A form that is not known.
+    { totalTokens: "120" }, { totalTokens: null }, { reasoningTokens: -1 }, { reasoningTokens: 1.5 },
+  ];
+  const unmarked: readonly Fields[] = [
+    { totalTokens: 119 }, { reasoningTokens: 20 }, { totalTokens: undefined, reasoningTokens: undefined },
+  ];
+
+  assert.deepEqual(full.incomplete, []);
+  for (const patch of marked) {
+    for (const [place, usage] of [["turn", read(patch, {})], ["model", read({}, patch)]] as const) {
+      assert.deepEqual(usage.incomplete, [Date.parse(ENDED)], `${place} ${JSON.stringify(patch)}`);
+      assert.deepEqual(usage.turns, full.turns, `${place} ${JSON.stringify(patch)}`);
+    }
+  }
+  for (const patch of unmarked) {
+    assert.deepEqual(read(patch, {}), full, `turn ${JSON.stringify(patch)}`);
+    assert.deepEqual(read({}, patch), full, `model ${JSON.stringify(patch)}`);
+  }
+});
+
 test("a repeated turn name in one file stays a turn of its own", () => {
   const turn = { turnNumber: 1, ...counts(10, 2) };
 
@@ -708,6 +736,9 @@ test("an incomplete turn sets the sign at its own end, with one code for each fi
     ["flag of the turn", { ...second, usageIsIncomplete: true }, "11-15 grok|grok-a 40/4"],
     ["flag of a model", { ...second, modelUsage: { [A]: { ...counts(40, 4), usageIsIncomplete: true } } }, "11-15 grok|grok-a 40/4"],
     ["split less than the turn", { ...second, modelUsage: { [A]: counts(30, 4) } }, "11-15 grok|grok-a 30/4"],
+    ["total above input and output", { ...second, totalTokens: 45 }, "11-15 grok|grok-a 40/4"],
+    ["reasoning above the output", { ...second, modelUsage: { [A]: { ...counts(40, 4), reasoningTokens: 5 } } }, "11-15 grok|grok-a 40/4"],
+    ["total in a form that is not known", { ...second, totalTokens: "44" }, "11-15 grok|grok-a 40/4"],
   ];
   for (const [name, row, counted] of cases) {
     const w = grokRun(t);

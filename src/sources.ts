@@ -346,8 +346,9 @@ export interface GrokRefusal {
 export interface GrokUsage {
   readonly turns: readonly GrokTurn[];
   readonly skipped: readonly GrokRefusal[];
-  // One for each count that is not full, as Grok says or as a model split that
-  // is less than its turn shows: the end of the turn, or null for the `session` sum.
+  // One for each count that is not full, as Grok says, as the figures of a turn
+  // or a model show, or as a model split that is less than its turn shows: the
+  // end of the turn, or null for the `session` sum.
   readonly incomplete: readonly (number | null)[];
   // The last end of a turn, or null.
   readonly at: number | null;
@@ -382,23 +383,38 @@ function isIncomplete(row: Row | null): boolean {
   return flag !== undefined && flag !== false;
 }
 
-// Grok leaves out a number that is 0. The input holds the cache parts, and the
-// output holds the reasoning.
+// Grok leaves out a number that is 0.
+function readGrokCount(row: Row, name: string): Result<number, "bad_token"> {
+  return row[name] === undefined ? ok(0) : sanitizeTokens(row[name]);
+}
+
+// The input holds the cache parts, and the output holds the reasoning.
 function readGrokTokens(row: Row): Result<TokenRecord, "bad_token" | "bad_field"> {
   if (row["inputTokens"] === undefined && row["outputTokens"] === undefined) return err("bad_field");
-  const read = (name: string): Result<number, "bad_token"> =>
-    row[name] === undefined ? ok(0) : sanitizeTokens(row[name]);
-  const input = read("inputTokens");
+  const input = readGrokCount(row, "inputTokens");
   if (!input.ok) return input;
-  const output = read("outputTokens");
+  const output = readGrokCount(row, "outputTokens");
   if (!output.ok) return output;
-  const cacheRead = read("cachedReadTokens");
+  const cacheRead = readGrokCount(row, "cachedReadTokens");
   if (!cacheRead.ok) return cacheRead;
-  const cacheWrite = read("cacheCreationTokens");
+  const cacheWrite = readGrokCount(row, "cacheCreationTokens");
   if (!cacheWrite.ok) return cacheWrite;
   const plain = input.value - cacheRead.value - cacheWrite.value;
   if (plain < 0) return err("bad_field");
   return ok({ input: plain, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 });
+}
+
+// True when the row of a turn or a model shows that its count is not full: the
+// flag of Grok, a total above the input and the output, or reasoning above the
+// output. A check figure in a form that is not known gives the same doubt. The
+// check figures are never added to the count.
+function isShortCount(row: Row, tokens: TokenRecord): boolean {
+  const total = readGrokCount(row, "totalTokens");
+  const reasoning = readGrokCount(row, "reasoningTokens");
+  const input = tokens.input + tokens.cacheRead + tokens.cacheWrite5m;
+  return isIncomplete(row)
+    || !total.ok || total.value > input + tokens.output
+    || !reasoning.ok || reasoning.value > tokens.output;
 }
 
 function addGrokTokens(a: TokenRecord, b: TokenRecord): TokenRecord {
@@ -435,7 +451,7 @@ function readGrokTurn(row: Row, ref: string, nowMs: number): Result<ReadTurn, Sk
   if (models === null) return err("bad_field");
   const entries = Object.entries(models);
   const split = entries.length > 0;
-  let incomplete = isIncomplete(row);
+  let incomplete = isShortCount(row, total.value);
   const uses = new Map<string, TokenRecord>();
   let sum: TokenRecord = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
   for (const [name, value] of split ? entries : [[row["primaryModelId"], row] as const]) {
@@ -443,7 +459,7 @@ function readGrokTurn(row: Row, ref: string, nowMs: number): Result<ReadTurn, Sk
     if (usage === null) return err("bad_field");
     const tokens = readGrokTokens(usage);
     if (!tokens.ok) return tokens;
-    incomplete ||= isIncomplete(usage);
+    incomplete ||= isShortCount(usage, tokens.value);
     sum = addGrokTokens(sum, tokens.value);
     const model = grokModel(name);
     const held = uses.get(model);
