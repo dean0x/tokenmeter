@@ -668,6 +668,61 @@ test("turns before the dedupe horizon go to day totals once, and a later read ad
   assert.equal(w.uncountedAt(), null);
 });
 
+// A pass at a later time, when the dedupe horizon has moved on.
+function runAt(w: ReturnType<typeof grokRun>, nowMs: number, patch: Partial<CollectInput> = {}) {
+  return must(collect(w.input(patch), { ...DEPS, nowMs: () => nowMs }));
+}
+
+const NEXT_MONTH = Date.parse("2026-12-15T12:00:00Z");
+const TWO_MONTHS_ON = Date.parse("2027-01-15T12:00:00Z");
+
+test("a turn that left the horizon before a pass read it sets the sign at its time", (t) => {
+  const w = grokRun(t);
+  w.run();
+  const late = TWO_MONTHS_ON - 1000;
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] }), turn(2, stamp(late), { [A]: [40, 4] })], atMs: late });
+
+  const report = runAt(w, TWO_MONTHS_ON);
+
+  assert.equal(report.rows.beforeHorizon, 1);
+  assert.deepEqual(w.days(), ["01-15 grok|grok-a 40/4"]);
+  assert.equal(w.uncountedAt(), Date.parse(DAY_ONE));
+});
+
+test("a counted turn that left the horizon sets no sign in its file or in a forked copy", (t) => {
+  // Each case: the time of the later pass, and the session that it reads.
+  const cases: readonly (readonly [string, number, string])[] = [
+    ["its file, with the day keys gone", TWO_MONTHS_ON, "one"],
+    ["a copy, with the day keys kept", NEXT_MONTH, "fork"],
+  ];
+  for (const [name, nowMs, id] of cases) {
+    const w = grokRun(t);
+    const first = turn(1, DAY_ONE, { [A]: [100, 10] });
+    w.run({ roots: { claude: null, codex: null, grok: null } });
+    w.session("one", { turns: [first] });
+    w.run();
+    w.session(id, { turns: [first, turn(2, stamp(nowMs - 1000), { [B]: [40, 4] })], atMs: nowMs - 1000 });
+
+    const report = runAt(w, nowMs);
+
+    assert.deepEqual([report.rows.beforeHorizon, report.rows.counted], [1, 1], name);
+    assert.equal(w.uncountedAt(), null, name);
+  }
+});
+
+test("an old turn that the first read took sets no sign when a later pass reaches its file", (t) => {
+  const w = grokRun(t);
+  w.session("older", { turns: [turn(1, stamp(OLD), { [A]: [100, 10] })], atMs: NOW - 2 * DAY_MS });
+  w.session("newer", { turns: [turn(1, stamp(OLD + 1000), { [A]: [40, 4] })], atMs: NOW - 1000 });
+
+  w.run({ budget: { bytes: 1, ms: 20_000 } });
+  const second = w.run({ budget: { bytes: 1, ms: 20_000 } });
+
+  assert.equal(second.rows.beforeHorizon, 1);
+  assert.deepEqual(w.days(), [`${stamp(OLD).slice(5, 10)} grok|grok-a 140/14`]);
+  assert.equal(w.uncountedAt(), null);
+});
+
 test("a cap on the files of one pass lets the next pass read the rest, newest first", (t) => {
   const w = grokRun(t);
   w.session("older", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], atMs: NOW - 2 * DAY_MS });

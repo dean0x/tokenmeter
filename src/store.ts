@@ -516,6 +516,11 @@ function grokName(...parts: readonly string[]): string {
   return rowDigest(Buffer.from(JSON.stringify(parts)));
 }
 
+// Each counted turn has this name for its end and its form.
+function grokFormEnd(split: boolean, at: number): string {
+  return grokName("form-end", split ? "split" : "whole", String(at));
+}
+
 function grokEntry(at: number, model: string, tokens: TokenRecord): DedupeEntry {
   return [slotOf(at), model, UNKNOWN_FOLDER, tokens.input, tokens.cacheWrite5m, tokens.cacheWrite1h, tokens.cacheRead, tokens.output];
 }
@@ -546,11 +551,10 @@ export type GrokOutcome = Applied | "day_full" | "other_form";
 function mergeGrokTurn(
   index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
 ): Result<GrokOutcome[], StoreError> {
-  const form = turn.split ? "split" : "whole";
-  const other = turn.split ? "whole" : "split";
   const at = String(turn.at);
-  const formNames = (of: string): string[] => [grokName("form-end", of, at), grokName("form-turn", of, session, turn.ref)];
-  const otherNames = formNames(other);
+  const formNames = (split: boolean): string[] =>
+    [grokFormEnd(split, turn.at), grokName("form-turn", split ? "split" : "whole", session, turn.ref)];
+  const otherNames = formNames(!turn.split);
   const [byEnd, byTurn] = otherNames.map((name) => index.find(name));
   const counted = byEnd ?? byTurn;
   if (counted !== undefined) {
@@ -567,7 +571,7 @@ function mergeGrokTurn(
     const day = found?.day ?? dayOfSlot(incoming[SLOT_INDEX]);
     const opened = sink.open(day);
     if (!opened.ok) return opened;
-    const names = [key, turnName, ...formNames(form)].filter((name) => index.find(name) === undefined);
+    const names = [key, turnName, ...formNames(turn.split)].filter((name) => index.find(name) === undefined);
     if (!index.hasRoom(day, names.length)) {
       outcomes.push("day_full");
       continue;
@@ -789,9 +793,10 @@ interface DayFile {
 }
 
 // The dedupe day files in the data folder, from the horizon on. Older ones are
-// returned separately, for pruning.
+// returned separately, for pruning, and so are the Grok days that are still kept.
 interface DayFiles {
   readonly inHorizon: readonly DayFile[];
+  readonly grokPast: readonly number[];
   readonly expired: readonly string[];
   readonly holdsDevin: boolean;
 }
@@ -804,6 +809,7 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
   if (listing.value.capped) return failure("store_corrupt", ".");
   const inHorizon: DayFile[] = [];
   const expired: string[] = [];
+  const grokPast: number[] = [];
   let holdsDevin = false;
   for (const name of [...listing.value.names].sort()) {
     const match = DEDUPE_NAME.exec(name);
@@ -815,9 +821,11 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
     } else if (day >= horizonDay) {
       const provider = match[1] ?? "claude";
       if (isSubscriptionRoute(provider) || provider === GROK) inHorizon.push({ provider, day });
+    } else if (match[1] === GROK) {
+      grokPast.push(day);
     }
   }
-  return ok({ inHorizon, expired, holdsDevin });
+  return ok({ inHorizon, grokPast, expired, holdsDevin });
 }
 
 // Doctor only: how many native Claude keys sit in more than one day file. A
@@ -935,6 +943,10 @@ export class Store {
   readonly #ledger: Map<string, StoredLedgerEntry>;
   readonly #codexDays: readonly number[];
   readonly #grokDays: readonly number[];
+  // The kept Grok days before the horizon, and the names of those that are read.
+  // No row goes into them.
+  readonly #grokPast: ReadonlySet<number>;
+  readonly #grokPastNames = new Map<number, ReadonlyMap<string, string>>();
   readonly #grok = new GrokIndex();
   // The Grok turns before the horizon that the backfill collects.
   readonly #oldGrok = new GrokIndex();
@@ -992,6 +1004,7 @@ export class Store {
     this.#ledger = ledger;
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
     this.#grokDays = files.inHorizon.filter((f) => f.provider === GROK).map((f) => f.day);
+    this.#grokPast = new Set(files.grokPast);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
     this.#days = days;
@@ -1256,7 +1269,9 @@ export class Store {
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
-    for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough);
+    // With no old Grok turn taken, one that shows up later was not counted.
+    const grokBefore = this.#oldGrok.entries > 0 ? this.#horizonMs : null;
+    for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough, null, route === GROK ? grokBefore : null);
     return ok({ rows, cut: ended });
   }
 
@@ -1355,6 +1370,33 @@ export class Store {
       },
       swap: (held, next) => this.#swapTokens(GROK, held, next),
     });
+  }
+
+  // True for a turn before the horizon that was counted: the backfill took it, or
+  // a kept day file names its end.
+  holdsOldGrok(turn: GrokTurn): Result<boolean, StoreError> {
+    const taken = this.#days.takenBeforeOf(GROK, this.#deps.nowMs());
+    if (taken !== null && turn.at < taken) return ok(true);
+    const names = [grokFormEnd(true, turn.at), grokFormEnd(false, turn.at)];
+    const day = dayOfSlot(slotOf(turn.at));
+    // A turn that grew past midnight is named in the day of its first end.
+    for (const near of [day, day - 1]) {
+      if (!this.#grokPast.has(near)) continue;
+      let held = this.#grokPastNames.get(near);
+      if (held === undefined) {
+        const name = dedupeFileName(GROK, near);
+        const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+        if (!read.ok) return read;
+        if (read.value === undefined) continue;
+        const parsed = parseGrokDay(name, near, read.value);
+        if (!parsed.ok) return parsed;
+        held = parsed.value.aliases;
+        this.#grokPastNames.set(near, held);
+      }
+      const known = held;
+      if (names.some((entry) => known.has(entry))) return ok(true);
+    }
+    return ok(false);
   }
 
   #openGrokDay(day: number): Result<null, StoreError> {

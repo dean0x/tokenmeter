@@ -55,6 +55,7 @@ import {
   CODEX_INITIAL_STATE,
   type CodexFileState,
   type CodexQuotaSample,
+  type GrokTurn,
   type QuotaWindow,
   UNKNOWN_FOLDER,
   claudeCallParser,
@@ -1170,6 +1171,14 @@ function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number):
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
 
+// True for a turn before the horizon that a pass counted or signed: it was in
+// this file at the last read, or the store holds it from another read.
+function knowsOldTurn(pass: Pass, file: Candidate, turn: GrokTurn): Result<boolean, StoreError> {
+  const saved = pass.store.ledgerGet(fileKeyOf(file.path));
+  if (saved?.provider === "grok" && saved.mtimeMs !== null && turn.at <= saved.mtimeMs) return ok(true);
+  return pass.store.holdsOldGrok(turn);
+}
+
 // One usage.json, always read whole.
 function scanGrok(pass: Pass, file: Candidate & { readonly provider: "grok" }): Result<FileScan, FsError> {
   const { size, dev, ino } = file;
@@ -1208,6 +1217,12 @@ function scanGrok(pass: Pass, file: Candidate & { readonly provider: "grok" }): 
   for (const turn of turns) {
     if (pass.backfill === null && turn.at < pass.horizonMs) {
       pass.tally.beforeHorizon += 1;
+      const known = knowsOldTurn(pass, file, turn);
+      if (!known.ok) {
+        pass.failure = known.error;
+        return done;
+      }
+      if (!known.value) lost("grok_too_old", turn.at);
       continue;
     }
     if (pass.backfill !== null && turn.at >= pass.horizonMs) continue;

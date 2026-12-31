@@ -8,6 +8,8 @@
 // them, because they keep each field of a mark that they do not know. The Devin mark
 // also holds `prompts`, the prompts of each day by model (see PromptCount). A rebuilt
 // one has `logs_unread_before`: an older release then reads its logs from before then.
+// The Grok mark holds `taken_before` when its backfill took old turns: all from
+// before that time.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -154,6 +156,7 @@ export type PromptCounts = Map<string, PromptCount>;
 
 const PROMPT_ROUTE = "devin";
 const LOGS_UNREAD = "logs_unread_before";
+const TAKEN_BEFORE = "taken_before";
 const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
 
 export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
@@ -235,11 +238,25 @@ export class DayRows {
     return this.#marks.has(route);
   }
 
-  // A saved mark does not change. `logsUnreadBefore` is for a rebuilt Devin mark.
-  markBackfilled(route: (typeof READ_ROUTES)[number] | typeof PROMPT_ROUTE, cutThrough: string | null, logsUnreadBefore: number | null = null): void {
+  // A saved mark does not change. `logsUnreadBefore` is for a rebuilt Devin mark,
+  // and `takenBefore` for the Grok mark.
+  markBackfilled(
+    route: (typeof READ_ROUTES)[number] | typeof PROMPT_ROUTE, cutThrough: string | null,
+    logsUnreadBefore: number | null = null, takenBefore: number | null = null,
+  ): void {
     if (this.#marks.has(route)) return;
-    this.#marks.set(route, logsUnreadBefore === null ? { cutThrough } : { cutThrough, [LOGS_UNREAD]: logsUnreadBefore });
+    this.#marks.set(route, {
+      cutThrough,
+      ...(logsUnreadBefore === null ? {} : { [LOGS_UNREAD]: logsUnreadBefore }),
+      ...(takenBefore === null ? {} : { [TAKEN_BEFORE]: takenBefore }),
+    });
     this.#dirty = true;
+  }
+
+  // The time before which the backfill of a route took its use, or null.
+  takenBeforeOf(route: string, nowMs: number): number | null {
+    const mark = this.#marks.get(route);
+    return mark !== undefined && Object.hasOwn(mark, TAKEN_BEFORE) ? checkedTime(mark[TAKEN_BEFORE], nowMs) : null;
   }
 
   timesOf(route: string, nowMs: number): RouteTimes {
