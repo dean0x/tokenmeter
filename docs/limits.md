@@ -242,6 +242,7 @@ These are files inside the store horizon. `grok.files` is `null` if the store ca
 - An old session that you copy in after the first read gives no count for its old turns.
   If the first read found old turns, those of the copy also give no sign.
 - A fork that was made before a turn grew can count that turn two times.
+- A turn that grew past midnight can count two times, if `collect` first sees the growth after the first day left the store horizon.
 - Two turns that end in the same millisecond with the same model count as one.
 - A change of the time zone can move use to another day.
 - A day with more than 40 model names can show Grok use two times.
