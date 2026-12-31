@@ -28,6 +28,9 @@ These files supply the saved quota data:
 - `config.json` holds the refresh switches and the `repo_tags` switch.
 - `dedupe-`, `codex-dedupe-`, `kimi-dedupe-` and `grok-dedupe-YYYY-MM-DD.json` hold the keys of counted replies, events and turns.
   A `grok-dedupe-` file also holds other names of each turn. Its keys and names are hashes.
+- `devindb-dedupe-YYYY-MM-01.json` holds the requests that `collect` counted from [Devin's own files](limits.md#devin-cli), by the UTC month of their first copy.
+  Each has a hash of the request ID, the model name, the time and the token counts. A file holds at most 200,000 requests.
+  `collect` keeps these files as long as the day rows, so that it knows a copy of an old request.
 - `cursor-dedupe-` and `devin-dedupe-` files can remain from an earlier version. `collect` removes them by age.
 
 `windows.json` holds synced task windows and open items. `made-tasks.json` holds session spans.
@@ -45,6 +48,9 @@ See [How to use an older tokenmeter](#how-to-use-an-older-tokenmeter) for restor
 `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl` hold estimates.
 `ledger.json` stores the Claude parser revision in `rev`. If the revision is absent or older, `collect` reads that file again from the start.
 For a Codex log that ends between the two rows of a request, `ledger.json` also keeps the digest, time, model and token counts of that request.
+`ledger.json` also keeps the position in each log of Devin's folder store, with the name `devinlog`.
+In `days.json`, the Devin mark has a `native` part. It holds the state of each Devin store and the place where the next read starts.
+It also holds the dates with Devin use of an older version. It holds hashes of paths, not paths.
 `status.json` stores Codex raw log totals for today, the week, the month and each UTC date in `codex_raw`.
 That field holds only dates and token counts. It does not appear in command output.
 `account-usage.json` holds UTC dates and raw Codex account totals, the fetch time, and the last attempt time and result.
@@ -72,6 +78,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](estimates
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
 One day of `grok-dedupe-` holds at most 200,000 entries and names. A turn past that does not count, and the sign `uncounted` goes on.
+One month of `devindb-dedupe-` holds at most 200,000 requests. A request past that does not count, and the sign `uncounted` goes on.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
 Subtract the JSON wrapper size from the cap, add one byte for the absent final comma, and divide by the entry width.
 Round down for the entry count. Shorter entries can fit in greater numbers.
@@ -99,7 +106,7 @@ The store checks at most 1,000 names in the data folder.
 `collect` keeps the dedupe files of the store horizon and of the month before it. Then rows do not count twice if the clock shows the next month for one pass.
 A Codex row without a running total is an exception.
 Ten years of use give about 4 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 417 names.
-The two price copies can add two names.
+The two price copies can add two names. The `devindb-dedupe-` files add at most one name for each month of the last 400 days and the month before them, about 15 names.
 
 ## The saved repo folder name
 
@@ -343,6 +350,11 @@ The first `collect` that counts Grok tokens reads the old Grok sessions. Thus to
 Grok use that is also in the Claude log counts one time, so a total can go down. See [One count of Grok use](limits.md#one-count-of-grok-use).
 
 ### Devin
+
+`collect` counts Devin use from Devin's own files. The first `collect` that does so reads the old use of the last 400 days.
+Thus totals of past days can go up. See [The first read](limits.md#the-first-read).
+The database needs Node 22.15 or later, or 23.10 or later in line 23.
+On a date with Devin use from an older version, nothing is added. See [Dates with use from an older version](limits.md#dates-with-use-from-an-older-version).
 
 Versions up to 0.14.0 count Devin replies in Claude logs as `proxy` use. That use stays there.
 Devin is not in the `routes` lists, because older versions refuse a snapshot with a route that they do not know.

@@ -19,11 +19,13 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 | Gemini | No local Gemini or `agy` files. `refresh` reads the reply from `agy usage --json` and keeps numbers and fixed IDs, not reply text. |
 | Grok Build use | `usage.json` and `summary.json` of each session, in `sessions/<group>/<id>/` and `agent-host/sessions/<id>/` of the Grok home. The home is `GROK_HOME` if it is absolute, else `~/.grok`. See [Grok Build files](#grok-build-files). |
 | Grok limits | It checks the path, owner, mode, size and time of the program file, which can be in `~/.grok`. `refresh` reads the reply from `grok usage --json` and keeps numbers and fixed IDs, not reply text. |
+| Devin CLI use | `sessions.db` with its side files, and `sessions/<id>/log.jsonl`, in the Devin folders. See [Devin files](#devin-files). |
 | Tasks | `tasks sync` and `estimate` read JSON from stdin. |
 
 The data folder also supplies these tokenmeter files:
 
 - Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `kimi-` and `grok-` dedupe files.
+- Devin requests: `devindb-dedupe-YYYY-MM-01.json`, with a hash of each request ID, the model name, the time and the token counts.
 - From an earlier version: `cursor-` and `devin-` dedupe files, and in `days.json` the Devin prompt counts by day and model, and the times of Devin notes.
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
@@ -68,6 +70,38 @@ Each of the two files must be a regular file that the current user owns, with on
 The two files must not permit group or world write or execute.
 `usage.json` must not be empty or exceed 4 MiB. `summary.json` must not exceed 1 MiB.
 `doctor` checks the home folder and opens no file in it.
+
+### Devin files
+
+`collect` reads the token counts that Devin CLI saved on this computer. It opens these files and no other file of Devin:
+
+- `sessions.db`, the database, with its side files `sessions.db-wal` and `sessions.db-shm`.
+  It looks at `sessions.db-journal`, and reads nothing from it.
+- `sessions/<id>/log.jsonl`, the log of a session in the folder store.
+
+[Where Devin keeps its use](docs/limits.md#where-devin-keeps-its-use) names the folders.
+It never opens a sign-in file, a settings file, an export or a file of the Devin Desktop app.
+
+tokenmeter creates, changes and deletes nothing in a Devin folder. It reads also while Devin is open.
+This has two effects. If Devin closes at the same moment as a read, its two side files can stay next to the database.
+An empty side file can also appear. Devin uses or removes these files at its next start.
+
+A helper process of tokenmeter reads the database. It starts with an empty environment, and only it loads SQLite.
+SQLite loads chat rows into the memory of the helper to find the numbers.
+No chat text, title, path or request ID leaves the helper, and nothing is copied to the disk.
+`collect` reads a log of the folder store itself. It takes the checked fields of a reply and drops the text of the line.
+
+tokenmeter keeps a hash of the request ID, the model name, the time and the token counts.
+A model name that could hold an address or a path counts as `other`.
+To go on at the next run, it also keeps a hash of the path of each database, folder store and log, with numbers about the file.
+It stores and prints no title, path, ID or text of a Devin session.
+
+The database and its side files must be regular files that the current user owns, with only one hard link.
+Each log must be the same. These files must not permit group or world write or execute.
+The two folders above a database, the folder store, its parent and each session folder must be folders that the current user owns.
+Those folders must not permit group or world writes, and none of them can be a link.
+A log must not exceed 4 GiB. A row or a line over 8 MiB does not count.
+`doctor` looks at the names of the Devin places and opens no file there.
 
 ### Recent session reads
 
@@ -125,7 +159,7 @@ It holds no full session ID, no path and no session text.
 If a valid `config.json` omits `grok_limits` or `repo_tags`, that switch is on. All other omitted switches are off.
 An invalid file sets all switches off.
 tokenmeter does not read the system keychain or contact Cursor.
-tokenmeter does not run Kimi or Cursor programs.
+tokenmeter does not run Kimi, Cursor or Devin programs.
 
 Each Kimi file can send its access token only to its own host, in the authorization header.
 A non-private file or two slot files give unknown limits and no request.
@@ -133,6 +167,7 @@ tokenmeter does not store, log or refresh the token. It does not read Kimi confi
 The limits store holds fixed IDs, checked numbers, outcome codes and, for a hold, a digest of file metadata only.
 
 `status`, `usage`, `record`, `statusline`, `sessions` and `cost` start no process.
+`collect` can start the Node helper of tokenmeter that reads a [Devin database](#devin-files).
 `hud` can start one detached Node process for tokenmeter's `refresh` command per call.
 Only `refresh` can start any provider CLI, and only when its switch is on.
 `refresh` reads tokenmeter's package version from `package.json` for the Codex request.

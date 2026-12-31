@@ -18,8 +18,8 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 
 | Command | What it does |
 |---|---|
-| `tokenmeter collect` | Reads new lines of the logs and updates the data folder. |
-| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `grok`, `together` and `proxy_other`, and stored use of `cursor` and `devin`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
+| `tokenmeter collect` | Reads new lines of the logs and updates the data folder. It also reads [Devin's own files](limits.md#devin-cli), and starts a helper process to read a Devin database. |
+| `tokenmeter status` | Prints `limits[].windows` for Claude, Codex, Gemini, Kimi and Grok when available. It also shows use for `kimi`, `devin`, `grok`, `together` and `proxy_other`, and stored use of `cursor`. The data fields include `provider_estimates`, `provider_queue` and `self_check_by_provider`. It reads no session log and starts no process. |
 | `tokenmeter usage` | Gives the same fields as `status`, with up to 200 families in `models`. `status` shows up to 8. The byte limits can leave fewer families. |
 | `tokenmeter sessions` | Shows [recent session context](#recent-session-context) from local logs. Use `--format table` for a text table. |
 | `tokenmeter cost [<session>]` | Shows [what one session cost](#the-cost-of-one-session) at API list prices. `tokenmeter usage <session>` does the same. |
@@ -27,7 +27,7 @@ The exit code is 0 for success, 2 for `usage_error` and 1 for every other error.
 | `tokenmeter tasks sync-source <name>` | Replaces task windows and open items of one named source from stdin. |
 | `tokenmeter tasks` | Prints the tasks of the last result, with their shares of the week. It shows at most the 8 newest finished tasks and the 20 newest running tasks. |
 | `tokenmeter estimate` | Reads open items from stdin and prints estimates for the selected provider. |
-| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.grok`, `grok.files` if `roots.grok` is not `missing`, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. |
+| `tokenmeter doctor` | Prints counters, `roots.kimi`, `roots.grok`, `grok.files` if `roots.grok` is not `missing`, `limits.gemini`, `limits.kimi` and `limits.grok`. The `cross_day_claude_keys` counter excludes proxy replies. With a Devin store on this computer, it also prints [`devin`](#devin-in-doctor). |
 | `tokenmeter record` | Copies stdin to stdout and stores Claude rate limits. |
 | `tokenmeter statusline` | Stores Claude rate limits and prints a Claude-only line of at most 80 characters. |
 | `tokenmeter hud` | Prints `hud: 1`, the legacy `codex` field and a `providers` list for `codex`, `gemini`, `kimi` and `grok`. The list has `grok` only with a current value. It can start one detached refresh. |
@@ -65,6 +65,20 @@ A large backlog takes several passes.
 To estimate the number of passes, divide the Claude bytes found by the byte limit per pass and round up.
 Multiply the result by the interval between passes. The time limit or new log data can increase the wait.
 While a backlog remains, `status` shows `collect.state: counting` and a `progress_pct`.
+
+## Devin in doctor
+
+`doctor` prints `devin` only if a Devin database or folder store is there now:
+
+```json
+{"reason":"node_old","stores":[{"kind":"database","state":"node_old"},{"kind":"sessions","state":"ok"}]}
+```
+
+- `kind` is `database` or `sessions` (the folder store).
+- `state` is the state at the last `collect`: `ok` or a [reason](limits.md#the-reason). It is `null` if no `collect` has read the store.
+- `reason` is the one reason of all stores, or `null`.
+
+It has no path. `doctor` looks at the names of the Devin places. It opens no file of Devin and starts no helper process.
 
 ## Recent session context
 

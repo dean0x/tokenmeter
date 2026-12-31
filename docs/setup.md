@@ -100,6 +100,9 @@ This is a line for `crontab -e`:
 `PATH` must have the folders of `node` and `tokenmeter`. For the refresh, it must also have the folders of `codex`, `agy` and `grok`, if you use them. The refresh uses these three only from folders that your group and other users cannot write to. It skips `/opt/homebrew/bin` if the group can write there, which is the Homebrew default.
 On macOS you can use a launchd job with `StartInterval` set to 300 instead.
 
+For Devin CLI, the `node` of the job must be 22.15 or later (23.10 or later in line 23) to read Devin's database.
+If Devin uses `DEVIN_SESSIONS_DIR` or `XDG_DATA_HOME`, set the same value in the job. See [Devin CLI](limits.md#devin-cli).
+
 ## Time zone
 
 Today and the month follow the time zone of the process.

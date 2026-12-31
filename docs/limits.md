@@ -147,8 +147,8 @@ A combined pool with missing or bad weights is separate.
 | Kimi | `wire.jsonl` of the main agent. See [Direct Kimi use](#direct-kimi-use). | No. Its docs name the file, not its records. | Agents other than `main`, and another `KIMI_CODE_HOME` |
 | Grok Build | `usage.json` and `summary.json` of each session. See [Grok Build](#grok-build). | No. The source of 1.x is public. We found none for 2.x. | See [Known limits of Grok](#known-limits-of-grok). |
 | Gemini | No file of its own. Replies through a local proxy count from the Claude log. | No file is read. | All use that does not go through a proxy |
-| Cursor | None | No file is read. | All new use. See [Cursor and Devin](#cursor-and-devin). |
-| Devin CLI | None | No. Its local store has no format document. | All new use. See [Cursor and Devin](#cursor-and-devin). |
+| Cursor | None | No file is read. | All new use. See [Cursor](#cursor). |
+| Devin CLI | `sessions.db` and `sessions/<id>/log.jsonl`. See [Devin CLI](#devin-cli). | No | See [Known limits of Devin](#known-limits-of-devin). |
 
 ## Grok Build
 
@@ -285,33 +285,132 @@ These are files inside the store horizon. `grok.files` is `null` if the store ca
 - Only one Grok home is read. The Grok desktop app and runs in the cloud are not counted.
 - Version 0.19.0 adds both Grok counts in `periods`. See [Go back to 0.19.0](data.md#go-back-to-0190).
 
-## Cursor and Devin
+## Devin CLI
 
-tokenmeter makes no new counts for Cursor or Devin.
-Since 2026-11-30, Cursor has the name "Grok Build desktop app". It keeps no usable token counts on the computer.
-The `grok` row counts the Grok Build program in the terminal. The `cursor` row holds only the use that older versions stored.
-Devin CLI has a local store without a format document, and tokenmeter does not read it.
+`collect` counts the tokens that Devin CLI saved on this computer. It needs no setup and no switch.
+It gives no cost, no ACU units and no limit for Devin. Devin tokens have no dollar price, and they do not count toward tasks.
 
-Cursor and Devin use that your data folder holds stays. It shows in each window and period that has its date.
-With no stored use, there is no Cursor or Devin row.
-`limits` has a Devin row only with stored use in `d30`. Its `state` is `unknown`, with the reason `no_percent`.
+Devin does not document the format of its files. Tokenmeter was tested on made-up Devin data only.
 
-A stored Devin entry in `periods`, `rolling` and `use_d30` has these fields:
+### Where Devin keeps its use
+
+Devin keeps its sessions in a database, `sessions.db`, or in a folder store, `sessions/<id>/log.jsonl`. `collect` reads both.
+The data folder of Devin CLI is `$XDG_DATA_HOME/devin/cli` if `XDG_DATA_HOME` is an absolute path. Otherwise it is `~/.local/share/devin/cli`.
+
+| Store | Places that `collect` reads |
+|---|---|
+| Database | `sessions.db` in the data folder. With an absolute `DEVIN_SESSIONS_DIR`, also `cli/sessions.db` in that folder, or `sessions.db` if the first is not there. |
+| Folder store | `sessions/<id>/log.jsonl` in the data folder. With an absolute `DEVIN_SESSIONS_DIR`, also in that folder and in its `cli` folder. |
+
+Give a scheduled `collect` the same `DEVIN_SESSIONS_DIR` as Devin.
+[Devin files](../SECURITY.md#devin-files) says what is opened and what is not.
+
+### The Node version
+
+The database needs Node 22.15 or later, or 23.10 or later in line 23. Use such a Node for your scheduled `collect`.
+On an older Node, the folder store still counts, and the `reason` of Devin is `node_old`.
+
+### What counts for Devin
+
+- A reply counts one time, by its request ID, over all sessions and both stores.
+  A copy with larger counts replaces the smaller one, on the day of the first copy.
+- The day of a reply comes from the time that the reply names, not from the time of the write.
+- Input, cache read, cache write and output each have their own column.
+- Work of subagents, hidden sessions and calls that shorten a chat count too.
+  Thus the total can be higher than the total that Devin shows.
+- A reply with no token counts yet waits for 24 hours. Then it is left out, and `uncounted` goes on.
+- A session that Devin deletes does not lower a stored day.
+
+### The first read
+
+The first `collect` reads the old Devin use of the last 400 days. Thus totals of past days can go up.
+Until all old use is read, a pass gives Devin at most 20 seconds. After that, it gives at most 5 seconds.
+If a database is not read to its end, the `reason` is `backlog`, and the next pass goes on.
+The days before the store horizon show when a pass reaches the end. In a large database, the newest use comes last.
+If three passes can not reach the end, `collect` takes what it read.
+Older replies that it reads after that do not count, and `uncounted` goes on.
+
+### Dates with use from an older version
+
+Older versions of tokenmeter counted Devin use from other records. So that no use counts two times:
+
+- On a date with Devin use from an older version, Devin's files add nothing.
+  This also applies to a date with replies of a Devin run in the Claude log.
+- Older versions saved some Devin replies as `proxy` use.
+  On a date with `proxy` use of the same model family, Devin's files add nothing.
+- On a date with `proxy` use that has no model name, a reply is left out and `uncounted` goes on.
+- All other dates count, also for a user with old Devin data.
+
+Replies in the Claude log with an ID that starts with `msg_devin_` do not count.
+`collect` counts them as `devin_route`. `status` shows no sign for them, and `cost` names them.
+For Devin replies that versions up to 0.14.0 counted as `proxy` use, see [After an update](data.md#devin).
+
+### The reason
+
+If `collect` can not read all of Devin's data, the Devin entry in `rolling` and `use_d30` has a `reason`.
+It is the state at the last `collect`, so it is the same in all windows. It goes away when the state is `ok`.
+With more than one reason, the first one in this table shows. `tokenmeter doctor` shows the state of each store.
+
+| `reason` | Meaning | What you can do |
+|---|---|---|
+| `format` | A database does not have the table or the columns that tokenmeter reads. | Look for a newer tokenmeter. |
+| `unsafe` | A Devin file or folder is a link, has a second hard link, belongs to another user, or others can write to it. A log over 4 GiB too. | Check the owner and the mode of the Devin folders. |
+| `unreadable` | A log can not be read, a folder store has more than 5,000 sessions, or a database could not be read for 24 hours. | Check the file modes. Start Devin, close it, then run `collect`. |
+| `node_old` | This Node can not open the database. | Run `collect` with Node 22.15 or later (23.10 or later in line 23). |
+| `backlog` | `collect` has not read all use yet. | Run `collect` again, or wait for the next run. |
+
+With a `reason`, the Devin entry shows in `rolling.providers` and `limits`, also with no use.
+With no Devin store, or with all stores `ok`, and no stored use, there is no Devin row.
+`periods` show Devin only with use.
+
+### The Devin fields
+
+The Devin entry in `rolling.providers` has `in`, `out`, `raw`, `cache_hit_rate`, `uncounted`, `reason`, `note` and the fields below.
+`use_d30` in `limits` has no `raw` and no `cache_hit_rate`. The entry in `periods` has no `uncounted` and no `reason`.
+
+- `uncounted` is `true` if the number of the window can be too low:
+  - A `reason` shows.
+  - A reply never got its token counts.
+  - A row or a line is over 8 MiB, is broken JSON, or does not pass the checks of its numbers.
+  - A reply from before the store horizon was not read in time.
+  - It is not sure that a reply is new: see [Dates with use from an older version](#dates-with-use-from-an-older-version).
+  - `days.json` was lost. The use of that day is left out.
+  - A month has more than 200,000 requests.
+  - An older version did not read all of its Devin records.
+- `note` is one sentence, or `null`. It gives the `reason`, else it speaks of prompts from an older version, else it says that the count can be too low.
+
+Use that an older version saved has these fields too. With no such use, they are `0`, `{}` and `false`:
 
 - `prompts` is the number of prompts. `prompts_by_model` splits it by model family.
   A day keeps up to 16 model names, and each list shows up to 16. If there are more, `other` holds the rest.
 - `prompts_without_count` is the number of prompts with no Devin token count. Their tokens are missing or are an estimate.
-- `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. `use_d30` has no `raw`. A total of all providers does not include missing tokens.
+- `in`, `out` and `raw` are `null` if there are such prompts and no tokens at all. A total of all providers does not include missing tokens.
 - `estimated` is `true` if the number includes estimates, or if tokenmeter can not exclude them.
   A model name that ends in `:estimate` holds an estimate.
-- `uncounted` (in `rolling` and `use_d30`) is `true` if the number can be too low.
-- `note` says in words that Devin gives no full token count. It is `null` if there is no missing, estimated or uncounted use.
 
-The Devin row in `limits` also has `last_uncounted_at`: the last known time for which use is possibly not in full in the number. It is `null` if no such time is known.
+The Devin row in `limits` has `state: "unknown"` with the reason `no_percent`, because Devin gives no percent.
+It also has `last_uncounted_at`: the last known time for which use is possibly not in full in the number, or `null`.
 
-Replies in the Claude log with an ID that starts with `msg_cursor_` or `msg_devin_` are not counted.
-`collect` counts them as `cursor_route` and `devin_route`. `status` shows no sign for them, and `cost` names them.
-For Devin replies that versions up to 0.14.0 counted as `proxy` use, see [After an update](data.md#devin).
+### Known limits of Devin
+
+- The format was not checked on a real Devin store. If the format is not the expected one, the number can be wrong or `reason` is `format`. Stored use stays.
+- A run of Devin through a proxy can count two times if its reply is also in the Claude log under another ID.
+  Only `msg_devin_` replies are skipped, and Devin saves no mark of the program that started a run.
+- A copy of a request from before the store horizon counts again if it has a new time.
+- Use that 0.19.0 adds after you go back can count two times.
+- While Devin writes, or after a crash of Devin, its side files can stop a read for a time.
+  After 24 hours the `reason` is `unreadable`.
+- A log that others can read is accepted. A log or a folder that others can write to is refused.
+- A folder store with more than 5,000 sessions is not read in full.
+- The Devin Desktop app, runs in the cloud, `cli-next`, `cli-federal` and old exports are not read.
+
+## Cursor
+
+tokenmeter makes no new counts for Cursor. Cursor keeps no usable token counts on the computer.
+Cursor use that your data folder holds stays. It shows in each window and period that has its date.
+With no stored use, there is no Cursor row.
+Replies in the Claude log with an ID that starts with `msg_cursor_` do not count.
+`collect` counts them as `cursor_route`. `status` shows no sign for them, and `cost` names them.
 
 ## Direct Kimi use
 
@@ -409,4 +508,4 @@ For compacts from before 0.18.2, see [Claude logs](data.md#claude-logs) and the 
 | Kimi | Tokens and a model name for each request | We found no public list price for the name `kimi-for-coding` |
 | Gemini CLI | Tokens and a model for each answer | Side requests, for example compression, are not in the log |
 | Grok Build | Totals for each turn and model, and a dollar value of the service | No row for each request, so the price step at 200,000 tokens is not visible. Use `grok usage <session-id>`. |
-| Devin CLI | A local store that the vendor does not document | No stable format and no clear list price |
+| Devin CLI | Tokens and a model for each reply, in a format that the vendor does not document | No clear list price |
