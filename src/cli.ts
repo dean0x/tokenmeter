@@ -81,8 +81,8 @@ import {
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
-import { localDateOf } from "./days.ts";
-import type { DevinInput } from "./devin-pass.ts";
+import { DayRows, localDateOf } from "./days.ts";
+import { type DevinInput, devinReasonOf, devinStatesOf } from "./devin-pass.ts";
 import { devinFolders, devinPlaces } from "./devin-store.ts";
 import {
   type EstimateLogRead,
@@ -915,6 +915,21 @@ function doctorLimits(dataDir: string, nowMs: number, deps: FsDeps) {
   }));
 }
 
+// The Devin stores that are there now, each with the state of the last pass. Null
+// with no store. It looks at names only and opens no file of Devin. A days file
+// that cannot be read gives no state.
+function doctorDevin({ io: { deps, env, homeDir } }: Ctx, dataDir: string) {
+  const found = [
+    ...devinPlaces(env, homeDir).map((path) => ({ path, kind: "database" })),
+    ...devinFolders(env, homeDir).map((path) => ({ path, kind: "sessions" })),
+  ];
+  if (found.length === 0) return null;
+  const rows = loadDayRows(dataDir, deps);
+  const states = devinStatesOf(rows.ok ? rows.value : new DayRows());
+  const stores = found.map(({ path, kind }) => ({ kind, state: states.get(fileKeyOf(path)) ?? null }));
+  return { reason: devinReasonOf(states), stores };
+}
+
 function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps } = ctx.io;
   const dir = dataDirOf(ctx, false);
@@ -937,7 +952,8 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const roots = rootsOf(ctx);
   const grokRoot = localRootStateOf(roots.grok ?? null, deps.uid);
   const grokFiles = grokFileCount(dataDir, deps);
-  const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
+  const devin = doctorDevin(ctx, dataDir);
+  const codex =snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
     store: { version: version.value },
@@ -955,7 +971,8 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     },
     // A user with no Grok folder sees no Grok counts. Null says that the ledger is not readable.
     ...(grokRoot === "missing" ? {} : { grok: { files: grokFiles.ok ? grokFiles.value : null } }),
-    quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
+    ...(devin === null ? {} : { devin }),
+    quota:{ claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
       windows: tasks.value.windows.length,
       open: tasks.value.open.length,

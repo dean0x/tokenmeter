@@ -70,6 +70,47 @@ test("stored Devin use shows its prompts and signs only in the windows that hold
   }
 });
 
+// A made-up store of Devin in the HOME of the sandbox. Its database has no table
+// of messages, so a pass does not know its form.
+function seedDevinStores(w: ReturnType<typeof oldStore>): void {
+  const cli = join(w.home, ".local", "share", "devin", "cli");
+  makeDevinDb(join(cli, "sessions.db"), [], "CREATE TABLE made (id INTEGER)");
+  mkdirSync(join(cli, "sessions"), { mode: 0o700 });
+}
+
+test("status and usage show the reason of a Devin store with no use, and periods show no Devin", async (t) => {
+  const w = oldStore(t, { empty: true });
+  seedDevinStores(w);
+  await w.collect();
+
+  for (const command of ["status", "usage"]) {
+    const { data } = await w.ok([command]);
+
+    for (const window of ["d1", "d7", "d30"]) {
+      const use = devinIn(data, window);
+      assert.deepEqual([use?.["reason"], use?.["uncounted"], use?.["prompts"]], ["format", true, 0]);
+    }
+    const limit = rowOf(data["limits"], "devin");
+    assert.deepEqual([limit?.["reason"], at(limit, "use_d30")["reason"]], ["no_percent", "format"]);
+    for (const row of list(at(data, "periods")["days"])) assert.equal("devin" in at(row, "subs"), false);
+  }
+});
+
+test("doctor shows the Devin stores that are there, by kind and state and with no path", async (t) => {
+  const w = oldStore(t, { empty: true });
+  assert.equal("devin" in (await w.ok(["doctor"])).data, false);
+  seedDevinStores(w);
+  const stores = (database: string | null, sessions: string | null) =>
+    [{ kind: "database", state: database }, { kind: "sessions", state: sessions }];
+  assert.deepEqual((await w.ok(["doctor"])).data["devin"], { reason: null, stores: stores(null, null) });
+
+  await w.collect();
+
+  assert.deepEqual((await w.ok(["doctor"])).data["devin"], { reason: "format", stores: stores("format", "ok") });
+  edit<SavedDays>(w, DAYS_FILE, (body) => { body.marks["devin"]!["native"] = "made-up"; });
+  assert.deepEqual((await w.ok(["doctor"])).data["devin"], { reason: null, stores: stores(null, null) });
+});
+
 test("a new collect keeps the Devin mark, its prompts and the rows of each day", async (t) => {
   const w = oldStore(t);
   w.claudeLog(OLD_LOG);
