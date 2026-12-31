@@ -8,11 +8,11 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type Result, asRow, err, isPlainModel, ok, parseJson, sanitizeTime, sanitizeTokens } from "./core.ts";
 import {
-  DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinCounts, type DevinEnd, type DevinFileMark, type DevinHelperState,
+  DEVIN_DB_NAME, DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinCounts, type DevinEnd, type DevinFileMark, type DevinHelperState,
   type DevinRefused, type DevinReply, type DevinRequest, type DevinRowFault,
 } from "./devin-store.ts";
 import { defaultDeps, isOwnSharedFile, isOwnedFolder, lstatEntry } from "./fsafe.ts";
@@ -39,7 +39,9 @@ function parseRequest(text: string): Result<DevinRequest, "bad_request"> {
   const body = json.ok ? asRow(json.value) : null;
   if (body === null || Object.keys(body).length !== REQUEST_FIELDS.length) return err("bad_request");
   const { path, fromRow, budgetMs, maxRows } = body;
-  if (typeof path !== "string" || path.length > PATH_MAX_CHARS || path.includes("\0") || !isAbsolute(path)) return err("bad_request");
+  // A database of Devin has one name, and Token Meter sends it in its resolved form.
+  if (typeof path !== "string" || path.length > PATH_MAX_CHARS || path.includes("\0") || !isAbsolute(path)
+    || resolve(path) !== path || basename(path) !== DEVIN_DB_NAME) return err("bad_request");
   if (!inRange(fromRow, 0, Number.MAX_SAFE_INTEGER) || !inRange(budgetMs, 1, DEVIN_MAX_BUDGET_MS)
     || !inRange(maxRows, 1, DEVIN_MAX_ROWS)) return err("bad_request");
   return ok({ path, fromRow, budgetMs, maxRows });

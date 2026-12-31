@@ -11,6 +11,7 @@ import { DEVIN_ANSWER_MAX_BYTES, TOKEN_MAX, asRow, isPlainModel, parseJson } fro
 import { attemptFs, lstatEntry } from "./fsafe.ts";
 import type { runDevinHelper } from "./spawn.ts";
 
+export const DEVIN_DB_NAME = "sessions.db";
 export const DEVIN_MAX_ROWS = 50_000;
 export const DEVIN_MAX_BUDGET_MS = 20_000;
 // The time that a start of the helper can take, on top of the time to read.
@@ -120,11 +121,11 @@ const present = (path: string): boolean => {
 export function devinPlaces(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
   const sessions = env["DEVIN_SESSIONS_DIR"];
   const own = sessions !== undefined && isAbsolute(sessions)
-    ? [join(sessions, "cli", "sessions.db"), join(sessions, "sessions.db")].find(present)
+    ? [join(sessions, "cli", DEVIN_DB_NAME), join(sessions, DEVIN_DB_NAME)].find(present)
     : undefined;
   const data = env["XDG_DATA_HOME"];
   const dataHome = data !== undefined && isAbsolute(data) ? data : join(homeDir, ".local", "share");
-  const usual = resolve(dataHome, "devin", "cli", "sessions.db");
+  const usual = resolve(dataHome, "devin", "cli", DEVIN_DB_NAME);
   const places = new Map<string, string>();
   for (const path of [own, present(usual) ? usual : undefined]) {
     if (path === undefined) continue;

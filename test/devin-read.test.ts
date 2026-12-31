@@ -581,10 +581,16 @@ const NO_END = { lastRow: null, done: false, maxRow: null, db: null, wal: null }
 test("the helper refuses a request that is not exactly right and opens nothing", (t) => {
   const path = dbPath(makeSandbox(t));
   makeDevinDb(path, BASE);
+  // Real databases that a wider check would open: another name, and paths that are not in their resolved form.
+  const otherName = join(dirname(path), "other.db");
+  makeDevinDb(otherName, BASE);
+  const unresolved = [`${dirname(path)}/../cli/sessions.db`, `${dirname(path)}//sessions.db`, `${dirname(path)}/./sessions.db`];
   const good = requestFor(path);
   const bad = [
     "", "made", "[]", "null",
     ...[
+      { ...good, path: otherName }, { ...good, path: dirname(path) }, { ...good, path: `${path}/` },
+      ...unresolved.map((entry) => ({ ...good, path: entry })),
       { ...good, path: "relative/sessions.db" }, { ...good, path: `${path}\0` }, { ...good, path: 3 },
       { ...good, path: `/${"p".repeat(5_000)}` }, { ...good, fromRow: -1 }, { ...good, fromRow: 1.5 },
       { ...good, budgetMs: 0 }, { ...good, budgetMs: DEVIN_MAX_BUDGET_MS + 1 }, { ...good, maxRows: 0 },
