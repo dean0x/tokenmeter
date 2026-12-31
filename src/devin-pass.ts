@@ -664,6 +664,17 @@ function readFolder<E>(
 const faultExpired = ({ outcome, next }: StoreRead, nowMs: number): boolean =>
   outcome === "fault" && next.faultSince !== null && nowMs - next.faultSince >= FAULT_MS;
 
+// The state of a store after the read of this pass. A short fault keeps "ok"
+// only for a store that was "ok" with its old rows taken, and only when this
+// pass read no page of it. In all other cases use can be missing.
+function stateAfter(read: StoreRead, old: boolean, nowMs: number): DevinStoreState {
+  const { before, outcome, endState, passed } = read;
+  if (outcome === "hard") return endState;
+  if (outcome !== "fault") return outcome === "complete" && old ? endState : "backlog";
+  if (faultExpired(read, nowMs)) return "unreadable";
+  return before.old && before.state === "ok" && !passed ? "ok" : "backlog";
+}
+
 // `cutCounts`: false when a cut read of this pass is not one of the reads that end the wait.
 function markAfter(read: StoreRead, taken: boolean, cutCounts: boolean, nowMs: number): DevinStoreMark {
   const { before, next, outcome } = read;
@@ -671,9 +682,7 @@ function markAfter(read: StoreRead, taken: boolean, cutCounts: boolean, nowMs: n
   if (outcome === "node_old") return { ...before, state: "node_old", clean: false };
   const old = before.old || taken;
   const atEnd = outcome === "complete";
-  const state: DevinStoreState = outcome === "hard" ? read.endState
-    : outcome === "fault" ? (faultExpired(read, nowMs) ? "unreadable" : before.state === "backlog" || read.passed ? "backlog" : "ok")
-    : atEnd && old ? read.endState : "backlog";
+  const state = stateAfter(read, old, nowMs);
   const cuts = old ? 0 : outcome === "cut" && cutCounts ? Math.min(before.cuts + 1, CUT_READS) : before.cuts;
   return { ...next, state, clean: atEnd && old && !read.waiting, old, cuts };
 }

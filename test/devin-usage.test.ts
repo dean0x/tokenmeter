@@ -22,6 +22,7 @@ import { runDevinHelper } from "../src/spawn.ts";
 import { DAYS_FILE, DayRows } from "../src/days.ts";
 import type { DevinHelperState, DevinRefused, DevinReply, DevinRequest, DevinStart } from "../src/devin-store.ts";
 import type { FsDeps } from "../src/fsafe.ts";
+import { rollingOf } from "../src/rolling.ts";
 import { type DedupeEntry, Store, fileKeyOf, horizonStartMs, isStoreFileName, loadDayRows, slotOf } from "../src/store.ts";
 import { CHAT_CANARY, changeDevinDb, insertRows, makeDevinDb, reply, userMessage } from "./fixtures/devin-db.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
@@ -929,8 +930,9 @@ test("old rows wait for a full read, and after three cut reads the rows that wer
     assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"], w.storeOf()["cuts"]], [{}, null, "backlog", cuts]);
   }
   w.run();
-  assert.equal(Object.keys(w.devin()).length, 2);
-  assert.deepEqual([w.sign(), w.mark()["cutThrough"], w.storeOf()["old"]], [HORIZON - 1, dateOfMs(HORIZON), true]);
+  assert.deepEqual(w.devin(), { [dateOfMs(OLDER + DAY)]: columns(10), [dateOfMs(OLDER + 2 * DAY)]: columns(10) });
+  assert.deepEqual([w.sign(), w.mark()["cutThrough"], w.storeOf()["old"], w.storeOf()["state"]],
+    [HORIZON - 1, dateOfMs(HORIZON), true, "backlog"]);
   w.run();
 
   // The rest was not read in time: each row signs at its time, and none counts.
@@ -1135,6 +1137,81 @@ test("a short fault keeps the rows that passed, and after 24 hours the database 
     answer.state = "ok";
     w.run();
     assert.deepEqual([w.storeOf()["state"], w.storeOf()["faultSince"]], ["ok", null]);
+  }
+});
+
+test("a first read with a fault waits in the backlog, and Devin shows as uncounted with the reason", (t) => {
+  const w = native(t);
+  w.made(fake([], { state: "locked" }));
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{}, null, "backlog"]);
+  const rolling = rollingOf({ rows: w.days(), zone, nowMs: w.clock.now, collect: { state: "ok" } });
+  for (const window of ["d1", "d7", "d30"]) {
+    const use = devinIn({ rolling }, window);
+    assert.deepEqual([use?.["uncounted"], use?.["reason"]], [true, "backlog"], window);
+  }
+});
+
+for (const [stopped, signedAt] of [["node_old", null], ["format", FILE_AT], ["unsafe", NOW]] as const) {
+  test(`a fault after a read that ended with ${stopped} waits in the backlog`, (t) => {
+    const w = native(t);
+    const answer = w.made(fake([line(1, "first", IN_ROWS)]));
+    w.run();
+    w.touch();
+    if (stopped === "node_old") {
+      w.run({ nodeVersion: "22.14.0" });
+    } else {
+      answer.state = stopped;
+      w.run();
+    }
+    assert.equal(w.storeOf()["state"], stopped);
+    answer.state = "locked";
+
+    w.run();
+
+    assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{ "2026-11-02": columns(10) }, signedAt, "backlog"]);
+  });
+}
+
+test("a fault after a read that was cut stays in the backlog", (t) => {
+  const w = native(t);
+  const answer = w.made(fake([line(1, "one", IN_ROWS), line(2, "two", IN_ROWS)], { perStart: 1, takesMs: 30_000 }));
+  // First before the old rows are taken, then after.
+  w.run();
+  answer.state = "locked";
+  answer.perStart = 0;
+  w.run();
+  assert.deepEqual([w.storeOf()["old"], w.storeOf()["state"]], [false, "backlog"]);
+
+  Object.assign(answer, { state: "ok", perStart: 1000, takesMs: 0 });
+  w.run();
+  assert.deepEqual([w.storeOf()["old"], w.storeOf()["state"]], [true, "ok"]);
+  answer.rows.push(line(3, "three", IN_ROWS), line(4, "four", IN_ROWS));
+  Object.assign(answer, { perStart: 1, takesMs: 30_000 });
+  w.touch();
+  w.run();
+  assert.equal(w.storeOf()["state"], "backlog");
+  answer.state = "locked";
+  answer.perStart = 0;
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{ "2026-11-02": [30, 6, 0, 9, 15] }, null, "backlog"]);
+});
+
+test("a fault of a database that was read to its end stays ok before 24 hours", (t) => {
+  const w = native(t);
+  const answer = w.made(fake([line(1, "first", IN_ROWS)]));
+  w.run();
+  answer.state = "locked";
+  w.touch();
+
+  for (const at of [NOW, NOW + DAY - HOUR]) {
+    w.clock.now = at;
+    w.run();
+    assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{ "2026-11-02": columns(10) }, null, "ok"]);
   }
 });
 
