@@ -102,7 +102,7 @@ export const DEVIN_NOTE =
   "Devin gives no full token count. The numbers here can be missing, too low or an estimate.";
 
 export const GROK_LEFT_OUT_NOTE = "For each day, the larger Grok count shows and the smaller one is left out.";
-export const GROK_UNCOUNTED_NOTE = "The Grok count can be too low.";
+export const GROK_UNCOUNTED_NOTE = "The Grok count can be too low. In rare cases, it can be too high.";
 
 // Grok use, and the tokens of the smaller counts that are in no sum.
 export interface GrokUseJson extends TotalJson {

@@ -38,7 +38,7 @@ interface DevinProviderJson extends DevinUseJson {
 interface GrokProviderJson extends GrokUseJson {
   readonly id: "grok";
   readonly cache_hit_rate: number | null;
-  // The sum can be too low.
+  // The sum can be too low, and in rare cases too high.
   readonly uncounted: boolean;
 }
 

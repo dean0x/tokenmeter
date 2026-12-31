@@ -9,7 +9,7 @@ import { type LimitOutcome, readProviderLimits, writeProviderLimits } from "../s
 import { zoneNamed } from "../src/periods.ts";
 import type { LatestQuotas } from "../src/quota.ts";
 import { PROVIDER_IDS, limitsOf, providerOf, rollingOf } from "../src/rolling.ts";
-import { DEVIN_NOTE, GROK_LEFT_OUT_NOTE, GROK_UNCOUNTED_NOTE } from "../src/rollup.ts";
+import { DEVIN_NOTE, GROK_LEFT_OUT_NOTE } from "../src/rollup.ts";
 import type { StatusData } from "../src/status.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
@@ -676,7 +676,7 @@ test("each window adds the larger Grok count of each day and says what it left o
 test("the Grok sign and note are in the windows that hold the time of the sign", () => {
   const at = Date.parse("2026-11-28T12:00:00Z");
   const marked = () => new DayRows(new Map<string, DayMark>([["grok", { cutThrough: null, last_uncounted_at: at }]]));
-  const note = GROK_UNCOUNTED_NOTE;
+  const note = "The Grok count can be too low. In rare cases, it can be too high.";
 
   const signOnly = rolling(marked());
   const withUse = rolling(useRows(marked(), [[0, "grok", "grok-4", 3, 1]]));

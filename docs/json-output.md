@@ -186,8 +186,9 @@ The `kimi` provider row adds direct Kimi use and Kimi relay use. The total count
 - The `grok` entry also has `left_out`, `note` and `uncounted`:
   - `left_out` is `{in, out}`: the Grok tokens of the smaller counts, which are in no total. See [One count of Grok use](limits.md#one-count-of-grok-use).
   - `note` is `"For each day, the larger Grok count shows and the smaller one is left out."` if `left_out` is not zero.
-    Otherwise it is `"The Grok count can be too low."` if `uncounted` is `true`, else `null`.
-  - `uncounted` is `true` if the count of the window can be too low. See [When the count can be too low](limits.md#when-the-count-can-be-too-low).
+    Otherwise it is `"The Grok count can be too low. In rare cases, it can be too high."` if `uncounted` is `true`, else `null`.
+  - `uncounted` is `true` if the count of the window can be too low. In rare cases, it can be too high.
+    See [When the count can be too low](limits.md#when-the-count-can-be-too-low).
 - `total` has `raw`, `in` and `out` across all known routes. It includes use even when a model name does not appear in `models`.
 - `models` lists up to 16 families by weighted tokens, largest first. Claude and Codex use model prices for this order. Ties go in name order.
   Each row has `model` (the family name), `raw`, `in` and `out`. `models_other.count` counts the available families that did not fit.
