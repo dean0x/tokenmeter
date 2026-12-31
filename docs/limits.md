@@ -167,7 +167,7 @@ A session is a folder in `sessions/<group>/<id>/` or in `agent-host/sessions/<id
 
 - Each entry of `turns` in `usage.json` counts. The sum in `session` does not count.
 - `modelUsage` splits a turn by model. A turn without it counts under `primaryModelId`.
-- A model name with other characters than letters, digits, `.`, `_` and `-` counts as `other`. A turn with no model name does too.
+- A model name counts as `other` if it has other characters than letters, digits, `.`, `_` and `-`, does not start with a letter or a digit, or is too long. A turn with no model name does too.
 - The input includes the cached input. The output includes the reasoning.
 - The time of a turn is its `endedAt`.
 - A turn counts one time by model and local day. A forked copy, a second read and one session in both places add nothing.
@@ -197,7 +197,7 @@ The rule applies to `rolling`, `periods`, `models`, `subscriptions[].tokens` and
 The `grok` entry says what the rule did:
 
 - `left_out` has the tokens of the smaller counts, as `in` and `out`. Both are 0 when nothing is left out.
-- `note` is a sentence about the left-out tokens, or about a count that can be too low or, in rare cases, too high. Otherwise it is `null`.
+- `note` is a sentence about the left-out tokens. In `rolling` it can also say that the count can be too low or, in rare cases, too high. Otherwise it is `null`.
 
 Both counts stay stored. Tasks, calibration and forecasts read the rows of the Claude log as they are.
 
@@ -219,21 +219,22 @@ Both counts stay stored. Tasks, calibration and forecasts read the rows of the C
 | A turn from before the store horizon that tokenmeter did not read before | `grok_too_old` |
 | One day has too many turns | `grok_day_full` |
 | A counted turn comes again with another end, and only one of the two states splits it by model | `grok_other_form` |
-| A file or folder is refused or can not be read | The counters `unreadable` or `skipped_links` |
+| A folder or `usage.json` is refused or can not be read | The counters `unreadable` or `skipped_links` |
 | A session has no `usage.json`, and its folder and `summary.json` did not change for 24 hours | None |
 | The Grok home is `unsafe`, or the scan of the folders stopped before its end | None |
 | The first read of old sessions stopped before its end | None |
 | `days.json` is lost, and the store still has Grok rows | None |
 
 For `grok_no_mark` and `grok_name_reused`, the count can also be too high.
+A `summary.json` that is refused gives no kind. Then `grok_no_mark` applies, unless the other place of the session gives the kind.
 A skipped subagent sets no sign.
 
 The time of a sign selects the windows that show it:
 
 - For a turn, it is the end of the turn. For `grok_no_mark`, it is the last turn end in the file.
-- If that end can not be read, it is the time of the file. The incomplete mark of the `session` sum and a `usage.json` that is refused or not known use this time too.
+- If that end can not be read, it is the time of the file. The incomplete mark of the `session` sum and a regular file `usage.json` that is refused or not known use this time too.
 - For a session with no `usage.json`, it is the last change of its folder or `summary.json`.
-- For a refused folder, a link, an `unsafe` home or a stopped scan of the folders, it is the time of the `collect`.
+- For a refused folder, a link, a `usage.json` that is not a regular file, an `unsafe` home or a stopped scan of the folders, it is the time of the `collect`.
 - For a lost `days.json` or a cut first read, it is just before the store horizon.
 
 While a folder stays refused, or a folder or `usage.json` stays a link, each `collect` moves the sign forward. The use there does not count.

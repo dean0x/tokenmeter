@@ -343,7 +343,8 @@ A row has these fields:
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
 - `current`: `true` when now is inside the row. A current row is never full. Its totals are the totals so far.
 - `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
-  The `grok` entry also has `left_out` and `note`, as in [`rolling`](#rolling-windows-providers-and-limits). A period has no `uncounted`.
+  The `grok` entry also has `left_out` and `note`. `note` is the sentence about the left-out tokens, else `null`.
+  A period has no `uncounted`, and its `note` does not say that the count can be too low. See [`rolling`](#rolling-windows-providers-and-limits) for that.
   The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. See [Cursor and Devin](limits.md#cursor-and-devin).
   If a route name is `total`, its own entry uses `route:total`.
 - `models`: the totals by family name, largest first. A family can combine models from more than one route.

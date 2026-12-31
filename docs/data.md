@@ -297,7 +297,7 @@ The default time budget is 30 seconds. The time check between files lets one fil
 To set the budget for one run, use `tokenmeter collect --backfill-ms <n>` with a decimal integer from 1000 to 600000.
 This flag does not change the normal scan budget.
 
-For Grok Build, the backfill reads the `usage.json` files of the last 400 days. Turns from before the store horizon go to day totals only.
+For Grok Build, the backfill reads the `usage.json` files of all sessions, but it counts only the turns of the last 400 days. Turns from before the store horizon go to day totals only.
 After that, `collect` does not read a file whose time is before the horizon. See [Known limits of Grok](limits.md#known-limits-of-grok).
 
 If tokenmeter refuses a log folder (`unsafe`), the backfill is cut too.
