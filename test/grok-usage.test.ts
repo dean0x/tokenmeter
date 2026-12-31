@@ -141,6 +141,8 @@ test("an incomplete flag, or models that do not add up to their turn, mark the f
   assert.deepEqual(parsed(body([{ ...turn, modelUsage: { "grok-a": { ...counts(100, 20), usageIsIncomplete: true } } }])).incomplete, [at]);
   assert.deepEqual(parsed(body([whole], { session: { ...counts(1, 1), usageIsIncomplete: true } })).incomplete, [null]);
   assert.deepEqual(parsed(body([{ ...turn, modelUsage: { "grok-a": counts(90, 20) } }])).incomplete, [at]);
+  const more = { turnNumber: 1, endedAt: ENDED, ...counts(100, 30) };
+  assert.deepEqual(parsed(body([{ ...more, modelUsage: { "grok-a": counts(100, 10) } }])).incomplete, [at]);
 });
 
 test("a repeated turn name in one file stays a turn of its own", () => {
