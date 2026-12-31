@@ -15,6 +15,7 @@ import { rollingOf } from "../src/rolling.ts";
 import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
 import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
+import { at, list, oldStore } from "./old-store.ts";
 
 installSuiteGuard();
 
@@ -980,6 +981,20 @@ test("a folder over the entry cap sets the sign", (t) => {
   assert.notEqual(w.uncountedAt(), null);
 });
 
+test("a later pass that a cap cuts short counts what it read and sets the sign at the time of the pass", (t) => {
+  for (const cap of [{ maxEntriesPerFolder: 2 }, { maxFilesPerPass: 2 }]) {
+    const w = grokRun(t);
+    w.run();
+    for (const [index, id] of ["a", "b", "c"].entries()) {
+      w.session(id, { turns: [turn(1, `2026-11-20T1${index}:00:00.000Z`, { [A]: [100, 10] })] });
+    }
+
+    w.run(cap);
+
+    assert.deepEqual([w.days(), w.uncountedAt()], [["11-20 grok|grok-a 200/20"], NOW], JSON.stringify(cap));
+  }
+});
+
 test("a first read that a limit cuts is final, with cutThrough and the sign", (t) => {
   const w = grokRun(t);
   w.session("one", { turns: [turn(1, stamp(OLD), { [A]: [100, 10] })], atMs: OLD });
@@ -1162,4 +1177,36 @@ test("a session with no usage.json and a linked summary.json sets the sign at th
   w.run();
 
   assert.equal(w.uncountedAt(), NOW);
+});
+
+// ---------------------------------------------------------------------------
+// The update from 0.19.0
+// ---------------------------------------------------------------------------
+
+test("a data folder of 0.19.0 reads the old Grok sessions once, and the own count wins over the logged one", async (t) => {
+  const w = oldStore(t);
+  // A Grok run through a proxy, as the released build counted it from the Claude log.
+  const saved = w.json("days.json") as { days: Record<string, Record<"routes" | "models", Record<string, readonly number[]>>> };
+  const day = saved.days["2026-10-01"]!;
+  day.routes["proxy"] = [30, 0, 0, 0, 3];
+  day.models["proxy|x-ai/grok-4"] = [30, 0, 0, 0, 3];
+  w.put(w.data("days.json"), JSON.stringify(saved));
+  // The same run in the files of Grok Build, and a later turn.
+  const session = join(w.home, ".grok", "sessions", "group", "made-up");
+  w.put(join(session, "usage.json"), body([
+    turn(1, "2026-10-01T10:00:00.000Z", { "grok-4": [100, 10] }),
+    turn(2, "2026-11-02T10:00:00.000Z", { "grok-4": [40, 4] }),
+  ]));
+  w.put(join(session, "summary.json"), "{}");
+
+  for (const pass of [1, 2]) {
+    await w.collect();
+    const { data } = await w.ok(["status"]);
+
+    const october = list(at(data, "periods")["months"]).find((row) => row["start"] === "2026-10-01");
+    const month = at(october, "subs", "grok");
+    assert.deepEqual([month["in"], month["out"], month["left_out"]], [100, 10, { in: 30, out: 3 }], `pass ${pass}`);
+    const recent = list(at(data, "rolling", "d30")["providers"]).find((row) => row["id"] === "grok");
+    assert.deepEqual([recent?.["in"], recent?.["out"], recent?.["uncounted"]], [40, 4, false], `pass ${pass}`);
+  }
 });
