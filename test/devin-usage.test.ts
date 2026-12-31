@@ -827,7 +827,9 @@ test("after a lost days file the native use comes back one time, and today is le
 });
 
 test("a mark that cannot be read counts nothing two times", (t) => {
-  for (const broken of [7, "text", { done: "yes", stores: [1] }, { skipped: [1], proxy: {}, lost: null, stores: {} }]) {
+  for (const broken of [7, "text", { done: "yes", stores: [1] }, { skipped: [1], proxy: {}, lost: null, stores: {} },
+    // A mark with no time of the first pass.
+    { done: true, skipped: [], proxy: {}, lost: null, since: 0, stores: {} }]) {
     const w = native(t);
     makeDevinDb(w.usual, [reply({ id: "new", at: iso(IN_ROWS) }), reply({ id: "old", at: iso(BEFORE_ROWS) })]);
     w.run();
@@ -841,6 +843,10 @@ test("a mark that cannot be read counts nothing two times", (t) => {
     assert.deepEqual([w.devin(), w.sign()], [counted, NOW], JSON.stringify(broken));
   }
 });
+
+// The day of the passes, and a time on it.
+const TODAY = dateOfMs(NOW);
+const today = (hour: number): number => Date.parse(`${TODAY}T00:00:00Z`) + hour * HOUR;
 
 // The row of a day of an earlier build, with the use of one model.
 const earlierDay = (route: string, model: string) =>
@@ -873,6 +879,86 @@ test("dates with Devin use of an earlier build take no request, and all other da
   // Only the date with proxy use that has no model name is not sure.
   assert.equal(w.sign(), Date.parse("2026-09-05T09:00:00Z"));
   assert.deepEqual(at(w.mark(), "prompts"), prompts);
+});
+
+for (const route of ["devin", "proxy"]) {
+  test(`on the day of the update, with ${route} use of an earlier build, the use after the first pass has the sign`, (t) => {
+    const w = native(t);
+    earlierDays(w, { [TODAY]: earlierDay(route, "swe-test") });
+    makeDevinDb(w.usual, [reply({ id: "before", at: iso(today(9)) })]);
+    w.clock.now = today(10);
+    w.run();
+    const first = w.sign();
+    w.clock.now = today(14);
+    insert(w.usual, [reply({ id: "after", at: iso(today(13)) })]);
+    w.run();
+    const second = w.sign();
+    w.clock.now = today(15);
+    w.run();
+
+    assert.deepEqual([first, second, w.sign()], [today(10), today(13), today(13)]);
+    assert.deepEqual(w.devin(), route === "devin" ? { [TODAY]: [11, 0, 0, 0, 7] } : {});
+    assert.equal(w.storeOf()["state"], "ok");
+  });
+}
+
+for (const [name, row] of [
+  ["a refused row", { row: 1, fault: "bad_check", atMs: today(13) }],
+  ["a reply with no counts", { ...line(1, "open", today(13)), counts: null }],
+] as const) {
+  test(`${name} of the day of the update, after the first pass, has the sign`, (t) => {
+    const w = native(t);
+    earlierDays(w, { [TODAY]: earlierDay("devin", "swe-test") });
+    const answer = w.made(fake([]));
+    w.clock.now = today(10);
+    w.run();
+    answer.rows.push(row);
+    w.touch();
+    w.clock.now = today(14);
+
+    w.run();
+
+    assert.deepEqual([w.sign(), w.devin(), w.storeOf()["state"]], [today(13), { [TODAY]: [11, 0, 0, 0, 7] }, "ok"]);
+  });
+}
+
+test("an old row that waits, on a date that a later reply shows as counted, has the sign at its own time", (t) => {
+  const w = native(t);
+  earlierDays(w, { [TODAY]: earlierDay("proxy", "swe-test") });
+  w.made(fake([line(1, "held", today(13), 10, "other-model")]));
+  w.made(fake([line(1, "shows", today(9))]), w.second);
+  w.clock.now = today(10);
+  w.run({ places: [w.usual, w.second], nodeVersion: "22.14.0" });
+  // So much later that the replies are from before the horizon.
+  w.clock.now = NOW + 90 * DAY;
+
+  w.run({ places: [w.usual, w.second] });
+
+  assert.deepEqual([w.sign(), w.devin()], [today(13), {}]);
+});
+
+test("old use of yesterday only gives no sign at the first pass", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-11-01": earlierDay("proxy", "swe-test"), "2026-11-02": earlierDay("devin", "swe-test") });
+  makeDevinDb(w.usual, [reply({ id: "today", at: iso(today(9)) })]);
+
+  w.run();
+
+  assert.deepEqual([w.devin()[TODAY], w.sign()], [columns(10), null]);
+});
+
+test("a day after the update, use counts and gets no new sign", (t) => {
+  const w = native(t);
+  earlierDays(w, { [TODAY]: earlierDay("devin", "swe-test") });
+  makeDevinDb(w.usual, [reply({ id: "before", at: iso(today(9)) })]);
+  w.clock.now = today(10);
+  w.run();
+  w.clock.now = NOW + DAY;
+  insert(w.usual, [reply({ id: "next", at: iso(NOW + DAY - HOUR) })]);
+
+  w.run();
+
+  assert.deepEqual([w.devin()[dateOfMs(NOW + DAY)], w.sign()], [columns(10), today(10)]);
 });
 
 test("a folder of 0.19.0 keeps its prompts and takes requests only on its other dates, also after a step back", async (t) => {

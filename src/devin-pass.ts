@@ -88,6 +88,9 @@ export interface DevinOldUse {
   // The horizon of the 15 minute rows at the first pass: a row from then on can be
   // counted already, also when it is from before the horizon of a later pass.
   readonly since: number;
+  // The time of the first pass. A reply from then on that a date of an earlier
+  // build leaves out is counted nowhere.
+  readonly first: number;
 }
 
 export interface DevinNativeMark extends DevinOldUse {
@@ -128,14 +131,14 @@ function parseStore(value: unknown): DevinStoreMark | null {
 }
 
 function parseOldUse(value: Readonly<Record<string, unknown>>): DevinOldUse | null {
-  const { skipped, lost, since } = value;
+  const { skipped, lost, since, first } = value;
   const proxy = asRow(value["proxy"]);
   if (!Array.isArray(skipped) || skipped.length > MAX_DATES || !skipped.every(isDate) || proxy === null) return null;
   const entries = Object.entries(proxy);
   const named = (names: unknown): boolean => Array.isArray(names) && names.length <= MAX_DATES && names.every(isName);
   if (entries.length > MAX_DATES || !entries.every(([date, names]) => isDate(date) && named(names))) return null;
-  if (!(lost === null || isDate(lost)) || !isWhole(since)) return null;
-  return { skipped: skipped as string[], proxy: proxy as Record<string, string[]>, lost, since };
+  if (!(lost === null || isDate(lost)) || !isWhole(since) || !isWhole(first)) return null;
+  return { skipped: skipped as string[], proxy: proxy as Record<string, string[]>, lost, since, first };
 }
 
 // The saved mark is input that is not trusted. A store with a wrong form reads
@@ -197,6 +200,7 @@ export class DevinIntake {
   readonly #proxy: DevinOldUse["proxy"];
   readonly #lost: string | null;
   readonly #since: number;
+  readonly #first: number;
   readonly #old = new Map<string, DedupeEntry>();
   // True when a row from before the horizon found no room.
   limitHit = false;
@@ -207,6 +211,7 @@ export class DevinIntake {
     this.#proxy = oldUse.proxy;
     this.#lost = oldUse.lost;
     this.#since = oldUse.since;
+    this.#first = oldUse.first;
   }
 
   // The dates to save: those of the start, and those that a proxy row added.
@@ -244,11 +249,19 @@ export class DevinIntake {
     this.#deps.store.noteUncounted("devin", Math.floor(at < EARLIEST_TIME_MS ? now : Math.min(at, now)));
   }
 
+  // A reply of a date of an earlier build takes no count. The earlier build counted
+  // the use from before the first pass. Later use has the sign.
+  leftOutAsCovered(atMs: number): void {
+    if (atMs >= this.#first) this.sign(atMs);
+  }
+
   // A row or line that gives no count, at its time or else the time of its file.
   refuse(atMs: number | null, fileMs: number): void {
     if (atMs !== null && !this.inDays(atMs)) return;
-    const date = atMs === null ? null : this.#dateOf(atMs);
-    if (date !== null && date !== this.#lost && this.#skipped.has(date)) return;
+    if (atMs !== null && atMs < this.#first) {
+      const date = this.#dateOf(atMs);
+      if (date !== this.#lost && this.#skipped.has(date)) return;
+    }
     this.sign(atMs ?? fileMs);
   }
 
@@ -263,7 +276,8 @@ export class DevinIntake {
     if (!held.value) {
       const skip = this.skipOf(atMs, model);
       if (skip !== null) {
-        if (skip !== "covered") this.sign(atMs);
+        if (skip === "covered") this.leftOutAsCovered(atMs);
+        else this.sign(atMs);
         // `commitOld` decides about a key whose old row waits.
         return this.#old.has(key) ? ok(null) : this.#leaveOut(key, atMs);
       }
@@ -323,7 +337,8 @@ export class DevinIntake {
         const date = this.#dateOf(at);
         const covered = this.#skipped.has(date);
         if (covered || ((late || at >= this.#since) && taken.has(date))) {
-          if (!covered) this.sign(at);
+          if (covered) this.leftOutAsCovered(at);
+          else this.sign(at);
           const left = this.#leaveOut(key, at);
           if (!left.ok) return left;
           continue;
@@ -425,7 +440,13 @@ class Waiting {
   // Keeps the reply for 24 hours. After that it is left behind, with the sign.
   see(reply: DevinReply, fileMs: number, nowMs: number, intake: DevinIntake): void {
     const { row, atMs, model } = reply;
-    if (atMs !== null && (!intake.inDays(atMs) || intake.skipOf(atMs, model) === "covered")) return;
+    if (atMs !== null) {
+      if (!intake.inDays(atMs)) return;
+      if (intake.skipOf(atMs, model) === "covered") {
+        intake.leftOutAsCovered(atMs);
+        return;
+      }
+    }
     let since = atMs;
     if (since === null) {
       const saved = this.#saved;
@@ -693,8 +714,8 @@ function absent(store: DevinStoreMark): DevinStoreMark {
 }
 
 function saveMark(store: Store, mark: DevinNativeMark): void {
-  const { done, skipped, proxy, lost, since, stores } = mark;
-  store.saveDevinNative({ done, skipped, proxy, lost, since, stores });
+  const { done, skipped, proxy, lost, since, first, stores } = mark;
+  store.saveDevinNative({ done, skipped, proxy, lost, since, first, stores });
 }
 
 // The dates of an earlier build, taken from what is stored now.
@@ -711,6 +732,7 @@ function oldUseOf<E>(saved: unknown, cutoffDate: string, context: DevinPassConte
     proxy: Object.fromEntries([...use.value.proxy].filter(([date]) => date >= cutoffDate)),
     lost: today,
     since: context.horizonMs,
+    first: context.startMs,
   });
 }
 
@@ -739,7 +761,10 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
     oldUse = taken.value;
     // The mark is made first: a sign and a count need it.
     saveMark(store, { done: mark.done, ...oldUse, stores: mark.stores });
-    if (oldUse.lost !== null) store.noteUncounted("devin", context.startMs);
+    // An earlier build counted a part of today, and no request counts on it now.
+    // A lost days file makes today such a date too.
+    const today = localDateOf(context.zone, context.startMs);
+    if (oldUse.skipped.includes(today) || Object.hasOwn(oldUse.proxy, today)) store.noteUncounted("devin", context.startMs);
   }
   const intake = new DevinIntake(context, oldUse);
   // A store that cannot be read at all does not keep the long limit.
@@ -813,6 +838,7 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
     proxy: Object.fromEntries(Object.entries(oldUse.proxy).filter(([date]) => date >= cutoffDate)),
     lost: oldUse.lost !== null && oldUse.lost >= cutoffDate ? oldUse.lost : null,
     since: oldUse.since,
+    first: oldUse.first,
     stores: Object.fromEntries([...stores, ...others]),
   });
   return ok(open ? 0 : budget.spent);
