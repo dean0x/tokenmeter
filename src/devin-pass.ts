@@ -93,7 +93,7 @@ export interface DevinOldUse {
 export interface DevinNativeMark extends DevinOldUse {
   // True after the first time that rows from before the horizon were added.
   readonly done: boolean;
-  // By the hash of the path of the database.
+  // By the hash of the path of the database, or of the sessions folder.
   readonly stores: Readonly<Record<string, DevinStoreMark>>;
 }
 
@@ -138,7 +138,7 @@ function parseOldUse(value: Readonly<Record<string, unknown>>): DevinOldUse | nu
   return { skipped: skipped as string[], proxy: proxy as Record<string, string[]>, lost, since };
 }
 
-// The saved mark is input that is not trusted. A database with a wrong form reads
+// The saved mark is input that is not trusted. A store with a wrong form reads
 // as never read. When `done` cannot be read, it is taken as done: old rows then go
 // only to dates with no Devin use, so nothing counts two times.
 function parseMark(value: unknown): SavedMark {
@@ -172,7 +172,7 @@ export interface DevinIntakeDeps {
 // it may or may not be counted already.
 type Skip = "covered" | "lost" | "unsure" | null;
 
-// Takes the replies of all databases of one pass into the store. Rows from before
+// Takes the replies of all stores of one pass into the store. Rows from before
 // the horizon are held, so that the larger copy of each request wins, and are
 // added by `commitOld`.
 export class DevinIntake {
@@ -233,8 +233,8 @@ export class DevinIntake {
     this.sign(atMs ?? fileMs);
   }
 
-  // A reply with its key and counts. `oldOpen`: the rows of its database from
-  // before the horizon are not taken yet.
+  // A reply with its key and counts. `oldOpen`: the use of its database or folder
+  // store from before the horizon is not taken yet.
   count(key: string, model: string, atMs: number, counts: DevinCounts, oldOpen: boolean): Result<null, StoreError> {
     if (!this.inDays(atMs)) return ok(null);
     const { input, cacheRead, cacheWrite, output } = counts;
@@ -279,7 +279,7 @@ export class DevinIntake {
   }
 
   // Adds the held rows to the day rows. A row whose key is not known can be
-  // counted already in two cases: it is of a `late` database, which was not there
+  // counted already in two cases: it is of a `late` store, which was not there
   // for the first time, or it was in the 15 minute rows at the first pass and an
   // earlier release removed its key. Such a row goes only to a date with no Devin
   // tokens.
