@@ -179,7 +179,8 @@ A session is a folder in `sessions/<group>/<id>/` or in `agent-host/sessions/<id
 
 The turns of a session include the use of its subagents.
 Thus `collect` skips a session that `summary.json` marks as a subagent (`grok_subagent`).
-A session under `sessions/` with no kind is your own session.
+The kind of a subagent starts with `subagent`.
+A session with the kind `fork`, `worktree` or `headless` is your own session. So is a session under `sessions/` with no kind.
 If `collect` can not tell the kind of a session, it counts the session and sets the sign `uncounted` (`grok_no_mark`).
 If that session is a subagent, its use counts two times.
 
@@ -196,7 +197,7 @@ The rule applies to `rolling`, `periods`, `models`, `subscriptions[].tokens` and
 The `grok` entry says what the rule did:
 
 - `left_out` has the tokens of the smaller counts, as `in` and `out`. Both are 0 when nothing is left out.
-- `note` is a sentence about the left-out tokens or about a count that can be too low. Otherwise it is `null`.
+- `note` is a sentence about the left-out tokens, or about a count that can be too low or, in rare cases, too high. Otherwise it is `null`.
 
 Both counts stay stored. Tasks, calibration and forecasts read the rows of the Claude log as they are.
 
@@ -209,20 +210,39 @@ Both counts stay stored. Tasks, calibration and forecasts read the rows of the C
 | Case | Code |
 |---|---|
 | Grok marks its count as incomplete, or the split by model is less than its turn | `grok_incomplete` |
+| A total is above input plus output, or the reasoning is above the output | `grok_incomplete` |
+| A total or a reasoning figure has a form that is not known | `grok_incomplete` |
 | `usage.json` does not have the known form | `grok_bad_file` |
 | A turn can not be read | `bad_field`, `bad_token`, `bad_time` |
-| A session has no subagent mark | `grok_no_mark` |
+| `collect` can not tell the kind of a session. See [Subagents](#subagents) | `grok_no_mark` |
+| A turn name comes again with a state that can not be growth, or a model of the turn is gone | `grok_name_reused` |
 | A turn from before the store horizon that tokenmeter did not read before | `grok_too_old` |
 | One day has too many turns | `grok_day_full` |
-| Two copies of a turn differ: one splits it by model, one does not | `grok_other_form` |
+| A counted turn comes again with another end, and only one of the two states splits it by model | `grok_other_form` |
 | A file or folder is refused or can not be read | The counters `unreadable` or `skipped_links` |
-| A session still has no `usage.json` 24 hours after the last change of its folder | None |
-| The Grok home is `unsafe`, or the scan stopped at a limit | None |
+| A session has no `usage.json`, and its folder and `summary.json` did not change for 24 hours | None |
+| The Grok home is `unsafe`, or the scan of the folders stopped before its end | None |
 | The first read of old sessions stopped before its end | None |
+| `days.json` is lost, and the store still has Grok rows | None |
 
-For `grok_no_mark`, the count can also be too high.
-The sign has the time of the session. For an unsafe home, a stopped scan or a folder that can not be opened, it has the time of the `collect`.
+For `grok_no_mark` and `grok_name_reused`, the count can also be too high.
 A skipped subagent sets no sign.
+
+The time of a sign selects the windows that show it:
+
+- For a turn, it is the end of the turn. For `grok_no_mark`, it is the last turn end in the file.
+- If that end can not be read, it is the time of the file. The incomplete mark of the `session` sum and a `usage.json` that is refused or not known use this time too.
+- For a session with no `usage.json`, it is the last change of its folder or `summary.json`.
+- For a refused folder, a link, an `unsafe` home or a stopped scan of the folders, it is the time of the `collect`.
+- For a lost `days.json` or a cut first read, it is just before the store horizon.
+
+While a folder stays refused, or a folder or `usage.json` stays a link, each `collect` moves the sign forward. The use there does not count.
+To stop this, use a real folder that you own, with no group or world write permission.
+
+A normal `collect` that ends on its time or byte budget sets no sign. `collect.state` is then `counting`, and the next `collect` reads the rest.
+
+The sign stays after you repair a damaged file, because the store keeps only its time.
+It leaves a window when its time is before the start of the window.
 
 ### Check the source
 
@@ -242,8 +262,20 @@ These are files inside the store horizon. `grok.files` is `null` if the store ca
 - An old session that you copy in after the first read gives no count for its old turns.
   If the first read found old turns, those of the copy also give no sign.
 - A fork that was made before a turn grew can count that turn two times.
-- A turn that grew past midnight can count two times, if `collect` first sees the growth after the first day left the store horizon.
+- A turn that grew past midnight can count two times after its first day left the store horizon, in these cases:
+  - `collect` first sees the growth after that.
+  - The turn ends after the first day of the horizon.
+  - A model name of the turn changes after that.
+  - `days.json` is lost.
+  - The first read finds the session in two places, and only the grown copy is inside the horizon.
 - Two turns that end in the same millisecond with the same model count as one.
+- The same is true for two turns, or two copies of one turn, if only one is split by model. The form that was read first counts, with no sign.
+- Grok can use a turn name again. A new turn with a later end and no smaller count looks like growth. The first turn is then lost, with no sign.
+- If a model name changes in a turn that is split by model, the count can be too low, with the sign. A turn with no split keeps its first model name.
+- With a session in two places, `collect` can read a middle state of a grown turn after its last state. That state can then count two times, with the sign.
+- If a subagent mark comes after the first count of a session, the counted use stays.
+- A run through a proxy that goes over midnight counts its first part two times, with no sign. The first day shows the part from the Claude log, and the next day shows the full turn.
+- If all Grok use was before the store horizon at the first read, a lost `days.json` gives no sign.
 - A change of the time zone can move use to another day.
 - A day with more than 40 model names can show Grok use two times.
 - The same is true for a Grok name that the store folded into `other`.

@@ -316,6 +316,7 @@ If you change the time zone, the days already stored keep their dates. New rows 
 Damage to `days.json` gives `store_corrupt` in `collect`, a newer version gives `store_newer`, as for every other store file.
 If only `days.json` is damaged, delete that one file. The next `collect` builds it again with the backfill. The other store files stay as they are.
 Old Devin prompts can be lost, because `collect` reads no Devin log. See [Cursor and Devin](limits.md#cursor-and-devin).
+Old Grok use of sessions that are gone can be lost too. See [When the count can be too low](limits.md#when-the-count-can-be-too-low).
 
 ### The periods of status and usage
 

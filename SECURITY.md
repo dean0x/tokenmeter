@@ -64,7 +64,8 @@ It never opens the chat files or the sign-in file of Grok. It creates, changes a
 
 The home, its parent and each folder that `collect` enters must be real folders that the current user owns.
 Those folders must not permit group or world writes.
-Each of the two files must be a regular file that the current user owns, with only one hard link and no group or world writes.
+Each of the two files must be a regular file that the current user owns, with only one hard link.
+The two files must not permit group or world write or execute.
 `usage.json` must not be empty or exceed 4 MiB. `summary.json` must not exceed 1 MiB.
 `doctor` checks the home folder and opens no file in it.
 

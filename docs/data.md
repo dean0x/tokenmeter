@@ -445,6 +445,8 @@ If you use a version 1 copy with an older build, these limits still apply:
 - It does not know `days.json`. If a `collect` of the newer tokenmeter stopped in the middle of its write, the older one reports `store_corrupt`. Run the newer one again first.
 - It does not update `days.json`, so the days of the file are out of date after it ran. Delete `days.json` after a run of an older tokenmeter.
   The next `collect` of the newer tokenmeter builds the file again with the backfill. See "The backfill" for what the backfill can find.
+  Old Grok use that only `days.json` held does not come back, if its session is gone.
+  If the store still has Grok rows, `collect` sets the sign `uncounted` just before the store horizon.
 - It accepts a feature named `spent` and the stage `run`. Do not send a feature `spent`: the newer tokenmeter refuses it.
 - It reads each field of an estimate and of the self-check by name. So it drops `typical_pct` and `budget_pct`, and `width`, `useful_rate` and `under_floor`.
 - A build before 0.2.0 drops `basis_project` from estimate rows and `projects` from `self_check`. It ignores `basis_project` in the log.
