@@ -777,7 +777,8 @@ test("old rows wait for a full read, and after three cut reads the rows that wer
   const rows = [1, 2, 3, 4].map((row) => line(row, `old-${row}`, OLDER + row * DAY));
   w.made(fake(rows, { perStart: 2, takesMs: 30_000 }));
 
-  for (const cuts of [1, 2]) {
+  // The first pass also runs the one-time backfill of the logs: its cut is not counted.
+  for (const cuts of [0, 1, 2]) {
     w.run();
     assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"], w.storeOf()["cuts"]], [{}, null, "backlog", cuts]);
   }
@@ -788,7 +789,18 @@ test("old rows wait for a full read, and after three cut reads the rows that wer
 
   // The rest was not read in time: each row signs at its time, and none counts.
   assert.equal(Object.keys(w.devin()).length, 2);
-  assert.deepEqual([w.storeOf()["state"], w.starts.map(({ fromRow }) => fromRow)], ["ok", [0, 0, 0, 3]]);
+  assert.deepEqual([w.storeOf()["state"], w.starts.map(({ fromRow }) => fromRow)], ["ok", [0, 0, 0, 0, 3]]);
+});
+
+test("with less than 1 s left for Devin, no helper starts and the database waits in the backlog", (t) => {
+  const w = native(t);
+  makeDevinDb(w.usual, [reply({ id: "new", at: iso(IN_ROWS) })]);
+
+  for (let pass = 0; pass < 4; pass += 1) w.run({ input: { maxBackfillMs: 999 } });
+
+  assert.deepEqual([w.starts.length, w.devin(), w.sign(), w.storeOf()["state"], w.storeOf()["cuts"]], [0, {}, null, "backlog", 0]);
+  w.run();
+  assert.deepEqual([w.devin(), w.storeOf()["state"]], [{ "2026-11-02": columns(10) }, "ok"]);
 });
 
 test("rows from the horizon on count while the old days are open, and no row counts two times", (t) => {

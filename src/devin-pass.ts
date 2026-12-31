@@ -20,6 +20,8 @@ export const DEVIN_OPEN_MS = 20_000;
 export const DEVIN_PASS_MS = 5_000;
 const START_ROWS = 20_000;
 const MAX_STARTS = 100;
+// With less time than this in a pass, a start could not read: no process starts.
+const MIN_PASS_MS = 1_000;
 // A reply waits this long for its ID and counts.
 const WAIT_MS = DAY_MS;
 // A database can give a short fault for this long before it counts as unreadable.
@@ -351,6 +353,8 @@ export interface DevinPassContext<E> extends Omit<DevinIntakeDeps, "maxKeys"> {
   // backfill left of its time, and the scan budget.
   readonly backfillRestMs: number;
   readonly scanMs: number;
+  // True when this pass also runs the one-time backfill of the logs.
+  readonly backfillRan: boolean;
   // Runs before each start of the helper.
   readonly beforeStart: () => Result<null, E>;
 }
@@ -362,7 +366,8 @@ interface Budget {
   starts: number;
 }
 
-const hasTime = (budget: Budget): boolean => budget.starts === 0 || (budget.starts < MAX_STARTS && budget.spent < budget.ms);
+const hasTime = (budget: Budget): boolean =>
+  budget.ms >= MIN_PASS_MS && (budget.starts === 0 || (budget.starts < MAX_STARTS && budget.spent < budget.ms));
 
 // The waiting replies of one database in one pass.
 class Waiting {
@@ -449,7 +454,7 @@ function readStore<E>(
     const held = context.beforeStart();
     if (!held.ok) return held;
     const startedAt = context.nowMs();
-    const budgetMs = Math.max(1, Math.min(budget.ms - budget.spent, DEVIN_MAX_BUDGET_MS));
+    const budgetMs = Math.min(budget.ms - budget.spent, DEVIN_MAX_BUDGET_MS);
     const read = readDevin({ path: place.path, fromRow: from, budgetMs, maxRows: START_ROWS },
       { start: input.start, nodeVersion: input.nodeVersion });
     budget.spent += Math.max(0, context.nowMs() - startedAt);
@@ -514,7 +519,8 @@ function readStore<E>(
 const faultExpired = ({ outcome, next }: StoreRead, nowMs: number): boolean =>
   outcome === "fault" && next.faultSince !== null && nowMs - next.faultSince >= FAULT_MS;
 
-function markAfter(read: StoreRead, taken: boolean, nowMs: number): DevinStoreMark {
+// `cutCounts`: false when a cut read of this pass is not one of the reads that end the wait.
+function markAfter(read: StoreRead, taken: boolean, cutCounts: boolean, nowMs: number): DevinStoreMark {
   const { before, next, outcome } = read;
   if (outcome === "unchanged") return { ...before, state: "ok" };
   if (outcome === "node_old") return { ...before, state: "node_old", clean: false };
@@ -523,7 +529,7 @@ function markAfter(read: StoreRead, taken: boolean, nowMs: number): DevinStoreMa
   const state: DevinStoreState = outcome === "hard" ? read.hardState
     : outcome === "fault" ? (faultExpired(read, nowMs) ? "unreadable" : before.state === "backlog" || read.passed ? "backlog" : "ok")
     : atEnd && old ? "ok" : "backlog";
-  const cuts = old ? 0 : outcome === "cut" ? Math.min(before.cuts + 1, CUT_READS) : before.cuts;
+  const cuts = old ? 0 : outcome === "cut" && cutCounts ? Math.min(before.cuts + 1, CUT_READS) : before.cuts;
   return { ...next, state, clean: atEnd && old && !read.waiting, old, cuts };
 }
 
@@ -599,10 +605,13 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
   // The old rows are added when each database that can be read was read to its
   // end in this pass. A wait must end: after three cut reads, after 24 hours of
   // faults, or when the rows do not fit, what was read is taken, with the sign.
+  // The backfill of the logs runs one time and can leave no time here, so the wait
+  // still ends when its cut is not counted.
+  const cutCounts = !context.backfillRan && budget.ms >= MIN_PASS_MS;
   const now = context.nowMs();
   const waitsFor = reads.filter(({ before, outcome }) => !before.old && (outcome === "complete" || outcome === "cut" || outcome === "fault"));
   const givenUp = waitsFor.filter((read) => intake.limitHit
-    || (read.outcome === "cut" && read.before.cuts + 1 >= CUT_READS) || faultExpired(read, now));
+    || (read.outcome === "cut" && cutCounts && read.before.cuts + 1 >= CUT_READS) || faultExpired(read, now));
   const blocked = waitsFor.some((read) => read.outcome !== "complete" && !givenUp.includes(read));
   const takes = blocked ? [] : waitsFor.filter((read) => read.outcome === "complete" || (givenUp.includes(read) && read.passed));
   let done = mark.done;
@@ -616,7 +625,7 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
     }
   }
 
-  const stores = reads.map((read) => [read.key, markAfter(read, takes.includes(read), now)] as const);
+  const stores = reads.map((read) => [read.key, markAfter(read, takes.includes(read), cutCounts, now)] as const);
   saveMark(store, {
     done, skipped: intake.skipped,
     proxy: Object.fromEntries(Object.entries(oldUse.proxy).filter(([date]) => date >= cutoffDate)),

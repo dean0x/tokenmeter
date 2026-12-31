@@ -1512,7 +1512,7 @@ function runPass(
     const read = runDevinPass(input.devin, {
       store, zone, nowMs: deps.nowMs, startMs, horizonMs, cutoffDate: cutoffDateOf(zone, startMs),
       maxKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, backfillRestMs: Math.max(0, backfillRestMs),
-      scanMs: input.budget.ms, beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
+      scanMs: input.budget.ms, backfillRan: backfill.ran, beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
     });
     if (!read.ok) return err({ code: read.error.code, file: read.error.file });
     devinScanMs = read.value;
