@@ -1094,6 +1094,7 @@ test("the two Grok counts compare input plus output of the day, and the own coun
     ["cache reads count", [["grok", "grok-4", 1, 0, 100], ["claude", "grok-4", 50, 40]], false, 50, 40],
     ["no own use", [["claude", "grok-4", 30, 3]], true, 0, 0],
     ["no logged use", [["grok", "grok-4", 30, 3], ["claude", "opus", 7, 1]], false, 0, 0],
+    ["output decides", [["grok", "grok-4", 100, 10], ["claude", "grok-4", 90, 90]], true, 100, 10],
   ];
   for (const [name, rows, logWins, input, output] of cases) {
     const one = oneGrokCount(grokDay(rows));
