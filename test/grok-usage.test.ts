@@ -694,6 +694,139 @@ test("turns with the same number in two sessions are two turns", (t) => {
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
 });
 
+// A made-up turn with no split by model, under its primary model or with none.
+function whole(endedAt: string, input: number, output: number, model?: string): Fields {
+  return { turnNumber: 1, endedAt, ...counts(input, output), ...(model === undefined ? {} : { primaryModelId: model }) };
+}
+
+const FAST = "grok-a-fast";
+
+for (const [name, first, next, row, expected] of [
+  ["a turn with no split grows under another model name", whole(TEN, 100, 10, A), whole(ELEVEN, 150, 15, B), "grok-a 150/15", [0, 1, 0, 0]],
+  ["a turn with no split gets a model name", whole(TEN, 100, 10), whole(TEN, 100, 10, A), "other 100/10", [0, 0, 1, 0]],
+] as const) {
+  test(`${name} and counts once, with no sign`, (t) => {
+    const w = grokRun(t);
+    w.session("one", { turns: [first] });
+    w.run();
+    w.session("one", { turns: [next] });
+
+    const report = w.run();
+
+    assert.deepEqual(tallies(report), expected);
+    assert.deepEqual(w.days(), [`11-20 grok|${row}`]);
+    assert.equal(w.uncountedAt(), null);
+  });
+}
+
+test("a turn with no split whose name is used again with another model and a smaller count is another turn", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [whole(TEN, 1000, 100, A)] });
+  w.run();
+  w.session("one", { turns: [whole(ELEVEN, 300, 30, B)] });
+
+  const report = w.run();
+
+  assert.deepEqual(tallies(report), [1, 0, 0, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 1000/100", "11-20 grok|grok-b 300/30"]);
+  assert.equal(w.uncountedAt(), Date.parse(ELEVEN));
+});
+
+for (const [name, end, input] of [["the same end and count", TEN, 100], ["a later end and a larger count", NOON, 150]] as const) {
+  test(`a split turn whose model has another name, with ${name}, counts nothing and sets the sign at its end`, (t) => {
+    const w = grokRun(t);
+    w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10] })] });
+    w.run();
+    w.session("one", { turns: [turn(1, end, { [FAST]: [input, input / 10] })] });
+
+    const report = w.run();
+
+    assert.deepEqual(tallies(report), [0, 0, 1, 1]);
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+    assert.equal(w.uncountedAt(), Date.parse(end));
+  });
+}
+
+test("a split turn that grows by a count and by a model sets no sign, and an older copy changes nothing", (t) => {
+  const w = grokRun(t);
+  const first = turn(1, TEN, { [A]: [100, 10] });
+  w.session("one", { turns: [first] });
+  w.run();
+  w.session("one", { turns: [turn(1, ELEVEN, { [A]: [150, 15], [B]: [50, 5] })] });
+
+  const grown = w.run();
+  w.session("one", { turns: [first], host: true });
+  const older = w.run();
+  w.session("one", { turns: [turn(1, NOON, { [A]: [150, 15], [B]: [80, 8] })] });
+  const again = w.run();
+
+  assert.deepEqual(tallies(grown), [1, 1, 0, 0]);
+  assert.deepEqual(tallies(older), [0, 0, 1, 0]);
+  assert.deepEqual(tallies(again), [0, 1, 1, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 150/15", "11-20 grok|grok-b 80/8"]);
+  assert.equal(w.uncountedAt(), null);
+});
+
+test("another turn under a used name counts, and so does a model that it gains later", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, TEN, { [A]: [100, 10], [B]: [50, 5] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, ELEVEN, { [A]: [10, 1] })] });
+  const reused = w.run();
+  w.session("one", { turns: [turn(1, NOON, { [A]: [20, 2], [B]: [80, 8] })] });
+
+  const grown = w.run();
+
+  assert.deepEqual(tallies(reused), [1, 0, 0, 1]);
+  assert.deepEqual(tallies(grown), [1, 1, 0, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 120/12", "11-20 grok|grok-b 130/13"]);
+  assert.equal(w.uncountedAt(), Date.parse(ELEVEN));
+});
+
+for (const reopen of [false, true]) {
+  // The later turn is read in its own session, or first in a copy of it.
+  for (const copy of [false, true]) {
+    const name = `${copy ? "an exact end of a later turn" : "another turn under a used name"}${reopen ? ", after a new open" : ""}`;
+    test(`a gone model does not lead to the old turn after ${name}`, (t) => {
+      const w = world(t);
+      let store = w.open();
+      const read = (session: string, state: GrokTurn): readonly string[] => {
+        const outcomes = apply(store, session, state);
+        if (reopen) {
+          must(store.flush());
+          store = w.open();
+        }
+        return outcomes;
+      };
+      read("session-a", storeTurn("2026-11-20T10:00:00Z", { "grok-a": [100, 10], "grok-b": [50, 5] }));
+      const later = storeTurn("2026-11-20T11:00:00Z", { "grok-a": [10, 1] });
+      if (copy) read("fork", later);
+
+      const moved = read("session-a", later);
+      const grown = read("session-a", storeTurn("2026-11-20T12:00:00Z", { "grok-a": [20, 2], "grok-b": [80, 8] }));
+      must(store.flush());
+
+      assert.deepEqual(moved, copy ? ["repeat"] : ["added", "name_reused"]);
+      assert.deepEqual(grown, ["replaced", "added"]);
+      assert.deepEqual(stored(w.dataDir), [
+        "2026-11-20T10:00 grok grok-a:100/10", "2026-11-20T10:00 grok grok-b:50/5",
+        "2026-11-20T11:00 grok grok-a:20/2", "2026-11-20T12:00 grok grok-b:80/8",
+      ]);
+    });
+  }
+}
+
+test("the first read of turns before the horizon counts a renamed model once, and sets the sign at its end", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, stamp(OLD), { [FAST]: [100, 10] })], atMs: NOW - 1000 });
+  w.session("one", { turns: [turn(1, stamp(OLD), { [A]: [100, 10] })], host: true, atMs: NOW - 2000 });
+
+  w.run();
+
+  assert.deepEqual(w.days(), [`${stamp(OLD).slice(5, 10)} grok|grok-a-fast 100/10`]);
+  assert.equal(w.uncountedAt(), OLD);
+});
+
 test("a subagent session is skipped with no sign, and its copy under agent-host too", (t) => {
   const w = grokRun(t);
   w.session("main", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });

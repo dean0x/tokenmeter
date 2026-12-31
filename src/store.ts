@@ -455,10 +455,16 @@ interface GrokHome {
   readonly key: string;
 }
 
+function sameHome(a: GrokHome, b: GrokHome): boolean {
+  return a.day === b.day && a.key === b.key;
+}
+
 // Grok days, with the day and entry of each of their names.
 class GrokIndex {
   readonly days = new Map<number, GrokDay>();
   readonly dirty = new Set<number>();
+  // The model names of the rows.
+  readonly models = new Set<string>();
   readonly #homes = new Map<string, GrokHome>();
   #entries = 0;
 
@@ -468,7 +474,10 @@ class GrokIndex {
 
   load(day: number, held: GrokDay): void {
     this.days.set(day, held);
-    for (const key of held.entries.keys()) this.#homes.set(key, { day, key });
+    for (const [key, entry] of held.entries) {
+      this.#homes.set(key, { day, key });
+      this.models.add(entry[MODEL_INDEX]);
+    }
     for (const [alias, key] of held.aliases) this.#homes.set(alias, { day, key });
     this.#entries += held.entries.size;
   }
@@ -489,6 +498,11 @@ class GrokIndex {
     return this.days.get(day)?.entries.get(key);
   }
 
+  heldBy(name: string): DedupeEntry | undefined {
+    const home = this.#homes.get(name);
+    return home === undefined ? undefined : this.entryAt(home);
+  }
+
   // The first time of the row, the only time that it has.
   slotAt(home: GrokHome): number {
     return this.entryAt(home)?.[SLOT_INDEX] ?? 0;
@@ -498,6 +512,7 @@ class GrokIndex {
     const held = this.at(home.day);
     if (!held.entries.has(home.key)) this.#entries += 1;
     held.entries.set(home.key, entry);
+    this.models.add(entry[MODEL_INDEX]);
     this.#homes.set(home.key, home);
     this.dirty.add(home.day);
   }
@@ -515,12 +530,18 @@ class GrokIndex {
   lead(alias: string, home: GrokHome): void {
     const old = this.#homes.get(alias);
     if (old !== undefined) {
-      if ((old.day === home.day && old.key === home.key) || this.slotAt(home) < this.slotAt(old)) return;
-      this.at(old.day).aliases.delete(alias);
-      this.#homes.delete(alias);
-      this.dirty.add(old.day);
+      if (sameHome(old, home) || this.slotAt(home) < this.slotAt(old)) return;
+      this.drop(alias);
     }
     this.name(alias, home);
+  }
+
+  drop(alias: string): void {
+    const old = this.#homes.get(alias);
+    if (old === undefined) return;
+    this.at(old.day).aliases.delete(alias);
+    this.#homes.delete(alias);
+    this.dirty.add(old.day);
   }
 
   // True when the day of `home` can take `count` more names.
@@ -562,14 +583,33 @@ interface GrokSink {
 }
 
 // "other_form" is a later state of a turn that was counted in the other form: it
-// is not counted. "name_reused" comes once for a turn that can not have grown
-// from the row of its turn name.
+// is not counted. "name_reused" comes once for a turn that is not known to have
+// grown from the rows of its turn name.
 export type GrokOutcome = Applied | "day_full" | "other_form" | "name_reused";
 
-// The row that the turn name of one model leads to, and the row that comes in.
-interface NamedRow {
+// One model of the new state, and what the index holds for it.
+interface GrokRow {
+  readonly key: string;
+  readonly turnName: string;
+  // The row with the same end and model, and the row of the turn name.
+  readonly exact: GrokHome | undefined;
+  readonly named: GrokHome | undefined;
   readonly held: DedupeEntry | undefined;
   readonly incoming: DedupeEntry;
+}
+
+// A model that the turn name of a split turn still holds, and the new state does not have.
+interface GoneModel {
+  readonly turnName: string;
+  readonly held: DedupeEntry;
+}
+
+// "growth" counts against the rows of the turn name, "other" counts under the
+// end of the turn, and "unsure" counts nothing.
+type GrokVerdict = "growth" | "unsure" | "other";
+
+function grokModelTurnName(session: string, ref: string, model: string): string {
+  return grokName("turn", session, ref, model);
 }
 
 function hasSmallerColumn(entry: DedupeEntry, than: DedupeEntry): boolean {
@@ -578,29 +618,133 @@ function hasSmallerColumn(entry: DedupeEntry, than: DedupeEntry): boolean {
 }
 
 // A model with no named row is new, and a turn can grow by a model.
-function canHaveGrown({ held, incoming }: NamedRow): boolean {
+function canHaveGrown({ held, incoming }: GrokRow): boolean {
   return held === undefined || (incoming[SLOT_INDEX] >= held[SLOT_INDEX] && !hasSmallerColumn(incoming, held));
 }
 
-function canBeOlder({ held, incoming }: NamedRow): boolean {
+function canBeOlder({ held, incoming }: GrokRow): boolean {
   return held !== undefined && incoming[SLOT_INDEX] <= held[SLOT_INDEX] && !hasSmallerColumn(held, incoming);
 }
 
-// One answer for all models of a turn: it grew from the named rows, it can be an
-// older copy of them, or it is another turn under a used name.
-function judgeByName(rows: readonly NamedRow[]): "growth" | "older" | "other" {
-  if (rows.every(canHaveGrown)) return "growth";
-  return rows.every(canBeOlder) ? "older" : "other";
+// The whole turn: a state after the last held row, with a token column that is
+// smaller in the sum of all models.
+function isLaterAndSmaller(held: readonly DedupeEntry[], incoming: readonly DedupeEntry[]): boolean {
+  const last = (entries: readonly DedupeEntry[]): number => Math.max(...entries.map((entry) => entry[SLOT_INDEX]));
+  const sum = (entries: readonly DedupeEntry[], column: number): number =>
+    entries.reduce((total, entry) => total + tokenAt(entry, column), 0);
+  return last(incoming) > last(held) && TOKEN_BUCKETS.some((_, column) => sum(incoming, column) < sum(held, column));
 }
 
-// One turn of the session folder `session`: one row for each of its models. A
-// counted row with the same end and model is the turn. Else the turn name leads
-// to the turn with the latest end, and judgeByName says what the new state is: a
-// grown turn keeps its row, an older copy counts nothing, and another turn gets
-// its own row and the name. The larger count of a turn replaces the smaller one,
-// at the time of the first. A turn that one copy splits by model and another does
-// not counts in the form that was read first, and the other copy then leads there
-// with its later states too.
+// One answer for all models of a turn. A row with the same end and model needs none.
+function judgeByName(rows: readonly GrokRow[], gone: readonly GoneModel[]): GrokVerdict {
+  const open = rows.filter(({ exact }) => exact === undefined);
+  if (open.length === 0) return "growth";
+  if (gone.length > 0) {
+    const held = [...rows, ...gone].flatMap((row) => row.held === undefined ? [] : [row.held]);
+    return isLaterAndSmaller(held, rows.map(({ incoming }) => incoming)) ? "other" : "unsure";
+  }
+  if (open.every(canHaveGrown)) return "growth";
+  return open.every(canBeOlder) ? "unsure" : "other";
+}
+
+function lookUpRows(index: GrokIndex, session: string, turn: GrokTurn, wholeName: string): GrokRow[] {
+  return turn.uses.map(({ model, tokens }) => {
+    const key = grokEndKey(turn.at, model);
+    // A turn with no split has one row, so its turn name holds no model.
+    const turnName = turn.split ? grokModelTurnName(session, turn.ref, model) : wholeName;
+    return {
+      key, turnName, exact: index.find(key), named: index.find(turnName), held: index.heldBy(turnName),
+      incoming: grokEntry(turn.at, model, tokens),
+    };
+  });
+}
+
+// Not looked up when each row has its end, and its turn name leads there: the
+// count is then exact.
+function goneModels(index: GrokIndex, session: string, turn: GrokTurn, rows: readonly GrokRow[]): GoneModel[] {
+  if (!turn.split || rows.every(({ exact, named }) => exact !== undefined && named !== undefined && sameHome(exact, named))) {
+    return [];
+  }
+  const present = new Set(turn.uses.map(({ model }) => model));
+  return [...index.models].flatMap((model) => {
+    if (present.has(model)) return [];
+    const turnName = grokModelTurnName(session, turn.ref, model);
+    const held = index.heldBy(turnName);
+    return held === undefined ? [] : [{ turnName, held }];
+  });
+}
+
+// Adds `incoming` as a new row at `fresh`, or replaces a smaller count of the row
+// at `found`. No home means that the row was not taken.
+function countRow(
+  index: GrokIndex, found: GrokHome | undefined, fresh: GrokHome, incoming: DedupeEntry, sink: GrokSink,
+): Result<{ readonly outcome: GrokOutcome; readonly home?: GrokHome }, StoreError> {
+  const held = found === undefined ? undefined : index.entryAt(found);
+  if (found === undefined || held === undefined) {
+    const added = sink.add(incoming);
+    if (!added.ok) return added;
+    if (added.value === null) return ok({ outcome: "bad_key" });
+    index.put(fresh, added.value);
+    return ok({ outcome: "added", home: fresh });
+  }
+  if (totalOf(incoming) <= totalOf(held)) return ok({ outcome: "repeat", home: found });
+  const next: DedupeEntry = [held[0], held[1], held[2], incoming[3], incoming[4], incoming[5], incoming[6], incoming[7]];
+  const swapped = sink.swap(held, next);
+  if (!swapped.ok) return swapped;
+  index.put(found, next);
+  return ok({ outcome: "replaced", home: found });
+}
+
+// Counts the rows as the verdict says, and leads their names to them. `homes` are
+// the rows that the turn now has.
+function writeRows(
+  index: GrokIndex, rows: readonly GrokRow[], verdict: GrokVerdict, formNames: readonly string[], sink: GrokSink,
+): Result<{ readonly outcomes: GrokOutcome[]; readonly homes: GrokHome[] }, StoreError> {
+  const outcomes: GrokOutcome[] = [];
+  const homes: GrokHome[] = [];
+  for (const { key, turnName, exact, named, incoming } of rows) {
+    if (exact === undefined && verdict === "unsure") {
+      outcomes.push("repeat");
+      continue;
+    }
+    const found = exact ?? (verdict === "growth" ? named : undefined);
+    const day = found?.day ?? dayOfSlot(incoming[SLOT_INDEX]);
+    const opened = sink.open(day);
+    if (!opened.ok) return opened;
+    // A name that leads to another day can move to this one.
+    const names = [...new Set([key, turnName, ...formNames])].filter((name) => index.find(name)?.day !== day);
+    if (!index.hasRoom(day, names.length)) {
+      outcomes.push("day_full");
+      continue;
+    }
+    const counted = countRow(index, found, { day, key }, incoming, sink);
+    if (!counted.ok) return counted;
+    const { outcome, home } = counted.value;
+    outcomes.push(outcome);
+    if (home === undefined) continue;
+    for (const name of names) index.name(name, home);
+    index.lead(turnName, home);
+    homes.push(home);
+  }
+  return ok({ outcomes, homes });
+}
+
+// One turn of the session folder `session`: one row for each of its models, or
+// one row for a turn with no split by model. The full rule:
+// - A counted row with the same end and model is the turn.
+// - Else the turn name leads to the row with the latest end. A turn with no split
+//   has one turn name for any model, and its row keeps its first model name.
+// - A state that can have grown from the named rows keeps them. An older copy
+//   counts nothing. Each other state is another turn: it gets its own rows and
+//   the names.
+// - In a split turn, growth never removes a model. With a model gone, a later
+//   state with a smaller column in the sum of the turn is another turn. Each
+//   other state counts nothing, because its form is not known.
+// - When the names move to a later turn, a gone model no longer leads to the old one.
+// The larger count of a turn replaces the smaller one, at the time of the first.
+// A turn that one copy splits by model and another does not counts in the form
+// that was read first, and the other copy then leads there with its later states
+// too.
 function mergeGrokTurn(
   index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
 ): Result<GrokOutcome[], StoreError> {
@@ -613,64 +757,23 @@ function mergeGrokTurn(
     if (index.hasRoom(counted.day, otherNames.length)) for (const name of otherNames) index.name(name, counted);
     return ok(turn.uses.map(() => byEnd === undefined ? "other_form" : "repeat"));
   }
+  const ownNames = formNames(turn.split);
+  const [, formTurn] = ownNames;
   // All rows are looked up before one of them moves a name.
-  const rows = turn.uses.map(({ model, tokens }) => {
-    const key = grokEndKey(turn.at, model);
-    const turnName = grokName("turn", session, turn.ref, model);
-    const named = index.find(turnName);
-    const held = named === undefined ? undefined : index.entryAt(named);
-    return { key, turnName, exact: index.find(key), named, held, incoming: grokEntry(turn.at, model, tokens) };
-  });
-  const verdict = judgeByName(rows.filter(({ exact }) => exact === undefined));
-  const [, formTurn] = formNames(turn.split);
-  const homes: GrokHome[] = [];
-  const outcomes: GrokOutcome[] = [];
-  for (const { key, turnName, exact, named, incoming } of rows) {
-    if (exact === undefined && verdict === "older") {
-      outcomes.push("repeat");
-      continue;
-    }
-    const found = exact ?? (verdict === "growth" ? named : undefined);
-    const held = found === undefined ? undefined : index.entryAt(found);
-    const day = found?.day ?? dayOfSlot(incoming[SLOT_INDEX]);
-    const opened = sink.open(day);
-    if (!opened.ok) return opened;
-    // A name that leads to another day can move to this one.
-    const names = [key, turnName, ...formNames(turn.split)].filter((name) => index.find(name)?.day !== day);
-    if (!index.hasRoom(day, names.length)) {
-      outcomes.push("day_full");
-      continue;
-    }
-    let home: GrokHome;
-    if (found === undefined || held === undefined) {
-      const counted = sink.add(incoming);
-      if (!counted.ok) return counted;
-      if (counted.value === null) {
-        outcomes.push("bad_key");
-        continue;
-      }
-      home = { day, key };
-      index.put(home, counted.value);
-      outcomes.push("added");
-    } else {
-      home = found;
-      if (totalOf(incoming) > totalOf(held)) {
-        const next: DedupeEntry = [held[0], held[1], held[2], incoming[3], incoming[4], incoming[5], incoming[6], incoming[7]];
-        const swapped = sink.swap(held, next);
-        if (!swapped.ok) return swapped;
-        index.put(home, next);
-        outcomes.push("replaced");
-      } else {
-        outcomes.push("repeat");
-      }
-    }
-    for (const name of names) index.name(name, home);
-    index.lead(turnName, home);
-    homes.push(home);
-  }
+  const rows = lookUpRows(index, session, turn, formTurn);
+  const gone = goneModels(index, session, turn, rows);
+  const verdict = judgeByName(rows, gone);
+  const written = writeRows(index, rows, verdict, ownNames, sink);
+  if (!written.ok) return written;
+  const { outcomes, homes } = written.value;
   // The other form is found by this name, so it leads to the latest row too.
   const [latest] = homes.sort((a, b) => index.slotAt(b) - index.slotAt(a));
-  if (latest !== undefined) index.lead(formTurn, latest);
+  if (latest !== undefined) {
+    index.lead(formTurn, latest);
+    if (verdict !== "unsure") {
+      for (const { turnName, held } of gone) if (held[SLOT_INDEX] < index.slotAt(latest)) index.drop(turnName);
+    }
+  }
   if (verdict !== "growth") outcomes.push("name_reused");
   return ok(outcomes);
 }
