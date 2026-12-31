@@ -881,6 +881,41 @@ test("dates with Devin use of an earlier build take no request, and all other da
   assert.deepEqual(at(w.mark(), "prompts"), prompts);
 });
 
+test("a date with proxy use of the same model takes no request in a later pass", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-10-28": earlierDay("proxy", "swe-test"), "2026-10-29": earlierDay("proxy", "swe-test") });
+  makeDevinDb(w.usual, [reply({ id: "first", at: "2026-10-28T09:00:00Z" })]);
+  const seen = () => [w.devin(), w.sign(), w.storeOf()["state"]];
+  w.run();
+  const first = seen();
+  // The 29th gets its first reply of the model now. The 28th gets one of another model: a reply showed that date before.
+  insert(w.usual, [
+    reply({ id: "late", at: "2026-10-29T09:00:00Z" }), reply({ id: "second", at: "2026-10-28T10:00:00Z", model: "swe-other" }),
+  ]);
+  w.run();
+  const second = seen();
+  insert(w.usual, [
+    reply({ id: "third", at: "2026-10-28T11:00:00Z" }), reply({ id: "more", at: "2026-10-29T10:00:00Z", model: "swe-other" }),
+  ]);
+
+  w.run();
+
+  const none = [{}, null, "ok"];
+  assert.deepEqual([first, second, seen()], [none, none, none]);
+});
+
+test("a date with proxy use takes none of the replies of an answer, also those before the reply of its model", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-10-28": earlierDay("proxy", "swe-test") });
+  makeDevinDb(w.usual, [
+    reply({ id: "before", at: "2026-10-28T09:00:00Z", model: "swe-other" }), reply({ id: "shows", at: "2026-10-28T10:00:00Z" }),
+  ]);
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{}, null, "ok"]);
+});
+
 for (const route of ["devin", "proxy"]) {
   test(`on the day of the update, with ${route} use of an earlier build, the use after the first pass has the sign`, (t) => {
     const w = native(t);
