@@ -13,7 +13,7 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, u
 import { dirname, join } from "node:path";
 import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, PROMPT_MODELS_MAX, ROUTES, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
-import { DAYS_FILE, DayRows, localDateOf } from "../src/days.ts";
+import { DAYS_FILE, type DayTotals, DayRows, localDateOf, oneGrokCount } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
@@ -1039,5 +1039,64 @@ test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a l
     store.noteUncounted("devin", atMs + MINUTE_MS);
     must(store.flush());
     assert.deepEqual(dayRows(w).timesOf("devin", NOW), { ...expected, uncountedAt: atMs + MINUTE_MS }, times);
+  }
+});
+
+// A made-up day, as [route, model, input, output, cache read] rows.
+function grokDay(rows: readonly (readonly [string, string, number, number, number?])[]): DayTotals {
+  const days = new DayRows();
+  for (const [route, model, input, output, cacheRead = 0] of rows) days.add("2026-12-01", route, model, [input, 0, 0, cacheRead, output], 1);
+  const day = days.get("2026-12-01");
+  assert.ok(day !== undefined);
+  return day;
+}
+
+// Each route and model row, as "input/output" with the cache reads in the input.
+function counts(of: ReadonlyMap<string, readonly number[]>): Record<string, string> {
+  return Object.fromEntries([...of].map(([key, [input = 0, , , cacheRead = 0, output = 0]]) => [key, `${input + cacheRead}/${output}`]));
+}
+
+const view = (day: DayTotals) => ({ routes: counts(day.routes), models: counts(day.models) });
+
+test("the own Grok count shows when it is the larger one, and the logged one leaves its routes and models", () => {
+  const day = grokDay([
+    ["grok", "grok-4", 100, 10], ["claude", "grok-4", 30, 3], ["claude", "opus", 7, 1],
+    ["proxy", "x-ai/Grok-4", 20, 2], ["proxy", "constructor", 5, 1],
+  ]);
+  const before = view(day);
+
+  const one = oneGrokCount(day);
+
+  assert.deepEqual(view(one.day), {
+    routes: { grok: "100/10", claude: "7/1", proxy: "5/1" },
+    models: { "grok|grok-4": "100/10", "claude|opus": "7/1", "proxy|constructor": "5/1" },
+  });
+  assert.deepEqual([one.logWins, one.leftOut], [false, { in: 50, out: 5 }]);
+  assert.deepEqual(view(day), before);
+});
+
+test("the logged Grok count shows as Grok when it is the larger one", () => {
+  const day = grokDay([["grok", "grok-4", 10, 1], ["claude", "grok-4", 30, 3], ["proxy", "vendor/GROKking-model", 20, 2]]);
+  const before = view(day);
+
+  const one = oneGrokCount(day);
+
+  assert.deepEqual(view(one.day), {
+    routes: { grok: "50/5" }, models: { "grok|grok-4": "30/3", "grok|vendor/GROKking-model": "20/2" },
+  });
+  assert.deepEqual([one.logWins, one.leftOut], [true, { in: 10, out: 1 }]);
+  assert.deepEqual(view(day), before);
+});
+
+test("the two Grok counts compare input plus output of the day, and the own count wins a tie", () => {
+  const cases: readonly (readonly [string, Parameters<typeof grokDay>[0], boolean, number, number])[] = [
+    ["a tie", [["grok", "grok-4", 30, 3], ["claude", "grok-4", 3, 30]], false, 3, 30],
+    ["cache reads count", [["grok", "grok-4", 1, 0, 100], ["claude", "grok-4", 50, 40]], false, 50, 40],
+    ["no own use", [["claude", "grok-4", 30, 3]], true, 0, 0],
+    ["no logged use", [["grok", "grok-4", 30, 3], ["claude", "opus", 7, 1]], false, 0, 0],
+  ];
+  for (const [name, rows, logWins, input, output] of cases) {
+    const one = oneGrokCount(grokDay(rows));
+    assert.deepEqual([one.logWins, one.leftOut], [logWins, { in: input, out: output }], name);
   }
 });

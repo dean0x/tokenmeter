@@ -440,6 +440,12 @@ export function providerOf(route: RouteId, rawModel: string): ViewId {
   return hasVendor ? "together" : "proxy_other";
 }
 
+// Grok use that the Claude log holds: a model on the route "claude" or "proxy"
+// whose name, after a vendor part, starts with "grok".
+export function isLogGrok(route: string, model: string): boolean {
+  return (route === "claude" || route === "proxy") && model.slice(model.lastIndexOf("/") + 1).toLowerCase().startsWith("grok");
+}
+
 /** D5: Store keys accept route names even when this build has no reader for them. */
 export const ROUTE_TOKEN = "[a-z][a-z0-9]{0,15}";
 export const ROUTE_MAX_MODELS_PER_MONTH = 32;

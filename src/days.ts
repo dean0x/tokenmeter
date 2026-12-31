@@ -26,7 +26,7 @@
 
 import {
   DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS,
-  asRow, compareText, familyOf, isSubswitchModel, sanitizeEpochMs, scanIds,
+  asRow, compareText, familyOf, isLogGrok, isSubswitchModel, sanitizeEpochMs, scanIds,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 import { costOfFamily } from "./prices.ts";
@@ -203,6 +203,60 @@ function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
     if (counts.size > 0) out.set(date, counts);
   }
   return out;
+}
+
+// The Grok tokens that the sums of a day leave out.
+export interface LeftOut {
+  readonly in: number;
+  readonly out: number;
+}
+
+export interface OneGrok {
+  // The day with one Grok count, on the route "grok".
+  readonly day: DayTotals;
+  // The count of the Claude log is the larger one.
+  readonly logWins: boolean;
+  readonly leftOut: LeftOut;
+}
+
+const NOTHING_LEFT_OUT: LeftOut = { in: 0, out: 0 };
+
+function inOutOf([input = 0, cacheWrite5m = 0, cacheWrite1h = 0, cacheRead = 0, output = 0]: readonly number[]): LeftOut {
+  return { in: input + cacheWrite5m + cacheWrite1h + cacheRead, out: output };
+}
+
+// Grok Build saves its own use, and the Claude log can hold the same runs through a
+// proxy. The two share no ID, so the larger count of the day is the Grok count and
+// the other one is in no sum. A tie keeps the own count. The stored day does not change.
+export function oneGrokCount(day: DayTotals): OneGrok {
+  const logged = [...day.models].flatMap(([key, columns]) => {
+    const route = key.slice(0, key.indexOf("|"));
+    const model = key.slice(route.length + 1);
+    return isLogGrok(route, model) ? [{ key, route, model, columns }] : [];
+  });
+  if (logged.length === 0) return { day, logWins: false, leftOut: NOTHING_LEFT_OUT };
+  const log = zeroColumns();
+  for (const { columns } of logged) log.forEach((value, index) => { log[index] = value + (columns[index] ?? 0); });
+  const own = inOutOf(day.routes.get("grok") ?? []);
+  const used = inOutOf(log);
+  const logWins = used.in + used.out > own.in + own.out;
+  const routes = new Map(day.routes);
+  const models = new Map(day.models);
+  for (const { key, route, columns } of logged) {
+    models.delete(key);
+    const rest = (routes.get(route) ?? zeroColumns()).map((value, index) => Math.max(0, value - (columns[index] ?? 0)));
+    if (rest.every((value) => value === 0)) routes.delete(route);
+    else routes.set(route, rest);
+  }
+  if (logWins) {
+    for (const key of models.keys()) if (key.startsWith("grok|")) models.delete(key);
+    for (const { model, columns } of logged) {
+      const held = models.get(`grok|${model}`) ?? zeroColumns();
+      models.set(`grok|${model}`, held.map((value, index) => value + (columns[index] ?? 0)));
+    }
+    routes.set("grok", log);
+  }
+  return { day: { routes, models }, logWins, leftOut: logWins ? own : used };
 }
 
 export class DayRows {

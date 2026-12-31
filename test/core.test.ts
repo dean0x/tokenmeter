@@ -20,6 +20,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import {
   BACKFILL_BUDGET_MS,
+  isLogGrok,
   BASIS_SPENT,
   CHUNK_BYTES,
   CURSOR_ROUTE_ID_PREFIX,
@@ -1305,4 +1306,16 @@ test("readRows applies the pre-filter before any parse", (t) => {
   assert.equal(rows.length, 1);
   assert.equal(scan.badJson, 0);
   assert.equal(scan.filtered, 2);
+});
+
+test("a Grok model in the Claude log is on the proxy or claude route, and the last part of its name starts with grok", () => {
+  const logged = [
+    ["claude", "grok-4"], ["proxy", "x-ai/Grok-4"], ["proxy", "a/b/GROK"], ["claude", "grokking-model"],
+  ] as const;
+  const other = [
+    ["claude", "my-grok"], ["proxy", "grok/other"], ["proxy", "constructor"], ["grok", "grok-4"], ["kimi", "grok-4"], ["codex", "grok-4"],
+  ] as const;
+
+  assert.deepEqual(logged.filter(([route, model]) => !isLogGrok(route, model)), []);
+  assert.deepEqual(other.filter(([route, model]) => isLogGrok(route, model)), []);
 });
