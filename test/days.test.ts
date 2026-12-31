@@ -1028,7 +1028,7 @@ test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a l
     assert.deepEqual(dayRows(w).timesOf("devin", NOW), expected, times);
 
     const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
-    store.noteDevinUnread(atMs + MINUTE_MS);
+    store.noteUncounted("devin", atMs + MINUTE_MS);
     must(store.flush());
     assert.deepEqual(dayRows(w).timesOf("devin", NOW), { ...expected, uncountedAt: atMs + MINUTE_MS }, times);
   }

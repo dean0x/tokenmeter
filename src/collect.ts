@@ -1266,7 +1266,7 @@ function runPass(
     if (!done.ok) return done;
     backfill = done.value;
   }
-  if (input.devinUnreadAt !== undefined) store.noteDevinUnread(input.devinUnreadAt);
+  if (input.devinUnreadAt !== undefined) store.noteUncounted("devin", input.devinUnreadAt);
 
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.

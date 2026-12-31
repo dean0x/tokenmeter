@@ -169,12 +169,12 @@ test("the Devin mark keeps its other fields, and only a later sign writes the da
     return opened.value;
   };
   const first = open();
-  first.noteDevinUnread(NOW - 1000);
+  first.noteUncounted("devin", NOW - 1000);
   assert.ok(first.flush().ok);
   assert.deepEqual(at(w.json(DAYS_FILE), "marks", "devin"), { ...mark, last_uncounted_at: NOW - 1000 });
 
   const again = open();
-  again.noteDevinUnread(NOW - 2000);
+  again.noteUncounted("devin", NOW - 2000);
   const flushed = again.flush();
   assert.ok(flushed.ok && flushed.value.written === 0);
 });

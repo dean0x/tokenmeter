@@ -1,10 +1,14 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import type { TokenRecord } from "../src/core.ts";
-import { type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
-import { installSuiteGuard } from "./helpers.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { type Result, SLOT_MS, type TokenRecord } from "../src/core.ts";
+import { zoneNamed } from "../src/periods.ts";
+import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
+import { Store, loadBucketMonth, parseBucketKey } from "../src/store.ts";
+import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
 
@@ -12,6 +16,11 @@ const NOW = Date.parse("2026-11-30T12:00:00Z");
 const ENDED = "2026-11-20T10:00:00.000000000+00:00";
 
 type Fields = Readonly<Record<string, unknown>>;
+
+function must<T>(result: Result<T, unknown>): T {
+  assert.ok(result.ok, JSON.stringify(result));
+  return result.value;
+}
 
 // The token fields of a made-up turn or model: input holds the cache parts.
 function counts(input: number, output: number, cacheRead = 0, cacheWrite = 0): Fields {
@@ -151,4 +160,89 @@ test("summary.json gives the kind of a session and nothing else", () => {
   assert.equal(readGrokKind(summary({ session_kind: 4 })), null);
   assert.equal(readGrokKind("[]"), null);
   assert.equal(readGrokKind("{"), null);
+});
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+const ZONE = must(zoneNamed("UTC"));
+
+function world(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  mkdirSync(sandbox.dataDir, { mode: 0o700 });
+  return { ...sandbox, open: () => must(Store.open(sandbox.dataDir, { zone: ZONE, nowMs: NOW, backfillKeys: 500_000 })) };
+}
+
+// The input and output of each stored model, as "model:input/output", by bucket.
+function stored(dataDir: string): string[] {
+  const rows = must(loadBucketMonth(dataDir, "2026-11"));
+  return [...rows].map(([key, columns]) => {
+    const parts = parseBucketKey(key);
+    assert.ok(parts);
+    return `${new Date(parts.slot * SLOT_MS).toISOString().slice(0, 16)} ${parts.route} ${parts.model}:${columns[0]}/${columns[4]}`;
+  }).sort();
+}
+
+const storeTurn = (at: string, uses: Readonly<Record<string, readonly [number, number]>>, ref = "n:1", split = true): GrokTurn => ({
+  ref, at: Date.parse(at), split,
+  uses: Object.entries(uses).map(([model, [input, output]]) => ({ model, tokens: tokens(input, output) })),
+});
+
+function apply(store: Store, session: string, turn: GrokTurn): readonly string[] {
+  return must(store.applyGrok(session, turn));
+}
+
+test("a grown turn keeps one entry at its first time, and each of its names leads to it", (t) => {
+  const w = world(t);
+  const first = storeTurn("2026-11-20T10:00:00Z", { "grok-a": [10, 1] });
+  const second = storeTurn("2026-11-20T11:00:00Z", { "grok-a": [20, 2] });
+  const third = storeTurn("2026-11-20T12:00:00Z", { "grok-a": [30, 3] });
+  const store = w.open();
+
+  assert.deepEqual(apply(store, "session-a", first), ["added"]);
+  assert.deepEqual(apply(store, "session-a", second), ["replaced"]);
+  assert.deepEqual(apply(store, "session-a", third), ["replaced"]);
+  must(store.flush());
+
+  const again = w.open();
+  for (const [session, turn] of [["session-a", third], ["fork", first], ["fork-2", second], ["fork-3", third]] as const) {
+    assert.deepEqual(apply(again, session, turn), ["repeat"], `${session} ${turn.at}`);
+  }
+  must(again.flush());
+  assert.deepEqual(stored(w.dataDir), ["2026-11-20T10:00 grok grok-a:30/3"]);
+});
+
+test("a turn split by model in one copy and whole in the other counts once", (t) => {
+  const w = world(t);
+  const split = storeTurn("2026-11-20T10:00:00Z", { "grok-a": [10, 1], "grok-b": [5, 1] });
+  const whole = storeTurn("2026-11-20T10:00:00Z", { "grok-a": [15, 2] }, "id:t1", false);
+  const store = w.open();
+
+  assert.deepEqual(apply(store, "session-a", split), ["added", "added"]);
+  assert.deepEqual(apply(store, "session-a", whole), ["repeat"]);
+  must(store.flush());
+
+  assert.deepEqual(stored(w.dataDir), ["2026-11-20T10:00 grok grok-a:10/1", "2026-11-20T10:00 grok grok-b:5/1"]);
+});
+
+test("a model name such as constructor is a name like any other", (t) => {
+  const w = world(t);
+  const store = w.open();
+
+  apply(store, "session-a", storeTurn("2026-11-20T10:00:00Z", { ["constructor"]: [10, 1] as const }));
+  must(store.flush());
+
+  assert.deepEqual(stored(w.dataDir), ["2026-11-20T10:00 grok constructor:10/1"]);
+});
+
+test("a day file with an alias that leads nowhere is damaged", (t) => {
+  const w = world(t);
+  const name = "a".repeat(64);
+  const body = { version: 1, entries: {}, aliases: { [name]: "b".repeat(64) } };
+  writeFileSync(join(w.dataDir, "grok-dedupe-2026-11-20.json"), JSON.stringify(body), { mode: 0o600 });
+
+  const applied = w.open().applyGrok("session-a", storeTurn("2026-11-20T10:00:00Z", { "grok-a": [1, 1] }));
+
+  assert.deepEqual(applied, { ok: false, error: { code: "store_corrupt", file: "grok-dedupe-2026-11-20.json" } });
 });

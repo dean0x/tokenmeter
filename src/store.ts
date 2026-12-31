@@ -55,6 +55,7 @@ import {
   SLOT_MS,
   STORE_VERSION,
   TOKEN_BUCKETS,
+  type TokenRecord,
   err,
   isProxyKey,
   isTranscriptId as isSubscriptionRoute,
@@ -67,7 +68,7 @@ import {
 } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
-import type { CodexRecord } from "./sources.ts";
+import { type CodexRecord, type GrokTurn, UNKNOWN_FOLDER } from "./sources.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and time
@@ -98,6 +99,10 @@ function isCappedRoute(route: string): route is CappedRoute {
 function isLocalRoute(route: string): route is LocalRoute {
   return LOCAL_ROUTES.some((local) => local === route);
 }
+// A Grok turn can grow in place, so its route keeps names beside its entries.
+const GROK = "grok";
+// The entries and aliases of one Grok dedupe day, together. The file stays far under its cap.
+const GROK_DAY_MAX_NAMES = 200_000;
 
 // A file over its cap is refused, not cut.
 export const FILE_CAPS = {
@@ -134,8 +139,8 @@ const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const LEDGER_KEY = /^[0-9a-f]{64}$/;
 const CODEX_KEY = /^[0-9a-f]{32}$/;
 const CLAUDE_KEY = /^[A-Za-z0-9_.:-]{1,128}\|[A-Za-z0-9_.:-]{1,128}$/;
-const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | CappedRoute, RegExp>> = {
-  claude: CLAUDE_KEY, codex: CODEX_KEY, kimi: LEDGER_KEY, devin: LEDGER_KEY,
+const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | CappedRoute | typeof GROK, RegExp>> = {
+  claude: CLAUDE_KEY, codex: CODEX_KEY, kimi: LEDGER_KEY, devin: LEDGER_KEY, grok: LEDGER_KEY,
 };
 const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
 const MODEL_NAME = new RegExp(`^${MODEL_TOKEN}$`);
@@ -272,7 +277,7 @@ interface LedgerPosition {
 }
 
 type LocalLedgerEntry = LedgerPosition & {
-  readonly provider: LocalRoute;
+  readonly provider: LocalRoute | typeof GROK;
   readonly codex: null;
   readonly rev?: never;
   readonly replayEnd?: never;
@@ -379,7 +384,7 @@ function parseEntry(value: unknown, day: number): DedupeEntry | null {
 
 function parseDedupeDay(
   name: string,
-  provider: Provider | CappedRoute,
+  provider: Provider | CappedRoute | typeof GROK,
   day: number,
   parsed: unknown,
   made?: Set<string>,
@@ -418,6 +423,172 @@ function loadDedupeDay(
   const read = readJson(dataDir, name, FILE_CAPS.dedupe, deps);
   if (!read.ok) return read;
   return read.value === undefined ? ok(new Map()) : parseDedupeDay(name, provider, day, read.value, made);
+}
+
+// The Grok turns of one UTC day. An entry sits under the first key of its turn
+// and model. An alias is a later name of it, and gives that key at once.
+interface GrokDay {
+  readonly entries: Map<string, DedupeEntry>;
+  readonly aliases: Map<string, string>;
+}
+
+function emptyGrokDay(): GrokDay {
+  return { entries: new Map(), aliases: new Map() };
+}
+
+function parseGrokDay(name: string, day: number, parsed: unknown): Result<GrokDay, StoreError> {
+  const entries = parseDedupeDay(name, GROK, day, parsed);
+  if (!entries.ok) return entries;
+  const given = asObject(asObject(parsed)?.["aliases"]);
+  if (given === null) return failure("store_corrupt", name);
+  const aliases = new Map<string, string>();
+  for (const [alias, key] of Object.entries(given)) {
+    if (!LEDGER_KEY.test(alias) || typeof key !== "string" || !entries.value.has(key)) return failure("store_corrupt", name);
+    aliases.set(alias, key);
+  }
+  if (entries.value.size + aliases.size > GROK_DAY_MAX_NAMES) return failure("store_corrupt", name);
+  return ok({ entries: entries.value, aliases });
+}
+
+interface GrokHome {
+  readonly day: number;
+  readonly key: string;
+}
+
+// Grok days, with the day and entry of each of their names.
+class GrokIndex {
+  readonly days = new Map<number, GrokDay>();
+  readonly dirty = new Set<number>();
+  readonly #homes = new Map<string, GrokHome>();
+  #entries = 0;
+
+  get entries(): number {
+    return this.#entries;
+  }
+
+  load(day: number, held: GrokDay): void {
+    this.days.set(day, held);
+    for (const key of held.entries.keys()) this.#homes.set(key, { day, key });
+    for (const [alias, key] of held.aliases) this.#homes.set(alias, { day, key });
+    this.#entries += held.entries.size;
+  }
+
+  find(name: string): GrokHome | undefined {
+    return this.#homes.get(name);
+  }
+
+  at(day: number): GrokDay {
+    const held = this.days.get(day);
+    if (held !== undefined) return held;
+    const made = emptyGrokDay();
+    this.days.set(day, made);
+    return made;
+  }
+
+  entryAt({ day, key }: GrokHome): DedupeEntry | undefined {
+    return this.days.get(day)?.entries.get(key);
+  }
+
+  put(home: GrokHome, entry: DedupeEntry): void {
+    const held = this.at(home.day);
+    if (!held.entries.has(home.key)) this.#entries += 1;
+    held.entries.set(home.key, entry);
+    this.#homes.set(home.key, home);
+    this.dirty.add(home.day);
+  }
+
+  // A name that leads to an entry already stays as it is.
+  name(name: string, home: GrokHome): void {
+    if (this.#homes.has(name)) return;
+    this.at(home.day).aliases.set(name, home.key);
+    this.#homes.set(name, home);
+    this.dirty.add(home.day);
+  }
+
+  // True when the day of `home` can take `count` more names.
+  hasRoom(day: number, count: number): boolean {
+    const held = this.days.get(day);
+    return (held?.entries.size ?? 0) + (held?.aliases.size ?? 0) + count <= GROK_DAY_MAX_NAMES;
+  }
+}
+
+function grokName(...parts: readonly string[]): string {
+  return rowDigest(Buffer.from(JSON.stringify(parts)));
+}
+
+function grokEntry(at: number, model: string, tokens: TokenRecord): DedupeEntry {
+  return [slotOf(at), model, UNKNOWN_FOLDER, tokens.input, tokens.cacheWrite5m, tokens.cacheWrite1h, tokens.cacheRead, tokens.output];
+}
+
+function totalOf(entry: DedupeEntry): number {
+  return columnsOf(entry).reduce((sum, count) => sum + count, 0);
+}
+
+// Where a counted Grok row goes.
+interface GrokSink {
+  // Loads the day, before a new entry goes into it.
+  readonly open: (day: number) => Result<null, StoreError>;
+  // The entry as it is counted, or null when the row is not taken.
+  readonly add: (entry: DedupeEntry) => Result<DedupeEntry | null, StoreError>;
+  readonly swap: (held: DedupeEntry, next: DedupeEntry) => Result<null, StoreError>;
+}
+
+export type GrokOutcome = Applied | "day_full";
+
+// One turn of the session folder `session`: one row for each of its models. A
+// row is the turn it was before when its file named it so, else when its end and
+// model are those of a counted row. The larger count then replaces the smaller
+// one, at the time of the first. A turn that one copy splits by model and another
+// does not counts in the form that was read first.
+function mergeGrokTurn(
+  index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
+): Result<GrokOutcome[], StoreError> {
+  const form = turn.split ? "split" : "whole";
+  const other = turn.split ? "whole" : "split";
+  const at = String(turn.at);
+  const formNames = (of: string): string[] => [grokName("form-end", of, at), grokName("form-turn", of, session, turn.ref)];
+  if (formNames(other).some((name) => index.find(name) !== undefined)) return ok(turn.uses.map(() => "repeat"));
+  const outcomes: GrokOutcome[] = [];
+  for (const { model, tokens } of turn.uses) {
+    const incoming = grokEntry(turn.at, model, tokens);
+    const key = grokName("end", at, model);
+    const turnName = grokName("turn", session, turn.ref, model);
+    const found = index.find(turnName) ?? index.find(key);
+    const held = found === undefined ? undefined : index.entryAt(found);
+    const day = found?.day ?? dayOfSlot(incoming[SLOT_INDEX]);
+    const opened = sink.open(day);
+    if (!opened.ok) return opened;
+    const names = [key, turnName, ...formNames(form)].filter((name) => index.find(name) === undefined);
+    if (!index.hasRoom(day, names.length)) {
+      outcomes.push("day_full");
+      continue;
+    }
+    let home: GrokHome;
+    if (found === undefined || held === undefined) {
+      const counted = sink.add(incoming);
+      if (!counted.ok) return counted;
+      if (counted.value === null) {
+        outcomes.push("bad_key");
+        continue;
+      }
+      home = { day, key };
+      index.put(home, counted.value);
+      outcomes.push("added");
+    } else {
+      home = found;
+      if (totalOf(incoming) > totalOf(held)) {
+        const next: DedupeEntry = [held[0], held[1], held[2], incoming[3], incoming[4], incoming[5], incoming[6], incoming[7]];
+        const swapped = sink.swap(held, next);
+        if (!swapped.ok) return swapped;
+        index.put(home, next);
+        outcomes.push("replaced");
+      } else {
+        outcomes.push("repeat");
+      }
+    }
+    for (const name of names) index.name(name, home);
+  }
+  return ok(outcomes);
 }
 
 function parseBuckets(name: string, parsed: unknown): Result<Map<string, number[]>, StoreError> {
@@ -559,7 +730,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
   const position = { dev, ino, size, offset, mtimeMs };
-  if (isLocalRoute(provider)) return codex === null ? { provider, ...position, codex: null } : null;
+  if (isLocalRoute(provider) || provider === GROK) return codex === null ? { provider, ...position, codex: null } : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
@@ -604,7 +775,7 @@ export function loadBucketMonth(
 }
 
 interface DayFile {
-  readonly provider: Provider;
+  readonly provider: Provider | typeof GROK;
   readonly day: number;
 }
 
@@ -634,7 +805,7 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
       expired.push(name);
     } else if (day >= horizonDay) {
       const provider = match[1] ?? "claude";
-      if (isSubscriptionRoute(provider)) inHorizon.push({ provider, day });
+      if (isSubscriptionRoute(provider) || provider === GROK) inHorizon.push({ provider, day });
     }
   }
   return ok({ inHorizon, expired, holdsDevin });
@@ -754,6 +925,11 @@ export class Store {
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
   readonly #codexDays: readonly number[];
+  readonly #grokDays: readonly number[];
+  readonly #grok = new GrokIndex();
+  // The Grok turns before the horizon that the backfill collects.
+  readonly #oldGrok = new GrokIndex();
+  #grokLoaded = false;
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
   readonly #claude = new Map<number, Map<string, DedupeEntry>>();
@@ -806,6 +982,7 @@ export class Store {
     this.#deps = deps;
     this.#ledger = ledger;
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
+    this.#grokDays = files.inHorizon.filter((f) => f.provider === GROK).map((f) => f.day);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
     this.#days = days;
@@ -919,7 +1096,7 @@ export class Store {
   }
 
   #hasKeyRoom(): boolean {
-    if (this.#oldClaude.size + this.#oldCodex.size + this.#oldLocalCount < this.#keyLimit) return true;
+    if (this.#oldClaude.size + this.#oldCodex.size + this.#oldLocalCount + this.#oldGrok.entries < this.#keyLimit) return true;
     this.#backfillCut = true;
     return false;
   }
@@ -974,6 +1151,18 @@ export class Store {
     if (incoming[SLOT_INDEX] < existing[SLOT_INDEX]) this.#oldCodex.set(key, mergeEntries(existing, incoming, false, true));
   }
 
+  // As applyGrok does, for a turn before the horizon: it goes to day totals only.
+  backfillGrok(session: string, turn: GrokTurn): Result<readonly GrokOutcome[], StoreError> {
+    return mergeGrokTurn(this.#oldGrok, session, turn, {
+      open: () => ok(null),
+      add: (entry) => {
+        const taken = this.#backfillDate(GROK, entry[SLOT_INDEX]) !== null && this.#validBucket(GROK, entry) && this.#hasKeyRoom();
+        return ok(taken ? entry : null);
+      },
+      swap: () => ok(null),
+    });
+  }
+
   // Historical local rows go to day totals only; the UTC day bounds dedupe.
   backfillKimi(raw: Uint8Array, incoming: DedupeEntry): void {
     this.#backfillLocal("kimi", rowDigest(raw), incoming);
@@ -1025,7 +1214,7 @@ export class Store {
       for (const entry of entries.value.values()) this.#addPrompt(entry);
     }
     this.#days.markBackfilled("devin", null, this.#horizonMs);
-    this.noteDevinUnread(this.#horizonMs - 1);
+    this.noteUncounted("devin", this.#horizonMs - 1);
     return ok(null);
   }
 
@@ -1038,7 +1227,7 @@ export class Store {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
     let rows = this.#keyless + this.#oldLocalCount;
-    const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
+    const fold = (route: (typeof READ_ROUTES)[number] | typeof GROK, entry: DedupeEntry): void => {
       const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
       this.#days.add(date, route, entry[MODEL_INDEX], columnsOf(entry), 1);
       rows += 1;
@@ -1047,6 +1236,10 @@ export class Store {
     for (const [key, entry] of this.#oldCodex) {
       if (!this.#codex.has(key)) fold("codex", entry);
     }
+    for (const { entries } of this.#oldGrok.days.values()) {
+      for (const entry of entries.values()) fold(GROK, entry);
+    }
+    this.#oldGrok.days.clear();
     this.#oldClaude.clear();
     this.#oldCodex.clear();
     for (const route of LOCAL_ROUTES) this.#oldLocal[route].clear();
@@ -1058,9 +1251,15 @@ export class Store {
     return ok({ rows, cut: ended });
   }
 
-  // Use up to `at` can be missing from the Devin sums. The next flush saves the sign.
-  noteDevinUnread(at: number): void {
-    this.#days.noteUncounted("devin", at, this.#deps.nowMs());
+  // Use up to `at` can be missing from the sums of the route. The next flush saves
+  // the sign. A route with no backfill mark yet keeps none.
+  noteUncounted(route: "devin" | typeof GROK, at: number): void {
+    this.#days.noteUncounted(route, at, this.#deps.nowMs());
+  }
+
+  // The time of the saved sign of a route, or null.
+  uncountedAt(route: typeof GROK): number | null {
+    return this.#days.timesOf(route, this.#deps.nowMs()).uncountedAt;
   }
 
   // --- ledger ---
@@ -1123,6 +1322,42 @@ export class Store {
     entries.value.set(key, fitted.value);
     this.#localDirty[route].add(day);
     return this.#applied("added", incoming, fitted.value);
+  }
+
+  // One Grok turn: see mergeGrokTurn. A name can be in any day, so all days of
+  // the horizon are loaded first.
+  applyGrok(session: string, turn: GrokTurn): Result<readonly GrokOutcome[], StoreError> {
+    if (!this.#grokLoaded) {
+      for (const day of this.#grokDays) {
+        const loaded = this.#openGrokDay(day);
+        if (!loaded.ok) return loaded;
+      }
+      this.#grokLoaded = true;
+    }
+    return mergeGrokTurn(this.#grok, session, turn, {
+      open: (day) => this.#openGrokDay(day),
+      add: (entry) => {
+        const prepared = this.#prepareEntry(GROK, entry);
+        if (!prepared.ok || prepared.value === null) return prepared;
+        const added = this.#addTokens(GROK, prepared.value, 1);
+        if (!added.ok) return added;
+        this.#applied("added", entry, prepared.value);
+        return prepared;
+      },
+      swap: (held, next) => this.#swapTokens(GROK, held, next),
+    });
+  }
+
+  #openGrokDay(day: number): Result<null, StoreError> {
+    if (this.#grok.days.has(day)) return ok(null);
+    const name = dedupeFileName(GROK, day);
+    const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+    if (!read.ok) return read;
+    if (read.value === undefined) return ok(null);
+    const parsed = parseGrokDay(name, day, read.value);
+    if (!parsed.ok) return parsed;
+    this.#grok.load(day, parsed.value);
+    return ok(null);
   }
 
   // Claude-format rows: one entry per key and UTC day, merged by
@@ -1312,7 +1547,7 @@ export class Store {
 
   // Adds (+1) or removes (-1) the five buckets of an entry. A bucket that would
   // go below 0 stops at 0 and is counted: it means the files disagree.
-  #addTokens(provider: (typeof READ_ROUTES)[number], entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
+  #addTokens(provider: (typeof READ_ROUTES)[number] | typeof GROK, entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const key = bucketKey(entry[SLOT_INDEX], provider, entry[MODEL_INDEX], entry[FOLDER_INDEX]);
@@ -1342,7 +1577,7 @@ export class Store {
     return ok(null);
   }
 
-  #swapTokens(provider: (typeof READ_ROUTES)[number], from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
+  #swapTokens(provider: (typeof READ_ROUTES)[number] | typeof GROK, from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
     const removed = this.#addTokens(provider, from, -1);
     return removed.ok ? this.#addTokens(provider, to, 1) : removed;
   }
@@ -1374,6 +1609,8 @@ export class Store {
     }
     const addedCodex = this.#flushCodex(add);
     if (!addedCodex.ok) return addedCodex;
+    const addedGrok = this.#flushGrok(add);
+    if (!addedGrok.ok) return addedGrok;
     for (const name of [...this.#monthsDirty].sort()) {
       const month = this.#months.get(name);
       if (month === undefined) return failure("internal_error", ".");
@@ -1440,6 +1677,16 @@ export class Store {
         // The token body keeps its full read cap.
       }
       const added = add(name, FILE_CAPS.dedupe, body);
+      if (!added.ok) return added;
+    }
+    return ok(null);
+  }
+
+  #flushGrok(add: AddPending): Result<null, StoreError> {
+    for (const day of [...this.#grok.dirty].sort((a, b) => a - b)) {
+      const { entries, aliases } = this.#grok.at(day);
+      const body = { version: STORE_VERSION, entries: Object.fromEntries(entries), aliases: Object.fromEntries(aliases) };
+      const added = add(dedupeFileName(GROK, day), FILE_CAPS.dedupe, body);
       if (!added.ok) return added;
     }
     return ok(null);
