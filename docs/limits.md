@@ -305,6 +305,10 @@ The data folder of Devin CLI is `$XDG_DATA_HOME/devin/cli` if `XDG_DATA_HOME` is
 Give a scheduled `collect` the same `DEVIN_SESSIONS_DIR` as Devin.
 [Devin files](../SECURITY.md#devin-files) says what is opened and what is not.
 
+If `collect` can not open the folder above `devin` (`$XDG_DATA_HOME` or `~/.local/share`), it does not look for Devin there.
+Then that data folder gives no `reason` and no new sign.
+If `collect` can not open the `devin` folder itself, the `reason` shows.
+
 ### The Node version
 
 The database needs Node 22.15 or later, or 23.10 or later in line 23. Use such a Node for your scheduled `collect`.
@@ -341,6 +345,10 @@ Older versions of tokenmeter counted Devin use from other records. So that no us
 - On a date with `proxy` use that has no model name, a reply is left out and `uncounted` goes on.
 - All other dates count, also for a user with old Devin data.
 
+`collect` makes the list of dates where Devin's files add nothing one time, at its first read of Devin's files.
+If the day of that read is in the list, use after the read is left out, and `uncounted` goes on.
+For an older date in the list, there is no sign for what is left out.
+
 Replies in the Claude log with an ID that starts with `msg_devin_` do not count.
 `collect` counts them as `devin_route`. `status` shows no sign for them, and `cost` names them.
 For Devin replies that versions up to 0.14.0 counted as `proxy` use, see [After an update](data.md#devin).
@@ -357,7 +365,7 @@ With more than one reason, the first one in this table shows. `tokenmeter doctor
 | `unsafe` | A Devin file or folder is a link, has a second hard link, belongs to another user, or others can write to it. A log over 4 GiB too. | Check the owner and the mode of the Devin folders. |
 | `unreadable` | A log can not be read, a folder store has more than 5,000 sessions, or a database could not be read for 24 hours. | Check the file modes. Start Devin, close it, then run `collect`. |
 | `node_old` | This Node can not open the database. | Run `collect` with Node 22.15 or later (23.10 or later in line 23). |
-| `backlog` | `collect` has not read all use yet. | Run `collect` again, or wait for the next run. |
+| `backlog` | `collect` has not read all use yet. This also shows after a fault of a database that it did not read to its end before. | Run `collect` again, or wait for the next run. |
 
 With a `reason`, the Devin entry shows in `rolling.providers` and `limits`, also with no use.
 With no Devin store, or with all stores `ok`, and no stored use, there is no Devin row.
@@ -396,8 +404,17 @@ It also has `last_uncounted_at`: the last known time for which use is possibly n
 - The format was not checked on a real Devin store. If the format is not the expected one, the number can be wrong or `reason` is `format`. Stored use stays.
 - A run of Devin through a proxy can count two times if its reply is also in the Claude log under another ID.
   Only `msg_devin_` replies are skipped, and Devin saves no mark of the program that started a run.
-- A copy of a request from before the store horizon counts again if it has a new time.
-- Use that 0.19.0 adds after you go back can count two times.
+- Use from an older version is skipped by date. Devin's files can give a request another date than the older use has.
+  This can occur near midnight, or after a change of the time zone.
+  If that other date is not skipped, the request counts two times, one time on each date.
+- The day of a request is the day of the copy that `collect` read first, also if that copy has a newer time.
+  If the first read finds two copies from before the store horizon, the earlier time counts.
+- `collect` keeps no key of a request that is older than about 400 days.
+  It also keeps none of a request from before the store horizon that it did not read in time.
+  A copy of such a request with a new time counts, on the day of the copy.
+- `collect` can read a copy on a date with use from an older version before the original, for example from a second store.
+  Then the original does not count either, and `uncounted` does not go on for it.
+- Devin use that 0.19.0 adds after you go back can count two times. See [Go back to 0.19.0](data.md#go-back-to-0190).
 - While Devin writes, or after a crash of Devin, its side files can stop a read for a time.
   After 24 hours the `reason` is `unreadable`.
 - A log that others can read is accepted. A log or a folder that others can write to is refused.

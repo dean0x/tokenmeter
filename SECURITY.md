@@ -25,7 +25,8 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 The data folder also supplies these tokenmeter files:
 
 - Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `kimi-` and `grok-` dedupe files.
-- Devin requests: `devindb-dedupe-YYYY-MM-01.json`, with a hash of each request ID, the model name, the time and the token counts.
+- Devin requests: `devindb-dedupe-YYYY-MM-01.json` (the year in the name is the real year plus 1000), with a hash of each request ID, the model name, the time and the token counts.
+  Its list `left_out` holds hashes of requests that were left out because they can be counted already.
 - From an earlier version: `cursor-` and `devin-` dedupe files, and in `days.json` the Devin prompt counts by day and model, and the times of Devin notes.
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.

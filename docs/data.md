@@ -29,7 +29,9 @@ These files supply the saved quota data:
 - `dedupe-`, `codex-dedupe-`, `kimi-dedupe-` and `grok-dedupe-YYYY-MM-DD.json` hold the keys of counted replies, events and turns.
   A `grok-dedupe-` file also holds other names of each turn. Its keys and names are hashes.
 - `devindb-dedupe-YYYY-MM-01.json` holds the requests that `collect` counted from [Devin's own files](limits.md#devin-cli), by the UTC month of their first copy.
+  In the name, `YYYY` is the year of that month plus 1000: `devindb-dedupe-3026-11-01.json` holds November 2026.
   Each has a hash of the request ID, the model name, the time and the token counts. A file holds at most 200,000 requests.
+  Its list `left_out` holds hashes of requests that were left out because they can be counted already.
   `collect` keeps these files as long as the day rows, so that it knows a copy of an old request.
 - `cursor-dedupe-` and `devin-dedupe-` files can remain from an earlier version. `collect` removes them by age.
 
@@ -78,7 +80,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](estimates
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
 One day of `grok-dedupe-` holds at most 200,000 entries and names. A turn past that does not count, and the sign `uncounted` goes on.
-One month of `devindb-dedupe-` holds at most 200,000 requests. A request past that does not count, and the sign `uncounted` goes on.
+One month of `devindb-dedupe-` holds at most 200,000 requests, with the hashes in `left_out`. A request past that does not count, and the sign `uncounted` goes on.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
 Subtract the JSON wrapper size from the cap, add one byte for the absent final comma, and divide by the entry width.
 Round down for the entry count. Shorter entries can fit in greater numbers.
@@ -303,6 +305,10 @@ It reads at most 1 GiB, with at most 200 MiB from one file, and keeps at most 50
 The default time budget is 30 seconds. The time check between files lets one file read go past the budget.
 To set the budget for one run, use `tokenmeter collect --backfill-ms <n>` with a decimal integer from 1000 to 600000.
 This flag does not change the normal scan budget.
+The first read of Devin's files shares this time.
+While old Devin use is not all read, a pass gives Devin at most 20 seconds of the time that is left.
+If less than 1 second is left, that pass reads no log and no database of Devin.
+Thus, with a low value, the `reason` of Devin can stay `backlog`.
 
 For Grok Build, the backfill reads the `usage.json` files of all sessions, but it counts only the turns of the last 400 days. Turns from before the store horizon go to day totals only.
 After that, `collect` does not read a file whose time is before the horizon. See [Known limits of Grok](limits.md#known-limits-of-grok).
@@ -386,12 +392,17 @@ The output shows a Cursor model name that an older version stored, with characte
 
 ### Go back to 0.19.0
 
-0.19.0 opens the data folder, also with an open journal, and after you update again nothing counts two times.
+0.19.0 opens the data folder, also with an open journal.
+After you update again, Grok use and use from the logs do not count two times.
 In 0.19.0, `periods` add both Grok counts (the stored Grok use and, under `proxy`, that of the Claude log), but `rolling` has no Grok row and shows only the use of the Claude log.
 0.19.0 reads no file of Devin. It shows the Devin use that the data folder holds.
-Its `collect` removes the `devindb-dedupe-` files of past months.
-After you update again, an old request that `collect` reads again does not count again, but `uncounted` can go on.
-Devin use that 0.19.0 adds from its own records can count two times.
+It does not read the `devindb-dedupe-` files, and it keeps them: the year in their names is 1000 years ahead, so they are never old.
+Thus, after you update again, a request that `collect` counted before does not count again.
+Devin has these limits:
+
+- Devin use that 0.19.0 adds from its own records can count two times, also on dates from before you went back.
+- After a long time with 0.19.0, some Devin use can be left out.
+  A new request from before the store horizon that no pass read in time does not count, and `uncounted` goes on.
 
 ### Go back to 0.15.1
 

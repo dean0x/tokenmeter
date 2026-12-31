@@ -6,7 +6,7 @@
 - A Cursor row shows only where there is stored use. A Devin row shows where there is use, or where Devin's data can not be read.
 - `collect` now counts the tokens of Devin CLI from Devin's own files on this computer. You need no setup and no other tool. Devin's database needs Node 22.15 or later (23.10 or later in line 23).
 - **The totals of past days can go up one time.** The first `collect` reads your old Devin use of the last 400 days. A date with Devin use from an older version stays as it is.
-- **For scripts, new fields:** the `devin` entry of `rolling.providers` and `use_d30` of its `limits` row have `uncounted` and `reason`. `doctor` gives `devin` if a Devin store is there.
+- **For scripts, new fields:** the `devin` entry of `rolling.providers` and `use_d30` of its `limits` row have `reason`. `doctor` gives `devin` if a Devin store is there.
 - Devin does not document its format, and the reader was tested on made-up data only. The [limits page](docs/limits.md#known-limits-of-devin) names each known limit.
 - **For scripts:** the flag `--cursor-root` is gone. `collect --cursor-root` and `doctor --cursor-root` are now usage errors, like each unknown flag. Remove the flag from your scripts and schedules.
 - `collect` now counts the tokens of Grok Build, from the sessions that it saved on this computer. You need no setup and no other tool. `status` and `usage` show them by model, day, week and month.
