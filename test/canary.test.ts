@@ -41,8 +41,10 @@ import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import type { Zone } from "../src/periods.ts";
 import { storeAppServerReading } from "../src/quota.ts";
 import { shortIdOf } from "../src/sessions.ts";
-import { LEDGER_FILE, fileKeyOf } from "../src/store.ts";
+import { LEDGER_FILE, fileKeyOf, loadDayRows } from "../src/store.ts";
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE } from "../src/tasks.ts";
+import { JOURNAL_FILE } from "../src/commit.ts";
+import { changeDevinDb, makeDevinDb } from "./fixtures/devin-db.ts";
 import { writeFakeCodex } from "./fixtures/fake-codex.mjs";
 import { type Sandbox, assertGuarded, installSuiteGuard, makeSandbox, runGuardedBin } from "./helpers.ts";
 import { observeStarts, probeStarts } from "./spawn-probe.ts";
@@ -2268,4 +2270,146 @@ test("a Grok session is read with no change, no chat file opened and no text of 
   const kept = readdirSync(sb.dataDir).map((name) => readFileSync(join(sb.dataDir, name), "utf8"));
   assert.ok(kept.some((text) => text.includes('"grok|other"')), "the use is stored");
   for (const text of [...outputs, ...kept]) assert.equal(text.includes(CANARY), false);
+});
+
+// A message of Devin with the marker in each text field. A model name with the shape
+// of a name shows by design, so no model here has both that shape and the marker.
+function devinMessage(id: string, output: number, metadata: object = {}, metrics: object = {}, message: object = {}): string {
+  return JSON.stringify({
+    message_id: `${CANARY}-message`, role: "assistant", content: `${CANARY} reply text`,
+    thinking: { thinking: CANARY_TEXT, signature: CANARY },
+    tool_calls: [{ id: `${CANARY}-call`, name: CANARY, arguments: { path: `/work/${CANARY}/file`, command: CANARY_TEXT } }],
+    tool_call_id: `${CANARY}-call`,
+    [CANARY]: CANARY_TEXT,
+    metadata: {
+      request_id: `${CANARY}-${id}`, generation_model: "swe-test", created_at: `${FIXTURE_DATE}T09:00:00Z`,
+      title: CANARY_TEXT, cwd: `/work/${CANARY}`, session_id: `${CANARY}-session`, finish_reason: CANARY, [CANARY]: CANARY_TEXT,
+      metrics: {
+        input_tokens: 10, output_tokens: output, cache_read_tokens: 3, cache_creation_tokens: 2, [CANARY]: CANARY_TEXT,
+        ...metrics,
+      },
+      ...metadata,
+    },
+    ...message,
+  });
+}
+
+// Each gives no count: a long ID, a bad count, a bad check, a bad time, and two bad types.
+const DEVIN_REFUSED = [
+  devinMessage("long", 1, { request_id: CANARY.repeat(20) }),
+  devinMessage("count", 1, {}, { input_tokens: CANARY }),
+  devinMessage("check", 1, {}, { context_input_tokens: CANARY }),
+  devinMessage("time", 1, { created_at: CANARY }),
+  devinMessage("role", 1, {}, {}, { role: { [CANARY]: CANARY } }),
+  devinMessage("shape", 1, {}, {}, { metadata: CANARY }),
+];
+const DEVIN_OTHER_ROLES = [
+  JSON.stringify({ message_id: CANARY, role: "user", content: `${CANARY} question` }),
+  JSON.stringify({ role: "tool", content: CANARY_TEXT, tool_call_id: `${CANARY}-call` }),
+  JSON.stringify({ role: CANARY_TEXT, content: CANARY_TEXT }),
+];
+
+test("no text, ID, title, folder name or path of a Devin database or folder store is stored or printed", async (t) => {
+  const w = makeWorld(t);
+  const { sb } = w;
+  const dataHome = sb.path(`${CANARY}-data-home`);
+  const own = sb.path(`${CANARY}-own`);
+  const env = { ...sb.env, XDG_DATA_HOME: dataHome, DEVIN_SESSIONS_DIR: own, TZ: "UTC" };
+  const database = join(dataHome, "devin", "cli", "sessions.db");
+  makeDevinDb(database, [
+    devinMessage("db-plain", 5),
+    devinMessage("db-spaced", 7, { generation_model: CANARY_TEXT }),
+    devinMessage("db-path", 9, { generation_model: `/${CANARY}/model` }),
+    devinMessage("db-waiting", 1, {}, { input_tokens: undefined, output_tokens: undefined }),
+    ...DEVIN_REFUSED,
+    ...DEVIN_OTHER_ROLES,
+    `{"role":"assistant","content":"${CANARY}`,
+    JSON.stringify(CANARY),
+    Buffer.from(CANARY),
+  ]);
+  changeDevinDb(database, `UPDATE sessions SET model = '${CANARY}'; UPDATE message_nodes SET metadata = '${CANARY}'`);
+  utimesSync(database, (NOW - 2 * HOUR_MS) / 1000, (NOW - 2 * HOUR_MS) / 1000);
+  const node = (id: unknown, message: string, kind = "node"): string => JSON.stringify({
+    kind, at: CANARY, [CANARY]: CANARY_TEXT,
+    node: { id, parent_id: CANARY, metadata: { title: CANARY }, message: JSON.parse(message) as unknown },
+  });
+  const folder = join(own, "cli", "sessions", `${CANARY}-folder`);
+  plant(join(folder, "log.jsonl"), [
+    node(1, devinMessage("log-plain", 11)),
+    node(`${CANARY}-node`, devinMessage("log-mail", 13, { generation_model: `${CANARY}@example.test` })),
+    ...["tool_call_state", "live_row", "subagent_head", CANARY].map((kind) => node(2, devinMessage(kind, 1), kind)),
+    ...[...DEVIN_REFUSED, ...DEVIN_OTHER_ROLES].map((message, index) => node(3 + index, message)),
+    `{"kind":"node","node":"${CANARY}`,
+    JSON.stringify(CANARY),
+    "",
+  ].join("\n"), NOW - HOUR_MS);
+  plant(join(folder, "meta.json"), JSON.stringify({ title: CANARY }), NOW - HOUR_MS);
+  plant(join(folder, `${CANARY}.txt`), CANARY_TEXT, NOW - HOUR_MS);
+
+  const assertNoMarker = (run: Output, where: string): void => {
+    assert.doesNotMatch(run.stdout, /canary/i, `${where}: stdout`);
+    assert.doesNotMatch(run.stderr, /canary/i, `${where}: stderr`);
+    for (const file of filesUnder(sb.dataDir)) {
+      const name = relative(sb.dataDir, file);
+      assert.doesNotMatch(name, /canary/i, `${where}: file name`);
+      assert.doesNotMatch(readFileSync(file, "utf8"), /canary/i, `${where}: ${name}`);
+    }
+  };
+
+  // The commit stops after its journal is in place: no file takes its new name.
+  const fromDisk = fs.renameSync;
+  let journaled = false;
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (journaled) throw Object.assign(new Error("commit stopped"), { code: "EACCES" });
+    journaled = to === join(sb.dataDir, JOURNAL_FILE);
+    return fromDisk(from, to);
+  });
+  syncBuiltinESMExports();
+  let stopped: Output;
+  try {
+    stopped = await runHere(w, { name: "collect (stopped)", args: ["collect"], stdin: "" }, DEPS, env);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(stopped.code, 1);
+  assert.ok(existsSync(join(sb.dataDir, JOURNAL_FILE)), "the journal is in place");
+  const staged = filesUnder(sb.dataDir).filter((file) => file.endsWith(".tmp"));
+  assert.ok(staged.some((file) => readFileSync(file, "utf8").includes('"devin"')), "the journal holds the Devin use");
+  assertNoMarker(stopped, "collect (stopped)");
+
+  // Each command in a child process of its own, so that all of its error output is seen.
+  const run = (args: readonly string[]): Output => {
+    const done = runChild(args, env, "", [clockAt(NOW)]);
+    assertNoMarker(done, args[0] ?? "");
+    return done;
+  };
+  const outputs = new Map<string, Record<string, unknown>>();
+  for (const command of ["collect", "status", "usage", "doctor"]) {
+    const done = run([command]);
+    assert.deepEqual([done.code, done.stderr], [0, ""], command);
+    const data = asRow(jsonObject(done.stdout).data);
+    assert.ok(data !== null, command);
+    outputs.set(command, data);
+  }
+  // Only usage with a session has a text form. No ID of Devin names a session that it can show.
+  for (const id of [`${CANARY}-session`, `${CANARY}-folder`, `${CANARY}-db-plain`]) {
+    for (const format of ["text", "json"]) assert.notEqual(run(["usage", id, "--format", format]).code, 0, `${format} ${id}`);
+  }
+
+  // Both stores were read: a store that was not read would pass with no worth.
+  const days = loadDayRows(sb.dataDir, DEPS);
+  assert.ok(days.ok);
+  assert.deepEqual(days.value.get(FIXTURE_DATE)?.routes.get("devin"), [50, 10, 0, 15, 5 + 7 + 9 + 11 + 13]);
+  const rowsOf = (value: unknown) => (Array.isArray(value) ? value.map(asRow) : []);
+  const devinOf = (rows: unknown) => rowsOf(rows).find((row) => row?.id === "devin");
+  for (const command of ["status", "usage"]) {
+    const data = outputs.get(command);
+    const use = devinOf(asRow(asRow(data?.rolling)?.d1)?.providers);
+    assert.deepEqual([use?.out, use?.uncounted], [45, true], command);
+    // The broken line of the log has no time, so the sign has the time of its file.
+    assert.equal(devinOf(data?.limits)?.last_uncounted_at, NOW - HOUR_MS, command);
+  }
+  assert.deepEqual(outputs.get("doctor")?.devin,
+    { reason: null, stores: [{ kind: "database", state: "ok" }, { kind: "sessions", state: "ok" }] });
 });
