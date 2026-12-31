@@ -16,10 +16,10 @@ installSuiteGuard();
 const registry = core.PROVIDERS_REGISTRY;
 
 test("registry role lists keep the route, subscription, scan and view order", () => {
-  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi", "devin"]);
+  assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi", "devin", "grok"]);
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
-  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin"]);
-  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi"]);
+  assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin", "grok"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi", "grok"]);
   assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "grok", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
@@ -39,7 +39,7 @@ test("estimate input accepts every registry ID and rejects an inherited key", ()
 
 test("day read lists keep transcript and proxy routes before optional scans", () => {
   assert.deepEqual(TRANSCRIPT_READ_ROUTES, ["claude", "codex", "proxy"]);
-  assert.deepEqual(READ_ROUTES, ["claude", "codex", "proxy", "kimi"]);
+  assert.deepEqual(READ_ROUTES, ["claude", "codex", "proxy", "kimi", "grok"]);
 });
 
 test("the subscription check accepts only transcript roles", () => {
@@ -62,13 +62,13 @@ test("sample order keeps the latest Claude sample and the highest Codex sample",
 });
 
 test("status route policies keep the Claude proxy root and the legacy snapshot rows", () => {
-  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: null, kimi: "kimi", devin: null });
-  assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra", devin: "none" });
+  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: null, kimi: "kimi", devin: null, grok: "grok" });
+  assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra", devin: "none", grok: "none" });
 });
 
 test("no build reads Cursor or Devin use, so their rows show only stored use", () => {
   assert.deepEqual([...core.storedOnlyIds], ["cursor", "devin"]);
-  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi", "grok"]);
 });
 
 test("the limit registry keeps the provider and switch order", () => {
@@ -157,7 +157,7 @@ test("Grok sits after Devin and before Together, with a limit entry and no estim
   assert.deepEqual(ids.slice(ids.indexOf("devin"), ids.indexOf("together") + 1), ["devin", "grok", "together"]);
   assert.deepEqual(registry.grok, {
     label: "Grok",
-    roles: { route: false, transcript: false, view: true, scan: false },
+    roles: { route: true, transcript: false, view: true, scan: true },
     limits: {
       source: "provider", switchKey: "grok_limits", intervalMs: 3_600_000, staleAfterMs: 7_200_000,
       pools: [{ id: "main", windows: [

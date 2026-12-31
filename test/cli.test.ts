@@ -1971,7 +1971,7 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", kimi: "missing" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", kimi: "missing", grok: "missing" });
 });
 
 test("--cursor-root is a usage error now, as each unknown flag", async (t) => {
@@ -3663,7 +3663,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", kimi: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", kimi: "missing", grok: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");

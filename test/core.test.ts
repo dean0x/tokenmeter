@@ -170,7 +170,7 @@ test("sanitizeModel keeps good names and maps the rest to other", () => {
 });
 
 test("route registry lists subscriptions separately from known routes", () => {
-  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor", "kimi", "devin"]);
+  assert.deepEqual(ROUTES, ["claude", "codex", "proxy", "cursor", "kimi", "devin", "grok"]);
   assert.deepEqual(SUBSCRIPTIONS, ["claude", "codex"]);
 });
 

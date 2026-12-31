@@ -533,13 +533,16 @@ interface GrokSink {
   readonly swap: (held: DedupeEntry, next: DedupeEntry) => Result<null, StoreError>;
 }
 
-export type GrokOutcome = Applied | "day_full";
+// "other_form" is a later state of a turn that was counted in the other form: it
+// is not counted.
+export type GrokOutcome = Applied | "day_full" | "other_form";
 
 // One turn of the session folder `session`: one row for each of its models. A
 // row is the turn it was before when its file named it so, else when its end and
 // model are those of a counted row. The larger count then replaces the smaller
 // one, at the time of the first. A turn that one copy splits by model and another
-// does not counts in the form that was read first.
+// does not counts in the form that was read first, and the other copy then leads
+// there with its later states too.
 function mergeGrokTurn(
   index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
 ): Result<GrokOutcome[], StoreError> {
@@ -547,7 +550,13 @@ function mergeGrokTurn(
   const other = turn.split ? "whole" : "split";
   const at = String(turn.at);
   const formNames = (of: string): string[] => [grokName("form-end", of, at), grokName("form-turn", of, session, turn.ref)];
-  if (formNames(other).some((name) => index.find(name) !== undefined)) return ok(turn.uses.map(() => "repeat"));
+  const otherNames = formNames(other);
+  const [byEnd, byTurn] = otherNames.map((name) => index.find(name));
+  const counted = byEnd ?? byTurn;
+  if (counted !== undefined) {
+    if (index.hasRoom(counted.day, otherNames.length)) for (const name of otherNames) index.name(name, counted);
+    return ok(turn.uses.map(() => byEnd === undefined ? "other_form" : "repeat"));
+  }
   const outcomes: GrokOutcome[] = [];
   for (const { model, tokens } of turn.uses) {
     const incoming = grokEntry(turn.at, model, tokens);
@@ -1227,7 +1236,7 @@ export class Store {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
     let rows = this.#keyless + this.#oldLocalCount;
-    const fold = (route: (typeof READ_ROUTES)[number] | typeof GROK, entry: DedupeEntry): void => {
+    const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
       const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
       this.#days.add(date, route, entry[MODEL_INDEX], columnsOf(entry), 1);
       rows += 1;
@@ -1547,7 +1556,7 @@ export class Store {
 
   // Adds (+1) or removes (-1) the five buckets of an entry. A bucket that would
   // go below 0 stops at 0 and is counted: it means the files disagree.
-  #addTokens(provider: (typeof READ_ROUTES)[number] | typeof GROK, entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
+  #addTokens(provider: (typeof READ_ROUTES)[number], entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const key = bucketKey(entry[SLOT_INDEX], provider, entry[MODEL_INDEX], entry[FOLDER_INDEX]);
@@ -1577,7 +1586,7 @@ export class Store {
     return ok(null);
   }
 
-  #swapTokens(provider: (typeof READ_ROUTES)[number] | typeof GROK, from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
+  #swapTokens(provider: (typeof READ_ROUTES)[number], from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
     const removed = this.#addTokens(provider, from, -1);
     return removed.ok ? this.#addTokens(provider, to, 1) : removed;
   }

@@ -329,7 +329,7 @@ export const PROVIDERS_REGISTRY = {
   },
   grok: {
     label: "Grok",
-    roles: { route: false, transcript: false, view: true, scan: false },
+    roles: { route: true, transcript: false, view: true, scan: true },
     limits: {
       source: "provider", switchKey: "grok_limits", intervalMs: GROK_INTERVAL_MS, staleAfterMs: 2 * GROK_INTERVAL_MS,
       pools: [{ id: "main", windows: [WEEK_WINDOW, MONTH_WINDOW] }],
@@ -416,6 +416,7 @@ export const routeRoot = {
   cursor: null,
   kimi: "kimi",
   devin: null,
+  grok: "grok",
 } as const satisfies Readonly<Record<StatusRouteId, ScanId | null>>;
 // Released builds refuse a snapshot whose route lists hold an ID that they do not know.
 // A route with "none" is in no list of the snapshot.
@@ -424,6 +425,7 @@ export const snapshotRoute = {
   cursor: "legacy",
   kimi: "extra",
   devin: "none",
+  grok: "none",
 } as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
 
 // No build reads the use of these now. A row of one of them shows only stored use.

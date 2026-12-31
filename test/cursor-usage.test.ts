@@ -67,7 +67,7 @@ test("a collect reads no Subswitch folder, and a second read of an old log adds 
     const counters = at((await w.collect()).data, "counters");
     assert.equal(counters["counted"], 0, `pass ${pass}`);
     if (pass === 1) assert.deepEqual(counters["skipped"], { cursor_route: 1, devin_route: 1 });
-    assert.deepEqual(counters["roots"], { claude: "scanned", codex: "scanned", kimi: "missing" });
+    assert.deepEqual(counters["roots"], { claude: "scanned", codex: "scanned", kimi: "missing", grok: "missing" });
   }
 
   for (const [name, text] of Object.entries(before)) assert.ok(w.text(name) === text, name);

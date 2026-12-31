@@ -452,13 +452,13 @@ test("TP-5, TP-47: on an existing days file, only a pending route gets a backfil
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.days[date].routes, { claude: cols, codex: cols, proxy: cols });
   assert.deepEqual(saved.days[next].routes, { proxy: cols });
-  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
+  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null }, kimi: { cutThrough: null }, grok: { cutThrough: null } });
 });
 
 test("no pass backfills Cursor or Devin", (t) => {
   const w = makeWorld(t);
   const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
-  assert.deepEqual(store.pendingBackfillRoutes, ["claude", "codex", "proxy", "kimi"]);
+  assert.deepEqual(store.pendingBackfillRoutes, ["claude", "codex", "proxy", "kimi", "grok"]);
 });
 
 test("TP-5: when days.json is absent, open rebuilds the proxy day totals from buckets", (t) => {
@@ -524,7 +524,10 @@ test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new su
     routes: { claude: row.claude, codex: row.codex, proxy: [100, 0, 0, 30, 3] },
     models: { "proxy|k3.1-pro": [100, 0, 0, 30, 3] },
   } });
-  assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
+  assert.deepEqual(saved.marks, {
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null },
+    grok: { cutThrough: null },
+  });
 });
 
 test("a folder with no source file gets an empty days file and the backfill is marked done", (t) => {
@@ -532,7 +535,11 @@ test("a folder with no source file gets an empty days file and the backfill is m
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 0, rows: 0, cut: false });
   const body = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8")) as unknown;
-  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } }, days: {} });
+  const marks = {
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null },
+    grok: { cutThrough: null },
+  };
+  assert.deepEqual(body, { version: 2, marks, days: {} });
   assert.equal(passOk(w).backfill.ran, false);
 });
 
@@ -586,6 +593,7 @@ test("TP-6: a timed backfill marks the pending proxy route and does not run twic
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.marks, {
     claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" }, kimi: { cutThrough: "2026-10-24" },
+    grok: { cutThrough: "2026-10-24" },
   });
   put(claudeFile(w, "new"), claudeLine({ id: "new", at: "2026-11-03T08:00:00Z", output: 6 }));
   const next = passOk(w);

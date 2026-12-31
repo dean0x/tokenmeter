@@ -1,13 +1,18 @@
 import "./isolate.ts";
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import fs, {
+  chmodSync, linkSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { type CollectInput, DEFAULT_BUDGET, GROK_USAGE_CAP_BYTES, collect } from "../src/collect.ts";
 import { type Result, SLOT_MS, type TokenRecord } from "../src/core.ts";
+import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import { zoneNamed } from "../src/periods.ts";
 import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
-import { Store, loadBucketMonth, parseBucketKey } from "../src/store.ts";
+import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -83,7 +88,7 @@ test("a turn with no modelUsage counts under its primary model, else under other
 
 test("a model name with a path or an email address, and __proto__, count as other", () => {
   const modelUsage = JSON.parse('{"__proto__":{"inputTokens":1,"outputTokens":1},"a@b.example":{"inputTokens":2,"outputTokens":1},'
-    + '"/home/x/model":{"inputTokens":3,"outputTokens":1},"constructor":{"inputTokens":4,"outputTokens":1}}') as Fields;
+    + '"/data/x/model":{"inputTokens":3,"outputTokens":1},"constructor":{"inputTokens":4,"outputTokens":1}}') as Fields;
 
   const usage = parsed(body([{ turnNumber: 1, endedAt: ENDED, ...counts(10, 4), modelUsage }]));
 
@@ -226,6 +231,29 @@ test("a turn split by model in one copy and whole in the other counts once", (t)
   assert.deepEqual(stored(w.dataDir), ["2026-11-20T10:00 grok grok-a:10/1", "2026-11-20T10:00 grok grok-b:5/1"]);
 });
 
+for (const split of [true, false]) {
+  test(`a later state of the copy that was skipped adds nothing and is reported (${split ? "split" : "whole"} skipped)`, (t) => {
+    const w = world(t);
+    const uses = (input: number) => ({ "grok-a": [input, 1], "grok-b": [5, 1] }) as const;
+    const counted = (at: string, input: number) => split
+      ? storeTurn(at, { "grok-a": [input + 5, 2] }, "id:t1", false) : storeTurn(at, uses(input));
+    const skipped = (at: string, input: number) => split
+      ? storeTurn(at, uses(input)) : storeTurn(at, { "grok-a": [input + 5, 2] }, "id:t1", false);
+    const store = w.open();
+    apply(store, "session-a", counted("2026-11-20T10:00:00Z", 10));
+    const rows = skipped("2026-11-20T10:00:00Z", 10).uses.length;
+    assert.deepEqual(apply(store, "session-a", skipped("2026-11-20T10:00:00Z", 10)), Array(rows).fill("repeat"));
+    must(store.flush());
+
+    const again = w.open();
+    const later = apply(again, "session-a", skipped("2026-11-20T11:00:00Z", 30));
+    must(again.flush());
+
+    assert.deepEqual(later, Array(rows).fill("other_form"));
+    assert.equal(stored(w.dataDir).length, split ? 1 : 2);
+  });
+}
+
 test("a model name such as constructor is a name like any other", (t) => {
   const w = world(t);
   const store = w.open();
@@ -245,4 +273,459 @@ test("a day file with an alias that leads nowhere is damaged", (t) => {
   const applied = w.open().applyGrok("session-a", storeTurn("2026-11-20T10:00:00Z", { "grok-a": [1, 1] }));
 
   assert.deepEqual(applied, { ok: false, error: { code: "store_corrupt", file: "grok-dedupe-2026-11-20.json" } });
+});
+
+// ---------------------------------------------------------------------------
+// Collect
+// ---------------------------------------------------------------------------
+
+const DEPS: FsDeps = { ...defaultDeps(), nowMs: () => NOW };
+const OLD = horizonStartMs(NOW) - 30 * DAY_MS;
+
+// A made-up turn of one or more models, as { model: [input, output] }.
+function turn(number: number, endedAt: string, uses: Readonly<Record<string, readonly [number, number]>>): Fields {
+  const rows = Object.entries(uses).map(([model, [input, output]]) => [model, counts(input, output)] as const);
+  const sum = (index: 0 | 1): number => Object.values(uses).reduce((total, use) => total + use[index], 0);
+  return { turnNumber: number, endedAt, ...counts(sum(0), sum(1)), modelUsage: Object.fromEntries(rows) };
+}
+
+const stamp = (ms: number): string => new Date(ms).toISOString();
+const DAY_ONE = "2026-11-20T10:00:00.000Z";
+const A = "grok-a";
+const B = "grok-b";
+
+function put(path: string, text: string, atMs: number): void {
+  writeFileSync(path, text, { mode: 0o644 });
+  utimesSync(path, atMs / 1000, atMs / 1000);
+}
+
+interface SessionSpec {
+  readonly turns?: readonly Fields[] | null;
+  // The text of summary.json, its fields, or none.
+  readonly summary?: Fields | string | null;
+  // The session of the background service, under agent-host.
+  readonly host?: boolean;
+  readonly group?: string;
+  readonly atMs?: number;
+}
+
+function grokRun(t: TestContext) {
+  const sandbox = makeSandbox(t);
+  mkdirSync(sandbox.dataDir, { mode: 0o700 });
+  const home = sandbox.path("home", ".grok");
+  const clock = { at: NOW - 60_000 };
+  const folder = (id: string, spec: SessionSpec = {}): string => spec.host
+    ? join(home, "agent-host", "sessions", id)
+    : join(home, "sessions", spec.group ?? "group", id);
+  // Writes a session folder. A rewrite replaces each file, as Grok does.
+  const session = (id: string, spec: SessionSpec = {}): string => {
+    const path = folder(id, spec);
+    mkdirSync(path, { recursive: true, mode: 0o755 });
+    const atMs = spec.atMs ?? (clock.at += 1000);
+    const { turns = [], summary = spec.host ? null : {} } = spec;
+    if (turns !== null) {
+      put(join(path, "usage.tmp"), body(turns, { sessionId: id }), atMs);
+      renameSync(join(path, "usage.tmp"), join(path, "usage.json"));
+    }
+    if (summary !== null) put(join(path, "summary.json"), typeof summary === "string" ? summary : JSON.stringify(summary), atMs);
+    utimesSync(path, atMs / 1000, atMs / 1000);
+    return path;
+  };
+  const input = (patch: Partial<CollectInput> = {}): CollectInput => ({
+    dataDir: sandbox.dataDir, roots: { claude: null, codex: null, grok: home }, budget: DEFAULT_BUDGET, zone: ZONE, ...patch,
+  });
+  const run = (patch: Partial<CollectInput> = {}) => must(collect(input(patch), DEPS));
+  // Every stored row of the route, as "day model input/output".
+  const days = (): string[] => {
+    const rows = must(loadDayRows(sandbox.dataDir, DEPS));
+    return rows.dates().flatMap((date) => [...rows.get(date)?.models ?? []]
+      .map(([key, columns]) => `${date.slice(5)} ${key} ${columns[0]}/${columns[4]}`)).sort();
+  };
+  const uncountedAt = (): number | null => must(loadDayRows(sandbox.dataDir, DEPS)).timesOf("grok", NOW).uncountedAt;
+  return { ...sandbox, home, folder, session, input, run, days, uncountedAt };
+}
+
+test("each turn counts once by model and day, and a second read and a forked copy add nothing", (t) => {
+  const w = grokRun(t);
+  const turns = [turn(1, DAY_ONE, { [A]: [100, 10], [B]: [50, 5] }), turn(2, "2026-11-21T10:00:00.000Z", { [A]: [200, 20] })];
+  w.session("one", { turns });
+
+  const first = w.run();
+  const second = w.run();
+  w.session("fork", { turns, summary: { session_kind: "fork" } });
+  const third = w.run();
+
+  assert.deepEqual([first.rows.counted, second.filesRead, third.rows.counted, third.rows.repeats], [3, 0, 0, 3]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10", "11-20 grok|grok-b 50/5", "11-21 grok|grok-a 200/20"]);
+  assert.equal(w.uncountedAt(), null);
+  assert.equal(first.roots.grok, "scanned");
+});
+
+test("one session in both places adds nothing", (t) => {
+  const w = grokRun(t);
+  const turns = [turn(1, DAY_ONE, { [A]: [100, 10] })];
+  w.session("one", { turns });
+  w.session("one", { turns, host: true });
+
+  const report = w.run();
+
+  assert.deepEqual([report.filesRead, report.rows.counted, report.rows.repeats], [2, 1, 1]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+  assert.equal(w.uncountedAt(), null);
+});
+
+for (const two of [false, true]) {
+  const uses = (input: number): Record<string, readonly [number, number]> =>
+    two ? { [A]: [input, input / 10], [B]: [input * 2, input / 5] } : { [A]: [input, input / 10] };
+  const expected = (input: number, day = "11-20"): string[] => Object.entries(uses(input))
+    .map(([model, [put, out]]) => `${day} grok|${model} ${put}/${out}`);
+  const states = [
+    turn(1, DAY_ONE, uses(100)),
+    turn(1, "2026-11-20T10:05:00.000Z", uses(200)),
+    turn(1, "2026-11-20T10:09:00.000Z", uses(300)),
+  ] as const;
+  const models = two ? "two models" : "one model";
+
+  test(`a turn that grows twice counts once, with its last count, at its first time (${models})`, (t) => {
+    const w = grokRun(t);
+    for (const state of states) {
+      w.session("one", { turns: [state] });
+      w.run();
+    }
+    w.run();
+
+    assert.deepEqual(w.days(), expected(300));
+    assert.deepEqual(storedSlots(w.dataDir), Object.keys(uses(1)).map((model) => `${DAY_ONE.slice(0, 16)} ${model}`));
+  });
+
+  for (const early of [true, false]) {
+    test(`a fork made between two growths adds nothing when it is read ${early ? "before" : "after"} the last one (${models})`, (t) => {
+      const w = grokRun(t);
+      for (const [index, state] of states.entries()) {
+        if (index === 2 && early) {
+          w.session("fork", { turns: [states[1]] });
+          w.run();
+        }
+        w.session("one", { turns: [state] });
+        w.run();
+      }
+      if (!early) {
+        w.session("fork", { turns: [states[1]] });
+        w.run();
+      }
+
+      assert.deepEqual(w.days(), expected(300));
+    });
+  }
+}
+
+// The start of each bucket row, with its model.
+function storedSlots(dataDir: string): string[] {
+  return [...must(loadBucketMonth(dataDir, "2026-11")).keys()].map((key) => {
+    const parts = parseBucketKey(key);
+    assert.ok(parts);
+    return `${new Date(parts.slot * SLOT_MS).toISOString().slice(0, 16)} ${parts.model}`;
+  }).sort();
+}
+
+test("a grown turn, later turns, and forks from before and after the growth count once", (t) => {
+  const w = grokRun(t);
+  const before = turn(1, DAY_ONE, { [A]: [100, 10] });
+  const after = turn(1, "2026-11-20T10:05:00.000Z", { [A]: [300, 30], [B]: [20, 2] });
+  const next = turn(2, "2026-11-20T11:00:00.000Z", { [A]: [40, 4] });
+  w.session("one", { turns: [before] });
+  w.run();
+  w.session("fork-before", { turns: [before] });
+  w.run();
+  w.session("one", { turns: [after] });
+  w.run();
+  w.session("one", { turns: [after, next] });
+  w.session("fork-after", { turns: [after] });
+  w.run();
+  w.session("fork-before", { turns: [before, turn(2, "2026-11-20T12:00:00.000Z", { [A]: [7, 1] })] });
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 347/35", "11-20 grok|grok-b 20/2"]);
+});
+
+test("one session in both places with growth counts once", (t) => {
+  const w = grokRun(t);
+  const before = turn(1, DAY_ONE, { [A]: [100, 10] });
+  const after = turn(1, "2026-11-20T10:05:00.000Z", { [A]: [300, 30] });
+  w.session("one", { turns: [before] });
+  w.run();
+  w.session("one", { turns: [before], host: true });
+  w.run();
+  w.session("one", { turns: [after] });
+  w.run();
+  w.session("one", { turns: [after], host: true });
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+});
+
+test("a turn that grows past midnight stays on its first day", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, "2026-11-20T23:59:00.000Z", { [A]: [100, 10] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, "2026-11-21T00:04:00.000Z", { [A]: [300, 30] })] });
+  w.run();
+  w.session("fork", { turns: [turn(1, "2026-11-21T00:04:00.000Z", { [A]: [300, 30] })] });
+  const report = w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+  assert.equal(report.bucketUnderflow, 0);
+});
+
+test("turns with the same number in two sessions are two turns", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  w.session("two", { turns: [turn(1, "2026-11-20T11:00:00.000Z", { [A]: [200, 20] })] });
+
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+});
+
+test("a subagent session is skipped with no sign, and its copy under agent-host too", (t) => {
+  const w = grokRun(t);
+  w.session("main", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  const child = [turn(1, "2026-11-20T11:00:00.000Z", { [A]: [40, 4] })];
+  w.session("child", { turns: child, summary: { session_kind: "subagent" } });
+  w.session("child", { turns: child, host: true });
+
+  const report = w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+  assert.equal(report.rows.skipped["grok_subagent"], 2);
+  assert.equal(w.uncountedAt(), null);
+});
+
+test("a session with no known subagent mark counts and sets the sign at its time", (t) => {
+  const marks: readonly SessionSpec[] = [{ summary: null }, { summary: "{" }, { host: true }, { host: true, summary: {} }];
+  for (const spec of marks) {
+    const w = grokRun(t);
+    w.session("one", { ...spec, turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"], JSON.stringify(spec));
+    assert.equal(report.rows.skipped["grok_no_mark"], 1, JSON.stringify(spec));
+    assert.equal(w.uncountedAt(), Date.parse(DAY_ONE), JSON.stringify(spec));
+  }
+});
+
+test("a mark that comes later stops the next counts, and the counted use stays", (t) => {
+  const w = grokRun(t);
+  const first = turn(1, DAY_ONE, { [A]: [100, 10] });
+  w.session("one", { turns: [first], summary: null });
+  w.run();
+  w.session("one", { turns: [first, turn(2, "2026-11-20T11:00:00.000Z", { [A]: [40, 4] })], summary: { session_kind: "subagent" } });
+
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+});
+
+test("each refused or incomplete use sets the sign at the time of the session", (t) => {
+  const good = turn(1, DAY_ONE, { [A]: [100, 10] });
+  const at = Date.parse(DAY_ONE);
+  const fileAt = NOW - 5 * DAY_MS;
+  const cases: readonly (readonly [string, (w: ReturnType<typeof grokRun>) => void, number, string?])[] = [
+    ["incomplete", (w) => w.session("one", { turns: [{ ...good, usageIsIncomplete: true }] }), at, "grok_incomplete"],
+    ["refused turn", (w) => w.session("one", { turns: [good, { ...good, turnNumber: 2, inputTokens: -1 }] }), at, "bad_token"],
+    ["not JSON", (w) => {
+      const path = w.session("one", { atMs: fileAt });
+      put(join(path, "usage.json"), "{", fileAt);
+    }, fileAt, "grok_bad_file"],
+    ["empty file", (w) => {
+      const path = w.session("one", { atMs: fileAt });
+      put(join(path, "usage.json"), "", fileAt);
+    }, fileAt],
+    ["unreadable file", (w) => {
+      const path = w.session("one", { turns: [good], atMs: fileAt });
+      chmodSync(join(path, "usage.json"), 0o000);
+    }, fileAt],
+    ["too large", (w) => {
+      const path = w.session("one", { atMs: fileAt });
+      put(join(path, "usage.json"), " ".repeat(GROK_USAGE_CAP_BYTES + 1), fileAt);
+    }, fileAt],
+    ["group-writable file", (w) => {
+      const path = w.session("one", { turns: [good], atMs: fileAt });
+      chmodSync(join(path, "usage.json"), 0o664);
+    }, fileAt],
+    ["a second hard link", (w) => {
+      const path = w.session("one", { turns: [good], atMs: fileAt });
+      linkSync(join(path, "usage.json"), w.path("other-name"));
+    }, fileAt],
+    ["group-writable folder", (w) => {
+      const path = w.session("one", { turns: [good], atMs: fileAt });
+      chmodSync(path, 0o775);
+    }, fileAt],
+  ];
+  for (const [name, arrange, signAt, code] of cases) {
+    const w = grokRun(t);
+    arrange(w);
+
+    const report = w.run();
+
+    assert.equal(w.uncountedAt(), signAt, name);
+    if (code !== undefined) assert.equal(report.rows.skipped[code], 1, name);
+  }
+});
+
+test("a linked session folder or usage file is not read and sets the sign", (t) => {
+  for (const kind of ["folder", "file"] as const) {
+    const w = grokRun(t);
+    const outside = w.path("outside");
+    mkdirSync(outside, { mode: 0o700 });
+    put(join(outside, "usage.json"), body([turn(1, DAY_ONE, { [A]: [100, 10] })]), NOW - 1000);
+    const session = w.session("one", { turns: kind === "file" ? null : [] });
+    if (kind === "file") symlinkSync(join(outside, "usage.json"), join(session, "usage.json"));
+    else symlinkSync(outside, w.folder("linked"));
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), [], kind);
+    assert.equal(report.skippedLinks >= 1, true, kind);
+    assert.notEqual(w.uncountedAt(), null, kind);
+  }
+});
+
+test("a session with no usage.json sets the sign at its folder time when it is a day old", (t) => {
+  const old = NOW - 2 * DAY_MS;
+  const young = NOW - DAY_MS + 60_000;
+  const cases: readonly (readonly [string, SessionSpec, number | null])[] = [
+    ["old", { turns: null, atMs: old }, old],
+    ["young", { turns: null, atMs: young }, null],
+    ["older than the dedupe horizon", { turns: null, atMs: OLD }, OLD],
+    ["subagent", { turns: null, atMs: old, summary: { session_kind: "subagent" } }, null],
+    ["not a session", { turns: null, atMs: old, summary: null }, null],
+    ["empty agent-host folder", { turns: null, atMs: old, host: true }, null],
+  ];
+  for (const [name, spec, signAt] of cases) {
+    const w = grokRun(t);
+    w.session("one", spec);
+
+    w.run();
+    w.run();
+
+    assert.equal(w.uncountedAt(), signAt, name);
+  }
+});
+
+test("an agent-host session folder with other files and no usage.json sets the sign", (t) => {
+  const w = grokRun(t);
+  const path = w.session("one", { turns: null, host: true });
+  put(join(path, "meta.json"), "{}", NOW - 3 * DAY_MS);
+  utimesSync(path, (NOW - 2 * DAY_MS) / 1000, (NOW - 2 * DAY_MS) / 1000);
+
+  w.run();
+
+  assert.equal(w.uncountedAt(), NOW - 2 * DAY_MS);
+});
+
+test("a file in the group folder is no session", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  put(join(w.home, "sessions", "group", "prompts.jsonl"), "{}", OLD);
+
+  const report = w.run();
+
+  assert.equal(report.unreadable, 0);
+  assert.equal(w.uncountedAt(), null);
+});
+
+test("a missing Grok home gives no use and no sign, and an unsafe one gives a sign", (t) => {
+  const w = grokRun(t);
+  const missing = w.run();
+  assert.equal(missing.roots.grok, "missing");
+  assert.equal(w.uncountedAt(), null);
+
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  chmodSync(w.home, 0o777);
+  const unsafe = w.run();
+
+  assert.equal(unsafe.roots.grok, "unsafe");
+  assert.deepEqual(w.days(), []);
+  assert.notEqual(w.uncountedAt(), null);
+});
+
+test("turns before the dedupe horizon go to day totals once, and a later read adds nothing", (t) => {
+  const w = grokRun(t);
+  const turns = [turn(1, stamp(OLD), { [A]: [100, 10] }), turn(2, DAY_ONE, { [A]: [40, 4] })];
+  w.session("one", { turns });
+  w.session("fork", { turns, atMs: OLD });
+
+  const first = w.run();
+  w.session("one", { turns });
+  const second = w.run();
+
+  const oldDay = stamp(OLD).slice(5, 10);
+  assert.deepEqual(w.days(), [`${oldDay} grok|grok-a 100/10`, "11-20 grok|grok-a 40/4"]);
+  assert.equal(first.backfill.cut, false);
+  assert.equal(second.rows.beforeHorizon, 1);
+  assert.equal(w.uncountedAt(), null);
+});
+
+test("a cap on the files of one pass lets the next pass read the rest, newest first", (t) => {
+  const w = grokRun(t);
+  w.session("older", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], atMs: NOW - 2 * DAY_MS });
+  w.session("newer", { turns: [turn(1, "2026-11-21T10:00:00.000Z", { [A]: [40, 4] })], atMs: NOW - 1000 });
+  w.run({ roots: { claude: null, codex: null, grok: null } });
+
+  const first = w.run({ budget: { bytes: 1, ms: 20_000 } });
+  const afterFirst = w.days();
+  const second = w.run({ budget: { bytes: 1, ms: 20_000 } });
+
+  assert.deepEqual(afterFirst, ["11-21 grok|grok-a 40/4"]);
+  assert.deepEqual([first.filesRead, second.filesRead, second.backlogBytes], [1, 1, 0]);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10", "11-21 grok|grok-a 40/4"]);
+});
+
+test("a folder over the entry cap sets the sign", (t) => {
+  const w = grokRun(t);
+  for (const id of ["a", "b", "c"]) w.session(id, { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+
+  const report = w.run({ maxEntriesPerFolder: 2 });
+
+  assert.equal(report.cappedFolders >= 1, true);
+  assert.notEqual(w.uncountedAt(), null);
+});
+
+test("a first read that a limit cuts is final, with cutThrough and the sign", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, stamp(OLD), { [A]: [100, 10] })], atMs: OLD });
+  w.session("two", { turns: [turn(1, stamp(OLD + 1000), { [A]: [100, 10] })], atMs: OLD + 1000 });
+
+  const report = w.run({ maxBackfillKeys: 1 });
+
+  assert.equal(report.backfill.cut, true);
+  assert.equal(must(loadDayRows(w.dataDir, DEPS)).cutThrough, stamp(horizonStartMs(NOW)).slice(0, 10));
+  assert.equal(w.uncountedAt(), horizonStartMs(NOW) - 1);
+});
+
+test("a stop in the middle of a commit leaves one count after the next pass", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  w.run();
+  w.session("one", { turns: [turn(1, "2026-11-20T10:05:00.000Z", { [A]: [300, 30] })] });
+  const fromDisk = fs.renameSync;
+  const target = join(w.dataDir, bucketsFileName("2026-11"));
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === target) throw Object.assign(new Error("commit stopped"), { code: "EACCES" });
+    return fromDisk(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(collect(w.input(), DEPS).ok, false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  w.run();
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
 });

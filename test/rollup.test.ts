@@ -647,7 +647,7 @@ test("the snapshot and usage keep all estimates and guides at the combined row l
 
 test("usage fits models from a snapshot that fits on disk but not in the reply", async (t) => {
   const { dataDir, io, output, snapshot } = await usageWorld(t);
-  const fields = fullEstimateFields(123_456_789);
+  const fields = fullEstimateFields(1_234_567);
   must(writeSnapshot(dataDir, { ...snapshot, data: { ...snapshot.data, ...fields } }, io.deps));
   const saved = must(readSnapshot(dataDir, io.deps));
   assert.equal(saved?.data?.models.length, SNAPSHOT_MAX_MODELS);

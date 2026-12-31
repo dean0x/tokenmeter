@@ -1,8 +1,8 @@
 {
-  "collect": "55a4b69a8000d4dd6369ce51bc5a7314375f2e6fcb59ebc44c99b9c3fde745ec",
+  "collect": "2aacad114f9eb10631d66ab2f4cb4b2eeb863efe21f9015c68a86c710cfa504a",
   "status": "1382c9d6dab6d9e602f9af03fd23e5b1e6a98567ab11050599167477c08436d0",
   "usage": "1382c9d6dab6d9e602f9af03fd23e5b1e6a98567ab11050599167477c08436d0",
-  "doctor": "1f901b41e8239ec6672cf8facf8c25ad3bce85e20328157a4bf837fc5ce16929",
+  "doctor": "dfeee22aa2cfcee7b8bf43cc29c5d9d408aaa7ae8fed26d7e6e5d19e10ba4d8d",
   "sessions": "ba6a506b214def90f48076cf2857dfa732206c5ef878e7dc39cb78556c751bc2",
   "sessions-table": "b8ae97cb7c6cd83c48088bbb126f45c625d42c5bfd95e641bd0b3ae0e707fbc4",
   "tasks": "30736e95e7623787d78794eb80e1fbaf550bea4c864a7036d553dd37bf7a76b7",
@@ -12,7 +12,7 @@
   "file:buckets-2026-11.json": "8be270310106bc967f65bb8f92bcc80cfcd7cc9894bf6c931c7fc2ad47cb3de3",
   "file:codex-dedupe-2026-11-03.json": "d81cb97a66fc9bfcdf65f1272a49bdd428a21ac7de4663c16f69d7cfd23518ed",
   "file:config.json": "898d0c74b2d2174dd7ec36fc15bca314acd4efed3e2b968b5e85fcc0da21e077",
-  "file:days.json": "e84ebeff41cbdff111895f4ce7f229aacb4e7bb398ced64577c938214c2c9251",
+  "file:days.json": "6bde56ebbeaf51efd8cf7f7366afa1a713d90ee3e99da9253e9838761dfa97fe",
   "file:dedupe-2026-11-03.json": "ecda8ee53cf0f42f958e904762e5f83de68f0d060825b0b26d14daff88e535da",
   "file:kimi-dedupe-2026-11-03.json": "c723d2b4f6656e6ce6a837ffee43295dddb67126eb91ed116b78c12ef7c49ad0",
   "file:ledger.json": "5ccc562a9f416e48cc7c9dec06257843bcac6b33e9140b91b8cd8d3558e50a24",
@@ -23,6 +23,6 @@
   "file:quota-2026-11.jsonl": "ac5daa675181fecfed1554f152c933df6267359b98d57bb0ec0cb1ac36228ad7",
   "file:quota-latest.json": "83c4c521cf94b89a0a5e9f0c0ad7ba94d4d71c3075a96314c4259ea65badc5af",
   "file:refresh-state.json": "8877898411c50b8db2ec5c0e03eed180ae7219553a28c81cf1e5b179305622a2",
-  "file:status.json": "3972763508fc8aecf56dac70d73cb66cba5987f1614cb6cb9e49fea39f986a6d",
+  "file:status.json": "b3743a6f8be8782efa3c05a2faf45818c9699edd886390201361bc01cba4a42c",
   "file:store.json": "732322c128ed67841ef5aa42c7cd04ffcd74a61b2d17d710cd502b713d62930d"
 }

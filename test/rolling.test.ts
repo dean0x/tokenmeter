@@ -97,7 +97,7 @@ test("the provider classifier uses proxy name rules in order and keeps other rou
   assert.deepEqual(cases.map(([route, model]) => providerOf(route, model)), cases.map(([, , id]) => id));
   assert.deepEqual(PROVIDER_IDS.filter((id) => id !== "devin"), ["claude", "codex", "cursor", "gemini", "kimi", "grok", "together", "proxy_other"]);
   const routes = new Set<string>(ROUTES);
-  assert.deepEqual(PROVIDER_IDS.filter((id) => routes.has(id)), ["claude", "codex", "cursor", "kimi", "devin"]);
+  assert.deepEqual(PROVIDER_IDS.filter((id) => routes.has(id)), ["claude", "codex", "cursor", "kimi", "devin", "grok"]);
 });
 
 test("the proxy residual is per day and per column, and unknown routes are skipped", () => {

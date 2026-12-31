@@ -16,7 +16,8 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { CURSOR_ROUTE_ID_PREFIX, ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
@@ -1333,7 +1334,10 @@ test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetc
 // A Grok credential file or folder, its home variable, an API key variable or a service host.
 const GROK_PRIVATE_NAMES = /GROK_HOME|(?:XAI|GROK)(?:_[A-Z]+)*_API_KEY|(?<![\w-])(?:[\w-]+\.)*(?:x\.ai|grok\.com)\b|["'`/\\~]\.grok\b|auth\.json/i;
 
-test("TP-21: no source file names a Grok credential file, home variable, key variable or service host", () => {
+// The one function that names the Grok home: collect reads the usage files under it.
+const GROK_HOME_FINDER = /^function grokHomeOf\([^]*?\n\}\n/m;
+
+test("TP-21: no source file names a Grok credential file, key variable or service host, and one function finds its home", () => {
   for (const name of ["~/.grok/auth.json", 'join(home, ".grok")', "GROK_HOME", "XAI_API_KEY", "GROK_API_KEY",
     "GROK_CODE_XAI_API_KEY", "https://x.ai/", "api.x.ai", "cli-chat-proxy.grok.com"]) {
     assert.match(name, GROK_PRIVATE_NAMES);
@@ -1345,8 +1349,12 @@ test("TP-21: no source file names a Grok credential file, home variable, key var
   assert.deepEqual(GROK_USAGE_ARGS, ["usage", "--json"]);
   const files = readAll(sourceFiles());
   assert.ok(files.some(([name]) => name === join("src", "grok-limits.ts")), "the Grok reader is found");
+  const cli = files.find(([name]) => name === join("src", "cli.ts"))?.[1] ?? "";
+  const finder = GROK_HOME_FINDER.exec(cli)?.[0] ?? "";
+  assert.match(finder, /GROK_HOME/);
+  assert.doesNotMatch(finder.replaceAll("GROK_HOME", "").replaceAll('".grok"', ""), GROK_PRIVATE_NAMES);
   for (const [name, text] of files) {
-    assert.doesNotMatch(text, GROK_PRIVATE_NAMES, name);
+    assert.doesNotMatch(text.replace(finder, ""), GROK_PRIVATE_NAMES, name);
     if (name.endsWith("grok-limits.ts")) assert.doesNotMatch(text, /["'](?:--prompt(?:-mode)?|-p)["']/, name);
   }
 });
@@ -2151,4 +2159,70 @@ test("the docs and the 0.4.0 notes describe proxy counts, the re-read and the mi
     assert.ok(manual.includes(term), `docs: ${term}`);
     assert.ok(notes.includes(term), `0.4.0: ${term}`);
   }
+});
+
+test("a Grok session is read with no change, no chat file opened and no text of it kept", async (t) => {
+  const sb = makeSandbox(t);
+  const home = join(sb.home, ".grok");
+  const group = `%2Fwork%2F${CANARY}`;
+  const id = `${CANARY}-id`;
+  const use = { inputTokens: 100, outputTokens: 10 };
+  const usage = JSON.stringify({
+    sessionId: id, title: CANARY,
+    turns: [{
+      turnId: `${CANARY}-turn`, turnNumber: 1, endedAt: "2026-11-02T09:00:00Z", ...use, prompt: CANARY,
+      primaryModelId: `/${CANARY}/model`, modelUsage: { [`${CANARY}@example.test`]: use },
+    }],
+  });
+  const files: Readonly<Record<string, string>> = {
+    "usage.json": usage,
+    "summary.json": JSON.stringify({ session_summary: CANARY, info: { cwd: `/work/${CANARY}` } }),
+    "updates.jsonl": `{"text":"${CANARY}"}\n`,
+    "chat_history.jsonl": `{"text":"${CANARY}"}\n`,
+    "meta.json": JSON.stringify({ title: CANARY }),
+  };
+  for (const folder of [join(home, "sessions", group, id), join(home, "agent-host", "sessions", id)]) {
+    mkdirSync(folder, { recursive: true, mode: 0o755 });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(folder, name), text, { mode: 0o644 });
+  }
+  const broken = join(home, "sessions", group, `${CANARY}-broken`);
+  mkdirSync(broken, { mode: 0o755 });
+  writeFileSync(join(broken, "usage.json"), `{ ${CANARY}`, { mode: 0o644 });
+  const contents = (): string => (readdirSync(home, { recursive: true }) as string[]).sort().map((name) => {
+    const path = join(home, name);
+    const info = lstatSync(path);
+    const bytes = info.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : "";
+    return `${name} ${info.mode} ${info.size} ${info.mtimeMs} ${info.ctimeMs} ${bytes}`;
+  }).join("\n");
+  const before = contents();
+  const opened = new Set<string>();
+  const fromDisk = fs.openSync;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const path = String(args[0]);
+    if (path.startsWith(`${home}/`)) opened.add(basename(path));
+    return fromDisk(...args);
+  });
+  syncBuiltinESMExports();
+
+  const outputs: string[] = [];
+  try {
+    for (const args of [["collect"], ["status"], ["usage"], ["doctor"]]) {
+      const io: CliIo = {
+        stdin: Readable.from([]), stdout: { write: (text) => outputs.push(text) },
+        stderr: { write: (text) => outputs.push(text) },
+        env: sb.env, platform: "linux", homeDir: sb.home, deps: DEPS, zone: UTC, budget: DEFAULT_BUDGET,
+      };
+      assert.equal(await runCli(args, io), 0, args.join(" "));
+    }
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(countersOf(outputs[0] ?? "").counted, 1);
+  assert.deepEqual([...opened].sort(), ["summary.json", "usage.json"]);
+  assert.equal(contents(), before);
+  const kept = readdirSync(sb.dataDir).map((name) => readFileSync(join(sb.dataDir, name), "utf8"));
+  assert.ok(kept.some((text) => text.includes('"grok|other"')), "the use is stored");
+  for (const text of [...outputs, ...kept]) assert.equal(text.includes(CANARY), false);
 });

@@ -16,6 +16,7 @@ import {
   BACKFILL_BUDGET_BYTES,
   BACKFILL_BUDGET_MS,
   BACKFILL_MAX_KEYS,
+  EARLIEST_TIME_MS,
   LOCK_REFRESH_MS,
   type Result,
   type ScanId,
@@ -33,12 +34,15 @@ import {
   type FsDeps,
   type FsError,
   type Lock,
+  STRICT_FILE_CAP_BYTES,
   acquireLock,
   attemptFs,
   defaultDeps,
   isOwnPrivateFile,
+  isOwnSharedFile,
   lstatEntry,
   listDir,
+  readStrictText,
   refreshLock,
   releaseLock,
 } from "./fsafe.ts";
@@ -55,7 +59,9 @@ import {
   UNKNOWN_FOLDER,
   claudeCallParser,
   parseClaudeRow,
+  parseGrokUsage,
   parseKimiRow,
+  readGrokKind,
   stepCodexRow,
 } from "./sources.ts";
 import {
@@ -87,6 +93,8 @@ export interface CollectRoots {
   readonly codex: string | null;
   // Absolute path of the Kimi sessions folder.
   readonly kimi?: string | null;
+  // Absolute path of the Grok Build home folder.
+  readonly grok?: string | null;
 }
 
 type RootStates = Readonly<Record<Provider, RootState> & Partial<Record<Exclude<ScanId, Provider>, RootState>>>;
@@ -219,9 +227,17 @@ const KIMI_WORK_DIR = /^wd_.+_[0-9a-f]{12}$/s;
 const KIMI_SESSION_DIR = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KIMI_WALK_MAX_ENTRIES = 100_000;
 export const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
+// The entries of one Grok walk, and the most that one of its folders may list.
+const GROK_WALK_MAX_ENTRIES = 100_000;
+export const GROK_USAGE_CAP_BYTES = STRICT_FILE_CAP_BYTES;
+const GROK_SUMMARY_CAP_BYTES = 1024 * 1024;
+const GROK_USAGE_FILE = "usage.json";
+const GROK_SUMMARY_FILE = "summary.json";
+// A session this old with no usage.json is one whose use is not known.
+const GROK_UNSAVED_AGE_MS = DAY_MS;
 // The size cap of a file that must pass the strict owner checks. Null: a transcript, with the open checks.
 const STRICT_FILE_CAPS: Readonly<Record<ScanId, number | null>> = {
-  claude: null, codex: null, kimi: KIMI_WIRE_CAP_BYTES,
+  claude: null, codex: null, kimi: KIMI_WIRE_CAP_BYTES, grok: GROK_USAGE_CAP_BYTES,
 };
 const MAX_FILES_PER_PASS = 100_000;
 export const SUBAGENTS_FOLDER = "subagents";
@@ -236,10 +252,18 @@ const TWO_DIGITS = /^\d{2}$/;
 // Discovery
 // ---------------------------------------------------------------------------
 
+// One folder of a Grok session: under sessions/, or under agent-host/sessions/.
+interface GrokPlace {
+  readonly folder: string;
+  readonly host: boolean;
+}
+
 type Source =
   // `calls` marks the file with the requests that shorten a conversation.
   | { readonly provider: "claude"; readonly parent?: string; readonly calls?: true }
-  | { readonly provider: Exclude<ScanId, "claude"> };
+  | { readonly provider: Exclude<ScanId, "claude" | "grok"> }
+  // `session` is the name of the session folder, and `places` are its folders.
+  | { readonly provider: "grok"; readonly session: string; readonly places: readonly GrokPlace[] };
 type ScanSource = Source["provider"];
 const MADE_SOURCES = ["claude", "codex"] as const;
 
@@ -279,6 +303,8 @@ export interface Finder {
   readonly unavailable: Set<ScanSource>;
   // True when the walk of a provider ended early, at the file cap or at the deadline.
   readonly halted: Set<ScanSource>;
+  // The latest time for which Grok use is possibly not counted, or null.
+  grokSignAt: number | null;
 }
 
 interface OpenedRoot {
@@ -360,9 +386,9 @@ function walkStopped(finder: Finder, provider: ScanSource): boolean {
   return finder.halted.has(provider);
 }
 
-export function listFolder(finder: Finder, provider: ScanSource, path: string): readonly string[] {
+export function listFolder(finder: Finder, provider: ScanSource, path: string, cap = finder.maxEntries): readonly string[] {
   if (walkStopped(finder, provider)) return [];
-  const listing = listDir(path, finder.maxEntries);
+  const listing = listDir(path, cap);
   if (!listing.ok) {
     markUnavailable(finder, provider);
     if (STRICT_FILE_CAPS[provider] !== null) finder.routeUnreadable += 1;
@@ -393,13 +419,14 @@ export function enterFolder(finder: Finder, provider: Provider, realRoot: string
 }
 
 // A regular file that is not a link. A link is counted and skipped. At the file
-// cap the walk ends, before it looks at the file.
-function addFile(finder: Finder, source: Source, path: string, checkAge: boolean, realRoot?: string): void {
+// cap the walk ends, before it looks at the file. A file that is there and is
+// refused gives its time.
+function addFile(finder: Finder, source: Source, path: string, checkAge: boolean, realRoot?: string): number | null {
   const { provider } = source;
   if (finder.found.length >= finder.maxFiles) {
     markUnavailable(finder, provider);
     haltWalk(finder, provider);
-    return;
+    return null;
   }
   const info = lstatEntry(path);
   if (!info.ok) {
@@ -407,29 +434,33 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
       markUnavailable(finder, provider);
       if (STRICT_FILE_CAPS[provider] !== null) finder.routeUnreadable += 1;
     }
-    return;
+    return null;
   }
   const stats = info.value;
   if (stats.isSymbolicLink()) {
     finder.skippedLinks += 1;
-    return;
+    return stats.mtimeMs;
   }
   // Refused files must not spend the one-time backfill budget.
   const strictCap = STRICT_FILE_CAPS[provider];
-  if (strictCap !== null && (!isOwnPrivateFile(stats, finder.uid) || stats.nlink !== 1 || stats.size > strictCap)) {
+  // Grok writes its files for all to read, and none of them empty.
+  const isOwn = provider === "grok" ? isOwnSharedFile : isOwnPrivateFile;
+  if (strictCap !== null && (!isOwn(stats, finder.uid) || stats.nlink !== 1 || stats.size > strictCap
+    || (provider === "grok" && stats.size === 0))) {
     finder.routeUnreadable += 1;
     finder.incomplete.add(provider);
-    return;
+    return stats.mtimeMs;
   }
-  if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
+  if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return null;
   if (realRoot !== undefined && !isInside(realRoot, path)) {
     if (STRICT_FILE_CAPS[provider] !== null) finder.routeUnreadable += 1;
     else markUnavailable(finder, provider);
-    return;
+    return stats.mtimeMs;
   }
   const { size, mtimeMs, dev, ino } = stats;
   finder.found.push({ ...source, path, size, mtimeMs, dev, ino });
   finder.foundBy.add(provider);
+  return null;
 }
 
 function addFolderFiles(
@@ -519,7 +550,7 @@ function walkCodexDays(finder: Finder, realRoot: string): void {
   }
 }
 
-function enterOwnedFolder(finder: Finder, provider: LocalRoute, path: string): boolean {
+function enterOwnedFolder(finder: Finder, provider: LocalRoute | "grok", path: string): boolean {
   const info = lstatEntry(path);
   if (info.ok && info.value.isSymbolicLink()) {
     finder.skippedLinks += 1;
@@ -562,6 +593,94 @@ function findKimi(finder: Finder, root: string, checkAge: boolean): void {
       if (!finder.allowFirstFile && walkStopped(finder, "kimi")) return;
       addFile(finder, { provider: "kimi" }, join(main, "wire.jsonl"), checkAge, main);
     }
+  }
+}
+
+function noteGrokSign(holder: { grokSignAt: number | null }, at: number): void {
+  if (holder.grokSignAt === null || at > holder.grokSignAt) holder.grokSignAt = at;
+}
+
+// An owned folder of the Grok home. A folder or a link that is refused sets the
+// sign at its time. A file is passed over.
+function enterGrokFolder(finder: Finder, path: string): boolean {
+  const info = lstatEntry(path);
+  if (info.ok && !info.value.isDirectory() && !info.value.isSymbolicLink()) return false;
+  if (enterOwnedFolder(finder, "grok", path)) return true;
+  if (info.ok) noteGrokSign(finder, info.value.mtimeMs);
+  return false;
+}
+
+type GrokMark = "subagent" | "main" | "unknown";
+
+// The mark is in summary.json. A session under sessions/ with no kind is one of
+// the user; the files of the background service do not say this.
+function readGrokMark(places: readonly GrokPlace[], deps: FsDeps): GrokMark {
+  let known = false;
+  for (const { folder, host } of places) {
+    const text = readStrictText(join(folder, GROK_SUMMARY_FILE), GROK_SUMMARY_CAP_BYTES, deps, true);
+    const kind = text.ok ? readGrokKind(text.value) : null;
+    if (kind === "subagent") return "subagent";
+    if (kind === "other" || (kind === "unstated" && !host)) known = true;
+  }
+  return known ? "main" : "unknown";
+}
+
+// A folder is a session when it has a summary.json, or is a folder of the
+// background service with something in it.
+function isGrokSession({ folder, host }: GrokPlace): boolean {
+  if (!host) return lstatEntry(join(folder, GROK_SUMMARY_FILE)).ok;
+  const listing = listDir(folder, 1);
+  return listing.ok && listing.value.names.length > 0;
+}
+
+// A session with no usage.json sets the sign at the time of its folder, once it
+// is old. Its summary is read only when the sign can change.
+function noteUnsavedGrok(finder: Finder, places: readonly GrokPlace[], nowMs: number, deps: FsDeps): void {
+  let at = 0;
+  for (const { folder } of places) {
+    const info = lstatEntry(folder);
+    if (info.ok) at = Math.max(at, info.value.mtimeMs);
+  }
+  if (nowMs - at <= GROK_UNSAVED_AGE_MS || (finder.grokSignAt !== null && at <= finder.grokSignAt)) return;
+  if (places.some(isGrokSession) && readGrokMark(places, deps) !== "subagent") noteGrokSign(finder, at);
+}
+
+// <home>/sessions/<group>/<id>/ and <home>/agent-host/sessions/<id>/. Only the
+// names of folders are listed. A session can be in both places.
+function findGrok(finder: Finder, home: string, checkAge: boolean, entryCap: number, deps: FsDeps): void {
+  const sessions = new Map<string, GrokPlace[]>();
+  let remaining = GROK_WALK_MAX_ENTRIES;
+  const folders = (parent: string): string[] => {
+    const out: string[] = [];
+    for (const name of listFolder(finder, "grok", parent, entryCap)) {
+      if (remaining === 0) haltWalk(finder, "grok");
+      if (walkStopped(finder, "grok")) break;
+      remaining -= 1;
+      if (enterGrokFolder(finder, join(parent, name))) out.push(name);
+    }
+    return out;
+  };
+  const add = (parent: string, host: boolean): void => {
+    for (const id of folders(parent)) sessions.set(id, [...sessions.get(id) ?? [], { folder: join(parent, id), host }]);
+  };
+  const cli = join(home, "sessions");
+  if (enterGrokFolder(finder, cli)) {
+    for (const group of folders(cli)) add(join(cli, group), false);
+  }
+  const service = join(home, "agent-host");
+  if (enterGrokFolder(finder, service) && enterGrokFolder(finder, join(service, "sessions"))) add(join(service, "sessions"), true);
+  const nowMs = finder.clock.nowMs();
+  for (const [session, places] of sessions) {
+    let saved = false;
+    for (const { folder } of places) {
+      const path = join(folder, GROK_USAGE_FILE);
+      const info = lstatEntry(path);
+      if (!info.ok && info.error.code === "not_found") continue;
+      saved = true;
+      const refusedAt = addFile(finder, { provider: "grok", session, places }, path, checkAge);
+      if (refusedAt !== null) noteGrokSign(finder, refusedAt);
+    }
+    if (!saved) noteUnsavedGrok(finder, places, nowMs, deps);
   }
 }
 
@@ -656,6 +775,7 @@ export function makeFinder(horizonMs: number, maxEntries: number, maxFiles: numb
     inOldFolder: false,
     unavailable: new Set(),
     halted: new Set(),
+    grokSignAt: null,
   };
 }
 
@@ -702,7 +822,11 @@ export function findCodexSessionFiles(
   });
 }
 
-function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid: number, backfill: Pass["backfill"]): Discovery {
+// `grokSignAt` is the saved sign of Grok: the walk looks only for later ones.
+function discover(
+  input: CollectInput, horizonMs: number, clock: WalkClock, deps: FsDeps, backfill: Pass["backfill"], grokSignAt: number | null,
+): Discovery {
+  const { uid } = deps;
   const finder = makeFinder(
     horizonMs, input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER, input.maxFilesPerPass ?? MAX_FILES_PER_PASS, clock, true, uid,
   );
@@ -715,11 +839,24 @@ function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid:
   if (claude.real !== null) findClaude(finder, claude.real);
   if (codex.real !== null) findCodex(finder, codex.real);
   if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
+  finder.grokSignAt = grokSignAt;
+  const grokHome = backfill === null || backfill.includes("grok") ? input.roots.grok ?? null : null;
+  const grok = openOwnedRoot(grokHome, uid, () => {
+    finder.skippedLinks += 1;
+  });
+  if (grok.real !== null) {
+    findGrok(finder, grok.real, backfill === null, input.maxEntriesPerFolder ?? GROK_WALK_MAX_ENTRIES, deps);
+  }
+  // The sessions that a cap or a refused home left out have no known time.
+  if (grok.state === "unsafe" || finder.unavailable.has("grok") || finder.halted.has("grok")) {
+    noteGrokSign(finder, clock.nowMs());
+  }
   return {
     candidates: [...finder.found].sort(newestFirst),
     roots: {
       claude: claude.state, codex: codex.state,
       ...(input.roots.kimi === undefined ? {} : { kimi: kimi.state }),
+      ...(input.roots.grok === undefined ? {} : { grok: grok.state }),
     },
     finder,
   };
@@ -868,6 +1005,8 @@ interface Pass {
   readonly backfill: Store["pendingBackfillRoutes"] | null;
   // The first store error. Once set, the rest of the rows are not counted.
   failure: StoreError | null;
+  // The latest time for which the files of this pass left Grok use out, or null.
+  grokSignAt: number | null;
 }
 
 interface FileScan {
@@ -1031,9 +1170,70 @@ function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number):
   return scanned.ok ? ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE }) : scanned;
 }
 
+// One usage.json, always read whole.
+function scanGrok(pass: Pass, file: Candidate & { readonly provider: "grok" }): Result<FileScan, FsError> {
+  const { size, dev, ino } = file;
+  const done = ok({
+    scan: {
+      offset: size, size, dev, ino,
+      lines: 0, delivered: 0, filtered: 0, skippedLong: 0, stopped: false, rows: 0, badJson: 0, notObject: 0,
+    },
+    codex: CODEX_INITIAL_STATE,
+  });
+  const lost = (code: string, at: number): void => {
+    noteSkip(pass.tally, code);
+    noteGrokSign(pass, at);
+  };
+  const mark = readGrokMark(file.places, pass.deps);
+  // The use of a subagent is in the turns of the session that started it.
+  if (mark === "subagent") {
+    noteSkip(pass.tally, "grok_subagent");
+    return done;
+  }
+  const text = readStrictText(file.path, GROK_USAGE_CAP_BYTES, pass.deps, true);
+  if (!text.ok) {
+    noteGrokSign(pass, file.mtimeMs);
+    return text;
+  }
+  const parsed = parseGrokUsage(text.value, pass.nowMs);
+  if (!parsed.ok) {
+    lost("grok_bad_file", file.mtimeMs);
+    return done;
+  }
+  const { turns, skipped, incomplete, at } = parsed.value;
+  const sessionAt = at ?? file.mtimeMs;
+  for (const code of skipped) lost(code, sessionAt);
+  if (incomplete) lost("grok_incomplete", sessionAt);
+  if (mark === "unknown" && turns.length > 0) lost("grok_no_mark", sessionAt);
+  for (const turn of turns) {
+    if (pass.backfill === null && turn.at < pass.horizonMs) {
+      pass.tally.beforeHorizon += 1;
+      continue;
+    }
+    if (pass.backfill !== null && turn.at >= pass.horizonMs) continue;
+    const applied = pass.backfill === null
+      ? pass.store.applyGrok(file.session, turn) : pass.store.backfillGrok(file.session, turn);
+    if (!applied.ok) {
+      pass.failure = applied.error;
+      return done;
+    }
+    for (const outcome of applied.value) {
+      if (outcome === "day_full" || outcome === "other_form") lost(`grok_${outcome}`, turn.at);
+      else noteApplied(pass.tally, outcome);
+    }
+  }
+  return done;
+}
+
+// The store takes a time of a row only. The sign is not later than now.
+function saveGrokSign(store: Store, at: number | null, nowMs: number): void {
+  if (at !== null) store.noteUncounted("grok", Math.min(nowMs, Math.max(EARLIEST_TIME_MS, Math.floor(at))));
+}
+
 function scanFile(
   pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState, marks: CapturePosition = {},
 ): Result<FileScan, FsError> {
+  if (file.provider === "grok") return scanGrok(pass, file);
   if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes, marks.replayEnd);
   return file.provider === "kimi" ? scanKimi(pass, file, start, maxBytes) : scanCodex(pass, file, start, maxBytes, codex, marks.made);
 }
@@ -1043,6 +1243,8 @@ function scanFile(
 function startOffset(saved: LedgerEntry | undefined, file: Candidate): number {
   if (saved === undefined || saved.provider !== file.provider) return 0;
   if (file.provider === "claude" && (saved.rev ?? 0) < CLAUDE_PARSER_REV) return 0;
+  // A Grok file is replaced as a whole: any change reads all of it again.
+  if (file.provider === "grok" && (saved.size !== file.size || saved.mtimeMs !== file.mtimeMs)) return 0;
   const replaced = saved.dev !== file.dev || saved.ino !== file.ino || file.size < saved.offset;
   return replaced ? 0 : saved.offset;
 }
@@ -1195,9 +1397,10 @@ function runBackfill(
   // A day of slack: a local day starts at most 14 hours from UTC midnight.
   const floorMs = Date.parse(`${cutoffDateOf(zone, startMs)}T00:00:00Z`) - DAY_MS;
   const backfill = store.pendingBackfillRoutes;
-  const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps.uid, backfill);
+  const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps, backfill, null);
   const pass: Pass = {
     store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null,
+    grokSignAt: found.finder.grokSignAt,
   };
   let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source) || found.roots[source] === "unsafe");
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
@@ -1227,6 +1430,12 @@ function runBackfill(
   }
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
+  // A cut first read is final. It may have left out Grok use from before the horizon.
+  const hasGrok = found.roots.grok === "unsafe" || found.finder.incomplete.has("grok")
+    || found.candidates.some((file) => file.provider === "grok");
+  if (done.value.cut && hasGrok) noteGrokSign(pass, horizonMs - 1);
+  // Only now does the route have a mark that can hold the sign.
+  saveGrokSign(store, pass.grokSignAt, startMs);
   return ok({ ran: true, files, rows: done.value.rows, cut: done.value.cut });
 }
 
@@ -1272,7 +1481,7 @@ function runPass(
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
   const deadlineMs = scanStartMs + input.budget.ms;
-  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps.uid, null);
+  const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps, null, store.uncountedAt("grok"));
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
   const repoCounts: RepoCounts = { found: 0, none: 0, refused: 0, skipped: 0 };
   const savedHeld = made?.state === "ready" ? made.heldFrom : undefined;
@@ -1282,6 +1491,7 @@ function runPass(
       input.made.frozen, savedHeld ?? nextHeld) : undefined;
   const pass: Pass = {
     store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: null, failure: null,
+    grokSignAt: found.finder.grokSignAt,
     ...(capture === undefined ? {} : { made: capture }),
   };
   let logsUnavailable = MADE_SOURCES.some((source) => found.finder.unavailable.has(source) || found.roots[source] === "unsafe");
@@ -1294,7 +1504,7 @@ function runPass(
   let filesRead = 0;
   let unreadable = found.finder.routeUnreadable;
   let totalBytes = 0;
-  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, kimi: 0 };
+  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, kimi: 0, grok: 0 };
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
@@ -1332,7 +1542,8 @@ function runPass(
       if (!held.ok) return held;
     }
 
-    const allowed = Math.min(remaining, bytesLeft);
+    // A Grok file cannot be read in parts.
+    const allowed = file.provider === "grok" ? remaining : Math.min(remaining, bytesLeft);
     const scanned = scanFile(pass, file, start, allowed, codexStart, marks);
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
@@ -1368,6 +1579,8 @@ function runPass(
   const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
   const madeText = nextRecords === undefined ? undefined : madeTasksText(nextRecords, nextHeld);
   const changedText = made?.state === "ready" && madeText !== madeTasksText(made.records, savedHeld) ? madeText : undefined;
+
+  saveGrokSign(store, pass.grokSignAt, scanStartMs);
 
   // Right before the write: the pass must still hold the lock, or it writes nothing.
   const held = holdLock(hold, deps, deps.nowMs(), true);

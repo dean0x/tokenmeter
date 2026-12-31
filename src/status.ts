@@ -1711,7 +1711,7 @@ function isCounters(value: unknown): value is Counters {
   if (roots === null || !ROOT_STATES.includes(String(roots["claude"])) || !ROOT_STATES.includes(String(roots["codex"]))) {
     return false;
   }
-  for (const key of ["cursor", "kimi", "devin"]) {
+  for (const key of ["cursor", "kimi", "devin", "grok"]) {
     const root = roots[key];
     if (root !== undefined && (typeof root !== "string" || !ROOT_STATES.includes(root))) return false;
   }

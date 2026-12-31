@@ -26,7 +26,7 @@
 // data folder. No command prints source text or the text of a failure.
 
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   BACKFILL_BUDGET_MS,
   EARLIEST_TIME_MS,
@@ -362,7 +362,14 @@ function rootsOf(ctx: Ctx): CollectRoots {
     claude: resolve(claude ?? join(ctx.io.homeDir, ".claude", "projects")),
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
     kimi: resolve(ctx.io.homeDir, ".kimi-code", "sessions"),
+    grok: grokHomeOf(ctx.io.env, ctx.io.homeDir),
   };
+}
+
+function grokHomeOf(env: CliIo["env"], homeDir: string): string {
+  // An absolute GROK_HOME, else the folder ".grok" of the user.
+  const set = env["GROK_HOME"];
+  return set !== undefined && isAbsolute(set) ? resolve(set) : resolve(homeDir, ".grok");
 }
 
 function sessionRootsOf(ctx: Ctx): SessionRoots {
@@ -928,6 +935,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
       claude: rootStateOf(roots.claude),
       codex: rootStateOf(roots.codex),
       kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
+      grok: localRootStateOf(roots.grok ?? null, deps.uid),
     },
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
