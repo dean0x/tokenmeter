@@ -162,9 +162,13 @@ test("summary.json gives the kind of a session and nothing else", () => {
 
   assert.equal(readGrokKind(summary({ session_kind: "subagent" })), "subagent");
   assert.equal(readGrokKind(summary({ session_kind: "subagent_fork" })), "subagent");
-  assert.equal(readGrokKind(summary({ session_kind: "fork" })), "other");
+  assert.equal(readGrokKind(summary({ session_kind: "subagent_resume" })), "subagent");
+  for (const kind of ["fork", "worktree", "headless"]) assert.equal(readGrokKind(summary({ session_kind: kind })), "main", kind);
   assert.equal(readGrokKind(summary({})), "unstated");
-  assert.equal(readGrokKind(summary({ session_kind: 4 })), null);
+  assert.equal(readGrokKind(summary({ session_kind: null })), "unstated");
+  for (const kind of ["child", "task", "Subagent", "Fork", "", 4]) {
+    assert.equal(readGrokKind(summary({ session_kind: kind })), "unknown", JSON.stringify(kind));
+  }
   assert.equal(readGrokKind("[]"), null);
   assert.equal(readGrokKind("{"), null);
 });
@@ -517,6 +521,81 @@ test("a session with no known subagent mark counts and sets the sign at its time
   }
 });
 
+test("a session of a kind that is not known counts and sets the sign at its time", (t) => {
+  for (const kind of ["child", "task", "Subagent", "", 4]) {
+    const w = grokRun(t);
+    w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], summary: { session_kind: kind } });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"], JSON.stringify(kind));
+    assert.equal(report.rows.skipped["grok_no_mark"], 1, JSON.stringify(kind));
+    assert.equal(w.uncountedAt(), Date.parse(DAY_ONE), JSON.stringify(kind));
+  }
+});
+
+test("a session of the user or of a kind that is not a subagent counts with no sign", (t) => {
+  for (const summary of [{ session_kind: "fork" }, { session_kind: "worktree" }, { session_kind: "headless" }, { session_kind: null }, {}]) {
+    const w = grokRun(t);
+    w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], summary });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"], JSON.stringify(summary));
+    assert.equal(report.rows.skipped["grok_no_mark"], undefined, JSON.stringify(summary));
+    assert.equal(w.uncountedAt(), null, JSON.stringify(summary));
+  }
+});
+
+test("each subagent kind is skipped with no sign", (t) => {
+  for (const kind of ["subagent", "subagent_fork", "subagent_resume"]) {
+    const w = grokRun(t);
+    w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], summary: { session_kind: kind } });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), [], kind);
+    assert.equal(report.rows.skipped["grok_subagent"], 1, kind);
+    assert.equal(w.uncountedAt(), null, kind);
+  }
+});
+
+test("a kind that is not known in one place of a session is not hidden by the other place", (t) => {
+  const child = { session_kind: "child" };
+  const fork = { session_kind: "fork" };
+  const subagent = { session_kind: "subagent" };
+  // The summary of the place under sessions/ and of the place under agent-host,
+  // then the files that are skipped as a subagent and those with no known mark.
+  const cases: readonly (readonly [Fields | string | null, Fields | string | null, number | undefined, number | undefined])[] = [
+    [child, fork, undefined, 2],
+    [fork, child, undefined, 2],
+    [child, {}, undefined, 2],
+    [{}, child, undefined, 2],
+    [child, subagent, 2, undefined],
+    [subagent, child, 2, undefined],
+    [child, null, undefined, 2],
+    [null, child, undefined, 2],
+    [fork, null, undefined, undefined],
+    [null, fork, undefined, undefined],
+    [fork, "{", undefined, undefined],
+    ["{", fork, undefined, undefined],
+  ];
+  for (const [cli, host, asSubagent, noMark] of cases) {
+    const w = grokRun(t);
+    const turns = [turn(1, DAY_ONE, { [A]: [100, 10] })];
+    w.session("one", { turns, summary: cli });
+    w.session("one", { turns, host: true, summary: host });
+    const name = JSON.stringify([cli, host]);
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), asSubagent === undefined ? ["11-20 grok|grok-a 100/10"] : [], name);
+    assert.equal(report.rows.skipped["grok_subagent"], asSubagent, name);
+    assert.equal(report.rows.skipped["grok_no_mark"], noMark, name);
+    assert.equal(w.uncountedAt(), noMark === undefined ? null : Date.parse(DAY_ONE), name);
+  }
+});
+
 test("a mark that comes later stops the next counts, and the counted use stays", (t) => {
   const w = grokRun(t);
   const first = turn(1, DAY_ONE, { [A]: [100, 10] });
@@ -683,6 +762,7 @@ test("a session with no usage.json sets the sign at its last change when that is
     ["young", { turns: null, atMs: young }, null],
     ["older than the dedupe horizon", { turns: null, atMs: OLD }, OLD],
     ["subagent", { turns: null, atMs: old, summary: { session_kind: "subagent" } }, null],
+    ["a kind that is not known", { turns: null, atMs: old, summary: { session_kind: "child" } }, old],
     ["not a session", { turns: null, atMs: old, summary: null }, null],
     ["empty agent-host folder", { turns: null, atMs: old, host: true }, null],
   ];

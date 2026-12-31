@@ -613,16 +613,19 @@ function enterGrokFolder(finder: Finder, path: string): boolean {
 type GrokMark = "subagent" | "main" | "unknown";
 
 // The mark is in summary.json. A session under sessions/ with no kind is one of
-// the user; the files of the background service do not say this.
+// the user; the files of the background service do not say this. A kind that is
+// not known in one place is not hidden by the other place: it can be a subagent.
 function readGrokMark(places: readonly GrokPlace[], deps: FsDeps): GrokMark {
   let known = false;
+  let unknownKind = false;
   for (const { folder, host } of places) {
     const text = readStrictText(join(folder, GROK_SUMMARY_FILE), GROK_SUMMARY_CAP_BYTES, deps, true);
     const kind = text.ok ? readGrokKind(text.value) : null;
     if (kind === "subagent") return "subagent";
-    if (kind === "other" || (kind === "unstated" && !host)) known = true;
+    if (kind === "unknown") unknownKind = true;
+    if (kind === "main" || (kind === "unstated" && !host)) known = true;
   }
-  return known ? "main" : "unknown";
+  return known && !unknownKind ? "main" : "unknown";
 }
 
 // A folder is a session when it has a summary.json, or is a folder of the

@@ -354,9 +354,12 @@ export interface GrokUsage {
 }
 
 // "unstated" is a session with no kind: Grok writes none for a session of the user.
-export type GrokKind = "subagent" | "other" | "unstated";
+// "unknown" is a kind that can not be told apart from a new kind of subagent.
+export type GrokKind = "subagent" | "main" | "unstated" | "unknown";
 
 const GROK_TURN_ID_MAX = 256;
+// The kinds that Grok Build 1.x writes for a session that is not a subagent.
+const GROK_MAIN_KINDS: ReadonlySet<unknown> = new Set(["fork", "worktree", "headless"]);
 
 // Null for a text that is not a summary.
 export function readGrokKind(text: string): GrokKind | null {
@@ -365,8 +368,8 @@ export function readGrokKind(text: string): GrokKind | null {
   if (body === null) return null;
   const kind = body["session_kind"];
   if (kind === undefined || kind === null) return "unstated";
-  if (typeof kind !== "string") return null;
-  return kind.startsWith("subagent") ? "subagent" : "other";
+  if (typeof kind === "string" && kind.startsWith("subagent")) return "subagent";
+  return GROK_MAIN_KINDS.has(kind) ? "main" : "unknown";
 }
 
 // A name that could hold an address or a path counts as "other".
