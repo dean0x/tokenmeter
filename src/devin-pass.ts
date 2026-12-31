@@ -3,12 +3,12 @@
 // pass. A request counts one time over all of them. Where it is not sure that a
 // count is new, it is left out and the sign says that the sums can be too low.
 
-import { DEVIN_LINE_CAP_BYTES, type Result, SLOT_MS, asRow, familyOf, ok } from "./core.ts";
+import { DEVIN_LINE_CAP_BYTES, EARLIEST_TIME_MS, type Result, SLOT_MS, asRow, familyOf, ok } from "./core.ts";
 import { type DayRows, isDateName, localDateOf } from "./days.ts";
 import { type DevinLog, listDevinLogs, readDevinLog } from "./devin-folder.ts";
 import {
   DEVIN_MAX_BUDGET_MS, type DevinCounts, type DevinFileMark, type DevinRead, type DevinReply, type DevinStart,
-  devinNodeSupported, parseFileMark, readDevin,
+  devinFileMark, devinNodeSupported, parseFileMark, readDevin,
 } from "./devin-store.ts";
 import { type FsDeps, lstatEntry } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
@@ -236,9 +236,12 @@ export class DevinIntake {
   }
 
   // Use up to `at` can be missing from the sums. A file time has a fraction, and a
-  // clock that went back can show a time before `at`: a saved sign has neither.
+  // clock that went back can show a time before `at`: a saved sign has neither. A
+  // file time from before the first time that a sign can have does not say when the
+  // use was, so the sign has the time of the pass.
   sign(at: number): void {
-    this.#deps.store.noteUncounted("devin", Math.floor(Math.min(at, this.#deps.nowMs())));
+    const now = this.#deps.nowMs();
+    this.#deps.store.noteUncounted("devin", Math.floor(at < EARLIEST_TIME_MS ? now : Math.min(at, now)));
   }
 
   // A row or line that gives no count, at its time or else the time of its file.
@@ -346,9 +349,7 @@ interface Place {
 
 function fileMarkAt(path: string): DevinFileMark | null {
   const info = lstatEntry(path);
-  if (!info.ok) return null;
-  const { dev, ino, size, mtimeMs } = info.value;
-  return { dev, ino, size, mtimeMs };
+  return info.ok ? devinFileMark(info.value) : null;
 }
 
 const sameFile = (a: DevinFileMark | null, b: DevinFileMark | null): boolean =>

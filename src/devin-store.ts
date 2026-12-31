@@ -79,6 +79,13 @@ export interface DevinFileMark {
   readonly mtimeMs: number;
 }
 
+// A file system can show a time before 1970. The ledger takes none, so the lowest
+// file time is 0.
+export const devinFileTime = (mtimeMs: number): number => Math.max(0, mtimeMs);
+
+export const devinFileMark = ({ dev, ino, size, mtimeMs }: DevinFileMark): DevinFileMark =>
+  ({ dev, ino, size, mtimeMs: devinFileTime(mtimeMs) });
+
 export interface DevinEnd {
   readonly state: DevinHelperState;
   // The highest row_id of the pages that are in the answer.

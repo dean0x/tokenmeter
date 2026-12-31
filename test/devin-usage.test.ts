@@ -1527,6 +1527,52 @@ for (const [name, state, signAt, make] of REFUSALS) {
   });
 }
 
+// Node takes a negative number as the present time, so the time is a date.
+const beforeEpoch = (path: string): void => {
+  utimesSync(path, new Date(-DAY), new Date(-DAY));
+  assert.ok(lstatSync(path).mtimeMs < 0);
+};
+
+test("a log with a file time before 1970 counts one time, and the ledger stays valid", (t) => {
+  const w = native(t);
+  beforeEpoch(w.log("s1", [turn(1, "a", IN_ROWS)]));
+  w.run({ places: [] });
+  const written = [w.run({ places: [] }), w.run({ places: [] })].map(({ filesWritten }) => filesWritten);
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": columns(10) }, null, "ok"]);
+  const saved = Object.values(at(w.json("ledger.json"), "files")) as Record<string, unknown>[];
+  assert.deepEqual([written, saved.map(({ mtimeMs }) => mtimeMs)], [[0, 0], [0]]);
+});
+
+test("a refused log with a file time before 1970 signs at the time of the pass", (t) => {
+  const w = native(t);
+  const bad = w.log("bad", [turn(1, "bad", IN_ROWS)]);
+  w.log("good", [turn(1, "good", IN_ROWS)]);
+  chmodSync(bad, 0o620);
+  beforeEpoch(bad);
+
+  for (let pass = 0; pass < 3; pass += 1) w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": columns(10) }, NOW, "unsafe"]);
+});
+
+test("a database and its -wal with a file time before 1970 are read one time", (t) => {
+  const w = native(t);
+  makeDevinDb(w.usual, [reply({ id: "one", at: iso(IN_ROWS) })]);
+  const open = new DatabaseSync(w.usual);
+  t.after(() => open.close());
+  open.exec("PRAGMA wal_autocheckpoint=0");
+  insertRows(open, [reply({ id: "two", at: iso(IN_ROWS) })]);
+  beforeEpoch(w.usual);
+  beforeEpoch(`${w.usual}-wal`);
+
+  for (let pass = 0; pass < 3; pass += 1) w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.starts.length], [{ "2026-11-02": [20, 4, 0, 6, 10] }, null, 1]);
+  const saved = w.storeOf();
+  assert.deepEqual([saved["state"], at(saved, "db")["mtimeMs"], at(saved, "wal")["mtimeMs"]], ["ok", 0, 0]);
+});
+
 test("a sessions folder that is a link or that others can write is not read, with the sign", (t) => {
   for (const make of [
     (w: ReturnType<typeof native>) => chmodSync(w.folder, 0o702),

@@ -5,7 +5,7 @@
 
 import { join } from "node:path";
 import { DEVIN_LOG_CAP_BYTES, type Result, asRow, ok } from "./core.ts";
-import { type DevinRefused, type DevinReply, devinRefused, devinReplyOf } from "./devin-store.ts";
+import { type DevinRefused, type DevinReply, devinFileTime, devinRefused, devinReplyOf } from "./devin-store.ts";
 import { type FsDeps, type FsError, isOwnSharedFile, listDir, lstatEntry, openOwnedRoot, ownedFolderEntry } from "./fsafe.ts";
 import { parseRow, readLines } from "./lines.ts";
 
@@ -56,7 +56,8 @@ export function listDevinLogs(sessions: string, cap: number, uid: number): Devin
       continue;
     }
     const stats = info.value;
-    const { dev, ino, size, mtimeMs } = stats;
+    const { dev, ino, size } = stats;
+    const mtimeMs = devinFileTime(stats.mtimeMs);
     if (stats.isSymbolicLink()) refusedFolders += 1;
     else if (!isOwnSharedFile(stats, uid) || stats.nlink !== 1 || size > DEVIN_LOG_CAP_BYTES) refusedLogs.push(mtimeMs);
     else logs.push({ path, dev, ino, size, mtimeMs });

@@ -11,8 +11,8 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type Result, asRow, err, ok, parseJson } from "./core.ts";
 import {
-  DEVIN_DB_NAME, DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinEnd, type DevinFileMark, type DevinHelperState,
-  type DevinRefused, type DevinReply, type DevinRequest, type DevinRowFault, devinRefused, devinReplyOf,
+  DEVIN_DB_NAME, DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinEnd, type DevinHelperState,
+  type DevinRefused, type DevinReply, type DevinRequest, type DevinRowFault, devinFileMark, devinRefused, devinReplyOf,
 } from "./devin-store.ts";
 import { defaultDeps, isOwnSharedFile, isOwnedFolder, lstatEntry } from "./fsafe.ts";
 
@@ -49,8 +49,6 @@ function parseRequest(text: string): Result<DevinRequest, "bad_request"> {
 // ---------------------------------------------------------------------------
 // The files
 // ---------------------------------------------------------------------------
-
-const markOf = ({ dev, ino, size, mtimeMs }: Stats): DevinFileMark => ({ dev, ino, size, mtimeMs });
 
 // Null for a file that is not there. A file of the store is a regular file of this
 // user, with one name, that no one else can write.
@@ -240,7 +238,7 @@ export function readDevinDb(request: DevinRequest, deps: DevinReadDeps, emit: (l
   const files = filesOf(path, deps.uid);
   if (!files.ok) return { state: files.error, ...NOT_READ };
   const { db: before, wal, shm, journal } = files.value;
-  const marks = { db: markOf(before), wal: wal === null ? null : markOf(wal) };
+  const marks = { db: devinFileMark(before), wal: wal === null ? null : devinFileMark(wal) };
   // A journal with content holds a write that did not end. An immutable read would give wrong rows.
   if (hasContent(journal)) return { ...NOT_READ, state: "journal", ...marks };
   // Never open an empty file: the open removes the -wal next to it.
