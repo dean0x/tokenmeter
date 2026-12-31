@@ -2,7 +2,7 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import fs, {
-  chmodSync, linkSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, linkSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { type CollectInput, DEFAULT_BUDGET, GROK_USAGE_CAP_BYTES, collect } from
 import { type Result, SLOT_MS, type TokenRecord } from "../src/core.ts";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import { zoneNamed } from "../src/periods.ts";
+import { rollingOf } from "../src/rolling.ts";
 import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
 import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
@@ -561,7 +562,12 @@ test("each refused or incomplete use sets the sign at the time of the session", 
     ["group-writable folder", (w) => {
       const path = w.session("one", { turns: [good], atMs: fileAt });
       chmodSync(path, 0o775);
-    }, fileAt],
+    }, NOW],
+    ["usage.json is a folder", (w) => {
+      const path = w.session("one", { turns: null, atMs: fileAt });
+      mkdirSync(join(path, "usage.json"), { mode: 0o755 });
+      utimesSync(join(path, "usage.json"), fileAt / 1000, fileAt / 1000);
+    }, NOW],
   ];
   for (const [name, arrange, signAt, code] of cases) {
     const w = grokRun(t);
@@ -588,11 +594,11 @@ test("a linked session folder or usage file is not read and sets the sign", (t) 
 
     assert.deepEqual(w.days(), [], kind);
     assert.equal(report.skippedLinks >= 1, true, kind);
-    assert.notEqual(w.uncountedAt(), null, kind);
+    assert.equal(w.uncountedAt(), NOW, kind);
   }
 });
 
-test("a session with no usage.json sets the sign at its folder time when it is a day old", (t) => {
+test("a session with no usage.json sets the sign at its last change when that is a day old", (t) => {
   const old = NOW - 2 * DAY_MS;
   const young = NOW - DAY_MS + 60_000;
   const cases: readonly (readonly [string, SessionSpec, number | null])[] = [
@@ -837,7 +843,7 @@ test("a full dedupe day takes no new turn and sets the sign at the time of the t
   assert.equal(w.uncountedAt(), Date.parse(DAY_ONE));
 });
 
-test("a Grok session folder of another user is not read and sets the sign at its time", (t) => {
+test("a Grok session folder of another user is not read and sets the sign at the time of the pass", (t) => {
   const w = grokRun(t);
   const folder = w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], atMs: Date.parse(DAY_ONE) });
   const fromDisk = fs.lstatSync;
@@ -852,9 +858,118 @@ test("a Grok session folder of another user is not read and sets the sign at its
     const report = w.run();
 
     assert.equal(report.rows.counted, 0);
-    assert.equal(w.uncountedAt(), Date.parse(DAY_ONE));
+    assert.equal(w.uncountedAt(), NOW);
   } finally {
     spy.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+const HOUR_MS = 3_600_000;
+
+// A time long before the use that a refused entry hides. A link keeps its own time.
+function age(path: string): void {
+  const seconds = (NOW - 45 * DAY_MS) / 1000;
+  lutimesSync(path, seconds, seconds);
+}
+
+function moveAndLink(w: ReturnType<typeof grokRun>, path: string): void {
+  const away = w.path("moved");
+  renameSync(path, away);
+  symlinkSync(away, path);
+  age(path);
+}
+
+function shareWithGroup(_w: ReturnType<typeof grokRun>, path: string): void {
+  chmodSync(path, 0o775);
+  age(path);
+}
+
+test("a refused folder or a link sets the sign at the time of each pass, not at its own old time", (t) => {
+  const endedAt = stamp(NOW - HOUR_MS);
+  type Place = (w: ReturnType<typeof grokRun>) => string;
+  const sessions: Place = (w) => join(w.home, "sessions");
+  const group: Place = (w) => join(w.home, "sessions", "group");
+  const service: Place = (w) => join(w.home, "agent-host");
+  const serviceSessions: Place = (w) => join(w.home, "agent-host", "sessions");
+  const cliSession: Place = (w) => w.folder("one");
+  const hostSession: Place = (w) => w.folder("one", { host: true });
+  const usageFile: Place = (w) => join(w.folder("one"), "usage.json");
+  // What is refused, how, and where the other session is, out of its reach.
+  const cases: readonly (readonly [string, Place, typeof moveAndLink, SessionSpec])[] = [
+    ["sessions is a link", sessions, moveAndLink, { host: true }],
+    ["sessions is group-writable", sessions, shareWithGroup, { host: true }],
+    ["a group is a link", group, moveAndLink, { group: "other" }],
+    ["a group is group-writable", group, shareWithGroup, { group: "other" }],
+    ["a session is a link", cliSession, moveAndLink, {}],
+    ["a session is group-writable", cliSession, shareWithGroup, {}],
+    ["agent-host is a link", service, moveAndLink, {}],
+    ["agent-host is group-writable", service, shareWithGroup, {}],
+    ["agent-host/sessions is a link", serviceSessions, moveAndLink, {}],
+    ["agent-host/sessions is group-writable", serviceSessions, shareWithGroup, {}],
+    ["a session of agent-host is a link", hostSession, moveAndLink, {}],
+    ["a session of agent-host is group-writable", hostSession, shareWithGroup, {}],
+    ["usage.json is a link", usageFile, moveAndLink, {}],
+  ];
+  for (const [name, place, refuse, other] of cases) {
+    const w = grokRun(t);
+    const host = place === service || place === serviceSessions || place === hostSession;
+    w.session("one", { turns: [turn(1, endedAt, { [A]: [100, 10] })], host, summary: { session_kind: "fork" } });
+    w.session("two", { turns: [turn(1, endedAt, { [B]: [40, 4] })], ...other, summary: { session_kind: "fork" } });
+    refuse(w, place(w));
+    const signAt = (nowMs: number): number | null => must(loadDayRows(w.dataDir, DEPS)).timesOf("grok", nowMs).uncountedAt;
+
+    w.run();
+
+    assert.deepEqual(w.days(), ["11-30 grok|grok-b 40/4"], name);
+    assert.equal(signAt(NOW), NOW, name);
+
+    runAt(w, NOW + HOUR_MS);
+
+    assert.equal(signAt(NOW + HOUR_MS), NOW + HOUR_MS, name);
+  }
+});
+
+test("rolling shows Grok as uncounted in each window when sessions is an old link", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, stamp(NOW - HOUR_MS), { [A]: [100, 10] })] });
+  moveAndLink(w, join(w.home, "sessions"));
+
+  w.run();
+
+  const rows = must(loadDayRows(w.dataDir, DEPS));
+  const { d1, d7, d30 } = rollingOf({ rows, zone: ZONE, nowMs: NOW, collect: { state: "ok" } });
+  for (const window of [d1, d7, d30]) {
+    const entry = window.providers.find(({ id }) => id === "grok");
+    assert.ok(entry !== undefined && "uncounted" in entry);
+    assert.deepEqual([entry.in, entry.out, entry.uncounted], [0, 0, true]);
+  }
+});
+
+test("a session with no usage.json takes the later time of its folder and its summary.json", (t) => {
+  const cases: readonly (readonly [string, number, number, number | null])[] = [
+    ["summary is later", NOW - 5 * DAY_MS, NOW - 2 * DAY_MS, NOW - 2 * DAY_MS],
+    ["folder is later", NOW - 2 * DAY_MS, NOW - 5 * DAY_MS, NOW - 2 * DAY_MS],
+    ["summary is young", NOW - 5 * DAY_MS, NOW - HOUR_MS, null],
+  ];
+  for (const [name, folderAt, summaryAt, signAt] of cases) {
+    const w = grokRun(t);
+    const path = w.session("one", { turns: null, atMs: folderAt });
+    utimesSync(join(path, "summary.json"), summaryAt / 1000, summaryAt / 1000);
+
+    w.run();
+
+    assert.equal(w.uncountedAt(), signAt, name);
+  }
+});
+
+test("a session with no usage.json and a linked summary.json sets the sign at the time of the pass", (t) => {
+  const w = grokRun(t);
+  const path = w.session("one", { turns: null, atMs: NOW - 45 * DAY_MS });
+  moveAndLink(w, join(path, "summary.json"));
+  age(path);
+
+  w.run();
+
+  assert.equal(w.uncountedAt(), NOW);
 });

@@ -600,14 +600,13 @@ function noteGrokSign(holder: { grokSignAt: number | null }, at: number): void {
 }
 
 // An owned folder of the Grok home. A folder or a link that is refused sets the
-// sign at its time, or at the time of the pass when that is not readable. A file
-// is passed over.
+// sign at the time of the pass: its own time does not change with the use below
+// it. A file is passed over.
 function enterGrokFolder(finder: Finder, path: string): boolean {
   const info = lstatEntry(path);
   if (info.ok && !info.value.isDirectory() && !info.value.isSymbolicLink()) return false;
   if (enterOwnedFolder(finder, "grok", path)) return true;
-  if (info.ok) noteGrokSign(finder, info.value.mtimeMs);
-  else if (info.error.code !== "not_found") noteGrokSign(finder, finder.clock.nowMs());
+  if (info.ok || info.error.code !== "not_found") noteGrokSign(finder, finder.clock.nowMs());
   return false;
 }
 
@@ -634,15 +633,23 @@ function isGrokSession({ folder, host }: GrokPlace): boolean {
   return listing.ok && listing.value.names.length > 0;
 }
 
-// A session with no usage.json sets the sign at the time of its folder, once it
-// is old. Its summary is read only when the sign can change.
+// A session with no usage.json sets the sign once the last change of its folder
+// and its summary.json is old: the folder time does not change when a file in it
+// grows. Behind a linked summary.json that change is not known, so the sign has
+// the time of the pass. The summary is read only when the sign can change.
 function noteUnsavedGrok(finder: Finder, places: readonly GrokPlace[], nowMs: number, deps: FsDeps): void {
-  let at = 0;
+  let changedAt = 0;
+  let linked = false;
   for (const { folder } of places) {
-    const info = lstatEntry(folder);
-    if (info.ok) at = Math.max(at, info.value.mtimeMs);
+    for (const path of [folder, join(folder, GROK_SUMMARY_FILE)]) {
+      const info = lstatEntry(path);
+      if (!info.ok) continue;
+      changedAt = Math.max(changedAt, info.value.mtimeMs);
+      linked ||= info.value.isSymbolicLink();
+    }
   }
-  if (nowMs - at <= GROK_UNSAVED_AGE_MS || (finder.grokSignAt !== null && at <= finder.grokSignAt)) return;
+  const at = linked ? nowMs : changedAt;
+  if (nowMs - changedAt <= GROK_UNSAVED_AGE_MS || (finder.grokSignAt !== null && at <= finder.grokSignAt)) return;
   if (places.some(isGrokSession) && readGrokMark(places, deps) !== "subagent") noteGrokSign(finder, at);
 }
 
@@ -679,7 +686,8 @@ function findGrok(finder: Finder, home: string, checkAge: boolean, entryCap: num
       if (!info.ok && info.error.code === "not_found") continue;
       saved = true;
       const refusedAt = addFile(finder, { provider: "grok", session, places }, path, checkAge);
-      if (refusedAt !== null) noteGrokSign(finder, refusedAt);
+      // Only a regular file has the time of the use in it. Behind a link it is not known.
+      if (refusedAt !== null) noteGrokSign(finder, info.ok && info.value.isFile() ? refusedAt : nowMs);
     }
     if (!saved) noteUnsavedGrok(finder, places, nowMs, deps);
   }
