@@ -1,27 +1,31 @@
-// One pass over Devin's databases: which rows the helper reads, which replies
-// count, and what the mark in days.json keeps for the next pass. A request counts
-// one time. Where it is not sure that a count is new, it is left out and the sign
-// says that the sums can be too low.
+// One pass over Devin's folder stores and databases: which lines and rows are
+// read, which replies count, and what the mark in days.json keeps for the next
+// pass. A request counts one time over all of them. Where it is not sure that a
+// count is new, it is left out and the sign says that the sums can be too low.
 
-import { type Result, SLOT_MS, asRow, familyOf, ok } from "./core.ts";
+import { DEVIN_LINE_CAP_BYTES, type Result, SLOT_MS, asRow, familyOf, ok } from "./core.ts";
 import { isDateName, localDateOf } from "./days.ts";
+import { type DevinLog, listDevinLogs, readDevinLog } from "./devin-folder.ts";
 import {
   DEVIN_MAX_BUDGET_MS, type DevinCounts, type DevinFileMark, type DevinRead, type DevinReply, type DevinStart,
   devinNodeSupported, parseFileMark, readDevin,
 } from "./devin-store.ts";
-import { lstatEntry } from "./fsafe.ts";
+import { type FsDeps, lstatEntry } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
 import { UNKNOWN_FOLDER } from "./sources.ts";
-import { DAY_MS, type DedupeEntry, type Store, type StoreError, fileKeyOf, slotOf } from "./store.ts";
+import { DAY_MS, DEVIN_LOG, type DedupeEntry, type Store, type StoreError, fileKeyOf, slotOf } from "./store.ts";
 
-// The time that the helper gets in one pass, for all databases together: while
-// rows from before the horizon are not taken, and after that.
+// The time of one pass for the folder stores and the databases together: while
+// use from before the horizon is not taken, and after that.
 export const DEVIN_OPEN_MS = 20_000;
 export const DEVIN_PASS_MS = 5_000;
 const START_ROWS = 20_000;
 const MAX_STARTS = 100;
-// With less time than this in a pass, a start could not read: no process starts.
+// With less time than this in a pass, a start could not read: no log is read and
+// no process starts.
 const MIN_PASS_MS = 1_000;
+// The first log of a pass gets at least this long, so that each pass goes on.
+const MIN_LOG_MS = 100;
 // A reply waits this long for its ID and counts.
 const WAIT_MS = DAY_MS;
 // A database can give a short fault for this long before it counts as unreadable.
@@ -35,9 +39,13 @@ const MAX_DATES = 1000;
 export interface DevinInput {
   // The databases that are there now.
   readonly places: readonly string[];
-  // Null when there is no place: then nothing is started.
+  // The sessions folders of the folder stores that are there now.
+  readonly folders: readonly string[];
+  // Null when there is no database: then nothing is started.
   readonly start: DevinStart | null;
   readonly nodeVersion: string;
+  // The longest line of a log. Defaults to DEVIN_LINE_CAP_BYTES.
+  readonly lineCap?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,8 +347,10 @@ interface StoreRead {
   // What the next mark gets, apart from `state`, `clean`, `old` and `cuts`.
   readonly next: Pick<DevinStoreMark, "db" | "wal" | "next" | "max" | "faultSince" | "wait">;
   readonly outcome: Outcome;
-  readonly hardState: DevinStoreState;
-  // True when a page of rows was read.
+  // The state after a hard end, or after a complete read when the old use is
+  // taken: a folder store can be read with a part of it refused.
+  readonly endState: DevinStoreState;
+  // True when a page of rows or a log was read.
   readonly passed: boolean;
   // True when a reply still waits for its ID or counts.
   readonly waiting: boolean;
@@ -349,13 +359,16 @@ interface StoreRead {
 export interface DevinPassContext<E> extends Omit<DevinIntakeDeps, "maxKeys"> {
   readonly startMs: number;
   readonly maxKeys: number;
-  // The limits of the pass that the time of the helper comes out of: what the
+  // The limits of the pass that the time for Devin comes out of: what the
   // backfill left of its time, and the scan budget.
   readonly backfillRestMs: number;
   readonly scanMs: number;
   // True when this pass also runs the one-time backfill of the logs.
   readonly backfillRan: boolean;
-  // Runs before each start of the helper.
+  // For the files of the folder stores, and the most sessions that one store lists.
+  readonly deps: FsDeps;
+  readonly maxSessions: number;
+  // Runs before each start of the helper and before each read of a log.
   readonly beforeStart: () => Result<null, E>;
 }
 
@@ -405,7 +418,8 @@ class Waiting {
 // Takes one answer of the helper: first the replies with counts, so that a copy
 // with counts is known before a copy that waits.
 function takeAnswer<E>(
-  read: DevinRead, fileMs: number, oldOpen: boolean, waiting: Waiting, intake: DevinIntake, context: DevinPassContext<E>,
+  read: Pick<DevinRead, "replies" | "refused">, fileMs: number, oldOpen: boolean, waiting: Waiting, intake: DevinIntake,
+  context: DevinPassContext<E>,
 ): Result<null, StoreError> {
   // A date of a proxy row is skipped for all its replies, also for those before
   // the reply that shows it.
@@ -436,8 +450,8 @@ function readStore<E>(
   place: Place, before: DevinStoreMark, input: DevinInput, budget: Budget, intake: DevinIntake, context: DevinPassContext<E>,
 ): Result<StoreRead, StoreError | E> {
   const kept = { db: before.db, wal: before.wal, next: before.next, max: before.max, faultSince: before.faultSince, wait: before.wait };
-  const done = (outcome: Outcome, next = kept, hardState: DevinStoreState = "ok", passed = false, waiting = false): Result<StoreRead, never> =>
-    ok({ key: place.key, before, next, outcome, hardState, passed, waiting });
+  const done = (outcome: Outcome, next = kept, endState: DevinStoreState = "ok", passed = false, waiting = false): Result<StoreRead, never> =>
+    ok({ key: place.key, before, next, outcome, endState, passed, waiting });
   if (input.start === null || !devinNodeSupported(input.nodeVersion)) return done("node_old");
   if (before.clean && before.old && sameFile(before.db, place.db) && sameFile(before.wal, place.wal)) return done("unchanged");
 
@@ -485,7 +499,7 @@ function readStore<E>(
   }
 
   const now = context.nowMs();
-  let hardState: DevinStoreState = "ok";
+  let endState: DevinStoreState = "ok";
   let faultSince = before.faultSince;
   if (SHORT_FAULTS.has(state)) {
     outcome = "fault";
@@ -493,7 +507,7 @@ function readStore<E>(
     if (now - faultSince >= FAULT_MS && SIGNED_FAULTS.has(state)) intake.sign(fileMs);
   } else if (state === "format" || state === "unsafe") {
     outcome = "hard";
-    hardState = state;
+    endState = state;
     intake.sign(state === "format" ? fileMs : now);
   } else if (state === "no_database") {
     outcome = "hard";
@@ -509,7 +523,110 @@ function readStore<E>(
     faultSince,
     wait: waiting.untimed ?? (outcome === "complete" || !same ? null : before.wait),
   };
-  return done(outcome, next, hardState, passed, waiting.first !== null);
+  return done(outcome, next, endState, passed, waiting.first !== null);
+}
+
+// ---------------------------------------------------------------------------
+// One folder store
+// ---------------------------------------------------------------------------
+
+// What the folder stores of one pass share.
+interface FolderPass {
+  // The time after which no other log is opened.
+  readonly deadlineMs: number;
+  readonly lineCap: number;
+  // Logs that were read.
+  opened: number;
+  // The ledger keys of all logs that are there.
+  readonly seen: Set<string>;
+  // False when a listing can have missed a log.
+  complete: boolean;
+}
+
+const folderRead = (
+  folder: string, before: DevinStoreMark, outcome: Outcome, endState: DevinStoreState, passed: boolean,
+): StoreRead => ({
+  key: fileKeyOf(folder), before, outcome, endState, passed, waiting: false,
+  next: { db: null, wal: null, next: 0, max: null, faultSince: null, wait: null },
+});
+
+// "late": the time of the pass ended before the log was opened. "stopped": it
+// ended before the end of the log.
+type LogOutcome = "unchanged" | "late" | "read" | "stopped" | "unreadable";
+
+// Reads the complete lines of one log from the position that the ledger holds, or
+// from its start when the old use of its store is not taken. A log with no new
+// line is not opened.
+function readLog<E>(
+  log: DevinLog, oldOpen: boolean, pass: FolderPass, intake: DevinIntake, context: DevinPassContext<E>,
+): Result<LogOutcome, StoreError | E> {
+  const key = fileKeyOf(log.path);
+  const entry = context.store.ledgerGet(key);
+  const saved = entry?.provider === DEVIN_LOG && entry.dev === log.dev && entry.ino === log.ino && log.size >= entry.size ? entry : null;
+  const known = oldOpen ? null : saved;
+  if (known !== null && known.size === log.size && known.mtimeMs === log.mtimeMs && known.again !== true) return ok("unchanged");
+  if (pass.opened > 0 && context.nowMs() >= pass.deadlineMs) return ok("late");
+  const held = context.beforeStart();
+  if (!held.ok) return held;
+  const read = readDevinLog(log, {
+    offset: known?.offset ?? 0, stopAtMs: Math.max(pass.deadlineMs, context.nowMs() + MIN_LOG_MS), lineCap: pass.lineCap,
+  }, context.deps);
+  pass.opened += 1;
+  if (!read.ok) {
+    intake.refuse(null, log.mtimeMs);
+    return ok("unreadable");
+  }
+  const waiting = new Waiting(saved?.wait ?? null);
+  const taken = takeAnswer(read.value, log.mtimeMs, oldOpen, waiting, intake, context);
+  if (!taken.ok) return taken;
+  const { end, size, stopped } = read.value;
+  const wait = waiting.untimed ?? (stopped ? saved?.wait ?? null : null);
+  context.store.ledgerSet(key, {
+    provider: DEVIN_LOG, dev: log.dev, ino: log.ino, size, mtimeMs: log.mtimeMs, codex: null,
+    // A file that got shorter after it was listed is read from its start.
+    offset: end > size ? 0 : Math.min(end, waiting.first ?? end),
+    ...(wait === null ? {} : { wait }),
+    ...(stopped || waiting.first !== null ? { again: true as const } : {}),
+  });
+  return ok(stopped ? "stopped" : "read");
+}
+
+// The logs of one folder store. A refused folder or link signs at the time of the
+// pass, and a refused log at its file time.
+function readFolder<E>(
+  folder: string, before: DevinStoreMark, pass: FolderPass, intake: DevinIntake, context: DevinPassContext<E>,
+): Result<StoreRead, StoreError | E> {
+  const listing = listDevinLogs(folder, context.maxSessions, context.deps.uid);
+  if (listing.state !== "listed") {
+    pass.complete = false;
+    if (listing.state !== "missing") intake.sign(context.nowMs());
+    return ok(folderRead(folder, before, "hard", listing.state === "missing" ? "ok" : listing.state, false));
+  }
+  let state: DevinStoreState = "ok";
+  if (listing.capped) {
+    state = "unreadable";
+    intake.sign(context.nowMs());
+  }
+  if (listing.refusedFolders > 0) {
+    state = "unsafe";
+    intake.sign(context.nowMs());
+  }
+  for (const fileMs of listing.refusedLogs) {
+    state = "unsafe";
+    intake.refuse(null, fileMs);
+  }
+  if (state !== "ok") pass.complete = false;
+  for (const { path } of listing.logs) pass.seen.add(fileKeyOf(path));
+
+  let passed = false;
+  for (const log of listing.logs) {
+    const read = readLog(log, !before.old, pass, intake, context);
+    if (!read.ok) return read;
+    if (read.value === "unreadable") state = "unreadable";
+    passed ||= read.value === "read" || read.value === "stopped";
+    if (read.value === "late" || read.value === "stopped") return ok(folderRead(folder, before, "cut", state, passed));
+  }
+  return ok(folderRead(folder, before, "complete", state, passed));
 }
 
 // ---------------------------------------------------------------------------
@@ -526,14 +643,14 @@ function markAfter(read: StoreRead, taken: boolean, cutCounts: boolean, nowMs: n
   if (outcome === "node_old") return { ...before, state: "node_old", clean: false };
   const old = before.old || taken;
   const atEnd = outcome === "complete";
-  const state: DevinStoreState = outcome === "hard" ? read.hardState
+  const state: DevinStoreState = outcome === "hard" ? read.endState
     : outcome === "fault" ? (faultExpired(read, nowMs) ? "unreadable" : before.state === "backlog" || read.passed ? "backlog" : "ok")
-    : atEnd && old ? "ok" : "backlog";
+    : atEnd && old ? read.endState : "backlog";
   const cuts = old ? 0 : outcome === "cut" && cutCounts ? Math.min(before.cuts + 1, CUT_READS) : before.cuts;
   return { ...next, state, clean: atEnd && old && !read.waiting, old, cuts };
 }
 
-// The state of a database that is not there is for the present only.
+// The state of a store that is not there is for the present only.
 function absent(store: DevinStoreMark): DevinStoreMark {
   return store.state === "ok" ? store : { ...store, state: "ok", clean: false };
 }
@@ -569,10 +686,11 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
     const db = fileMarkAt(path);
     return db === null ? [] : [{ path, key: fileKeyOf(path), db, wal: fileMarkAt(`${path}-wal`) }];
   });
-  const present = new Set(places.map(({ key }) => key));
+  const folders = input.folders.map((path) => ({ path, key: fileKeyOf(path) }));
+  const present = new Set([...places, ...folders].map(({ key }) => key));
   const others = Object.entries(mark.stores).filter(([key]) => !present.has(key))
-    .slice(0, Math.max(0, MAX_STORES - places.length)).map(([key, held]) => [key, absent(held)] as const);
-  if (places.length === 0) {
+    .slice(0, Math.max(0, MAX_STORES - present.size)).map(([key, held]) => [key, absent(held)] as const);
+  if (present.size === 0) {
     if (mark.oldUse !== null) saveMark(store, { done: mark.done, ...mark.oldUse, stores: Object.fromEntries(others) });
     return ok(0);
   }
@@ -587,23 +705,50 @@ export function runDevinPass<E>(input: DevinInput, context: DevinPassContext<E>)
     if (oldUse.lost !== null) store.noteUncounted("devin", context.startMs);
   }
   const intake = new DevinIntake(context, oldUse);
-  // A database that cannot be read at all does not keep the long limit.
-  const open = devinNodeSupported(input.nodeVersion) && places.some(({ key }) => {
+  // A store that cannot be read at all does not keep the long limit.
+  const oldOpen = ({ key }: { readonly key: string }): boolean => {
     const held = mark.stores[key];
     return held === undefined || (!held.old && !["format", "unsafe", "unreadable"].includes(held.state));
-  });
+  };
+  const supported = devinNodeSupported(input.nodeVersion);
+  const open = (supported && places.some(oldOpen)) || folders.some(oldOpen);
   const budget: Budget = {
     ms: open ? Math.min(DEVIN_OPEN_MS, context.backfillRestMs) : Math.min(DEVIN_PASS_MS, context.scanMs), spent: 0, starts: 0,
   };
   const reads: StoreRead[] = [];
+  // The folder stores need no process, so they go first. A database that can be
+  // read gets at least half of the time.
+  const folderMs = supported && places.length > 0 ? Math.floor(budget.ms / 2) : budget.ms;
+  const startedAt = context.nowMs();
+  const pass: FolderPass = {
+    deadlineMs: startedAt + folderMs, lineCap: input.lineCap ?? DEVIN_LINE_CAP_BYTES, opened: 0, seen: new Set(), complete: true,
+  };
+  for (const { path, key } of folders) {
+    const before = mark.stores[key] ?? NEVER_READ;
+    if (budget.ms < MIN_PASS_MS) {
+      pass.complete = false;
+      reads.push(folderRead(path, before, "cut", "ok", false));
+      continue;
+    }
+    const read = readFolder(path, before, pass, intake, context);
+    if (!read.ok) return read;
+    reads.push(read.value);
+  }
+  if (folders.length > 0 && budget.ms >= MIN_PASS_MS) {
+    budget.spent = Math.min(folderMs, Math.max(0, context.nowMs() - startedAt));
+    // A log that left a store loses its position. After a listing that can have
+    // missed logs, only the positions of old logs go.
+    if (pass.complete) store.ledgerRetain(DEVIN_LOG, pass.seen);
+    else store.ledgerDropOlder(DEVIN_LOG, pass.seen, context.horizonMs);
+  }
   for (const place of places) {
     const read = readStore(place, mark.stores[place.key] ?? NEVER_READ, input, budget, intake, context);
     if (!read.ok) return read;
     reads.push(read.value);
   }
 
-  // The old rows are added when each database that can be read was read to its
-  // end in this pass. A wait must end: after three cut reads, after 24 hours of
+  // The old rows are added when each store that can be read was read to its end
+  // in this pass. A wait must end: after three cut reads, after 24 hours of
   // faults, or when the rows do not fit, what was read is taken, with the sign.
   // The backfill of the logs runs one time and can leave no time here, so the wait
   // still ends when its cut is not counted.

@@ -119,24 +119,43 @@ const present = (path: string): boolean => {
   return info.ok || info.error.code !== "not_found";
 };
 
-// The databases that are there: the one of DEVIN_SESSIONS_DIR, then the one in the
-// data folder. A database that both name comes one time, by its own path if one is.
-export function devinPlaces(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
+// The folders that can hold a store of Devin: those of DEVIN_SESSIONS_DIR, then
+// the one in the data folder.
+function devinRoots(env: Readonly<Record<string, string | undefined>>, homeDir: string): { own: readonly string[]; usual: string } {
   const sessions = env["DEVIN_SESSIONS_DIR"];
-  const own = sessions !== undefined && isAbsolute(sessions)
-    ? [join(sessions, "cli", DEVIN_DB_NAME), join(sessions, DEVIN_DB_NAME)].find(present)
-    : undefined;
   const data = env["XDG_DATA_HOME"];
   const dataHome = data !== undefined && isAbsolute(data) ? data : join(homeDir, ".local", "share");
-  const usual = resolve(dataHome, "devin", "cli", DEVIN_DB_NAME);
-  const places = new Map<string, string>();
-  for (const path of [own, present(usual) ? usual : undefined]) {
-    if (path === undefined) continue;
+  return {
+    own: sessions !== undefined && isAbsolute(sessions) ? [join(sessions, "cli"), resolve(sessions)] : [],
+    usual: resolve(dataHome, "devin", "cli"),
+  };
+}
+
+// Each real path one time, by its own path if one of the paths is.
+function oncePerRealPath(paths: readonly string[]): readonly string[] {
+  const kept = new Map<string, string>();
+  for (const path of paths) {
     const real = attemptFs(() => realpathSync.native(path));
     const key = real.ok ? real.value : path;
-    if (!places.has(key) || path === key) places.set(key, path);
+    if (!kept.has(key) || path === key) kept.set(key, path);
   }
-  return [...places.values()];
+  return [...kept.values()];
+}
+
+// The databases that are there: the one of DEVIN_SESSIONS_DIR, then the one in the
+// data folder.
+export function devinPlaces(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
+  const roots = devinRoots(env, homeDir);
+  const own = roots.own.map((root) => join(root, DEVIN_DB_NAME)).find(present);
+  const usual = join(roots.usual, DEVIN_DB_NAME);
+  return oncePerRealPath([own, present(usual) ? usual : undefined].filter((path) => path !== undefined));
+}
+
+// The sessions folders that are there, of each of the three places. A setting can
+// name the folder store in a file, so the folders themselves are looked for.
+export function devinFolders(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
+  const roots = devinRoots(env, homeDir);
+  return oncePerRealPath([...roots.own, roots.usual].map((root) => join(root, "sessions")).filter(present));
 }
 
 // ---------------------------------------------------------------------------

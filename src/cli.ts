@@ -83,7 +83,7 @@ import {
 } from "./collect.ts";
 import { localDateOf } from "./days.ts";
 import type { DevinInput } from "./devin-pass.ts";
-import { devinPlaces } from "./devin-store.ts";
+import { devinFolders, devinPlaces } from "./devin-store.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -443,7 +443,7 @@ function noteField(...notes: ReadonlyArray<string | null>): { readonly note?: st
 async function devinInputOf({ env, homeDir }: CliIo): Promise<DevinInput> {
   const places = devinPlaces(env, homeDir);
   const start = places.length === 0 ? null : (await import("./spawn.ts")).runDevinHelper;
-  return { places, start, nodeVersion: process.versions.node };
+  return { places, folders: devinFolders(env, homeDir), start, nodeVersion: process.versions.node };
 }
 
 async function collectCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {

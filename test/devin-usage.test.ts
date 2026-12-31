@@ -6,7 +6,10 @@ import "./isolate.ts";
 import assert from "node:assert/strict";
 import childProcess, { type spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, {
+  appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, symlinkSync,
+  unlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -20,7 +23,7 @@ import { DAYS_FILE, DayRows } from "../src/days.ts";
 import type { DevinHelperState, DevinRefused, DevinReply, DevinRequest, DevinStart } from "../src/devin-store.ts";
 import type { FsDeps } from "../src/fsafe.ts";
 import { type DedupeEntry, Store, fileKeyOf, horizonStartMs, loadDayRows, slotOf } from "../src/store.ts";
-import { changeDevinDb, insertRows, makeDevinDb, reply, userMessage } from "./fixtures/devin-db.ts";
+import { CHAT_CANARY, changeDevinDb, insertRows, makeDevinDb, reply, userMessage } from "./fixtures/devin-db.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 import { DEPS, NOW, OLD_LOG, at, idsOf, list, oldStore, reply as claudeReply } from "./old-store.ts";
 
@@ -431,6 +434,8 @@ const line = (row: number, id: string, atMs: number, input = 10, model = "swe-te
 
 interface Patch {
   readonly places?: readonly string[];
+  readonly folders?: readonly string[];
+  readonly lineCap?: number;
   readonly nodeVersion?: string;
   readonly input?: Partial<CollectInput>;
 }
@@ -442,8 +447,13 @@ function native(t: TestContext) {
   const second = sb.path("own", "cli", "sessions.db");
   const fakes = new Map<string, Fake>();
   const starts: DevinRequest[] = [];
-  const clock = { now: NOW };
-  const deps: FsDeps = { ...DEPS, nowMs: () => clock.now };
+  // `tick`: the time that each look at the clock takes.
+  const clock = { now: NOW, tick: 0 };
+  const deps: FsDeps = { ...DEPS, nowMs: () => (clock.now += clock.tick) };
+  // The folder stores next to the two databases.
+  const folder = join(dirname(usual), "sessions");
+  const otherFolder = join(dirname(second), "sessions");
+  const logOf = (session: string, root = folder): string => join(root, session, "log.jsonl");
 
   // The real helper, or the made answer of a database that has one.
   const start: DevinStart = (text, limits) => {
@@ -462,10 +472,26 @@ function native(t: TestContext) {
     return { ok: true, value: [...page, { end }].map((item) => `${JSON.stringify(item)}\n`).join("") };
   };
 
-  const input = ({ places = [usual], nodeVersion = process.versions.node, input: patch }: Patch = {}): CollectInput => ({
+  const input = ({ places = [usual], folders, lineCap, nodeVersion = process.versions.node, input: patch }: Patch = {}): CollectInput => ({
     dataDir: sb.dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET, zone,
-    devin: { places, start, nodeVersion }, ...patch,
+    devin: {
+      places, folders: folders ?? [folder, otherFolder].filter((path) => existsSync(path)), start, nodeVersion,
+      ...(lineCap === undefined ? {} : { lineCap }),
+    },
+    ...patch,
   });
+  // A log of a session, each line with its newline.
+  const log = (session: string, lines: readonly string[], root = folder): string => {
+    const path = logOf(session, root);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, lines.map((text) => `${text}\n`).join(""), { mode: 0o600 });
+    stamp(path);
+    return path;
+  };
+  const append = (session: string, text: string): void => {
+    appendFileSync(logOf(session), text);
+    stamp(logOf(session));
+  };
   const run = (patch: Patch = {}, using: FsDeps = deps) => {
     const done = collect(input(patch), using);
     assert.ok(done.ok, JSON.stringify(done));
@@ -501,7 +527,10 @@ function native(t: TestContext) {
     appendFileSync(path, "+");
     stamp(path);
   };
-  return { ...sb, usual, second, fakes, starts, clock, deps, input, run, days, devin, json, mark, storeOf, sign, made, touch };
+  return {
+    ...sb, usual, second, folder, otherFolder, fakes, starts, clock, deps, input, run, days, devin, json, mark, storeOf, sign, made, touch,
+    logOf, log, append,
+  };
 }
 
 const insert = (path: string, messages: readonly string[]): void => {
@@ -731,7 +760,7 @@ test("dates with Devin use of an earlier build take no request, and all other da
 test("a folder of 0.19.0 keeps its prompts and takes requests only on its other dates, also after a step back", async (t) => {
   const w = oldStore(t);
   const db = join(w.home, ".local", "share", "devin", "cli", "sessions.db");
-  const devinInput = { places: [db], start: runDevinHelper, nodeVersion: process.versions.node };
+  const devinInput = { places: [db], folders: [], start: runDevinHelper, nodeVersion: process.versions.node };
   const pass = () => assert.ok(collect({
     dataDir: w.dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET, zone, devin: devinInput,
   }, DEPS).ok);
@@ -974,7 +1003,7 @@ test("a helper that fails never fails a pass, and the other counts are saved", (
   writeFileSync(path, `${JSON.stringify(claudeReply("msg_a", "claude-test-1", { requestId: "a" }))}\n`);
   utimesSync(path, NOW / 1000, NOW / 1000);
   for (const error of ["timeout", "output_limit", "error"] as const) {
-    const devin = { places: [w.usual], start: () => ({ ok: false, error } as const), nodeVersion: process.versions.node };
+    const devin = { places: [w.usual], folders: [], start: () => ({ ok: false, error } as const), nodeVersion: process.versions.node };
 
     w.run({ input: { roots: { claude, codex: null }, devin } });
 
@@ -988,7 +1017,7 @@ test("a pass with no Devin input, or with no database, makes no Devin state", (t
   const { devin: _devin, ...bare } = w.input();
 
   assert.ok(collect(bare, w.deps).ok);
-  w.run({ input: { devin: { places: [], start: null, nodeVersion: process.versions.node } } });
+  w.run({ input: { devin: { places: [], folders: [], start: null, nodeVersion: process.versions.node } } });
 
   assert.equal(w.starts.length, 0);
   assert.equal(Object.hasOwn(at(w.json(DAYS_FILE), "marks"), "devin"), false);
@@ -1081,4 +1110,350 @@ test("a key that 0.19.0 removed while old days were open does not count its row 
 
   assert.deepEqual(w.devin(), { "2026-09-10": columns(10), "2026-11-02": columns(10) });
   assert.equal(w.sign(), IN_ROWS);
+});
+
+// ---------------------------------------------------------------------------
+// The folder store: one log of each session
+// ---------------------------------------------------------------------------
+
+// A line of a log. Its message has the form of a row of a database.
+const node = (id: number, message: string, kind = "node"): string => JSON.stringify({
+  kind, at: 1793846478, node: { id, parent_id: id - 1, metadata: {}, message: JSON.parse(message) as unknown },
+});
+const WAITS = { input: undefined, output: undefined };
+const turn = (id: number, name: string, at: number, input = 10): string => node(id, reply({ id: name, at: iso(at), input }));
+
+test("a request that the database and a log hold counts one time, with the larger counts on the day of its first copy", (t) => {
+  const w = native(t);
+  makeDevinDb(w.usual, [
+    reply({ id: "same", at: iso(IN_ROWS) }), reply({ id: "db-larger", at: iso(IN_ROWS), input: 40 }),
+    reply({ id: "log-larger", at: iso(IN_ROWS), input: 4 }), reply({ id: "other-day", at: iso(IN_ROWS - DAY), input: 6 }),
+    reply({ id: "old", at: iso(BEFORE_ROWS) }),
+  ]);
+  w.log("s1", [turn(1, "same", IN_ROWS), turn(2, "db-larger", IN_ROWS, 4), turn(3, "log-larger", IN_ROWS, 40)]);
+  w.log("s2", [turn(1, "other-day", IN_ROWS, 6), turn(2, "old", BEFORE_ROWS), turn(3, "only-log", IN_ROWS, 100)]);
+
+  w.run();
+  w.run();
+
+  assert.deepEqual(w.devin(), { "2026-09-10": columns(10), "2026-11-02": [10 + 40 + 40 + 6 + 100, 10, 0, 15, 25] });
+  assert.deepEqual([w.sign(), w.storeOf()["state"], w.storeOf(w.folder)["state"]], [null, "ok", "ok"]);
+});
+
+test("an update of a node counts one time, and other kinds, roles and files give nothing and no sign", (t) => {
+  const w = native(t);
+  w.log("s1", [
+    node(1, userMessage()), turn(2, "a", IN_ROWS, 4), node(3, reply({ id: "state" }), "tool_call_state"),
+    node(4, reply({ id: "live" }), "live_row"), JSON.stringify({ kind: "subagent_head" }), turn(2, "a", IN_ROWS, 40), "",
+  ]);
+  writeFileSync(join(w.folder, "s1", "meta.json"), "not JSON", { mode: 0o000 });
+  writeFileSync(join(w.folder, ".DS_Store"), "made", { mode: 0o600 });
+  mkdirSync(join(w.folder, "empty"), { mode: 0o700 });
+
+  w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.sign(), w.starts.length], [{ "2026-11-02": columns(40) }, null, 0]);
+  const ledger = Object.values(at(w.json("ledger.json"), "files"));
+  assert.deepEqual(ledger.map((saved) => (saved as Record<string, unknown>)["provider"]), ["devinlog"]);
+});
+
+test("a second pass opens no log and writes nothing, and a new line counts", (t) => {
+  const w = native(t);
+  const path = w.log("s1", [turn(1, "a", IN_ROWS)]);
+  w.run({ places: [] });
+  // A read of this log would now fail, and a failed read sets the sign.
+  chmodSync(path, 0o000);
+  const again = w.run({ places: [] });
+  assert.deepEqual([again.filesWritten, w.sign()], [0, null]);
+
+  chmodSync(path, 0o600);
+  w.append("s1", `${turn(2, "b", IN_ROWS)}\n`);
+  w.run({ places: [] });
+
+  assert.deepEqual(w.devin(), { "2026-11-02": [20, 4, 0, 6, 10] });
+});
+
+test("a log that got smaller or that is a new file is read again from its start", (t) => {
+  const w = native(t);
+  const path = w.log("s1", [turn(1, "a", IN_ROWS), turn(2, "b", IN_ROWS)]);
+  w.run({ places: [] });
+  w.log("s1", [turn(1, "c", IN_ROWS)]);
+  w.run({ places: [] });
+  assert.deepEqual(w.devin(), { "2026-11-02": [30, 6, 0, 9, 15] });
+
+  renameSync(path, `${path}.before`);
+  w.log("s1", [turn(1, "d", IN_ROWS), turn(2, "e", IN_ROWS), turn(3, "f", IN_ROWS)]);
+  w.run({ places: [] });
+
+  assert.deepEqual(w.devin(), { "2026-11-02": [60, 12, 0, 18, 30] });
+});
+
+test("a last line with no end is read when it is complete", (t) => {
+  const w = native(t);
+  const full = turn(2, "b", IN_ROWS);
+  w.log("s1", [turn(1, "a", IN_ROWS)]);
+  w.append("s1", full.slice(0, 40));
+  w.run({ places: [] });
+  assert.deepEqual([w.devin(), w.sign()], [{ "2026-11-02": columns(10) }, null]);
+
+  w.append("s1", `${full.slice(40)}\n`);
+  w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.sign()], [{ "2026-11-02": [20, 4, 0, 6, 10] }, null]);
+});
+
+test("a reply that waits counts when a later line completes it, and else sets the sign after 24 hours", (t) => {
+  const w = native(t);
+  const sent = NOW - HOUR;
+  w.log("s1", [
+    node(1, reply({ id: "late", at: iso(sent), ...WAITS })), node(2, reply({ id: "never", at: iso(sent + 1000), ...WAITS })),
+    node(3, reply({ id: undefined, at: iso(sent), ...WAITS })), node(3, reply({ id: "named", at: iso(sent) })),
+  ]);
+  w.run({ places: [] });
+  assert.deepEqual([w.devin(), w.sign()], [{ [dateOfMs(sent)]: columns(10) }, null]);
+
+  w.append("s1", `${turn(1, "late", sent)}\n`);
+  w.run({ places: [] });
+  assert.deepEqual([w.devin(), w.sign()], [{ [dateOfMs(sent)]: [20, 4, 0, 6, 10] }, null]);
+
+  w.clock.now = NOW + DAY;
+  w.run({ places: [] });
+  assert.equal(w.sign(), sent + 1000);
+  const again = w.run({ places: [] });
+  assert.equal(again.filesWritten, 0);
+});
+
+test("a reply with no time waits from the pass that saw it first, then sets the sign at the file time", (t) => {
+  const w = native(t);
+  w.log("s1", [node(1, reply({ id: "untimed", at: undefined, ...WAITS }))]);
+  w.run({ places: [] });
+  w.clock.now = NOW + DAY;
+  w.run({ places: [] });
+  assert.equal(w.sign(), null);
+
+  w.clock.now = NOW + DAY + 1;
+  w.run({ places: [] });
+
+  assert.equal(w.sign(), FILE_AT);
+});
+
+test("a long line, broken JSON and a refused reply set the sign, and the lines after them count", (t) => {
+  const long = node(1, reply({ id: "long", model: "x".repeat(5_000) }));
+  for (const [name, text, at, lineCap] of [
+    ["long", long, FILE_AT, 4_096],
+    ["broken", `{"kind":"node",`, FILE_AT, undefined],
+    ["no object", "[1]", FILE_AT, undefined],
+    ["refused", node(1, reply({ id: "bad", at: iso(IN_ROWS), context: 99 })), IN_ROWS, undefined],
+    ["no time", node(1, reply({ id: "bad", at: "made" })), FILE_AT, undefined],
+  ] as const) {
+    const w = native(t);
+    w.log("s1", [text, turn(2, "a", IN_ROWS + HOUR / 60)]);
+
+    w.run({ places: [], ...(lineCap === undefined ? {} : { lineCap }) });
+
+    assert.deepEqual([w.devin(), w.sign()], [{ "2026-11-02": columns(10) }, at], name);
+    assert.equal(w.storeOf(w.folder)["state"], "ok", name);
+  }
+});
+
+test("a line of 2 MiB counts", (t) => {
+  const w = native(t);
+  const message = JSON.parse(reply({ id: "big", at: iso(IN_ROWS) })) as Record<string, unknown>;
+  w.log("s1", [node(1, JSON.stringify({ ...message, content: "x".repeat(2 * 1024 * 1024) }))]);
+  w.run({ places: [] });
+  assert.deepEqual([Object.values(w.devin()), w.sign()], [[columns(10)], null]);
+});
+
+const REFUSALS: readonly (readonly [name: string, state: string, signAt: number, make: (w: ReturnType<typeof native>) => void])[] = [
+  ["a session folder that the group can write", "unsafe", NOW, (w) => chmodSync(dirname(w.logOf("bad")), 0o720)],
+  ["a session folder that is a link", "unsafe", NOW, (w) => {
+    renameSync(dirname(w.logOf("bad")), w.path("elsewhere"));
+    symlinkSync(w.path("elsewhere"), dirname(w.logOf("bad")));
+  }],
+  ["a log that is a link", "unsafe", NOW, (w) => {
+    renameSync(w.logOf("bad"), w.path("elsewhere.jsonl"));
+    symlinkSync(w.path("elsewhere.jsonl"), w.logOf("bad"));
+  }],
+  ["a session folder that can not be searched", "unsafe", NOW, (w) => chmodSync(dirname(w.logOf("bad")), 0o000)],
+  ["a log that the group can write", "unsafe", FILE_AT, (w) => chmodSync(w.logOf("bad"), 0o620)],
+  ["a log with a second hard link", "unsafe", FILE_AT, (w) => linkSync(w.logOf("bad"), w.path("second.jsonl"))],
+  ["a log that can not be opened", "unreadable", FILE_AT, (w) => chmodSync(w.logOf("bad"), 0o000)],
+];
+
+for (const [name, state, signAt, make] of REFUSALS) {
+  test(`${name} is not read, with the sign, and the other logs count`, (t) => {
+    const w = native(t);
+    w.log("bad", [turn(1, "bad", IN_ROWS)]);
+    w.log("good", [turn(1, "good", IN_ROWS)]);
+    make(w);
+
+    w.run({ places: [] });
+
+    // The sandbox is removed after the test, so a folder gets its access back.
+    if ((lstatSync(dirname(w.logOf("bad"))).mode & 0o700) === 0) chmodSync(dirname(w.logOf("bad")), 0o700);
+    assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": columns(10) }, Math.floor(signAt), state]);
+  });
+}
+
+test("a sessions folder that is a link or that others can write is not read, with the sign", (t) => {
+  for (const make of [
+    (w: ReturnType<typeof native>) => chmodSync(w.folder, 0o702),
+    (w: ReturnType<typeof native>) => chmodSync(dirname(w.folder), 0o720),
+    (w: ReturnType<typeof native>) => {
+      renameSync(w.folder, w.path("elsewhere"));
+      symlinkSync(w.path("elsewhere"), w.folder);
+    },
+  ]) {
+    const w = native(t);
+    w.log("s1", [turn(1, "a", IN_ROWS)]);
+    make(w);
+
+    w.run({ places: [], folders: [w.folder] });
+
+    assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.folder)["state"]], [{}, NOW, "unsafe"]);
+  }
+});
+
+test("more session folders than the listing takes set the sign", (t) => {
+  const w = native(t);
+  for (const name of ["a", "b", "c"]) w.log(name, [turn(1, name, IN_ROWS)]);
+
+  w.run({ places: [], input: { maxEntriesPerFolder: 2 } });
+
+  assert.deepEqual(w.devin(), { "2026-11-02": [20, 4, 0, 6, 10] });
+  assert.deepEqual([w.sign(), w.storeOf(w.folder)["state"]], [NOW, "unreadable"]);
+});
+
+test("a session folder that Devin deletes lowers no stored day, and its position is not kept", (t) => {
+  const w = native(t);
+  w.log("s1", [turn(1, "new", IN_ROWS), turn(2, "old", BEFORE_ROWS)]);
+  w.run({ places: [] });
+  const counted = w.devin();
+  assert.deepEqual(counted, { "2026-09-10": columns(10), "2026-11-02": columns(10) });
+
+  renameSync(dirname(w.logOf("s1")), w.path("deleted"));
+  w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.sign(), at(w.json("ledger.json"), "files")], [counted, null, {}]);
+});
+
+test("on an old Node the folder store counts its old days, and a new Node then adds old rows only to other dates", (t) => {
+  const w = native(t);
+  w.log("s1", [turn(1, "log-old", BEFORE_ROWS)]);
+  w.run({ places: [], nodeVersion: "22.0.0" });
+  assert.deepEqual([w.devin(), w.sign()], [{ "2026-09-10": columns(10) }, null]);
+
+  makeDevinDb(w.usual, [reply({ id: "db-same-date", at: iso(BEFORE_ROWS + HOUR) }), reply({ id: "db-other-date", at: iso(OLDER) })]);
+  w.run({ nodeVersion: "22.0.0" });
+  assert.deepEqual([w.devin(), w.starts.length, w.storeOf()["state"]], [{ "2026-09-10": columns(10) }, 0, "node_old"]);
+
+  w.run();
+
+  assert.deepEqual(w.devin(), { [dateOfMs(OLDER)]: columns(10), "2026-09-10": columns(10) });
+  assert.equal(w.sign(), BEFORE_ROWS + HOUR);
+});
+
+test("a folder store that comes after the database adds old rows only to dates with no Devin tokens", (t) => {
+  const w = native(t);
+  makeDevinDb(w.usual, [reply({ id: "db-old", at: iso(BEFORE_ROWS) })]);
+  w.run();
+  w.log("s1", [turn(1, "log-same-date", BEFORE_ROWS + HOUR), turn(2, "log-other-date", OLDER), turn(3, "db-old", BEFORE_ROWS)]);
+
+  w.run();
+
+  assert.deepEqual(w.devin(), { [dateOfMs(OLDER)]: columns(10), "2026-09-10": columns(10) });
+  assert.equal(w.sign(), BEFORE_ROWS + HOUR);
+});
+
+test("old days wait until the database and the folder store are read in one pass", (t) => {
+  const w = native(t);
+  const answer = w.made(fake([line(1, "db-old", BEFORE_ROWS), line(2, "db-new", IN_ROWS)], { perStart: 1, takesMs: 30_000 }));
+  w.log("s1", [turn(1, "log-old", OLDER)]);
+  w.run();
+  assert.deepEqual([w.devin(), w.storeOf(w.folder)["old"], w.storeOf(w.folder)["state"]], [{}, false, "backlog"]);
+
+  answer.takesMs = 0;
+  w.run();
+
+  assert.deepEqual(w.devin(), { [dateOfMs(OLDER)]: columns(10), "2026-09-10": columns(10), "2026-11-02": columns(10) });
+  assert.deepEqual([w.sign(), w.storeOf(w.folder)["old"]], [null, true]);
+});
+
+test("the folder store goes first and leaves a database at least half of the time", (t) => {
+  const w = native(t);
+  w.made(fake([line(1, "db", IN_ROWS)]));
+  for (const name of ["a", "b", "c"]) w.log(name, [turn(1, name, OLDER)]);
+  w.clock.tick = 6_000;
+
+  // The time of the backfill is long enough for the pass to have its full 20 s.
+  w.run({ input: { maxBackfillMs: 600_000 } });
+
+  assert.equal(w.starts[0]?.budgetMs, 10_000);
+  assert.deepEqual([w.devin(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": columns(10) }, "backlog"]);
+});
+
+test("a pass whose time ends goes over the logs with no new line, and is no cut for them", (t) => {
+  const w = native(t);
+  for (const name of ["a", "b", "c"]) w.log(name, [turn(1, name, IN_ROWS)]);
+  w.run({ places: [] });
+  w.append("a", `${turn(2, "a-more", IN_ROWS)}\n`);
+  // Each read of a file now takes longer than a pass: the time ends in the first log.
+  const real = fs.readSync;
+  fs.readSync = ((...call: Parameters<typeof real>) => {
+    w.clock.now += 30_000;
+    return real(...call);
+  }) as typeof real;
+  syncBuiltinESMExports();
+  t.after(() => {
+    fs.readSync = real;
+    syncBuiltinESMExports();
+  });
+
+  w.run({ places: [], input: { maxBackfillMs: 600_000 } });
+
+  assert.deepEqual([w.devin(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": [40, 8, 0, 12, 20] }, "ok"]);
+});
+
+test("with less than 1 s left for Devin no log is read", (t) => {
+  const w = native(t);
+  w.log("s1", [turn(1, "a", IN_ROWS)]);
+  w.run({ places: [], input: { maxBackfillMs: 999 } });
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.folder)["state"]], [{}, null, "backlog"]);
+
+  w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.storeOf(w.folder)["state"]], [{ "2026-11-02": columns(10) }, "ok"]);
+});
+
+test("after a lost days file the folder store counts nothing two times", (t) => {
+  const w = native(t);
+  w.log("s1", [turn(1, "new", IN_ROWS), turn(2, "old", BEFORE_ROWS)]);
+  w.run({ places: [] });
+  const counted = w.devin();
+  unlinkSync(join(w.dataDir, DAYS_FILE));
+  w.append("s1", `${turn(3, "today", NOW - HOUR)}\n`);
+
+  w.run({ places: [] });
+  w.run({ places: [] });
+
+  assert.deepEqual([w.devin(), w.sign()], [counted, NOW]);
+});
+
+test("no text of a line and no name of a folder is stored", (t) => {
+  const w = native(t);
+  const canary = `${CHAT_CANARY} some text`;
+  const fields = { id: `${CHAT_CANARY}-id`, model: canary, at: iso(IN_ROWS) };
+  w.log(`${CHAT_CANARY}-session`, [
+    node(1, userMessage()), node(2, reply(fields)), node(3, reply({ id: canary.repeat(20) })), node(4, reply({ input: canary })),
+    node(5, reply({ at: canary })), node(6, JSON.stringify({ role: canary, content: canary })), node(7, reply({ id: canary }), canary),
+    JSON.stringify({ kind: "node", node: { id: canary, message: { role: "assistant", metadata: canary } } }),
+    `{"kind":"node","node":"${canary}`, JSON.stringify(canary),
+  ]);
+  writeFileSync(join(w.folder, `${CHAT_CANARY}-session`, "meta.json"), JSON.stringify({ title: canary }), { mode: 0o600 });
+
+  const report = w.run({ places: [] });
+
+  assert.equal(JSON.stringify(report).includes("CANARY"), false);
+  assert.deepEqual(w.devin(), { "2026-11-02": columns(10) });
+  for (const name of readdirSync(w.dataDir)) assert.equal(readFileSync(join(w.dataDir, name), "utf8").includes("CANARY"), false, name);
 });

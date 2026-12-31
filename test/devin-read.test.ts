@@ -18,7 +18,8 @@ import { pathToFileURL } from "node:url";
 import { TOKEN_MAX } from "../src/core.ts";
 import { type DevinReadDeps, faultState, readDevinDb } from "../src/devin-read.ts";
 import {
-  DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinRead, type DevinRequest, type DevinStart, devinNodeSupported, devinPlaces, readDevin,
+  DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinRead, type DevinRequest, type DevinStart, devinFolders, devinNodeSupported, devinPlaces,
+  readDevin,
 } from "../src/devin-store.ts";
 import { defaultDeps } from "../src/fsafe.ts";
 import { runDevinHelper } from "../src/spawn.ts";
@@ -708,4 +709,27 @@ test("one database that two places name is read one time, by its own path", (t) 
   assert.deepEqual(devinPlaces({ DEVIN_SESSIONS_DIR: join(box.home, ".local", "share", "devin") }, box.home), [usual]);
   symlinkSync(join(box.home, ".local", "share", "devin"), box.path("linked"));
   assert.deepEqual(devinPlaces({ DEVIN_SESSIONS_DIR: box.path("linked") }, box.home), [usual]);
+});
+
+test("the folder stores are the sessions folders next to the three database places, each real folder one time", (t) => {
+  const box = makeSandbox(t);
+  const folder = (...parts: string[]): string => {
+    const path = box.path(...parts, "sessions");
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    return path;
+  };
+  assert.deepEqual(devinFolders({}, box.home), []);
+  const usual = folder("home", ".local", "share", "devin", "cli");
+  assert.deepEqual(devinFolders({}, box.home), [usual]);
+  const nested = folder("own", "cli");
+  const flat = folder("own");
+  assert.deepEqual(devinFolders({ DEVIN_SESSIONS_DIR: box.path("own") }, box.home), [nested, flat, usual]);
+  const data = folder("data-home", "devin", "cli");
+  assert.deepEqual(devinFolders({ XDG_DATA_HOME: box.path("data-home") }, box.home), [data]);
+  assert.deepEqual(devinFolders({ DEVIN_SESSIONS_DIR: join(box.home, ".local", "share", "devin") }, box.home), [usual]);
+  symlinkSync(join(box.home, ".local", "share", "devin"), box.path("linked"));
+  assert.deepEqual(devinFolders({ DEVIN_SESSIONS_DIR: box.path("linked") }, box.home), [usual]);
+  for (const relative of ["own", "", "."]) {
+    assert.deepEqual(devinFolders({ DEVIN_SESSIONS_DIR: relative, XDG_DATA_HOME: relative }, box.home), [usual], relative);
+  }
 });

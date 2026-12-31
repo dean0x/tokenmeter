@@ -3,8 +3,8 @@
 // Finds source files inside the horizon, newest first, reads the
 // new lines of each within a byte and time budget, and counts them into the
 // store. The roots, the budget, the clock and the data folder are parameters:
-// nothing here reads a default home path. devin-pass.ts counts Devin's databases,
-// after the backfill of the logs.
+// nothing here reads a default home path. devin-pass.ts counts Devin's folder
+// stores and databases, after the backfill of the logs.
 //
 // The pass keeps its changes in memory and writes them at the end. An error
 // before that point (a damaged or newer store file, a held lock) writes nothing.
@@ -137,7 +137,7 @@ export interface CollectInput {
   readonly made?: MadeMode & { readonly repo: RepoInput | null };
   // The time of an earlier pass that did not read all Devin use.
   readonly devinUnreadAt?: number;
-  // Devin's databases. With no value, the pass does no Devin work.
+  // Devin's folder stores and databases. With no value, the pass does no Devin work.
   readonly devin?: DevinInput;
 }
 
@@ -1487,7 +1487,8 @@ function runPass(
     const read = runDevinPass(input.devin, {
       store, zone, nowMs: deps.nowMs, startMs, horizonMs, cutoffDate: cutoffDateOf(zone, startMs),
       maxKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, backfillRestMs: Math.max(0, backfillRestMs),
-      scanMs: input.budget.ms, backfillRan: backfill.ran, beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
+      scanMs: input.budget.ms, backfillRan: backfill.ran, deps, maxSessions: input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER,
+      beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
     });
     if (!read.ok) return err({ code: read.error.code, file: read.error.file });
     devinScanMs = read.value;
