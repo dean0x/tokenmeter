@@ -12,7 +12,7 @@
 // lock right before the write: a lock that another pass took over writes nothing.
 
 import { realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import {
   BACKFILL_BUDGET_BYTES,
   BACKFILL_BUDGET_MS,
@@ -42,9 +42,10 @@ import {
   defaultDeps,
   isOwnPrivateFile,
   isOwnSharedFile,
-  isOwnedFolder,
   lstatEntry,
   listDir,
+  openOwnedRoot,
+  ownedFolderEntry,
   readStrictText,
   refreshLock,
   releaseLock,
@@ -334,33 +335,12 @@ export function rootStateOf(root: string | null): RootState {
   return openRoot(root).state;
 }
 
-function ownedFolderState(path: string, uid: number, onLink?: () => void): RootState {
-  const info = lstatEntry(path);
-  if (!info.ok) return info.error.code === "not_found" ? "missing" : "unsafe";
-  if (info.value.isSymbolicLink()) onLink?.();
-  return isOwnedFolder(info.value, uid) ? "scanned" : "unsafe";
-}
-
-function openOwnedRoot(root: string | null, uid: number, onLink?: () => void): OpenedRoot {
-  if (root === null) return { state: "skipped", real: null };
-  if (!isAbsolute(root)) return { state: "unsafe", real: null };
-  const path = resolve(root);
-  const parent = dirname(path);
-  const parentState = ownedFolderState(parent, uid, onLink);
-  if (parentState !== "scanned") return { state: parentState, real: null };
-  const rootState = ownedFolderState(path, uid, onLink);
-  if (rootState !== "scanned") return { state: rootState, real: null };
-
-  const realParent = attemptFs(() => realpathSync.native(parent));
-  const realRoot = attemptFs(() => realpathSync.native(path));
-  if (!realParent.ok || !realRoot.ok || realRoot.value !== join(realParent.value, basename(path))) {
-    return { state: "unsafe", real: null };
-  }
-  return { state: "scanned", real: realRoot.value };
+function openLocalRoot(root: string | null, uid: number, onLink?: () => void): OpenedRoot {
+  return root === null ? { state: "skipped", real: null } : openOwnedRoot(root, uid, onLink);
 }
 
 export function localRootStateOf(root: string | null, uid: number): RootState {
-  return openOwnedRoot(root, uid).state;
+  return openLocalRoot(root, uid).state;
 }
 
 function isInside(realRoot: string, path: string): boolean {
@@ -551,18 +531,13 @@ function walkCodexDays(finder: Finder, realRoot: string): void {
 }
 
 function enterOwnedFolder(finder: Finder, provider: LocalRoute | "grok", path: string): boolean {
-  const info = lstatEntry(path);
-  if (info.ok && info.value.isSymbolicLink()) {
-    finder.skippedLinks += 1;
-    return false;
-  }
-  const real = info.ok && isOwnedFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
-  if (real?.ok && real.value === path) return true;
-  if (info.ok || info.error.code !== "not_found") {
+  const entry = ownedFolderEntry(path, finder.uid);
+  if (entry === "link") finder.skippedLinks += 1;
+  if (entry === "file" || entry === "refused") {
     finder.routeUnreadable += 1;
     finder.incomplete.add(provider);
   }
-  return false;
+  return entry === "entered";
 }
 
 // sessions/wd_<dirname>_<hash>/session_<uuid>/agents/main/wire.jsonl.
@@ -809,7 +784,7 @@ function findSessionFiles(
   walk: (finder: Finder, realRoot: string) => void,
 ): Result<SessionFileSearch, FsError> {
   if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(horizonMs)) return err({ code: "bad_input", sys: null });
-  const { state, real } = provider === "kimi" ? openOwnedRoot(root, deps.uid) : openRoot(root);
+  const { state, real } = provider === "kimi" ? openLocalRoot(root, deps.uid) : openRoot(root);
   const finder = makeFinder(horizonMs, MAX_ENTRIES_PER_FOLDER, SESSION_MAX_FILES, { nowMs: deps.nowMs, deadlineMs }, false, deps.uid);
   if (real !== null) walk(finder, real);
   return ok({ state, candidates: finder.found.sort(newestFirst), incomplete: finder.incomplete.has(provider) });
@@ -846,7 +821,7 @@ function discover(
   // Claude files can hold rows for any transcript route, including Codex.
   const claude = openRoot(backfill === null || TRANSCRIPT_READ_ROUTES.some((route) => backfill.includes(route)) ? input.roots.claude : null);
   const codex = openRoot(backfill === null || backfill.includes("codex") ? input.roots.codex : null);
-  const kimi = openOwnedRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
+  const kimi = openLocalRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
     finder.skippedLinks += 1;
   });
   if (claude.real !== null) findClaude(finder, claude.real);
@@ -854,7 +829,7 @@ function discover(
   if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
   finder.grokSignAt = grokSignAt;
   const grokHome = backfill === null || backfill.includes("grok") ? input.roots.grok ?? null : null;
-  const grok = openOwnedRoot(grokHome, uid, () => {
+  const grok = openLocalRoot(grokHome, uid, () => {
     finder.skippedLinks += 1;
   });
   if (grok.real !== null) {

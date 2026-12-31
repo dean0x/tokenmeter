@@ -17,6 +17,7 @@ import {
   opendirSync,
   openSync,
   readSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -475,6 +476,53 @@ export function isOwnSharedFile(info: OwnerInfo, uid: number): boolean {
 // A folder of this user that no one else can write. Use lstat to reject links.
 export function isOwnedFolder(info: Pick<Stats, "isDirectory" | "uid" | "mode">, uid: number): boolean {
   return info.isDirectory() && info.uid === uid && (info.mode & GROUP_WORLD_WRITE) === 0;
+}
+
+// The log store of another tool is read only from folders that pass the two
+// checks below.
+
+export interface OwnedRoot {
+  readonly state: "scanned" | "missing" | "unsafe";
+  // The canonical path of the root, when it can be scanned.
+  readonly real: string | null;
+}
+
+function ownedFolderState(path: string, uid: number, onLink?: () => void): OwnedRoot["state"] {
+  const info = lstatEntry(path);
+  if (!info.ok) return info.error.code === "not_found" ? "missing" : "unsafe";
+  if (info.value.isSymbolicLink()) onLink?.();
+  return isOwnedFolder(info.value, uid) ? "scanned" : "unsafe";
+}
+
+// A root folder of such a store: it and its parent are owned folders, and neither
+// is a link.
+export function openOwnedRoot(root: string, uid: number, onLink?: () => void): OwnedRoot {
+  if (!isAbsolute(root)) return { state: "unsafe", real: null };
+  const path = resolve(root);
+  const parent = dirname(path);
+  const parentState = ownedFolderState(parent, uid, onLink);
+  if (parentState !== "scanned") return { state: parentState, real: null };
+  const rootState = ownedFolderState(path, uid, onLink);
+  if (rootState !== "scanned") return { state: rootState, real: null };
+
+  const realParent = attemptFs(() => realpathSync.native(parent));
+  const realRoot = attemptFs(() => realpathSync.native(path));
+  if (!realParent.ok || !realRoot.ok || realRoot.value !== join(realParent.value, basename(path))) {
+    return { state: "unsafe", real: null };
+  }
+  return { state: "scanned", real: realRoot.value };
+}
+
+export type FolderEntry = "entered" | "missing" | "link" | "file" | "refused";
+
+// An entry under a real root path. "entered": an owned folder at its own real path.
+export function ownedFolderEntry(path: string, uid: number): FolderEntry {
+  const info = lstatEntry(path);
+  if (!info.ok) return info.error.code === "not_found" ? "missing" : "refused";
+  if (info.value.isSymbolicLink()) return "link";
+  if (info.value.isFile()) return "file";
+  const real = isOwnedFolder(info.value, uid) ? attemptFs(() => realpathSync.native(path)) : null;
+  return real?.ok && real.value === path ? "entered" : "refused";
 }
 
 // A file that passes `isOwnPrivateFile`, the byte cap and any exact mode check.
