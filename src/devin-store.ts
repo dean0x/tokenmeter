@@ -128,13 +128,18 @@ const present = (path: string): boolean => {
 
 // The folders that can hold a store of Devin: those of DEVIN_SESSIONS_DIR, then
 // the one in the data folder.
-function devinRoots(env: Readonly<Record<string, string | undefined>>, homeDir: string): { own: readonly string[]; usual: string } {
+function devinRoots(
+  env: Readonly<Record<string, string | undefined>>, homeDir: string,
+): { own: readonly string[]; usual: readonly string[] } {
   const sessions = env["DEVIN_SESSIONS_DIR"];
   const data = env["XDG_DATA_HOME"];
   const dataHome = data !== undefined && isAbsolute(data) ? data : join(homeDir, ".local", "share");
+  const devin = resolve(dataHome, "devin");
   return {
     own: sessions !== undefined && isAbsolute(sessions) ? [join(sessions, "cli"), resolve(sessions)] : [],
-    usual: resolve(dataHome, "devin", "cli"),
+    // A data folder that can not be opened says nothing about Devin. So the `devin`
+    // folder itself must be seen, or a user with no Devin gets a Devin row.
+    usual: lstatEntry(devin).ok ? [join(devin, "cli")] : [],
   };
 }
 
@@ -153,16 +158,15 @@ function oncePerRealPath(paths: readonly string[]): readonly string[] {
 // data folder.
 export function devinPlaces(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
   const roots = devinRoots(env, homeDir);
-  const own = roots.own.map((root) => join(root, DEVIN_DB_NAME)).find(present);
-  const usual = join(roots.usual, DEVIN_DB_NAME);
-  return oncePerRealPath([own, present(usual) ? usual : undefined].filter((path) => path !== undefined));
+  const databaseIn = (folders: readonly string[]) => folders.map((root) => join(root, DEVIN_DB_NAME)).find(present);
+  return oncePerRealPath([databaseIn(roots.own), databaseIn(roots.usual)].filter((path) => path !== undefined));
 }
 
 // The sessions folders that are there, of each of the three places. A setting can
 // name the folder store in a file, so the folders themselves are looked for.
 export function devinFolders(env: Readonly<Record<string, string | undefined>>, homeDir: string): readonly string[] {
   const roots = devinRoots(env, homeDir);
-  return oncePerRealPath([...roots.own, roots.usual].map((root) => join(root, "sessions")).filter(present));
+  return oncePerRealPath([...roots.own, ...roots.usual].map((root) => join(root, "sessions")).filter(present));
 }
 
 // ---------------------------------------------------------------------------

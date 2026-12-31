@@ -112,6 +112,49 @@ test("doctor shows the Devin stores that are there, by kind and state and with n
   assert.deepEqual((await w.ok(["doctor"])).data["devin"], { reason: null, stores: stores(null, null) });
 });
 
+test("a data folder that can not be opened gives a user with no Devin no Devin row and no sign", {
+  skip: process.getuid?.() === 0,
+}, async (t) => {
+  const w = oldStore(t, { empty: true });
+  const share = join(w.home, ".local", "share");
+  mkdirSync(share, { recursive: true, mode: 0o700 });
+  chmodSync(share, 0o000);
+  try {
+    await w.collect();
+
+    for (const command of ["status", "usage"]) {
+      const { data } = await w.ok([command]);
+      for (const window of ["d1", "d7", "d30"]) assert.equal(devinIn(data, window), undefined, `${command} ${window}`);
+      assert.equal(rowOf(data["limits"], "devin"), undefined, command);
+    }
+    assert.equal("devin" in (await w.ok(["doctor"])).data, false);
+  } finally {
+    chmodSync(share, 0o700);
+  }
+});
+
+test("a devin folder that can not be opened gives the Devin row and the sign at the time of the pass", {
+  skip: process.getuid?.() === 0,
+}, async (t) => {
+  const w = oldStore(t, { empty: true });
+  seedDevinStores(w);
+  const devin = join(w.home, ".local", "share", "devin");
+  chmodSync(devin, 0o000);
+  try {
+    await w.collect();
+
+    const { data } = await w.ok(["status"]);
+    const use = devinIn(data, "d1");
+    assert.deepEqual([use?.["reason"], use?.["uncounted"], use?.["prompts"]], ["unsafe", true, 0]);
+    assert.equal(rowOf(data["limits"], "devin")?.["last_uncounted_at"], NOW);
+    // The database can not be looked at, so the pass keeps no state for it.
+    assert.deepEqual((await w.ok(["doctor"])).data["devin"],
+      { reason: "unsafe", stores: [{ kind: "database", state: null }, { kind: "sessions", state: "unsafe" }] });
+  } finally {
+    chmodSync(devin, 0o700);
+  }
+});
+
 test("a new collect keeps the Devin mark, its prompts and the rows of each day", async (t) => {
   const w = oldStore(t);
   w.claudeLog(OLD_LOG);

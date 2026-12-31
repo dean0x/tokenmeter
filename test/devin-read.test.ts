@@ -797,3 +797,33 @@ test("the folder stores are the sessions folders next to the three database plac
     assert.deepEqual(devinFolders({ DEVIN_SESSIONS_DIR: relative, XDG_DATA_HOME: relative }, box.home), [usual], relative);
   }
 });
+
+test("a folder that can not be opened gives a store only in DEVIN_SESSIONS_DIR and under a devin folder that is seen", {
+  skip: process.getuid?.() === 0,
+}, (t) => {
+  const box = makeSandbox(t);
+  const share = box.path("home", ".local", "share");
+  const devin = join(share, "devin");
+  const database = join(devin, "cli", "sessions.db");
+  const sessions = join(devin, "cli", "sessions");
+  const own = box.path("own");
+  const nested = join(own, "cli");
+  mkdirSync(share, { recursive: true, mode: 0o700 });
+  mkdirSync(own, { mode: 0o700 });
+  const foundWhileClosed = (folder: string, env: Record<string, string> = {}) => {
+    chmodSync(folder, 0o000);
+    try {
+      return [devinPlaces(env, box.home), devinFolders(env, box.home)];
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  };
+
+  assert.deepEqual(foundWhileClosed(share), [[], []], "a user with no Devin");
+  assert.deepEqual(foundWhileClosed(own, { DEVIN_SESSIONS_DIR: own }),
+    [[join(nested, "sessions.db")], [join(nested, "sessions"), join(own, "sessions")]]);
+  touch(database);
+  mkdirSync(sessions, { mode: 0o700 });
+  assert.deepEqual(foundWhileClosed(share), [[], []], "a Devin that can not be seen");
+  assert.deepEqual(foundWhileClosed(devin), [[database], [sessions]]);
+});
