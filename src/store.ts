@@ -105,6 +105,8 @@ function isLocalRoute(route: string): route is LocalRoute {
 }
 // A Grok turn can grow in place, so its route keeps names beside its entries.
 const GROK = "grok";
+// The ledger name of the logs of Devin's folder store. It is no route.
+export const DEVIN_LOG = "devinlog";
 // The requests of Devin's own database. The name is not the Devin dedupe name:
 // 0.19.0 counts each entry of those as a prompt. They stay as long as the day rows,
 // so that a copy of an old request is known.
@@ -293,7 +295,27 @@ type LocalLedgerEntry = LedgerPosition & {
   readonly made?: never;
 };
 
-export type LedgerEntry = LocalLedgerEntry | (LedgerPosition & (
+// The replies of a log that wait and have no time: the pass that saw them first,
+// and where the last line of them starts.
+export interface DevinWait {
+  readonly since: number;
+  readonly row: number;
+}
+
+// The position in a log of Devin's folder store. An earlier release does not know
+// this name, so it keeps the entry as it is.
+type DevinLedgerEntry = LedgerPosition & {
+  readonly provider: typeof DEVIN_LOG;
+  readonly codex: null;
+  readonly rev?: never;
+  readonly replayEnd?: never;
+  readonly made?: never;
+  readonly wait?: DevinWait;
+  // True when the next pass reads the log again, also with no change.
+  readonly again?: true;
+};
+
+export type LedgerEntry = LocalLedgerEntry | DevinLedgerEntry | (LedgerPosition & (
   | { readonly provider: "claude"; readonly rev: number; readonly codex: null; readonly replayEnd?: number; readonly made?: never }
   | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot; readonly replayEnd?: never; readonly made?: true }
 ));
@@ -953,6 +975,20 @@ function parseSnapshot(value: unknown): CodexSnapshot | null {
 
 type StoredLedgerEntry = LedgerEntry | { readonly unread: Json };
 
+function parseDevinLogEntry(body: Readonly<Record<string, unknown>>, position: LedgerPosition): DevinLedgerEntry | null {
+  const { wait, again } = body;
+  if (again !== undefined && again !== true) return null;
+  const held = wait === undefined ? null : asObject(wait);
+  const since = held?.["since"];
+  const row = held?.["row"];
+  if (wait !== undefined && !(isCount(since) && isCount(row))) return null;
+  return {
+    provider: DEVIN_LOG, ...position, codex: null,
+    ...(isCount(since) && isCount(row) ? { wait: { since, row } } : {}),
+    ...(again === true ? { again } : {}),
+  };
+}
+
 function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   const body = asObject(value);
   if (body === null) return null;
@@ -965,6 +1001,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (!isCount(rev)) return null;
   const position = { dev, ino, size, offset, mtimeMs };
   if (isLocalRoute(provider) || provider === GROK) return codex === null ? { provider, ...position, codex: null } : null;
+  if (provider === DEVIN_LOG) return codex === null ? parseDevinLogEntry(body, position) : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
@@ -1131,6 +1168,8 @@ function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
   if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs || a.rev !== b.rev) return false;
   if (a.replayEnd !== b.replayEnd || a.made !== b.made) return false;
+  if (a.provider === DEVIN_LOG && b.provider === DEVIN_LOG
+    && (a.again !== b.again || a.wait?.since !== b.wait?.since || a.wait?.row !== b.wait?.row)) return false;
   if (a.codex === null || b.codex === null) return a.codex === b.codex;
   return (
     a.codex.metaSeen === b.codex.metaSeen &&
