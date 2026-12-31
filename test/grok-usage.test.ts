@@ -12,7 +12,7 @@ import { type Result, SLOT_MS, type TokenRecord } from "../src/core.ts";
 import { type FsDeps, defaultDeps } from "../src/fsafe.ts";
 import { zoneNamed } from "../src/periods.ts";
 import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
-import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey } from "../src/store.ts";
+import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
 installSuiteGuard();
@@ -728,4 +728,42 @@ test("a stop in the middle of a commit leaves one count after the next pass", (t
   w.run();
 
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 300/30"]);
+});
+
+test("a full dedupe day takes no new turn and sets the sign at the time of the turn", (t) => {
+  const w = grokRun(t);
+  const key = "0".repeat(64);
+  const aliases = Object.fromEntries(Array.from({ length: 199_999 }, (_, index) => [String(index + 1).padStart(64, "0"), key]));
+  const entry = [slotOf(Date.parse(DAY_ONE)), A, "unknown", 1, 0, 0, 0, 1];
+  writeFileSync(join(w.dataDir, "grok-dedupe-2026-11-20.json"),
+    JSON.stringify({ version: 1, entries: { [key]: entry }, aliases }), { mode: 0o600 });
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+
+  const report = w.run();
+
+  assert.equal(report.rows.skipped["grok_day_full"], 1);
+  assert.equal(report.rows.counted, 0);
+  assert.equal(w.uncountedAt(), Date.parse(DAY_ONE));
+});
+
+test("a Grok session folder of another user is not read and sets the sign at its time", (t) => {
+  const w = grokRun(t);
+  const folder = w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })], atMs: Date.parse(DAY_ONE) });
+  const fromDisk = fs.lstatSync;
+  const spy = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof fs.lstatSync>) => {
+    const info = fromDisk(...args);
+    if (info !== undefined && String(args[0]) === folder) info.uid = Number(info.uid) + 1;
+    return info;
+  });
+  syncBuiltinESMExports();
+
+  try {
+    const report = w.run();
+
+    assert.equal(report.rows.counted, 0);
+    assert.equal(w.uncountedAt(), Date.parse(DAY_ONE));
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
