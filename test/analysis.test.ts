@@ -49,6 +49,9 @@ import {
   sampleLine,
   storeCodexQuota,
 } from "../src/quota.ts";
+import { DayRows, localDateOf } from "../src/days.ts";
+import { rollingOf } from "../src/rolling.ts";
+import { periodsOf } from "../src/rollup.ts";
 import { DAY_MS, type Provider, bucketKey, parseBucketKey, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
@@ -1164,4 +1167,60 @@ test("readAnalysis: an older store with no Claude window in the latest file uses
   const claude = sub(analysisOf(sb.dataDir, NOW, UTC), "claude");
   assert.equal(claude.latest.week?.at, changeAt);
   assert.equal(claude.forecast?.at, changeAt);
+});
+
+// ---------------------------------------------------------------------------
+// One Grok count for each local day
+// ---------------------------------------------------------------------------
+
+// The month input of each model and route, as "route/model".
+function monthInputs(analysis: Analysis): Record<string, number> {
+  return Object.fromEntries(analysis.models.flatMap(({ name, routes }) =>
+    [...routes].map(([route, periods]) => [`${route}/${name}`, periods.month.input])));
+}
+
+test("each day of the status zone keeps the larger Grok count, over midnight and a summer time change", () => {
+  const berlin = must(zoneNamed("Europe/Berlin"));
+  const rows = [
+    // October 25 has 25 hours: these two are its first and last hour.
+    row(utc("2026-10-24T22:30:00Z"), "grok", "grok-4", { input: 100 }),
+    row(utc("2026-10-25T22:30:00Z"), "claude", "grok-4", { input: 30 }),
+    // The next local day, with no own use.
+    row(utc("2026-10-25T23:00:00Z"), "proxy", "x-ai/Grok-4", { input: 40 }),
+    row(utc("2026-10-25T23:00:00Z"), "proxy", "constructor", { input: 5 }),
+  ];
+  const before = JSON.stringify(rows);
+
+  const analysis = run({ rows, zone: berlin, nowMs: utc("2026-10-28T12:00:00Z") });
+
+  assert.deepEqual(monthInputs(analysis), { "grok/grok-4": 140, "proxy/constructor": 5 });
+  assert.equal(sub(analysis, "claude").tokens.month.input, 0);
+  assert.equal(JSON.stringify(rows), before);
+});
+
+test("the models, the rolling windows and the periods give the same Grok count for the same days", () => {
+  const berlin = must(zoneNamed("Europe/Berlin"));
+  const nowMs = utc("2026-11-05T12:00:00Z");
+  const rows = [
+    row(utc("2026-11-02T23:30:00Z"), "grok", "grok-4", { input: 100 }),
+    row(utc("2026-11-03T12:00:00Z"), "claude", "grok-4", { input: 30 }),
+    row(utc("2026-11-03T23:30:00Z"), "proxy", "grok-4", { input: 7 }),
+    row(utc("2026-11-04T12:00:00Z"), "grok", "grok-4", { input: 2 }),
+    row(utc("2026-11-04T13:00:00Z"), "claude", "grok-4", { input: 1 }),
+  ];
+  const days = new DayRows();
+  for (const { slot, provider, model, tokens: use } of rows) {
+    days.add(localDateOf(berlin, slot * SLOT_MS), provider, model, [use.input, 0, 0, 0, 0], 1);
+  }
+
+  const analysis = run({ rows, zone: berlin, nowMs });
+  const rolling = rollingOf({ rows: days, zone: berlin, nowMs, collect: { state: "ok" } });
+  const periods = periodsOf({
+    rows: days, zone: berlin, nowMs, weekStart: "sun", collect: { at: nowMs, complete: true }, account: null, maxBytes: 100_000,
+  });
+
+  // The own count wins on November 3 (100), the log on November 4 (8).
+  assert.deepEqual(monthInputs(analysis), { "grok/grok-4": 108 });
+  assert.equal(rolling.d7.providers.find(({ id }) => id === "grok")?.in, 108);
+  assert.equal(periods.months.at(-1)?.subs["grok"]?.in, 108);
 });
