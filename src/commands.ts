@@ -102,7 +102,7 @@ function flagRow(name: FlagName): HelpRow {
 
 function generalHelp(): readonly string[] {
   return [
-    "tokenmeter counts Claude Code and Codex tokens on your own machine.",
+    "tokenmeter counts the tokens of your coding agents on your own machine.",
     "Usage: tokenmeter <command> [flags]",
     section("Commands", COMMAND_NAMES.map(commandRow)),
     section("Flags", [...FLAG_NAMES.map(flagRow), HELP_ROW, [VERSION_FLAGS.join(", "), "Print the version."]]),
