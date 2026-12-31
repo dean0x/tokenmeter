@@ -27,11 +27,11 @@ function must<T>(result: Result<T, unknown>): T {
   return result.value;
 }
 
-// The token fields of a made-up turn or model: input holds the cache parts.
+// The token fields of a made-up turn or model: input holds the cache parts, and output holds the reasoning.
 function counts(input: number, output: number, cacheRead = 0, cacheWrite = 0): Fields {
   return {
     inputTokens: input, outputTokens: output, cachedReadTokens: cacheRead, cacheCreationTokens: cacheWrite,
-    reasoningTokens: 0, totalTokens: input + output, modelCalls: 1,
+    reasoningTokens: Math.floor(output / 2), totalTokens: input + output, modelCalls: 1,
   };
 }
 
@@ -48,7 +48,7 @@ function parsed(text: string): GrokUsage {
   return result.value;
 }
 
-test("a turn gives one use for each model, with the cache parts out of the input", () => {
+test("a turn gives one use for each model, with the cache parts out of the input and the reasoning inside the output", () => {
   const turn = {
     turnNumber: 1, endedAt: ENDED, ...counts(130, 30, 60, 10),
     modelUsage: { "grok-a": counts(100, 20, 50, 10), "grok-b": counts(30, 10, 10) },
