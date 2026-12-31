@@ -116,6 +116,9 @@ export const RESET_TOLERANCE_MS = MINUTE_MS;
 // Line reader (3.3)
 export const CHUNK_BYTES = 64 * KIB;
 export const LINE_CAP_BYTES = MIB;
+// The most time and the most answer text of one start of the Devin helper.
+export const DEVIN_RUN_MAX_MS = 25_000;
+export const DEVIN_ANSWER_MAX_BYTES = 16 * MIB;
 export const TOKEN_MAX = 1e8;
 export const FOLDER_KEY_MAX = 200;
 export const EARLIEST_TIME_MS = Date.UTC(2020, 0, 1);

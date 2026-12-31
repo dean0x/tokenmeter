@@ -1239,12 +1239,13 @@ const KIMI_SOURCE_WORDS = [".kimi-code/credentials", "kimi-code.json", "kimi-cod
 const NETWORK_MODULES = ["http", "https", "http2", "net", "dns", "tls", "dgram"];
 const KEYCHAIN_SOURCE_WORDS = ["/usr/bin/security", "generic-password"];
 const SPAWN_SOURCE = join("src", "spawn.ts");
-const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "oauth/token", "child_process", "cursor.sh",
+const BANNED_SOURCE_WORDS = ["WebSocket", "auth.json", "credentials.json", ".netrc", "oauth/token", "child_process", "node:sqlite", "cursor.sh",
   ...KEYCHAIN_SOURCE_WORDS, ...KIMI_SOURCE_WORDS];
 const SOURCE_GUARD_EXCEPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
   [join("src", "https.ts"), ["node:https", "node:tls"]],
   [join("src", "kimi-limits.ts"), KIMI_SOURCE_WORDS],
   [SPAWN_SOURCE, ["child_process"]],
+  [join("src", "devin-read.ts"), ["node:sqlite"]],
 ]);
 
 function moduleSpecifiers(text: string): readonly string[] {
@@ -1313,6 +1314,14 @@ test("TP-78: only the spawn module can start a child, and no module can name the
   }
 });
 
+test("static: only the Devin helper can load node:sqlite", () => {
+  const load = 'await import("node:sqlite");';
+  assert.doesNotThrow(() => assertSourceBoundary(load, join("src", "devin-read.ts")));
+  for (const name of [join("src", "devin-store.ts"), join("src", "collect.ts"), SPAWN_SOURCE]) {
+    assert.throws(() => assertSourceBoundary(load, name), /holds node:sqlite/);
+  }
+});
+
 test("TP-78: source files use only their own guard exceptions", () => {
   const files = readAll(sourceFiles());
   assert.ok(files.length >= 14, "the source files are found");
@@ -1364,12 +1373,12 @@ const READ_ONLY_ENTRIES = {
   status: "cli", usage: "cli", sessions: "cli", cost: "cli", hud: "hud", statusline: "statusline", record: "record",
 } as const;
 
-test("TP-57 and sessions TP-33: read commands do not import refresh, network or credential modules", () => {
+test("TP-57 and sessions TP-33: read commands do not import refresh, network, credential or database modules", () => {
   const dist = join(REPO, "dist");
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
     moduleSpecifiers(readFileSync(file, "utf8")),
   ]));
-  const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|grok-limits|https|credfile|kimi-limits|refresh|appserver)\.js$/;
+  const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|grok-limits|https|credfile|kimi-limits|refresh|appserver|devin-read)\.js$/;
   for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {
     const pending = new Set([join(dist, `${entry}.js`)]);
     const seen = new Set<string>();
