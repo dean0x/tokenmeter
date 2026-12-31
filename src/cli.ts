@@ -953,7 +953,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const grokRoot = localRootStateOf(roots.grok ?? null, deps.uid);
   const grokFiles = grokFileCount(dataDir, deps);
   const devin = doctorDevin(ctx, dataDir);
-  const codex =snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
+  const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
     store: { version: version.value },
@@ -972,7 +972,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     // A user with no Grok folder sees no Grok counts. Null says that the ledger is not readable.
     ...(grokRoot === "missing" ? {} : { grok: { files: grokFiles.ok ? grokFiles.value : null } }),
     ...(devin === null ? {} : { devin }),
-    quota:{ claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
+    quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
       windows: tasks.value.windows.length,
       open: tasks.value.open.length,
