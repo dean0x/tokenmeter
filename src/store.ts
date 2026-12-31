@@ -1455,7 +1455,11 @@ export class Store {
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
     // With no old Grok turn taken, one that shows up later was not counted.
     const grokBefore = this.#oldGrok.entries > 0 ? this.#horizonMs : null;
+    // A commit saves a Grok day file together with the Grok mark. A file with no mark
+    // says that the day sums were lost, and a removed session gives no use back.
+    const grokLost = !this.#days.hasMark(GROK) && this.#grokDays.length + this.#grokPast.size > 0;
     for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough, null, route === GROK ? grokBefore : null);
+    if (grokLost) this.noteUncounted(GROK, this.#horizonMs - 1);
     return ok({ rows, cut: ended });
   }
 

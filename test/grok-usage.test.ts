@@ -2,7 +2,8 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import fs, {
-  chmodSync, linkSync, lutimesSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, linkSync, lutimesSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync,
+  writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -15,7 +16,7 @@ import { rollingOf } from "../src/rolling.ts";
 import { type GrokTurn, type GrokUsage, parseGrokUsage, readGrokKind } from "../src/sources.ts";
 import { DAY_MS, Store, bucketsFileName, horizonStartMs, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
-import { at, list, oldStore } from "./old-store.ts";
+import { DEPS as OLD_DEPS, NOW as OLD_NOW, at, list, oldStore } from "./old-store.ts";
 
 installSuiteGuard();
 
@@ -1341,6 +1342,88 @@ test("a first read that a limit cuts is final, with cutThrough and the sign", (t
   assert.equal(report.backfill.cut, true);
   assert.equal(must(loadDayRows(w.dataDir, DEPS)).cutThrough, stamp(horizonStartMs(NOW)).slice(0, 10));
   assert.equal(w.uncountedAt(), horizonStartMs(NOW) - 1);
+});
+
+// A first read of one turn before the horizon and one after it, then the loss of days.json.
+function lostDays(t: TestContext) {
+  const w = grokRun(t);
+  const gone = w.session("old", { turns: [turn(1, stamp(OLD), { [A]: [100, 10] })], atMs: OLD });
+  w.session("new", { turns: [turn(1, DAY_ONE, { [A]: [40, 4] })] });
+  w.run();
+  assert.equal(w.uncountedAt(), null);
+  rmSync(join(w.dataDir, "days.json"));
+  return { ...w, gone };
+}
+
+const oldRow = `${stamp(OLD).slice(5, 10)} grok|grok-a 100/10`;
+
+test("a lost days file sets the sign before the horizon, because a removed session cannot give its use back", (t) => {
+  const w = lostDays(t);
+  rmSync(w.gone, { recursive: true });
+
+  w.run();
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 40/4"]);
+  assert.equal(w.uncountedAt(), horizonStartMs(NOW) - 1);
+});
+
+test("a lost days file sets the sign also when each session is still there", (t) => {
+  const w = lostDays(t);
+
+  w.run();
+
+  assert.deepEqual(w.days(), [oldRow, "11-20 grok|grok-a 40/4"]);
+  assert.equal(w.uncountedAt(), horizonStartMs(NOW) - 1);
+});
+
+test("a lost days file sets the sign when the only Grok day file is before the horizon", (t) => {
+  const w = lostDays(t);
+  rmSync(w.gone, { recursive: true });
+
+  runAt(w, NEXT_MONTH);
+
+  const sign = must(loadDayRows(w.dataDir, DEPS)).timesOf("grok", NEXT_MONTH).uncountedAt;
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 40/4"]);
+  assert.equal(sign, horizonStartMs(NEXT_MONTH) - 1);
+});
+
+test("a first read that stops after its Grok day file is saved sets no sign on the next pass", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  const fromDisk = fs.renameSync;
+  const target = join(w.dataDir, "days.json");
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === target) throw Object.assign(new Error("commit stopped"), { code: "EACCES" });
+    return fromDisk(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(collect(w.input(), DEPS).ok, false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(existsSync(join(w.dataDir, "grok-dedupe-2026-11-20.json")), true);
+  assert.equal(existsSync(target), false);
+
+  w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+  assert.equal(w.uncountedAt(), null);
+});
+
+test("an update from 0.19.0 sets no sign for the Grok rows of another route", async (t) => {
+  const w = oldStore(t);
+  // The proxy reply of the fixture, as a Grok model.
+  for (const name of readdirSync(w.dataDir)) w.put(w.data(name), w.text(name).replaceAll("proxy-test", "grok-test"));
+
+  await w.collect();
+
+  const rows = must(loadDayRows(w.dataDir, OLD_DEPS));
+  assert.ok(rows.dates().some((date) => rows.get(date)?.models.has("proxy|grok-test")), "a Grok row on proxy");
+  assert.equal(rows.hasMark("grok"), true);
+  assert.equal(rows.timesOf("grok", OLD_NOW).uncountedAt, null);
 });
 
 test("a stop in the middle of a commit leaves one count after the next pass", (t) => {
