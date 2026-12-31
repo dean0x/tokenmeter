@@ -388,6 +388,10 @@ The output shows a Cursor model name that an older version stored, with characte
 
 0.19.0 opens the data folder, also with an open journal, and after you update again nothing counts two times.
 In 0.19.0, `periods` add both Grok counts (the stored Grok use and, under `proxy`, that of the Claude log), but `rolling` has no Grok row and shows only the use of the Claude log.
+0.19.0 reads no file of Devin. It shows the Devin use that the data folder holds.
+Its `collect` removes the `devindb-dedupe-` files of past months.
+After you update again, an old request that `collect` reads again does not count again, but `uncounted` can go on.
+Devin use that 0.19.0 adds from its own records can count two times.
 
 ### Go back to 0.15.1
 
