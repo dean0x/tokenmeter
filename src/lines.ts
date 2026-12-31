@@ -94,10 +94,13 @@ function isCount(value: number | undefined): boolean {
   return value === undefined || (Number.isInteger(value) && value >= 0);
 }
 
-export function hasValidLimits(options: Pick<LineOptions, "maxBytes" | "stopAtMs" | "lineCap">): boolean {
+// `maxLineCap`: the longest line that the caller's reader can hold.
+export function hasValidLimits(
+  options: Pick<LineOptions, "maxBytes" | "stopAtMs" | "lineCap">, maxLineCap = LINE_CAP_BYTES,
+): boolean {
   const { maxBytes, stopAtMs, lineCap } = options;
   if (!isCount(maxBytes) || (stopAtMs !== undefined && !Number.isSafeInteger(stopAtMs))) return false;
-  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= DEVIN_LINE_CAP_BYTES);
+  return lineCap === undefined || (isCount(lineCap) && lineCap > 0 && lineCap <= maxLineCap);
 }
 
 // False: the path now names another file than the one that the search found.
@@ -238,7 +241,7 @@ export function readLines(
   onLine: OnLine,
   deps: FsDeps = defaultDeps(),
 ): Result<LineScan, FsError> {
-  if (!isCount(options.offset) || !hasValidLimits(options)) return err(BAD_INPUT);
+  if (!isCount(options.offset) || !hasValidLimits(options, DEVIN_LINE_CAP_BYTES)) return err(BAD_INPUT);
   const opened = options.strict
     ? openStrictRead(path, deps, options.strictFileCapBytes, options.sharedRead)
     : openRegularRead(path, deps);
