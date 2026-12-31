@@ -21,7 +21,9 @@ import {
   asRow,
   err,
   folderKey as toFolderKey,
+  isSubswitchModel,
   ok,
+  parseJson,
   quotaPoint,
   sanitizeEpochMs,
   sanitizeModel,
@@ -313,6 +315,170 @@ export function parseKimiRow(row: Row, nowMs: number): Result<KimiEntry, SkipRea
   const model = KIMI_MODEL_IDS.find((id) => id === candidate) ?? "other";
   return ok({ at: at.value, model, folderKey: UNKNOWN_FOLDER,
     tokens: { input: input.value, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 } });
+}
+
+// ---------------------------------------------------------------------------
+// Grok
+// ---------------------------------------------------------------------------
+
+// The use of one model in one turn.
+export interface GrokUse {
+  readonly model: string;
+  readonly tokens: TokenRecord;
+}
+
+export interface GrokTurn {
+  // The name of the turn inside its file.
+  readonly ref: string;
+  // The end of the turn, in epoch milliseconds.
+  readonly at: number;
+  // False when the file gives one figure for the whole turn, with no model split.
+  readonly split: boolean;
+  readonly uses: readonly GrokUse[];
+}
+
+export interface GrokUsage {
+  readonly turns: readonly GrokTurn[];
+  // One code for each turn that was refused.
+  readonly skipped: readonly SkipReason[];
+  // True when Grok says that a count is not full, or a model split is less than its turn.
+  readonly incomplete: boolean;
+  // The last end of a turn, or null.
+  readonly at: number | null;
+}
+
+// "unstated" is a session with no kind: Grok writes none for a session of the user.
+export type GrokKind = "subagent" | "other" | "unstated";
+
+const GROK_TURN_ID_MAX = 256;
+
+// Null for a text that is not a summary.
+export function readGrokKind(text: string): GrokKind | null {
+  const parsed = parseJson(text);
+  const body = parsed.ok ? asRow(parsed.value) : null;
+  if (body === null) return null;
+  const kind = body["session_kind"];
+  if (kind === undefined || kind === null) return "unstated";
+  if (typeof kind !== "string") return null;
+  return kind.startsWith("subagent") ? "subagent" : "other";
+}
+
+// A name that could hold an address or a path counts as "other".
+function grokModel(value: unknown): string {
+  return isSubswitchModel(value) ? value : "other";
+}
+
+function isIncomplete(row: Row | null): boolean {
+  const flag = row?.["usageIsIncomplete"];
+  return flag !== undefined && flag !== false;
+}
+
+// Grok leaves out a number that is 0. The input holds the cache parts, and the
+// output holds the reasoning.
+function readGrokTokens(row: Row): Result<TokenRecord, "bad_token" | "bad_field"> {
+  if (row["inputTokens"] === undefined && row["outputTokens"] === undefined) return err("bad_field");
+  const read = (name: string): Result<number, "bad_token"> =>
+    row[name] === undefined ? ok(0) : sanitizeTokens(row[name]);
+  const input = read("inputTokens");
+  if (!input.ok) return input;
+  const output = read("outputTokens");
+  if (!output.ok) return output;
+  const cacheRead = read("cachedReadTokens");
+  if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = read("cacheCreationTokens");
+  if (!cacheWrite.ok) return cacheWrite;
+  const plain = input.value - cacheRead.value - cacheWrite.value;
+  if (plain < 0) return err("bad_field");
+  return ok({ input: plain, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 });
+}
+
+function addGrokTokens(a: TokenRecord, b: TokenRecord): TokenRecord {
+  return {
+    input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite5m: a.cacheWrite5m + b.cacheWrite5m, cacheWrite1h: a.cacheWrite1h + b.cacheWrite1h,
+  };
+}
+
+function hasUse(tokens: TokenRecord): boolean {
+  return Object.values(tokens).some((count) => count > 0);
+}
+
+// Grok names a turn by an ID or by its number in the file.
+function grokTurnRef(row: Row | null): string | null {
+  const id = row?.["turnId"];
+  if (typeof id === "string" && id.length > 0 && id.length <= GROK_TURN_ID_MAX) return `id:${id}`;
+  const number = row?.["turnNumber"];
+  return Number.isSafeInteger(number) && Number(number) >= 0 ? `n:${String(number)}` : null;
+}
+
+interface ReadTurn {
+  readonly turn: GrokTurn;
+  readonly incomplete: boolean;
+}
+
+function readGrokTurn(row: Row, ref: string, nowMs: number): Result<ReadTurn, SkipReason> {
+  const at = sanitizeTime(row["endedAt"], nowMs);
+  if (!at.ok) return at;
+  const total = readGrokTokens(row);
+  if (!total.ok) return total;
+  const given = row["modelUsage"];
+  const models = given === undefined ? {} : asRow(given);
+  if (models === null) return err("bad_field");
+  const entries = Object.entries(models);
+  const split = entries.length > 0;
+  let incomplete = isIncomplete(row);
+  const uses = new Map<string, TokenRecord>();
+  let sum: TokenRecord = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+  for (const [name, value] of split ? entries : [[row["primaryModelId"], row] as const]) {
+    const usage = asRow(value);
+    if (usage === null) return err("bad_field");
+    const tokens = readGrokTokens(usage);
+    if (!tokens.ok) return tokens;
+    incomplete ||= isIncomplete(usage);
+    sum = addGrokTokens(sum, tokens.value);
+    const model = grokModel(name);
+    const held = uses.get(model);
+    uses.set(model, held === undefined ? tokens.value : addGrokTokens(held, tokens.value));
+  }
+  const whole = total.value;
+  incomplete ||= sum.output < whole.output
+    || sum.input + sum.cacheRead + sum.cacheWrite5m < whole.input + whole.cacheRead + whole.cacheWrite5m;
+  const counted = [...uses].filter(([, tokens]) => hasUse(tokens)).map(([model, tokens]) => ({ model, tokens }));
+  return ok({ turn: { ref, at: at.value, split, uses: counted }, incomplete });
+}
+
+// The turns of one usage.json. The `session` sum holds the same use again, so
+// it is never counted: only its incomplete flag is read.
+export function parseGrokUsage(text: string, nowMs: number): Result<GrokUsage, "bad_file"> {
+  const parsed = parseJson(text);
+  const body = parsed.ok ? asRow(parsed.value) : null;
+  const rows = body?.["turns"];
+  if (body === null || !Array.isArray(rows)) return err("bad_file");
+  const turns: GrokTurn[] = [];
+  const skipped: SkipReason[] = [];
+  const named = new Map<string, number>();
+  let incomplete = isIncomplete(asRow(body["session"]));
+  let last: number | null = null;
+  for (const value of rows as unknown[]) {
+    const row = asRow(value);
+    const at = sanitizeTime(row?.["endedAt"], nowMs);
+    if (at.ok && (last === null || at.value > last)) last = at.value;
+    const name = grokTurnRef(row);
+    if (row === null || name === null) {
+      skipped.push("bad_field");
+      continue;
+    }
+    const seen = (named.get(name) ?? 0) + 1;
+    named.set(name, seen);
+    const read = readGrokTurn(row, seen === 1 ? name : `${name}#${seen}`, nowMs);
+    if (!read.ok) {
+      skipped.push(read.error);
+      continue;
+    }
+    incomplete ||= read.value.incomplete;
+    turns.push(read.value.turn);
+  }
+  return ok({ turns, skipped, incomplete, at: last });
 }
 
 // ---------------------------------------------------------------------------
