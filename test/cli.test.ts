@@ -897,6 +897,37 @@ test("doctor counts the Grok usage files and gives their skip codes, with no pat
   assert.equal(JSON.stringify(doctor).includes("made-up-"), false);
 });
 
+test("an absolute GROK_HOME moves the Grok home, and a relative or absent one gives the folder .grok", async (t) => {
+  const cases: readonly (readonly [string, (other: string) => string | undefined, readonly [number, number]])[] = [
+    ["absolute", (other) => other, [100, 10]],
+    // It leads to the other home from the folder of the test run, and still does not count.
+    ["relative", (other) => relative(process.cwd(), other), [7, 2]],
+    ["absent", () => undefined, [7, 2]],
+  ];
+  for (const [name, grokHome, expected] of cases) {
+    const w = makeWorld(t);
+    const session = (home: string, input: number, output: number): void => {
+      const folder = join(home, "sessions", "made-up-group", "made-up-session");
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const turn = { turnNumber: 1, endedAt: "2026-11-02T10:00:00Z", inputTokens: input, outputTokens: output };
+      writeFileSync(join(folder, "usage.json"), JSON.stringify({ turns: [turn] }), { mode: 0o644 });
+      writeFileSync(join(folder, "summary.json"), "{}", { mode: 0o644 });
+    };
+    const other = w.sb.path("other-grok");
+    session(join(w.sb.home, ".grok"), 7, 2);
+    session(other, 100, 10);
+    const set = grokHome(other);
+    const io = { env: set === undefined ? w.sb.env : { ...w.sb.env, GROK_HOME: set } };
+    await collectOk(w, { io });
+
+    const doctor = await dataOf(w, "doctor", { io });
+    const { rolling } = await dataOf(w, "status", { io });
+    const row = (rolling.d30.providers as { id: string; in: number; out: number }[]).find(({ id }) => id === "grok");
+
+    assert.deepEqual([doctor.roots.grok, row?.in, row?.out], ["scanned", ...expected], name);
+  }
+});
+
 test("a data folder of an earlier version with Cursor limits on loads and shows no Cursor limit", async (t) => {
   const w = makeWorld(t);
   const config = JSON.stringify({ version: 1, app_server: "on", cursor_limits: "on", gemini_limits: "off", ...KIMI_CONFIG_OFF, repo_tags: "on" });
@@ -1733,16 +1764,23 @@ function plantWorstPeriods(w: World): void {
   const first = cutoffDateOf(UTC, NOW);
   for (let offset = 0; offset < DAYS_HORIZON_DAYS; offset += 1) {
     const date = shiftDate(first, offset);
+    const recent = offset >= DAYS_HORIZON_DAYS - 30;
+    // Each day has Grok use and a larger logged Grok count, so each Grok row has left_out and a note.
+    rows.add(date, "grok", "grok-4", [1_000_000, 0, 0, 0, 7_000], 1);
+    if (!recent) rows.add(date, "claude", "grok-4", [2_000_000, 0, 0, 900_000_000, 8_000], 1);
     for (let model = 0; model < DAYS_MAX_MODELS; model += 1) {
       const name = `model-number-${model}`.padEnd(64, "x");
       rows.add(date, "claude", name, [1_000_000 + model, 20_000, 3_000, 400_000_000, 5_000 + offset], 1);
       rows.add(date, "codex", name, [2_000_000 + model, 0, 0, 300_000_000, 7_000 + offset], 1);
-      if (offset >= DAYS_HORIZON_DAYS - 30) {
-        const proxy = `vendor/family-${offset}-${model}`.padEnd(64, "x");
+      if (recent) {
+        // A recent day keeps only its proxy names: one of them is the logged Grok model.
+        const proxy = `vendor/${model === 0 ? "grok" : "family"}-${offset}-${model}`.padEnd(64, "x");
         rows.add(date, "proxy", proxy, [3_000_000 + model, 30_000, 3_000, 500_000_000, 100_000_000 + offset], 1);
       }
     }
   }
+  rows.markBackfilled("grok", null);
+  rows.noteUncounted("grok", NOW, NOW);
   const today = localDateOf(UTC, NOW);
   const account = Array.from({ length: ACCOUNT_KEEP_DAYS + 1 }, (_, i): AccountRow => [
     shiftDate(today, i + 1 - ACCOUNT_KEEP_DAYS), ACCOUNT_DAY_TOKENS_MAX,
@@ -1889,6 +1927,9 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const { fixed, earlier, usageBytes, routeBytes, priceBytes } = checkFixedOutput(run, command);
+    const grok = (run.env.data.rolling.d30.providers as { id: string }[]).find(({ id }) => id === "grok");
+    const { left_out, note, uncounted } = grok as unknown as { left_out: unknown; note: unknown; uncounted: unknown };
+    assert.deepEqual([left_out, typeof note, uncounted], [{ in: 30 * 1_000_000, out: 30 * 7_000 }, "string", true]);
     const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
     assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
