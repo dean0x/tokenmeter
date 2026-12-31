@@ -479,10 +479,19 @@ function loadDedupeDay(
 
 // The requests of one month. `entries` are in the 15 minute rows and the day rows,
 // and `older`, from before the horizon of the 15 minute rows, in the day rows only.
+// `leftOut` has keys with no counts, of requests that were not counted because they
+// can be counted already.
 interface DevinMonth {
   readonly entries: Map<string, DedupeEntry>;
   readonly older: Map<string, DedupeEntry>;
+  readonly leftOut: Set<string>;
 }
+
+function emptyDevinMonth(): DevinMonth {
+  return { entries: new Map(), older: new Map(), leftOut: new Set() };
+}
+
+const devinKeysIn = (month: DevinMonth): number => month.entries.size + month.older.size + month.leftOut.size;
 
 // `month` is the day number of the first day of the month.
 interface DevinHome {
@@ -507,8 +516,14 @@ function parseDevinMonth(name: string, month: number, parsed: unknown): Result<D
     }
     parts.push(part);
   }
+  // A file with no such list is from before the list.
+  const list = body.value["left_out"] === undefined ? [] : body.value["left_out"];
+  if (!Array.isArray(list) || !list.every((key): key is string => typeof key === "string" && LEDGER_KEY.test(key))) {
+    return failure("store_corrupt", name);
+  }
   const [entries = new Map<string, DedupeEntry>(), older = new Map<string, DedupeEntry>()] = parts;
-  return entries.size + older.size > DEVIN_MONTH_MAX_KEYS ? failure("store_corrupt", name) : ok({ entries, older });
+  const read: DevinMonth = { entries, older, leftOut: new Set(list) };
+  return devinKeysIn(read) > DEVIN_MONTH_MAX_KEYS ? failure("store_corrupt", name) : ok(read);
 }
 
 function devinMonthOf(slot: number): number {
@@ -1256,6 +1271,8 @@ export class Store {
   readonly #devinMonthFiles: readonly number[];
   readonly #devinMonths = new Map<number, DevinMonth>();
   readonly #devinHomes = new Map<string, DevinHome>();
+  // The keys with no counts, of all months.
+  readonly #devinLeftOut = new Set<string>();
   readonly #devinDirty = new Set<number>();
   #devinLoaded = false;
   readonly #expired: readonly string[];
@@ -1693,7 +1710,23 @@ export class Store {
 
   holdsDevinRequest(key: string): Result<boolean, StoreError> {
     const loaded = this.#loadDevinRequests();
-    return loaded.ok ? ok(this.#devinHomes.has(key)) : loaded;
+    return loaded.ok ? ok(this.#devinHomes.has(key) || this.#devinLeftOut.has(key)) : loaded;
+  }
+
+  // Keeps only the key of a request that is not counted, in the month of `slot`. A
+  // copy with another time is then not counted either.
+  leaveOutDevinRequest(key: string, slot: number): Result<"kept" | "full", StoreError> {
+    const known = this.holdsDevinRequest(key);
+    if (!known.ok) return known;
+    if (known.value) return ok("kept");
+    const month = devinMonthOf(slot);
+    const held = this.#devinMonths.get(month) ?? emptyDevinMonth();
+    if (devinKeysIn(held) >= DEVIN_MONTH_MAX_KEYS) return ok("full");
+    held.leftOut.add(key);
+    this.#devinMonths.set(month, held);
+    this.#devinLeftOut.add(key);
+    this.#devinDirty.add(month);
+    return ok("kept");
   }
 
   // One request of Devin, by a key of 64 hex digits, one time over all days. A
@@ -1704,10 +1737,11 @@ export class Store {
     if (!loaded.ok) return loaded;
     const home = this.#devinHomes.get(key);
     if (home !== undefined) return this.#replaceDevinRequest(key, home, incoming);
+    if (this.#devinLeftOut.has(key)) return ok("repeat");
     if (!this.#validBucket("devin", incoming)) return ok("bad_key");
     const month = devinMonthOf(incoming[SLOT_INDEX]);
-    const held = this.#devinMonths.get(month) ?? { entries: new Map<string, DedupeEntry>(), older: new Map<string, DedupeEntry>() };
-    if (held.entries.size + held.older.size >= DEVIN_MONTH_MAX_KEYS) return ok("full");
+    const held = this.#devinMonths.get(month) ?? emptyDevinMonth();
+    if (devinKeysIn(held) >= DEVIN_MONTH_MAX_KEYS) return ok("full");
     let fitted = incoming;
     if (rows) {
       const folded = this.#foldEntry("devin", incoming);
@@ -1768,6 +1802,7 @@ export class Store {
       for (const [rows, part] of [[true, parsed.value.entries], [false, parsed.value.older]] as const) {
         for (const key of part.keys()) this.#devinHomes.set(key, { month, rows });
       }
+      for (const key of parsed.value.leftOut) this.#devinLeftOut.add(key);
     }
     this.#devinLoaded = true;
     return ok(null);
@@ -2173,6 +2208,7 @@ export class Store {
       const held = this.#devinMonths.get(month);
       const added = add(devinFileName(month), FILE_CAPS.dedupe, {
         version: STORE_VERSION, entries: Object.fromEntries(held?.entries ?? []), older: Object.fromEntries(held?.older ?? []),
+        left_out: [...(held?.leftOut ?? [])],
       });
       if (!added.ok) return added;
     }

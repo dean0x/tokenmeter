@@ -385,11 +385,48 @@ test("native requests and the prompts of 0.19.0 stay apart, also after a lost da
 test("a full month of native requests takes no more", (t) => {
   const w = oldStore(t, { empty: true });
   const saved = entry(IN_ROWS, 1);
-  const entries = Object.fromEntries(Array.from({ length: 200_000 }, (_, index) => [index.toString(16).padStart(64, "0"), saved]));
-  w.put(w.data(NATIVE_FILE), JSON.stringify({ version: 2, entries, older: {} }));
+  const entries = Object.fromEntries(Array.from({ length: 199_998 }, (_, index) => [index.toString(16).padStart(64, "0"), saved]));
+  // The three parts count in one limit.
+  const body = { version: 2, entries, older: { [keyOf("older")]: saved }, left_out: [keyOf("left")] };
+  w.put(w.data(NATIVE_FILE), JSON.stringify(body));
   const store = openStore(w);
 
   assert.equal(apply(store, "one", entry(IN_ROWS, 10)), "full");
+  assert.deepEqual(store.leaveOutDevinRequest(keyOf("two"), slotOf(IN_ROWS)), { ok: true, value: "full" });
+
+  w.put(w.data(NATIVE_FILE), JSON.stringify({ ...body, left_out: [keyOf("left"), keyOf("more")] }));
+  // With no days file, the open itself reads the requests.
+  const opened = Store.open(w.dataDir, { zone, nowMs: NOW, backfillKeys: 10 }, DEPS);
+  assert.deepEqual(opened, { ok: false, error: { code: "store_corrupt", file: NATIVE_FILE } });
+});
+
+test("a request that was left out keeps only its key, over a later open and a lost days file", (t) => {
+  const w = oldStore(t, { empty: true });
+  const first = openStore(w);
+  assert.deepEqual(first.leaveOutDevinRequest(keyOf("left"), slotOf(IN_ROWS)), { ok: true, value: "kept" });
+  assert.ok(first.flush().ok);
+  const again = openStore(w);
+
+  assert.deepEqual(again.holdsDevinRequest(keyOf("left")), { ok: true, value: true });
+  assert.equal(apply(again, "left", entry(IN_ROWS, 500)), "repeat");
+  apply(again, "one", entry(IN_ROWS, 10));
+  assert.ok(again.flush().ok);
+  assert.deepEqual(devinOn(w, "2026-11-02"), [10, 2, 0, 3, 5]);
+  assert.deepEqual((w.json(NATIVE_FILE) as { left_out: unknown }).left_out, [keyOf("left")]);
+
+  unlinkSync(w.data(DAYS_FILE));
+  assert.ok(openStore(w).flush().ok);
+
+  assert.deepEqual(devinOn(w, "2026-11-02"), [10, 2, 0, 3, 5]);
+  assert.equal(apply(openStore(w), "left", entry(IN_ROWS, 500)), "repeat");
+});
+
+test("a key with counts that is also in the left out list keeps its counts", (t) => {
+  const w = oldStore(t, { empty: true });
+  const body = { version: 2, entries: { [keyOf("one")]: entry(IN_ROWS, 1) }, older: {}, left_out: [keyOf("one")] };
+  w.put(w.data(NATIVE_FILE), JSON.stringify(body));
+
+  assert.equal(apply(openStore(w), "one", entry(IN_ROWS, 40)), "replaced");
 });
 
 test("native requests outlast the dedupe days of the logs, and leave with the day rows", (t) => {
@@ -439,7 +476,8 @@ test("a file of native requests with the real year in its name is not read and n
 test("a damaged file of native requests stops the pass before a write", (t) => {
   const w = oldStore(t, { empty: true });
   for (const body of [{ version: 2, entries: {} }, { version: 2, entries: { bad: entry(IN_ROWS, 1) }, older: {} },
-    { version: 2, entries: {}, older: { [keyOf("other")]: entry(BEFORE_ROWS, 1) } }]) {
+    { version: 2, entries: {}, older: { [keyOf("other")]: entry(BEFORE_ROWS, 1) } },
+    ...[null, {}, ["bad"], [7], [[keyOf("other")]]].map((left_out) => ({ version: 2, entries: {}, older: {}, left_out }))]) {
     w.put(w.data(DAYS_FILE), JSON.stringify({ version: 2, marks: { devin: { cutThrough: null, native: {} } }, days: {} }));
     w.put(w.data(NATIVE_FILE), JSON.stringify(body));
     const store = openStore(w);
@@ -803,18 +841,23 @@ test("a mark that cannot be read counts nothing two times", (t) => {
   }
 });
 
+// The row of a day of an earlier build, with the use of one model.
+const earlierDay = (route: string, model: string) =>
+  ({ routes: { [route]: [11, 0, 0, 0, 7] }, models: { [`${route}|${model}`]: [11, 0, 0, 0, 7] } });
+
+// The days file of an earlier build.
+function earlierDays(w: ReturnType<typeof native>, days: Record<string, unknown>, devinMark: object = {}): void {
+  const marks = { devin: { cutThrough: null, ...devinMark } };
+  writeFileSync(join(w.dataDir, DAYS_FILE), JSON.stringify({ version: 2, marks, days }), { mode: 0o600 });
+}
+
 test("dates with Devin use of an earlier build take no request, and all other dates do", (t) => {
   const w = native(t);
-  const day = (route: string, model: string) =>
-    ({ routes: { [route]: [11, 0, 0, 0, 7] }, models: { [`${route}|${model}`]: [11, 0, 0, 0, 7] } });
   const prompts = { "2026-09-01": { "swe-test": [1, 1] } };
-  writeFileSync(join(w.dataDir, DAYS_FILE), JSON.stringify({
-    version: 2, marks: { devin: { cutThrough: null, prompts } },
-    days: {
-      "2026-09-02": day("devin", "swe-test"), "2026-09-03": day("proxy", "SWE-Test-20260101"),
-      "2026-09-04": day("proxy", "other-model"), "2026-09-05": day("proxy", "other"),
-    },
-  }), { mode: 0o600 });
+  earlierDays(w, {
+    "2026-09-02": earlierDay("devin", "swe-test"), "2026-09-03": earlierDay("proxy", "SWE-Test-20260101"),
+    "2026-09-04": earlierDay("proxy", "other-model"), "2026-09-05": earlierDay("proxy", "other"),
+  }, { prompts });
   const slot = slotOf(Date.parse("2026-10-28T09:00:00Z"));
   writeFileSync(join(w.dataDir, "dedupe-2026-10-28.json"),
     JSON.stringify({ version: 2, entries: { "msg_devin_1|req_1": [slot, "swe-test", "unknown", 1, 0, 0, 0, 1] } }), { mode: 0o600 });
@@ -933,6 +976,121 @@ test("an old row that comes after the old days is left out with the sign, unless
 
   assert.deepEqual(w.devin(), { "2026-09-10": columns(10) });
   assert.equal(w.sign(), BEFORE_ROWS + HOUR);
+
+  // It was never counted, so its key is not saved: a copy with a new time counts.
+  answer.rows.push(line(4, "missed", IN_ROWS));
+  w.touch();
+  w.run();
+  assert.deepEqual(w.devin()["2026-11-02"], columns(10));
+});
+
+// A copy of a reply in a second session, as a resumed session has.
+function insertOtherSession(path: string, message: string): void {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("INSERT INTO sessions VALUES ('other-session', 'other-folder', 'other', 'adaptive')");
+    db.prepare("INSERT INTO message_nodes (session_id, node_id, chat_message, created_at) VALUES ('other-session', 1, ?, 1700000000)")
+      .run(message);
+  } finally {
+    db.close();
+  }
+}
+
+test("a request on a date of an earlier build stays out when a session holds its copy with a new time", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-09-02": earlierDay("devin", "swe-test"), "2026-10-28": earlierDay("devin", "swe-test") });
+  makeDevinDb(w.usual, [reply({ id: "rows", at: "2026-10-28T09:00:00Z" }), reply({ id: "old", at: "2026-09-02T09:00:00Z" })]);
+  w.run();
+  const before = w.devin();
+  insert(w.usual, [reply({ id: "rows", at: iso(IN_ROWS), input: 500 })]);
+  insertOtherSession(w.usual, reply({ id: "old", at: iso(IN_ROWS), input: 500 }));
+
+  w.run();
+
+  assert.deepEqual(before, { "2026-09-02": [11, 0, 0, 0, 7], "2026-10-28": [11, 0, 0, 0, 7] });
+  assert.deepEqual([w.devin(), w.sign()], [before, null]);
+});
+
+test("a request on a date that is not sure stays out when a copy has a new time, with the sign of its first time", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-09-05": earlierDay("proxy", "other"), "2026-10-28": earlierDay("proxy", "other") });
+  makeDevinDb(w.usual, [reply({ id: "old", at: "2026-09-05T09:00:00Z" }), reply({ id: "rows", at: "2026-10-28T09:00:00Z" })]);
+  w.run();
+  insert(w.usual, [reply({ id: "old", at: iso(IN_ROWS) }), reply({ id: "rows", at: iso(IN_ROWS) })]);
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [{}, Date.parse("2026-10-28T09:00:00Z"), "ok"]);
+});
+
+test("a request of the day of a lost days file stays out when a copy has a time of a later day", (t) => {
+  const w = native(t);
+  makeDevinDb(w.usual, [reply({ id: "new", at: iso(IN_ROWS) })]);
+  w.run();
+  unlinkSync(join(w.dataDir, DAYS_FILE));
+  insert(w.usual, [reply({ id: "today", at: iso(NOW - HOUR) })]);
+  w.run();
+  const counted = w.devin();
+  w.clock.now = NOW + DAY;
+  insert(w.usual, [reply({ id: "today", at: iso(NOW + DAY - HOUR) })]);
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf()["state"]], [counted, NOW, "ok"]);
+});
+
+test("an old row that is left out for a date with Devin tokens stays out when a copy has a new time", (t) => {
+  const w = native(t);
+  w.made(fake([line(1, "first", BEFORE_ROWS)]));
+  w.run();
+  const answer = w.made(fake([line(1, "same-date", BEFORE_ROWS + HOUR)]), w.second);
+  const places = [w.usual, w.second];
+  w.run({ places });
+  answer.rows.push(line(2, "same-date", IN_ROWS, 50));
+  w.touch(w.second);
+
+  w.run({ places });
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.second)["state"]], [{ "2026-09-10": columns(10) }, BEFORE_ROWS + HOUR, "ok"]);
+});
+
+test("a held old row of a date that another database shows as counted stays out with a new time", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-09-10": earlierDay("proxy", "other-model") });
+  w.made(fake([line(1, "held", BEFORE_ROWS)]));
+  const answer = w.made(fake([line(1, "proxied", BEFORE_ROWS, 10, "other-model")]), w.second);
+  const places = [w.usual, w.second];
+  w.run({ places });
+  answer.rows.push(line(2, "held", IN_ROWS));
+  w.touch(w.second);
+
+  w.run({ places });
+
+  assert.deepEqual([w.devin(), w.sign(), w.storeOf(w.second)["state"]], [{}, null, "ok"]);
+});
+
+test("a copy on a date of an earlier build does not drop the old row that waits to be added", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-11-02": earlierDay("proxy", "swe-test") });
+  makeDevinDb(w.usual, [reply({ id: "one", at: iso(BEFORE_ROWS) }), reply({ id: "one", at: iso(IN_ROWS) })]);
+
+  w.run();
+
+  assert.deepEqual(w.devin(), { "2026-09-10": columns(10) });
+});
+
+test("a request that is left out of a full month sets the sign", (t) => {
+  const w = native(t);
+  earlierDays(w, { "2026-11-02": earlierDay("proxy", "swe-test") });
+  const left_out = Array.from({ length: 200_000 }, (_, index) => index.toString(16).padStart(64, "0"));
+  makeDevinDb(w.usual);
+  w.run();
+  writeFileSync(join(w.dataDir, NATIVE_FILE), JSON.stringify({ version: 2, entries: {}, older: {}, left_out }), { mode: 0o600 });
+  insert(w.usual, [reply({ id: "covered", at: iso(IN_ROWS) })]);
+
+  w.run();
+
+  assert.deepEqual([w.devin(), w.sign()], [{}, IN_ROWS]);
 });
 
 test("a database that comes later adds old rows only to dates with no Devin tokens", (t) => {

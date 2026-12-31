@@ -261,7 +261,8 @@ export class DevinIntake {
       const skip = this.skipOf(atMs, model);
       if (skip !== null) {
         if (skip !== "covered") this.sign(atMs);
-        return ok(null);
+        // `commitOld` decides about a key whose old row waits.
+        return this.#old.has(key) ? ok(null) : this.#leaveOut(key, atMs);
       }
       if (atMs < this.#deps.horizonMs) {
         // After the old rows are taken, a new one from before the horizon is one that
@@ -278,6 +279,15 @@ export class DevinIntake {
     const applied = this.#deps.store.applyDevinNative(key, entry, rows);
     if (!applied.ok) return applied;
     if (applied.value === "full" || applied.value === "bad_key") this.sign(atMs);
+    return ok(null);
+  }
+
+  // A reply that is not counted because it can be counted already. A resumed session
+  // holds a copy of it with a new time, and the saved key keeps that copy out.
+  #leaveOut(key: string, atMs: number): Result<null, StoreError> {
+    const kept = this.#deps.store.leaveOutDevinRequest(key, slotOf(atMs));
+    if (!kept.ok) return kept;
+    if (kept.value === "full") this.sign(atMs);
     return ok(null);
   }
 
@@ -308,9 +318,11 @@ export class DevinIntake {
       if (!held.ok) return held;
       if (!held.value) {
         const date = this.#dateOf(at);
-        if (this.#skipped.has(date)) continue;
-        if ((late || at >= this.#since) && taken.has(date)) {
-          this.sign(at);
+        const covered = this.#skipped.has(date);
+        if (covered || ((late || at >= this.#since) && taken.has(date))) {
+          if (!covered) this.sign(at);
+          const left = this.#leaveOut(key, at);
+          if (!left.ok) return left;
           continue;
         }
       }
