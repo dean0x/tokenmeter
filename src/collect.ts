@@ -3,7 +3,8 @@
 // Finds source files inside the horizon, newest first, reads the
 // new lines of each within a byte and time budget, and counts them into the
 // store. The roots, the budget, the clock and the data folder are parameters:
-// nothing here reads a default home path.
+// nothing here reads a default home path. devin-pass.ts counts Devin's databases,
+// after the backfill of the logs.
 //
 // The pass keeps its changes in memory and writes them at the end. An error
 // before that point (a damaged or newer store file, a held lock) writes nothing.
@@ -30,6 +31,7 @@ import {
   scanIds as SCAN_SOURCES,
 } from "./core.ts";
 import { TRANSCRIPT_READ_ROUTES, cutoffDateOf } from "./days.ts";
+import { type DevinInput, runDevinPass } from "./devin-pass.ts";
 import {
   type FsDeps,
   type FsError,
@@ -134,6 +136,8 @@ export interface CollectInput {
   readonly made?: MadeMode & { readonly repo: RepoInput | null };
   // The time of an earlier pass that did not read all Devin use.
   readonly devinUnreadAt?: number;
+  // Devin's databases. With no value, the pass does no Devin work.
+  readonly devin?: DevinInput;
 }
 
 export interface CollectError {
@@ -1500,12 +1504,26 @@ function runPass(
     if (!done.ok) return done;
     backfill = done.value;
   }
+  // After the backfill, whose cut is final: the long reads of Devin get the rest of
+  // its time.
+  let devinScanMs = 0;
+  if (input.devin !== undefined) {
+    const backfillRestMs = (input.maxBackfillMs ?? BACKFILL_BUDGET_MS) - (deps.nowMs() - startMs);
+    const read = runDevinPass(input.devin, {
+      store, zone, nowMs: deps.nowMs, startMs, horizonMs, cutoffDate: cutoffDateOf(zone, startMs),
+      maxKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, backfillRestMs: Math.max(0, backfillRestMs),
+      scanMs: input.budget.ms, beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
+    });
+    if (!read.ok) return err({ code: read.error.code, file: read.error.file });
+    devinScanMs = read.value;
+  }
   if (input.devinUnreadAt !== undefined) store.noteUncounted("devin", input.devinUnreadAt);
 
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
-  const deadlineMs = scanStartMs + input.budget.ms;
+  const scanMs = Math.max(0, input.budget.ms - devinScanMs);
+  const deadlineMs = scanStartMs + scanMs;
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps, null, store.uncountedAt("grok"));
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
   const repoCounts: RepoCounts = { found: 0, none: 0, refused: 0, skipped: 0 };
@@ -1558,7 +1576,7 @@ function runPass(
     }
     if (filesRead > 0) {
       const nowMs = deps.nowMs();
-      if (nowMs - scanStartMs >= input.budget.ms) {
+      if (nowMs - scanStartMs >= scanMs) {
         stoppedBy = "time";
         backlogBySource[file.provider] += remaining;
         continue;

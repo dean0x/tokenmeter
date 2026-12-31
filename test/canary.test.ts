@@ -1375,8 +1375,18 @@ const READ_ONLY_ENTRIES = {
 
 test("TP-57 and sessions TP-33: read commands do not import refresh, network, credential or database modules", () => {
   const dist = join(REPO, "dist");
+  // The one later load that the graph leaves out: collect loads the process module
+  // when a Devin database is there. It must stay one dynamic import in cli.js.
+  const later = 'await import("./spawn.js")';
+  const sourceOf = (file: string): string => {
+    const text = readFileSync(file, "utf8");
+    if (file !== join(dist, "cli.js")) return text;
+    const parts = text.split(later);
+    assert.equal(parts.length, 2, "cli.js loads the process module in one place");
+    return parts.join("");
+  };
   const shipped = new Map(filesUnder(dist).filter((file) => file.endsWith(".js")).map((file) => [file,
-    moduleSpecifiers(readFileSync(file, "utf8")),
+    moduleSpecifiers(sourceOf(file)),
   ]));
   const forbidden = /(?:^|\/)(?:limits-refresh|providers|cli-limits|gemini-limits|grok-limits|https|credfile|kimi-limits|refresh|appserver|devin-read)\.js$/;
   for (const [command, entry] of Object.entries(READ_ONLY_ENTRIES)) {

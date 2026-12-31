@@ -182,7 +182,7 @@ function refusedOf(value: unknown): DevinRefused | null {
   return fault !== undefined && isWhole(row) && isWholeOrNull(atMs) ? { row, fault, atMs } : null;
 }
 
-function markOf(value: unknown): DevinFileMark | null | undefined {
+export function parseFileMark(value: unknown): DevinFileMark | null | undefined {
   if (value === null) return null;
   const mark = exactly(value, ["dev", "ino", "size", "mtimeMs"]);
   if (mark === null) return undefined;
@@ -196,8 +196,8 @@ function endOf(value: unknown): DevinEnd | null {
   if (end === null) return null;
   const { lastRow, done, maxRow } = end;
   const state = DEVIN_HELPER_STATES.find((code) => code === end["state"]);
-  const db = markOf(end["db"]);
-  const wal = markOf(end["wal"]);
+  const db = parseFileMark(end["db"]);
+  const wal = parseFileMark(end["wal"]);
   if (state === undefined || db === undefined || wal === undefined) return null;
   return isWholeOrNull(lastRow) && isWholeOrNull(maxRow) && typeof done === "boolean"
     ? { state, lastRow, done, maxRow, db, wal }

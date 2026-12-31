@@ -70,6 +70,7 @@ import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, ty
 import {
   type CollectBudget,
   type CollectError,
+  type CollectInput,
   type CollectReport,
   type CollectRoots,
   type MadeMode,
@@ -81,6 +82,8 @@ import {
   withCollectLock,
 } from "./collect.ts";
 import { localDateOf } from "./days.ts";
+import type { DevinInput } from "./devin-pass.ts";
+import { devinPlaces } from "./devin-store.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -436,7 +439,14 @@ function noteField(...notes: ReadonlyArray<string | null>): { readonly note?: st
   return shown.length === 0 ? {} : { note: shown.join(" ") };
 }
 
-function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
+// The process module is loaded only for a database that is there.
+async function devinInputOf({ env, homeDir }: CliIo): Promise<DevinInput> {
+  const places = devinPlaces(env, homeDir);
+  const start = places.length === 0 ? null : (await import("./spawn.ts")).runDevinHelper;
+  return { places, start, nodeVersion: process.versions.node };
+}
+
+async function collectCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {
   const { deps } = ctx.io;
   const flag = ctx.flags.get("--backfill-ms");
   let maxBackfillMs = BACKFILL_BUDGET_MS;
@@ -453,6 +463,7 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
   const dataDir = dir.value;
+  const devin = await devinInputOf(ctx.io);
   const startMs = minAgeMs === null ? deps.nowMs() : null;
   const result = withCollectLock(dataDir, deps, (lock) => {
     if (minAgeMs !== null) {
@@ -466,7 +477,7 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
         return ok({ skipped: true });
       }
     }
-    return collectAndPublish(ctx, dataDir, lock, maxBackfillMs, startMs ?? deps.nowMs());
+    return collectAndPublish(ctx, dataDir, lock, { maxBackfillMs, devin }, startMs ?? deps.nowMs());
   });
   if (result.ok) return result;
   return "hint" in result.error ? err(result.error) : fail(result.error.code);
@@ -495,7 +506,9 @@ function devinUnreadAt(dataDir: string, deps: FsDeps): { readonly devinUnreadAt?
   return data && skipped > 0 ? { devinUnreadAt: data.collect.at } : {};
 }
 
-function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
+function collectAndPublish(
+  ctx: Ctx, dataDir: string, lock: Lock, limits: Pick<CollectInput, "maxBackfillMs" | "devin">, startMs: number,
+): Result<unknown, ErrorRecord> {
   const { deps, zone, budget, homeDir } = ctx.io;
   const tasks = loadTaskWindows(dataDir, deps);
   const history = loadTaskHistory(dataDir, deps);
@@ -503,7 +516,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   const repo = mode.mode === "make" && readSwitch(dataDir, "repo_tags", deps) === "on" ? { home: homeDir } : null;
   // With an unreadable task file, only the capture of new spans may touch the session store.
   const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo } } : {};
-  const input = { dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made, ...devinUnreadAt(dataDir, deps) };
+  const input = { dataDir, roots: rootsOf(ctx), budget, zone, ...limits, ...made, ...devinUnreadAt(dataDir, deps) };
   const scanned = collectLocked(input, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();
