@@ -26,7 +26,7 @@
 
 import {
   DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS,
-  asRow, compareText, familyOf, isLogGrok, isSubswitchModel, sanitizeEpochMs, scanIds,
+  asRow, compareText, familyOf, isLogGrok, isPlainModel, sanitizeEpochMs, scanIds,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 import { costOfFamily } from "./prices.ts";
@@ -197,7 +197,7 @@ function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
     if (!isDateName(date)) continue;
     const counts: PromptCounts = new Map();
     for (const [model, saved] of Object.entries(asRow(value) ?? {})) {
-      const count = isSubswitchModel(model) ? checkedPrompts(saved) : null;
+      const count = isPlainModel(model) ? checkedPrompts(saved) : null;
       if (count !== null) addDayPrompts(counts, model, count);
     }
     if (counts.size > 0) out.set(date, counts);

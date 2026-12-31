@@ -21,7 +21,7 @@ import {
   asRow,
   err,
   folderKey as toFolderKey,
-  isSubswitchModel,
+  isPlainModel,
   ok,
   parseJson,
   quotaPoint,
@@ -365,7 +365,7 @@ export function readGrokKind(text: string): GrokKind | null {
 
 // A name that could hold an address or a path counts as "other".
 function grokModel(value: unknown): string {
-  return isSubswitchModel(value) ? value : "other";
+  return isPlainModel(value) ? value : "other";
 }
 
 function isIncomplete(row: Row | null): boolean {
