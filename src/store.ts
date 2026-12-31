@@ -1450,14 +1450,16 @@ export class Store {
     this.#oldCodex.clear();
     for (const route of LOCAL_ROUTES) this.#oldLocal[route].clear();
     this.#oldLocalCount = 0;
+    // A commit saves a Grok row, in a day file or a bucket month, together with the
+    // Grok mark. A row with no mark says that the day sums were lost, and a removed
+    // session gives no use back.
+    const grokRows = this.#grokDays.length + this.#grokPast.size + (this.#guards.get(GROK)?.dates.size ?? 0);
+    const grokLost = !this.#days.hasMark(GROK) && grokRows > 0;
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
     // With no old Grok turn taken, one that shows up later was not counted.
     const grokBefore = this.#oldGrok.entries > 0 ? this.#horizonMs : null;
-    // A commit saves a Grok day file together with the Grok mark. A file with no mark
-    // says that the day sums were lost, and a removed session gives no use back.
-    const grokLost = !this.#days.hasMark(GROK) && this.#grokDays.length + this.#grokPast.size > 0;
     for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough, null, route === GROK ? grokBefore : null);
     if (grokLost) this.noteUncounted(GROK, this.#horizonMs - 1);
     return ok({ rows, cut: ended });

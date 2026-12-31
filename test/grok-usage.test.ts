@@ -1388,6 +1388,19 @@ test("a lost days file sets the sign when the only Grok day file is before the h
   assert.equal(sign, horizonStartMs(NEXT_MONTH) - 1);
 });
 
+test("a lost days file sets the sign when a bucket month is the only Grok row left", (t) => {
+  const w = lostDays(t);
+  rmSync(w.gone, { recursive: true });
+
+  runAt(w, TWO_MONTHS_ON);
+  runAt(w, TWO_MONTHS_ON);
+
+  const sign = must(loadDayRows(w.dataDir, DEPS)).timesOf("grok", TWO_MONTHS_ON).uncountedAt;
+  assert.equal(existsSync(join(w.dataDir, "grok-dedupe-2026-11-20.json")), false);
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 40/4"]);
+  assert.equal(sign, horizonStartMs(TWO_MONTHS_ON) - 1);
+});
+
 test("a first read that stops after its Grok day file is saved sets no sign on the next pass", (t) => {
   const w = grokRun(t);
   w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
