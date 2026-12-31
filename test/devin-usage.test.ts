@@ -16,13 +16,13 @@ import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { type CollectInput, DEFAULT_BUDGET, collect } from "../src/collect.ts";
 import { JOURNAL_FILE } from "../src/commit.ts";
-import { DAYS_MAX_MODELS, PROMPT_MODELS_MAX } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX } from "../src/core.ts";
 import { UNKNOWN_FOLDER } from "../src/sources.ts";
 import { runDevinHelper } from "../src/spawn.ts";
 import { DAYS_FILE, DayRows } from "../src/days.ts";
 import type { DevinHelperState, DevinRefused, DevinReply, DevinRequest, DevinStart } from "../src/devin-store.ts";
 import type { FsDeps } from "../src/fsafe.ts";
-import { type DedupeEntry, Store, fileKeyOf, horizonStartMs, loadDayRows, slotOf } from "../src/store.ts";
+import { type DedupeEntry, Store, fileKeyOf, horizonStartMs, isStoreFileName, loadDayRows, slotOf } from "../src/store.ts";
 import { CHAT_CANARY, changeDevinDb, insertRows, makeDevinDb, reply, userMessage } from "./fixtures/devin-db.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 import { DEPS, NOW, OLD_LOG, at, idsOf, list, oldStore, reply as claudeReply } from "./old-store.ts";
@@ -270,7 +270,10 @@ const keyOf = (name: string): string => createHash("sha256").update(name).digest
 // A time inside the horizon of the 15 minute rows, and one before it.
 const IN_ROWS = Date.parse("2026-11-02T09:00:00.000Z");
 const BEFORE_ROWS = Date.parse("2026-09-10T09:00:00.000Z");
-const NATIVE_FILE = "devindb-dedupe-2026-11-01.json";
+// The year in the name is the year of the month plus 1000.
+const NATIVE_FILE = "devindb-dedupe-3026-11-01.json";
+const nativeFiles = (w: ReturnType<typeof oldStore>): string[] =>
+  readdirSync(w.dataDir).filter((name) => name.startsWith("devindb-")).sort();
 
 const entry = (at: number, input: number, model = "swe-test"): DedupeEntry =>
   [slotOf(at), model, UNKNOWN_FOLDER, input, 2, 0, 3, 5];
@@ -398,10 +401,39 @@ test("native requests outlast the dedupe days of the logs, and leave with the da
 
   assert.equal(apply(later, "old", entry(BEFORE_ROWS, 20)), "repeat");
   assert.ok(later.flush().ok);
-  assert.equal(existsSync(w.data("devindb-dedupe-2026-09-01.json")), true);
+  assert.deepEqual(nativeFiles(w), ["devindb-dedupe-3026-09-01.json"]);
+  assert.equal(isStoreFileName("devindb-dedupe-3026-09-01.json"), true);
 
   assert.ok(openStore(w, Date.parse("2028-02-01T00:00:00Z")).flush().ok);
-  assert.equal(existsSync(w.data("devindb-dedupe-2026-09-01.json")), false);
+  assert.deepEqual(nativeFiles(w), []);
+});
+
+test("a file of native requests goes when its real month is past the day rows, and not before", (t) => {
+  const w = oldStore(t, { empty: true });
+  const first = openStore(w);
+  for (const month of ["08", "09", "10"]) apply(first, month, entry(Date.parse(`2026-${month}-10T09:00:00Z`), 1), false);
+  assert.ok(first.flush().ok);
+  const [, september, october] = ["08", "09", "10"].map((month) => `devindb-dedupe-3026-${month}-01.json`);
+  // At this time, the first month that stays is September.
+  const limit = Date.parse("2026-09-01T00:00:00Z") + (DAYS_HORIZON_DAYS + 31) * 86_400_000;
+
+  assert.ok(openStore(w, limit).flush().ok);
+  assert.deepEqual(nativeFiles(w), [september, october]);
+  assert.ok(openStore(w, limit + 86_400_000).flush().ok);
+  assert.deepEqual(nativeFiles(w), [october]);
+});
+
+test("a file of native requests with the real year in its name is not read and not removed", (t) => {
+  const w = oldStore(t, { empty: true });
+  const name = "devindb-dedupe-2026-11-01.json";
+  w.put(w.data(name), JSON.stringify({ version: 2, entries: { [keyOf("one")]: entry(IN_ROWS, 1) }, older: {} }));
+  const store = openStore(w);
+
+  assert.deepEqual(store.holdsDevinRequest(keyOf("one")), { ok: true, value: false });
+  assert.ok(store.flush().ok);
+  assert.ok(openStore(w, Date.parse("2029-01-01T00:00:00Z")).flush().ok);
+
+  assert.equal(existsSync(w.data(name)), true);
 });
 
 test("a damaged file of native requests stops the pass before a write", (t) => {
@@ -720,6 +752,7 @@ test("a stop in the middle of a flush loses nothing and counts nothing two times
     assert.equal(existsSync(join(w.dataDir, JOURNAL_FILE)), true, target);
     w.run();
     w.run();
+    assert.equal(lstatSync(join(w.dataDir, target)).isFile(), true, target);
     assert.deepEqual(w.devin(), reference.devin(), `stopped before the rename of ${target}`);
   }
 });
@@ -1137,11 +1170,11 @@ test("a long read of Devin takes no time from the one-time backfill of the logs,
   assert.equal(w.starts[0]?.budgetMs, 20_000);
 });
 
-test("a key that 0.19.0 removed while old days were open does not count its row again", (t) => {
+test("a key that is gone while old days are open does not count its row again", (t) => {
   const w = native(t);
   const answer = w.made(fake([line(1, "new", IN_ROWS), line(2, "old", BEFORE_ROWS)], { perStart: 1, takesMs: 30_000 }));
   w.run();
-  // 0.19.0 removes the months that are past its own dedupe days.
+  // The file of the key is lost.
   unlinkSync(join(w.dataDir, NATIVE_FILE));
   answer.takesMs = 0;
   answer.perStart = 10;

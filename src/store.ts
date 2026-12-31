@@ -9,7 +9,7 @@
 //   cursor-dedupe-YYYY-MM-DD.json  Cursor use of an earlier build, only pruned by age
 //   devin-dedupe-YYYY-MM-DD.json  Devin prompts of an earlier build, by their UTC day
 //   devindb-dedupe-YYYY-MM-01.json  requests of Devin's own database, by the UTC month
-//                              of their first copy
+//                              of their first copy; YYYY is the year of that month plus 1000
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
 //
@@ -111,6 +111,7 @@ export const DEVIN_LOG = "devinlog";
 // 0.19.0 counts each entry of those as a prompt. They stay as long as the day rows,
 // so that a copy of an old request is known.
 const DEVIN_DB = "devindb";
+const DEVIN_NAME_YEARS_AHEAD = 1000;
 const DEVIN_MONTH_MAX_KEYS = 200_000;
 // The entries and aliases of one Grok dedupe day, together. The file stays far under its cap.
 const GROK_DAY_MAX_NAMES = 200_000;
@@ -209,6 +210,26 @@ function dayFromName(name: string): number | null {
 
 export function dedupeFileName(route: string, day: number): string {
   return `${route === "claude" ? "" : `${route}-`}dedupe-${dayName(day)}.json`;
+}
+
+// The file of one month of Devin requests has that year plus 1000 in its name. 0.19.0
+// and older remove each dedupe file with a date before their floor, and after the
+// update back a copy of a removed request counts again. A date that far ahead is never
+// before the floor, and their check of a journal accepts the name. `month` is the day
+// number of the first day of the month.
+function devinFileName(month: number): string {
+  const real = new Date(month * DAY_MS);
+  return dedupeFileName(DEVIN_DB, Date.UTC(real.getUTCFullYear() + DEVIN_NAME_YEARS_AHEAD, real.getUTCMonth(), 1) / DAY_MS);
+}
+
+// The month of such a file, or null for a name that devinFileName does not make.
+function devinFileMonth(name: string): number | null {
+  const day = dayFromName(DEDUPE_NAME.exec(name)?.[2] ?? "");
+  if (day === null) return null;
+  const ahead = new Date(day * DAY_MS);
+  const month = Date.UTC(ahead.getUTCFullYear() - DEVIN_NAME_YEARS_AHEAD, ahead.getUTCMonth(), 1) / DAY_MS;
+  // No request is from before 1970.
+  return month >= 0 && devinFileName(month) === name ? month : null;
 }
 
 export function bucketsFileName(month: string): string {
@@ -1080,8 +1101,10 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
     if (match === null || day === null) continue;
     if (match[1] === "devin") holdsDevin = true;
     if (match[1] === DEVIN_DB) {
-      if (day < devinFloorDay) expired.push(name);
-      else devinMonths.push(day);
+      const month = devinFileMonth(name);
+      if (month === null) continue;
+      if (month < devinFloorDay) expired.push(name);
+      else devinMonths.push(month);
     } else if (day < floorDay) {
       expired.push(name);
     } else if (day >= horizonDay) {
@@ -1706,7 +1729,7 @@ export class Store {
     const month = this.#devinMonths.get(home.month);
     const part = home.rows ? month?.entries : month?.older;
     const held = part?.get(key);
-    if (part === undefined || held === undefined) return failure("internal_error", dedupeFileName(DEVIN_DB, home.month));
+    if (part === undefined || held === undefined) return failure("internal_error", devinFileName(home.month));
     if (totalOf(incoming) <= totalOf(held)) return ok("repeat");
     // The counts and the model of the larger copy, at the place of the first.
     let next = mergeEntries(held, incoming, true, false);
@@ -1735,7 +1758,7 @@ export class Store {
   #loadDevinRequests(): Result<null, StoreError> {
     if (this.#devinLoaded) return ok(null);
     for (const month of this.#devinMonthFiles) {
-      const name = dedupeFileName(DEVIN_DB, month);
+      const name = devinFileName(month);
       const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
       if (!read.ok) return read;
       if (read.value === undefined) continue;
@@ -2148,7 +2171,7 @@ export class Store {
     if (!addedGrok.ok) return addedGrok;
     for (const month of [...this.#devinDirty].sort((a, b) => a - b)) {
       const held = this.#devinMonths.get(month);
-      const added = add(dedupeFileName(DEVIN_DB, month), FILE_CAPS.dedupe, {
+      const added = add(devinFileName(month), FILE_CAPS.dedupe, {
         version: STORE_VERSION, entries: Object.fromEntries(held?.entries ?? []), older: Object.fromEntries(held?.older ?? []),
       });
       if (!added.ok) return added;

@@ -296,9 +296,8 @@ export class DevinIntake {
 
   // Adds the held rows to the day rows. A row whose key is not known can be
   // counted already in two cases: it is of a `late` store, which was not there
-  // for the first time, or it was in the 15 minute rows at the first pass and an
-  // earlier release removed its key. Such a row goes only to a date with no Devin
-  // tokens.
+  // for the first time, or it was in the 15 minute rows at the first pass and its
+  // key is gone. Such a row goes only to a date with no Devin tokens.
   commitOld(late: boolean): Result<null, StoreError> {
     const rows = [...this.#old].map(([key, entry]) => ({ key, entry, at: entry[0] * SLOT_MS }));
     this.#old.clear();
