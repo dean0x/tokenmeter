@@ -337,12 +337,18 @@ export interface GrokTurn {
   readonly uses: readonly GrokUse[];
 }
 
+// A turn that was refused. Its end is null when it can not be read.
+export interface GrokRefusal {
+  readonly code: SkipReason;
+  readonly at: number | null;
+}
+
 export interface GrokUsage {
   readonly turns: readonly GrokTurn[];
-  // One code for each turn that was refused.
-  readonly skipped: readonly SkipReason[];
-  // True when Grok says that a count is not full, or a model split is less than its turn.
-  readonly incomplete: boolean;
+  readonly skipped: readonly GrokRefusal[];
+  // One for each count that is not full, as Grok says or as a model split that
+  // is less than its turn shows: the end of the turn, or null for the `session` sum.
+  readonly incomplete: readonly (number | null)[];
   // The last end of a turn, or null.
   readonly at: number | null;
 }
@@ -455,27 +461,28 @@ export function parseGrokUsage(text: string, nowMs: number): Result<GrokUsage, "
   const rows = body?.["turns"];
   if (body === null || !Array.isArray(rows)) return err("bad_file");
   const turns: GrokTurn[] = [];
-  const skipped: SkipReason[] = [];
+  const skipped: GrokRefusal[] = [];
   const named = new Map<string, number>();
-  let incomplete = isIncomplete(asRow(body["session"]));
+  const incomplete: (number | null)[] = isIncomplete(asRow(body["session"])) ? [null] : [];
   let last: number | null = null;
   for (const value of rows as unknown[]) {
     const row = asRow(value);
     const at = sanitizeTime(row?.["endedAt"], nowMs);
-    if (at.ok && (last === null || at.value > last)) last = at.value;
+    const end = at.ok ? at.value : null;
+    if (end !== null && (last === null || end > last)) last = end;
     const name = grokTurnRef(row);
     if (row === null || name === null) {
-      skipped.push("bad_field");
+      skipped.push({ code: "bad_field", at: end });
       continue;
     }
     const seen = (named.get(name) ?? 0) + 1;
     named.set(name, seen);
     const read = readGrokTurn(row, seen === 1 ? name : `${name}#${seen}`, nowMs);
     if (!read.ok) {
-      skipped.push(read.error);
+      skipped.push({ code: read.error, at: end });
       continue;
     }
-    incomplete ||= read.value.incomplete;
+    if (read.value.incomplete) incomplete.push(read.value.turn.at);
     turns.push(read.value.turn);
   }
   return ok({ turns, skipped, incomplete, at: last });

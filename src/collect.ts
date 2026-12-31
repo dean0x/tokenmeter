@@ -1218,10 +1218,12 @@ function scanGrok(pass: Pass, file: Candidate & { readonly provider: "grok" }): 
     return done;
   }
   const { turns, skipped, incomplete, at } = parsed.value;
-  const sessionAt = at ?? file.mtimeMs;
-  for (const code of skipped) lost(code, sessionAt);
-  if (incomplete) lost("grok_incomplete", sessionAt);
-  if (mark === "unknown" && turns.length > 0) lost("grok_no_mark", sessionAt);
+  // Where the time of the use is not known, the sign has the time of the file.
+  for (const refused of skipped) lost(refused.code, refused.at ?? file.mtimeMs);
+  // One code for each file. The sign keeps the latest of the times.
+  if (incomplete.length > 0) noteSkip(pass.tally, "grok_incomplete");
+  for (const end of incomplete) noteGrokSign(pass, end ?? file.mtimeMs);
+  if (mark === "unknown" && turns.length > 0) lost("grok_no_mark", at ?? file.mtimeMs);
   for (const turn of turns) {
     if (pass.backfill === null && turn.at < pass.horizonMs) {
       pass.tally.beforeHorizon += 1;

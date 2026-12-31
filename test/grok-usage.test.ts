@@ -65,7 +65,7 @@ test("a turn gives one use for each model, with the cache parts out of the input
         { model: "grok-b", tokens: tokens(20, 10, 10) },
       ],
     }],
-    skipped: [], incomplete: false, at: Date.parse(ENDED),
+    skipped: [], incomplete: [], at: Date.parse(ENDED),
   });
 });
 
@@ -121,7 +121,7 @@ test("a turn with a shape that is not known is refused with a code", () => {
 
   for (const [turn, code] of cases) {
     const usage = parsed(body([turn]));
-    assert.deepEqual([usage.turns, usage.skipped], [[], [code]], JSON.stringify(turn));
+    assert.deepEqual([usage.turns, usage.skipped.map((refused) => refused.code)], [[], [code]], JSON.stringify(turn));
   }
 });
 
@@ -135,11 +135,12 @@ test("an incomplete flag, or models that do not add up to their turn, mark the f
   const turn = { turnNumber: 1, endedAt: ENDED, ...counts(100, 20) };
   const whole = { ...turn, modelUsage: { "grok-a": counts(100, 20) } };
 
-  assert.equal(parsed(body([whole])).incomplete, false);
-  assert.equal(parsed(body([{ ...whole, usageIsIncomplete: true }])).incomplete, true);
-  assert.equal(parsed(body([{ ...turn, modelUsage: { "grok-a": { ...counts(100, 20), usageIsIncomplete: true } } }])).incomplete, true);
-  assert.equal(parsed(body([whole], { session: { ...counts(1, 1), usageIsIncomplete: true } })).incomplete, true);
-  assert.equal(parsed(body([{ ...turn, modelUsage: { "grok-a": counts(90, 20) } }])).incomplete, true);
+  const at = Date.parse(ENDED);
+  assert.deepEqual(parsed(body([whole])).incomplete, []);
+  assert.deepEqual(parsed(body([{ ...whole, usageIsIncomplete: true }])).incomplete, [at]);
+  assert.deepEqual(parsed(body([{ ...turn, modelUsage: { "grok-a": { ...counts(100, 20), usageIsIncomplete: true } } }])).incomplete, [at]);
+  assert.deepEqual(parsed(body([whole], { session: { ...counts(1, 1), usageIsIncomplete: true } })).incomplete, [null]);
+  assert.deepEqual(parsed(body([{ ...turn, modelUsage: { "grok-a": counts(90, 20) } }])).incomplete, [at]);
 });
 
 test("a repeated turn name in one file stays a turn of its own", () => {
@@ -301,7 +302,7 @@ function put(path: string, text: string, atMs: number): void {
 }
 
 interface SessionSpec {
-  readonly turns?: readonly Fields[] | null;
+  readonly turns?: readonly unknown[] | null;
   // The text of summary.json, its fields, or none.
   readonly summary?: Fields | string | null;
   // The session of the background service, under agent-host.
@@ -528,7 +529,7 @@ test("a mark that comes later stops the next counts, and the counted use stays",
   assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
 });
 
-test("each refused or incomplete use sets the sign at the time of the session", (t) => {
+test("each refused or incomplete use sets the sign at its time", (t) => {
   const good = turn(1, DAY_ONE, { [A]: [100, 10] });
   const at = Date.parse(DAY_ONE);
   const fileAt = NOW - 5 * DAY_MS;
@@ -578,6 +579,82 @@ test("each refused or incomplete use sets the sign at the time of the session", 
     assert.equal(w.uncountedAt(), signAt, name);
     if (code !== undefined) assert.equal(report.rows.skipped[code], 1, name);
   }
+});
+
+test("a refused turn with no readable end sets the sign at the time of the file", (t) => {
+  const good = turn(1, stamp(NOW - 20 * DAY_MS), { [A]: [100, 10] });
+  const bad = turn(2, DAY_ONE, { [A]: [40, 4] });
+  const fileAt = NOW - 3_600_000;
+  const cases: readonly (readonly [string, unknown, string])[] = [
+    ["no end", { ...bad, endedAt: undefined }, "bad_time"],
+    ["a number", { ...bad, endedAt: Date.parse(DAY_ONE) }, "bad_time"],
+    ["another format", { ...bad, endedAt: "yesterday" }, "bad_time"],
+    ["in the future", { ...bad, endedAt: stamp(NOW + 30 * DAY_MS) }, "bad_time"],
+    ["not an object", "text", "bad_field"],
+  ];
+  for (const [name, row, code] of cases) {
+    const w = grokRun(t);
+    w.session("one", { turns: [good, row], atMs: fileAt });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), ["11-10 grok|grok-a 100/10"], name);
+    assert.equal(report.rows.skipped[code], 1, name);
+    assert.equal(w.uncountedAt(), fileAt, name);
+  }
+});
+
+test("a refused turn with a readable end sets the sign at its own end", (t) => {
+  const early = "2026-11-15T10:00:00.000Z";
+  const w = grokRun(t);
+  w.session("one", {
+    turns: [{ ...turn(1, early, { [A]: [40, 4] }), inputTokens: -1 }, turn(2, DAY_ONE, { [A]: [100, 10] })],
+    atMs: NOW - 3_600_000,
+  });
+
+  const report = w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+  assert.equal(report.rows.skipped["bad_token"], 1);
+  assert.equal(w.uncountedAt(), Date.parse(early));
+});
+
+test("an incomplete turn sets the sign at its own end, with one code for each file", (t) => {
+  const first = turn(1, "2026-11-14T10:00:00.000Z", { [A]: [30, 3] });
+  const early = "2026-11-15T10:00:00.000Z";
+  const second = turn(2, early, { [A]: [40, 4] });
+  const cases: readonly (readonly [string, Fields, string])[] = [
+    ["flag of the turn", { ...second, usageIsIncomplete: true }, "11-15 grok|grok-a 40/4"],
+    ["flag of a model", { ...second, modelUsage: { [A]: { ...counts(40, 4), usageIsIncomplete: true } } }, "11-15 grok|grok-a 40/4"],
+    ["split less than the turn", { ...second, modelUsage: { [A]: counts(30, 4) } }, "11-15 grok|grok-a 30/4"],
+  ];
+  for (const [name, row, counted] of cases) {
+    const w = grokRun(t);
+    w.session("one", {
+      turns: [{ ...first, usageIsIncomplete: true }, row, turn(3, DAY_ONE, { [A]: [100, 10] })],
+      atMs: NOW - 3_600_000,
+    });
+
+    const report = w.run();
+
+    assert.deepEqual(w.days(), ["11-14 grok|grok-a 30/3", counted, "11-20 grok|grok-a 100/10"], name);
+    assert.equal(report.rows.skipped["grok_incomplete"], 1, name);
+    assert.equal(w.uncountedAt(), Date.parse(early), name);
+  }
+});
+
+test("an incomplete session sum sets the sign at the time of the file", (t) => {
+  const fileAt = NOW - 3_600_000;
+  const w = grokRun(t);
+  const path = w.session("one");
+  const turns = [turn(1, DAY_ONE, { [A]: [100, 10] })];
+  put(join(path, "usage.json"), body(turns, { session: { ...counts(100, 10), usageIsIncomplete: true } }), fileAt);
+
+  const report = w.run();
+
+  assert.deepEqual(w.days(), ["11-20 grok|grok-a 100/10"]);
+  assert.equal(report.rows.skipped["grok_incomplete"], 1);
+  assert.equal(w.uncountedAt(), fileAt);
 });
 
 test("a linked session folder or usage file is not read and sets the sign", (t) => {
