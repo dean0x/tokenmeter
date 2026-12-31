@@ -38,6 +38,7 @@ import {
   routeRoot,
   sanitizeModel,
   snapshotRoute,
+  storedOnlyIds,
   statusRouteIds,
   type StatusRouteId,
   transcriptIds,
@@ -1093,6 +1094,11 @@ function selfCheckJson(check: SelfCheck): SelfCheckJson {
   };
 }
 
+// A route that holds only stored use has a row only with use in one of the periods.
+function isShownRoute({ id, tokens }: RouteJson): boolean {
+  return !storedOnlyIds.has(id) || PERIOD_NAMES.some((period) => Object.values(tokens[period]).some((count) => count > 0));
+}
+
 function routeJson(analysis: Analysis, id: StatusRouteId, root: RootState): RouteJson {
   const columns = { today: newColumns(), week: newColumns(), month: newColumns() };
   // Sum the uncapped families. The model list in the snapshot can omit some of them.
@@ -1188,7 +1194,10 @@ export function buildStatus(input: BuildInput): BuiltStatus {
       month: codex === undefined ? 0 : rawTokens(codex.month),
       utc_days: Object.fromEntries([...analysis.codexUtcDays].sort(([a], [b]) => compareText(a, b))),
     },
-    routes: statusRouteIds.filter((id) => snapshotRoute[id] !== "none").map((id) => routeJson(analysis, id, input.roots[routeRoot[id]] ?? "skipped")),
+    routes: statusRouteIds.filter((id) => snapshotRoute[id] !== "none").map((id) => {
+      const root = routeRoot[id];
+      return routeJson(analysis, id, root === null ? "skipped" : input.roots[root] ?? "skipped");
+    }).filter(isShownRoute),
     prices: { rule: PRICE_RULE, converted_tasks: input.history.reduce((n, entry) => n + Number(entry.models_from === "days"), 0) },
   };
   return {
@@ -1454,9 +1463,6 @@ const COUNTER_FIELDS = [
   "model_folds",
   "other_models",
   "bad_key",
-  "cursor_estimates",
-  "cursor_day_full",
-  "cursor_ports_capped",
   "made_new",
   "made_skipped",
   "made_folder_skipped",
@@ -1537,9 +1543,6 @@ export function countersOf(input: CounterInput): Counters {
     model_folds: report.rows.model_folds,
     other_models: report.rows.other_models,
     bad_key: report.rows.bad_key,
-    cursor_estimates: report.rows.cursorEstimates,
-    cursor_day_full: report.rows.cursorDayFull,
-    cursor_ports_capped: report.cursorPortsCapped,
     made_new: report.made?.added ?? 0,
     made_skipped: (report.made?.skipped ?? 0) + madeWindowsSkipped,
     made_folder_skipped: report.made?.folderSkipped ?? 0,
@@ -1730,9 +1733,6 @@ const COUNTERS_ADDED_LATER: readonly CounterField[] = [
   "model_folds",
   "other_models",
   "bad_key",
-  "cursor_estimates",
-  "cursor_day_full",
-  "cursor_ports_capped",
   "made_new",
   "made_skipped",
   "made_folder_skipped",
@@ -1763,6 +1763,21 @@ function readCounters(value: unknown): Counters | null {
   return isCounters(filled) ? filled : null;
 }
 
+// The skip code of an earlier build for a pass that did not read all of the Devin folder.
+export const DEVIN_UNREAD = "devin_unread";
+
+type OldRoots = Counters["roots"] & { readonly cursor?: RootState; readonly devin?: RootState };
+
+// An earlier build also saved the state of the Cursor and Devin folders. No output shows
+// it. Only an unsafe Devin folder stays, as the code of a folder that was not read.
+function withoutOldReaders(report: Counters): Counters {
+  const { cursor_estimates: _estimates, cursor_day_full: _full, cursor_ports_capped: _capped, ...rest } =
+    report as Counters & Readonly<Record<string, unknown>>;
+  const { cursor: _cursor, devin, ...roots } = rest.roots as OldRoots;
+  const skipped = devin === "unsafe" ? { ...rest.skipped, [DEVIN_UNREAD]: 1 } : rest.skipped;
+  return { ...(rest as unknown as Counters), roots, skipped };
+}
+
 // A missing file is null. A file that cannot be read, has the wrong shape or
 // holds both data and a stop gives store_corrupt; a newer version, store_newer.
 // Only a plain snapshot or a stop is valid.
@@ -1781,9 +1796,9 @@ export function readSnapshot(dataDir: string, deps: FsDeps = defaultDeps()): Res
   if (stopped !== null || !isStatusData(data) || counters === null) return failure("store_corrupt", STATUS_FILE);
   const { routes: legacy = [], routes_extra: extra = [], prices, ...rest } = data;
   const byId = new Map([...legacy, ...extra].map((route) => [route.id, route]));
-  const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []);
+  const routes = statusRouteIds.flatMap((id) => byId.get(id) ?? []).filter(isShownRoute);
   const queue_by_source = readSourceQueues(rest.queue_by_source);
-  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, queue_by_source, routes, prices: readPrices(prices) }, report: counters });
+  return ok({ stopped: null, data: { ...rest, queue: rest.queue ?? null, queue_by_source, routes, prices: readPrices(prices) }, report: withoutOldReaders(counters) });
 }
 
 export function writeSnapshot(dataDir: string, snapshot: Snapshot, deps: FsDeps = defaultDeps()): Result<null, StoreError> {

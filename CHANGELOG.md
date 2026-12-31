@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `collect` no longer reads the Cursor and Devin usage files of Subswitch. The Cursor and Devin use that your data folder already holds stays and still shows.
+- A Cursor or Devin row shows only where there is stored use. With no stored use, you see no Cursor or Devin row.
+- **For scripts:** the flag `--cursor-root` is gone. `collect --cursor-root` and `doctor --cursor-root` are now usage errors, like each unknown flag. Remove the flag from your scripts and schedules.
+
 ## 0.19.0 (2026-12-29)
 
 - New command: `tokenmeter cost [<session>]`. It shows what one Claude Code or Codex session cost at API list prices. This is not a bill. `tokenmeter usage <session>` does the same.

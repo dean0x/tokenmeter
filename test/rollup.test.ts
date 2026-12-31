@@ -737,7 +737,8 @@ function fullEstimateFields(modelTokens?: number) {
     provider_estimates: estimates.flatMap(({ key }): ProviderEstimate[] => [
       { ...tokens, key, subscription: "claude", main: true },
       { ...tokens, key, subscription: "codex" },
-      ...(["cursor", "gemini", "kimi"] as const).map((subscription): ProviderEstimate => ({
+      // Five rows for each key, the most that a reader takes.
+      ...(["gemini", "kimi", "together"] as const).map((subscription): ProviderEstimate => ({
         key, subscription, main: false, basis: "none", unit: subscription === "kimi" ? "weighted_tokens" : "pct",
         reason: "no_limits", low: null, typical: null, high: null, spent: null, n: 0,
       })),

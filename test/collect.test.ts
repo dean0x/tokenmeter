@@ -3086,26 +3086,22 @@ function kimiWorld(t: TestContext) {
   const kimi = join(w.sb.home, ".kimi-code", "sessions");
   const session = join(kimi, "wd_project_012345abcdef", KIMI_SESSION);
   const wire = join(session, "agents", "main", "wire.jsonl");
-  const patch = { roots: { claude: w.claude, codex: null, cursor: null, kimi } };
+  const patch = { roots: { claude: w.claude, codex: null, kimi } };
   const text = fixtureText("kimi-wire.jsonl");
   putKimiWire(wire, text);
   return { w, kimi, session, wire, patch, text };
 }
 
-test("Kimi and Cursor rows count tokens but do not make records", (t) => {
+test("Kimi rows count tokens but do not make records", (t) => {
   const { w, patch } = kimiWorld(t);
-  const cursor = join(w.sb.home, ".cursor-test", "usage");
-  const leaf = join(cursor, "1234", "cursor-usage.jsonl");
-  put(leaf, fixtureText("cursor-usage.jsonl"), KIMI_AT);
-  chmodSync(leaf, 0o600);
-  const report = passOk(w, { roots: { ...patch.roots, cursor }, made: MADE }, KIMI_DEPS);
-  assert.ok(report.rows.counted > 2);
-  assert.ok(Object.keys(totals(w)).some((key) => key.includes("|cursor|")));
+  const report = passOk(w, { ...patch, made: MADE }, KIMI_DEPS);
+  assert.equal(report.rows.counted, 2);
+  assert.ok(Object.keys(totals(w)).some((key) => key.includes("|kimi|")));
   assert.equal(report.made?.added, 0);
   assert.deepEqual(madeRecords(w), []);
 });
 
-test("TP-4 / TP-40 / TP-91: collect keeps only valid Kimi use with Cursor off", (t) => {
+test("TP-4 / TP-40 / TP-91: collect keeps only valid Kimi use", (t) => {
   const { w, patch } = kimiWorld(t);
   const report = passOk(w, patch, KIMI_DEPS);
   assert.equal(report.roots.kimi, "scanned");

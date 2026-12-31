@@ -252,14 +252,13 @@ test("a known Grok limit is the last row and matches the status and HUD fixtures
   await t.test("HUD matches the Grok fixture", () => assertGolden("hud-grok", hudReply));
 });
 
-function seedUsage(box: Sandbox, cursorRoot: string): readonly string[] {
+function seedUsage(box: Sandbox): readonly string[] {
   const stamp = (minutes: number) => NOW - minutes * 60_000;
   const iso = (minutes: number) => new Date(stamp(minutes)).toISOString();
   const claudeDir = join(box.home, ".claude", "projects", "project");
   const claude = join(claudeDir, "00000000-0000-0000-0000-000000000001.jsonl");
   const proxy = join(claudeDir, "00000000-0000-0000-0000-000000000002.jsonl");
   const codex = join(box.home, ".codex", "sessions", "2026", "11", "03", "rollout-2026-11-03T11-57-00-00000000-0000-0000-0000-000000000003.jsonl");
-  const cursor = join(cursorRoot, "1234", "cursor-usage.jsonl");
   const kimi = join(box.home, ".kimi-code", "sessions", "wd_project_aabbccddeeff",
     "session_00000000-0000-0000-0000-000000000004", "agents", "main", "wire.jsonl");
   const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 30 };
@@ -272,11 +271,9 @@ function seedUsage(box: Sandbox, cursorRoot: string): readonly string[] {
     total_token_usage: { input_tokens: 120, cached_input_tokens: 20, output_tokens: 10, total_tokens: 130 },
     model_context_window: 10_000,
   } } }, stamp(3));
-  seedSessionLog(cursor, { v: 1, ts: iso(4), day: iso(4).slice(0, 10), runId: "contract-cursor", model: "cursor-test",
-    inputTokens: 11, outputTokens: 7, cacheReadTokens: 0, cacheWriteTokens: 0, source: "result", outcome: "end_turn" }, stamp(4));
   seedSessionLog(kimi, { type: "usage.record", time: stamp(5), agentId: "main", usageScope: "turn", model: "kimi-code/k3.1-pro",
     usage: { inputOther: 13, inputCacheRead: 5, inputCacheCreation: 3, output: 9 } }, stamp(5));
-  return [claude, proxy, codex, cursor, kimi];
+  return [claude, proxy, codex, kimi];
 }
 
 function sha256(bytes: Buffer | string): string {
@@ -296,20 +293,18 @@ function stableFileBytes(path: string, sources: readonly string[]): Buffer | str
 
 async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Record<string, string>> {
   const env = await seedProviderContract(box);
-  const cursorRoot = box.path("cursor-usage");
-  const sources = seedUsage(box, cursorRoot);
+  const sources = seedUsage(box);
   if (unsafeParent) {
     const parent = box.path("xdg-cache", "subswitch");
     mkdirSync(parent, { mode: 0o700 });
     chmodSync(parent, 0o777);
   }
-  const cursorArgs = ["--cursor-root", cursorRoot];
   const hashes: Record<string, string> = {};
   for (const [name, args, input] of [
-    ["collect", ["collect", ...cursorArgs]],
+    ["collect", ["collect"]],
     ["status", ["status", "--week-start", "mon"]],
     ["usage", ["usage", "--week-start", "mon"]],
-    ["doctor", ["doctor", ...cursorArgs]],
+    ["doctor", ["doctor"]],
     ["sessions", ["sessions"]],
     ["sessions-table", ["sessions", "--format", "table"]],
     ["tasks", ["tasks"]],
@@ -329,7 +324,7 @@ async function noDevinHashes(box: Sandbox, unsafeParent: boolean): Promise<Recor
     hashes[`file:${name}`] = sha256(stableFileBytes(path, sources));
   }
   const buckets = readFileSync(join(box.dataDir, "buckets-2026-11.json"), "utf8");
-  for (const route of ["claude", "proxy", "codex", "cursor", "kimi"]) assert.ok(buckets.includes(`|${route}|`), route);
+  for (const route of ["claude", "proxy", "codex", "kimi"]) assert.ok(buckets.includes(`|${route}|`), route);
   return hashes;
 }
 

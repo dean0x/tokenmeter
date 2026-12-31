@@ -27,7 +27,7 @@ export const SESSION_REASONS = ["no_recent_usage", "window_unknown", "unreadable
 export const SESSION_WINDOW_SOURCES = ["log", "table", null] as const;
 
 export const SESSION_SOURCES = {
-  claude: "claude_log", codex: "codex_log", proxy: "not_listed", cursor: "no_local_figure", gemini: "no_local_figure",
+  claude: "claude_log", codex: "codex_log", proxy: "not_listed", cursor: "not_listed", gemini: "no_local_figure",
   kimi: "kimi_log", devin: "not_listed", grok: "not_listed", together: "not_listed", proxy_other: "not_listed",
 } as const satisfies Readonly<Record<RegistryId, "claude_log" | "codex_log" | "kimi_log" | "no_local_figure" | "not_listed">>;
 

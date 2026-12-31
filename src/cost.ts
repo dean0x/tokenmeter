@@ -144,11 +144,7 @@ const SKIP_SIGNS: Readonly<Record<SkipReason, Signs>> = {
   bad_token: LOST,
   bad_time: LOST,
   // These come from the readers of other logs. Here they would be a loss.
-  bad_version: LOST,
   bad_field: LOST,
-  cursor_error: LOST,
-  devin_error: LOST,
-  devin_no_scope: LOST,
   ignored_type: NO_SIGN,
   repeat_event: NO_SIGN,
   // The rate limit part of a row holds no token count.

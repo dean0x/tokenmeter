@@ -68,8 +68,6 @@ export type ParseReason = "bad_json" | "not_object";
 
 export type Row = Readonly<Record<string, unknown>>;
 
-export const SUBSWITCH_LINE_CAP_BYTES = 4 * 1024;
-
 type OnLine = (line: string, raw: Uint8Array, end: number) => void;
 
 type SplitOptions = Pick<LineOptions, "offset" | "lineCap" | "prefilter" | "discardFirstLine" | "firstLineOnly">;

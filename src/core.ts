@@ -294,7 +294,7 @@ export const PROVIDERS_REGISTRY = {
   },
   cursor: {
     label: "Cursor",
-    roles: { route: true, transcript: false, view: true, scan: true },
+    roles: { route: true, transcript: false, view: true, scan: false },
     limits: null,
     estimateBasis: "none",
   },
@@ -323,7 +323,7 @@ export const PROVIDERS_REGISTRY = {
   },
   devin: {
     label: "Devin",
-    roles: { route: true, transcript: false, view: true, scan: true },
+    roles: { route: true, transcript: false, view: true, scan: false },
     limits: null,
     estimateBasis: "none",
   },
@@ -413,10 +413,10 @@ export const sampleOrder = {
 
 export const routeRoot = {
   proxy: "claude",
-  cursor: "cursor",
+  cursor: null,
   kimi: "kimi",
-  devin: "devin",
-} as const satisfies Readonly<Record<StatusRouteId, ScanId>>;
+  devin: null,
+} as const satisfies Readonly<Record<StatusRouteId, ScanId | null>>;
 // Released builds refuse a snapshot whose route lists hold an ID that they do not know.
 // A route with "none" is in no list of the snapshot.
 export const snapshotRoute = {
@@ -425,21 +425,9 @@ export const snapshotRoute = {
   kimi: "extra",
   devin: "none",
 } as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
-export const scanFlag = {
-  claude: "always",
-  codex: "always",
-  cursor: "readCursor",
-  kimi: "always",
-  devin: "readDevin",
-} as const satisfies Readonly<Record<ScanId, "always" | "readCursor" | "readDevin">>;
 
-type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
-export type ScanFlags = Readonly<Partial<Record<ScanSwitch, boolean>>>;
-
-export function scanEnabled(id: ScanId, flags: ScanFlags): boolean {
-  const flag = scanFlag[id];
-  return flag === "always" || flags[flag] === true;
-}
+// No build reads the use of these now. A row of one of them shows only stored use.
+export const storedOnlyIds: ReadonlySet<string> = new Set<RegistryId>(["cursor", "devin"]);
 
 export function providerOf(route: RouteId, rawModel: string): ViewId {
   if (route !== "proxy") return route;
@@ -462,20 +450,6 @@ export const KIMI_MODEL_IDS = ["kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
 export const DEVIN_ROUTE_ID_PREFIX = "msg_devin_";
 export const ESTIMATE_SUFFIX = ":estimate";
-
-// The last limit that a provider reported, in epoch milliseconds. `retryAt` is
-// normally in the future, so only `isLimitRetry` can check it.
-export interface ReportedLimit {
-  readonly at: number;
-  readonly retryAt: number | null;
-}
-
-const LIMIT_RETRY_MAX_SECONDS = 86_400;
-
-export function isLimitRetry(limitAt: number, retryAt: unknown): retryAt is number {
-  const seconds = typeof retryAt === "number" ? (retryAt - limitAt) / 1000 : Number.NaN;
-  return Number.isInteger(seconds) && seconds >= 1 && seconds <= LIMIT_RETRY_MAX_SECONDS;
-}
 
 export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {
   for (const tag of RESERVED_KEY_TAGS) {

@@ -19,7 +19,7 @@ test("registry role lists keep the route, subscription, scan and view order", ()
   assert.deepEqual(core.routeIds, ["claude", "codex", "proxy", "cursor", "kimi", "devin"]);
   assert.deepEqual(core.transcriptIds, ["claude", "codex"]);
   assert.deepEqual(core.statusRouteIds, ["proxy", "cursor", "kimi", "devin"]);
-  assert.deepEqual(core.scanIds, ["claude", "codex", "cursor", "kimi", "devin"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi"]);
   assert.deepEqual(core.viewIds, ["claude", "codex", "cursor", "gemini", "kimi", "devin", "grok", "together", "proxy_other"]);
   assert.equal(core.ROUTES, core.routeIds);
   assert.equal(core.SUBSCRIPTIONS, core.transcriptIds);
@@ -39,7 +39,7 @@ test("estimate input accepts every registry ID and rejects an inherited key", ()
 
 test("day read lists keep transcript and proxy routes before optional scans", () => {
   assert.deepEqual(TRANSCRIPT_READ_ROUTES, ["claude", "codex", "proxy"]);
-  assert.deepEqual(READ_ROUTES, core.routeIds);
+  assert.deepEqual(READ_ROUTES, ["claude", "codex", "proxy", "kimi"]);
 });
 
 test("the subscription check accepts only transcript roles", () => {
@@ -62,12 +62,13 @@ test("sample order keeps the latest Claude sample and the highest Codex sample",
 });
 
 test("status route policies keep the Claude proxy root and the legacy snapshot rows", () => {
-  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: "cursor", kimi: "kimi", devin: "devin" });
+  assert.deepEqual(core.routeRoot, { proxy: "claude", cursor: null, kimi: "kimi", devin: null });
   assert.deepEqual(core.snapshotRoute, { proxy: "legacy", cursor: "legacy", kimi: "extra", devin: "none" });
 });
 
-test("the scan policy requires a flag for Cursor and Devin", () => {
-  assert.deepEqual(core.scanFlag, { claude: "always", codex: "always", cursor: "readCursor", kimi: "always", devin: "readDevin" });
+test("no build reads Cursor or Devin use, so their rows show only stored use", () => {
+  assert.deepEqual([...core.storedOnlyIds], ["cursor", "devin"]);
+  assert.deepEqual(core.scanIds, ["claude", "codex", "kimi"]);
 });
 
 test("the limit registry keeps the provider and switch order", () => {

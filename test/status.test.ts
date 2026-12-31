@@ -1563,16 +1563,15 @@ test("TP-18: route totals include families below the snapshot model limit", () =
   assert.deepEqual(estimates, []);
 });
 
-test("status uses the Claude root for Proxy and the Cursor root for Cursor", () => {
+test("status uses the Claude root for Proxy, and a Cursor row has stored use and no root", () => {
+  const row = { provider: "cursor", model: "auto", folderKey: "p", slot: slotOf(NOW), tokens: flatTotals([2]) };
   const input = buildInput([], []);
-  const states = [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"], ["skipped", "skipped"],
-    [undefined, "skipped"]] as const;
-  for (const [cursor, expected] of states) {
-    const roots = { ...input.roots, claude: "missing" as const, ...(cursor === undefined ? {} : { cursor }) };
-    const { routes } = buildStatus({ ...input, roots }).data;
+  for (const rows of [[], [row]]) {
+    const analysis = analyze({ nowMs: NOW, zone: UTC, rows, samples: [], observations: [], collectState: "ok" });
+    const { routes } = buildStatus({ ...input, analysis, roots: { ...input.roots, claude: "missing" } }).data;
     assert.deepEqual(routes.map(({ id, label, root }) => ({ id, label, root })), [
       { id: "proxy", label: "Proxy", root: "root_missing" },
-      { id: "cursor", label: "Cursor", root: expected },
+      ...rows.map(() => ({ id: "cursor", label: "Cursor", root: "skipped" })),
       { id: "kimi", label: "Kimi", root: "skipped" },
     ]);
   }
@@ -1700,24 +1699,7 @@ test("finished tasks keep their price marks through a read and refresh", (t) => 
   assert.deepEqual(marks(), [null, "guess", "guess", "guess", "guess", "guess", null]);
 });
 
-const CURSOR_COUNTERS = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
-
-function pickCursorCounters(report: Record<string, unknown> | null | undefined) {
-  return Object.fromEntries(Object.keys(CURSOR_COUNTERS).map((key) => [key, report?.[key]]));
-}
-
-test("TP-36 and TP-44: status maps the Cursor estimate and cap report counters", (t) => {
-  const { dataDir } = makeSandbox(t);
-  mkdirSync(dataDir, { mode: 0o700 });
-  const collected = collect({ dataDir, roots: { claude: null, codex: null }, budget: DEFAULT_BUDGET });
-  assert.ok(collected.ok);
-  const report = { ...collected.value, cursorPortsCapped: 4, rows: { ...collected.value.rows, cursorEstimates: 2, cursorDayFull: 3 } };
-  const counters = countersOf({ report, quota: { appended: 0, skipped: 0, full: 0, latestWritten: false },
-    freeze: { frozen: 0, total: 0, history: [] }, featuresRefused: 0, estimateLog: { damaged: 0, atCap: 0 } });
-  assert.deepEqual(pickCursorCounters(counters), CURSOR_COUNTERS);
-});
-
-test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence and refuses bad values", (t) => {
+test("the snapshot of an earlier build loads, and no output keeps its Cursor and Devin folders and counters", (t) => {
   const { dataDir } = makeSandbox(t);
   const report = emptyReport(dataDir);
   const data = legacyStatusFixture();
@@ -1725,28 +1707,19 @@ test("TP-39 and TP-44: the snapshot retains Cursor fields, accepts their absence
     writeFileSync(join(dataDir, STATUS_FILE), JSON.stringify({ version: 2, report: saved, stopped: null, data }), { mode: 0o600 });
     return readSnapshot(dataDir);
   };
+  const counters = { cursor_estimates: 2, cursor_day_full: 3, cursor_ports_capped: 4 };
 
-  const roots = { ...report.roots, cursor: "unsafe" };
-  const current = save({ ...report, ...CURSOR_COUNTERS, roots });
-  assert.ok(current.ok);
-  assert.deepEqual(current.value?.report?.roots, roots);
-  assert.deepEqual(pickCursorCounters(current.value?.report), CURSOR_COUNTERS);
+  for (const [devin, skipped] of [["unsafe", { devin_unread: 1 }], ["scanned", {}]] as const) {
+    const read = save({ ...report, ...counters, roots: { ...report.roots, cursor: "unsafe", kimi: "scanned", devin } });
+    assert.ok(read.ok);
+    assert.deepEqual(read.value?.report, { ...report, roots: { ...report.roots, kimi: "scanned" }, skipped });
+  }
 
-  const old = Object.fromEntries(Object.entries(report).filter(([key]) => !Object.hasOwn(CURSOR_COUNTERS, key)));
-  const legacy = save(old);
-  assert.ok(legacy.ok);
-  assert.deepEqual(legacy.value?.report?.roots, { claude: "skipped", codex: "skipped" });
-  assert.deepEqual(pickCursorCounters(legacy.value?.report), { cursor_estimates: 0, cursor_day_full: 0, cursor_ports_capped: 0 });
-
-  for (const saved of [
-    { ...report, roots: { ...roots, cursor: "unknown" } },
-    { ...report, roots: { ...roots, cursor: ["scanned"] } },
-    { ...report, ...CURSOR_COUNTERS, cursor_estimates: -1 },
-    { ...report, ...CURSOR_COUNTERS, cursor_day_full: "3" },
-    { ...report, ...CURSOR_COUNTERS, cursor_ports_capped: 0.5 },
-  ]) {
-    const read = save(saved);
-    assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+  for (const key of ["cursor", "devin"]) {
+    for (const value of ["unknown", ["scanned"]]) {
+      const read = save({ ...report, roots: { ...report.roots, [key]: value } });
+      assert.equal(read.ok ? null : read.error.code, "store_corrupt");
+    }
   }
 });
 
@@ -2350,10 +2323,10 @@ function kimiStatusRow(root = "ok") {
   return { id: "kimi", label: "Kimi", root, tokens: { today: columns(0), week: columns(0), month: columns(0) } };
 }
 
-test("TP-4: the Kimi route uses the Kimi root, not the Cursor root", () => {
+test("TP-4: the Kimi route uses the Kimi root", () => {
   const input = buildInput([], []);
   for (const [kimi, expected] of [["scanned", "ok"], ["missing", "root_missing"], ["unsafe", "unsafe"]] as const) {
-    const { routes } = buildStatus({ ...input, roots: { ...input.roots, cursor: "skipped", kimi } }).data;
+    const { routes } = buildStatus({ ...input, roots: { ...input.roots, kimi } }).data;
     assert.deepEqual(routes.find(({ id }) => id === "kimi"), kimiStatusRow(expected));
   }
 });
@@ -2397,7 +2370,7 @@ async function runKimiTestCli(sandbox: ReturnType<typeof makeSandbox>, command: 
   return JSON.parse(output.stdout).data;
 }
 
-test("TP-90: collect stores the two 0.8.0 routes and status joins the Kimi row", async (t) => {
+test("TP-90: collect stores the old route list and the extra one, and status joins the Kimi row", async (t) => {
   const sb = makeSandbox(t);
   const wire = join(sb.home, ".kimi-code", "sessions", "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
   mkdirSync(dirname(wire), { recursive: true });
@@ -2409,7 +2382,7 @@ test("TP-90: collect stores the two 0.8.0 routes and status joins the Kimi row",
 
   await runKimiTestCli(sb, "collect");
   const { data: saved } = JSON.parse(readFileSync(join(sb.dataDir, STATUS_FILE), "utf8"));
-  assert.deepEqual(saved.routes.map(({ id, label }: { id: string; label: string }) => [id, label]), [["proxy", "Proxy"], ["cursor", "Cursor"]]);
+  assert.deepEqual(saved.routes.map(({ id, label }: { id: string; label: string }) => [id, label]), [["proxy", "Proxy"]]);
   assert.equal(saved.routes[0].tokens.today.input, 6);
   assert.partialDeepStrictEqual(saved.routes_extra, [{ id: "kimi", label: "Kimi", root: "ok", tokens: {
     today: { input: 13470, cache_read: 24576, cache_write: 71, cache_write_1h: 0, output: 142 },

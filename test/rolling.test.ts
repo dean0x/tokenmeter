@@ -2,7 +2,6 @@ import "./isolate.ts";
 
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import type { RootState } from "../src/collect.ts";
 import { DAYS_MAX_MODELS, ROUTES, err, ok } from "../src/core.ts";
 import { type DayMark, DayRows, type RouteTimes, shiftDate } from "../src/days.ts";
 import { defaultDeps, prepareDataDir } from "../src/fsafe.ts";
@@ -19,13 +18,13 @@ installSuiteGuard();
 const NOW = Date.parse("2026-12-02T02:00:00Z");
 const TODAY = "2026-12-01";
 const UTC = { offsetMs: () => 0 };
-const IDS = ["claude", "codex", "cursor", "gemini", "kimi", "together", "proxy_other"] as const;
+const IDS = ["claude", "codex", "gemini", "kimi", "together", "proxy_other"] as const;
 type Collect = Pick<StatusData["collect"], "state">;
 
-function rolling(rows: DayRows, collect: Collect = { state: "ok" }, devinRoot?: RootState) {
+function rolling(rows: DayRows, collect: Collect = { state: "ok" }, devinUnread = false) {
   const zone = zoneNamed("America/New_York");
   assert.ok(zone.ok);
-  return rollingOf({ rows, zone: zone.value, nowMs: NOW, collect, devinRoot });
+  return rollingOf({ rows, zone: zone.value, nowMs: NOW, collect, devinUnread });
 }
 
 function inOut(inCount: number, outCount = 0) {
@@ -112,7 +111,7 @@ test("the proxy residual is per day and per column, and unknown routes are skipp
     models: new Map([["proxy|kimi-k3", [4, 2, 1, 0, 0]], ["proxy|vendor/model", [1, 3, 2, 1, 0]]]),
   });
   const window = rolling(rows).d7;
-  assert.deepEqual(window.providers.slice(3).map(({ id, raw, in: input, out }) => ({ id, raw, in: input, out })), [
+  assert.deepEqual(window.providers.slice(2).map(({ id, raw, in: input, out }) => ({ id, raw, in: input, out })), [
     { id: "gemini", raw: raw(6, 2, 0, 0, 16, 88.5), ...inOut(8, 16) },
     { id: "kimi", raw: raw(4, 2, 1, 0, 0, 8.5), ...inOut(7) },
     { id: "together", raw: raw(1, 3, 2, 1, 0, 8.85), ...inOut(7) },
@@ -170,7 +169,7 @@ test("raw proxy names choose providers while family names group variants", () =>
     { model: "deepseek-v3", raw: raw(4, 0, 0, 0, 0, 4), ...inOut(4) },
     { model: "kimi-k3.1-pro", raw: raw(3, 0, 0, 0, 0, 3), ...inOut(3) },
   ]);
-  assert.deepEqual(window.providers.slice(4).map(({ in: input }) => input), [1, 6, 0]);
+  assert.deepEqual(window.providers.slice(3).map(({ in: input }) => input), [1, 6, 0]);
 });
 
 test("names that match object fields still give distinct model list entries", () => {
@@ -458,16 +457,22 @@ test("TP-42: rolling adds relay and direct Kimi use once each", () => {
 // ---------------------------------------------------------------------------
 
 const DAY_MS = 24 * HOUR_MS;
-const NO_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null, limit: null };
+const NO_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null };
 
-function devinRows(times: RouteTimes = NO_TIMES): DayRows {
-  const rows = new DayRows(new Map<string, DayMark>([["devin", { cutThrough: null }]]));
-  assert.ok(rows.addTimes("devin", times, NOW));
+function devinRows({ uncountedAt, cacheUnknownAt }: RouteTimes = NO_TIMES): DayRows {
+  return new DayRows(new Map<string, DayMark>([["devin", {
+    cutThrough: null, last_uncounted_at: uncountedAt, cache_unknown_at: cacheUnknownAt,
+  }]]));
+}
+
+// A Devin row shows only in a window with stored use or prompts.
+function usedToday(rows: DayRows): DayRows {
+  rows.add(TODAY, "devin", "swe", [1, 0, 0, 0, 2], 1);
   return rows;
 }
 
-function devinSigns(rows: DayRows, root?: RootState) {
-  const { d1, d7, d30 } = rolling(rows, { state: "ok" }, root);
+function devinSigns(rows: DayRows, unread = false) {
+  const { d1, d7, d30 } = rolling(rows, { state: "ok" }, unread);
   return [d1, d7, d30].map(({ providers }) => {
     const entry = providers.find((provider) => provider.id === "devin");
     return { estimated: entry?.estimated, uncounted: entry?.uncounted };
@@ -519,10 +524,12 @@ test("each window has the Devin prompts of its days, and tokens that no prompt g
 test("TP-13: a prompt with no known count sets the sign only in the windows that hold its local date", () => {
   // 03:00 UTC is still the day before in New York.
   const sixDaysAgo = Date.parse("2026-11-26T03:00:00Z");
-  assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo })).map(({ uncounted }) => uncounted), [false, true, true]);
-  assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo - DAY_MS })).map(({ uncounted }) => uncounted), [false, false, true]);
-  assert.deepEqual(devinSigns(devinRows()).map(({ uncounted }) => uncounted), [false, false, false]);
-  assert.deepEqual(devinSigns(new DayRows(), "unsafe").map(({ uncounted }) => uncounted), [true, true, true]);
+  assert.deepEqual(devinSigns(usedToday(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo }))).map(({ uncounted }) => uncounted), [false, true, true]);
+  assert.deepEqual(devinSigns(usedToday(devinRows({ ...NO_TIMES, uncountedAt: sixDaysAgo - DAY_MS }))).map(({ uncounted }) => uncounted), [false, false, true]);
+  assert.deepEqual(devinSigns(usedToday(devinRows())).map(({ uncounted }) => uncounted), [false, false, false]);
+  assert.deepEqual(devinSigns(usedToday(new DayRows()), true).map(({ uncounted }) => uncounted), [true, true, true]);
+  // The sign alone gives no row.
+  assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: NOW }), true).map(({ uncounted }) => uncounted), [undefined, undefined, undefined]);
 });
 
 test("each window with a Devin estimate or the sign has the note, and a window with neither has none", () => {
@@ -530,11 +537,11 @@ test("each window with a Devin estimate or the sign has the note, and a window w
     const entry = providers.find((provider) => provider.id === "devin");
     return entry !== undefined && "note" in entry ? entry.note : undefined;
   });
-  assert.deepEqual(notes(devinRows()), [null, null, null]);
-  assert.deepEqual(notes(devinRows({ ...NO_TIMES, uncountedAt: NOW - 3 * DAY_MS })), [null, DEVIN_NOTE, DEVIN_NOTE]);
+  assert.deepEqual(notes(usedToday(devinRows())), [null, null, null]);
+  assert.deepEqual(notes(usedToday(devinRows({ ...NO_TIMES, uncountedAt: NOW - 3 * DAY_MS }))), [null, DEVIN_NOTE, DEVIN_NOTE]);
   const estimated = devinRows();
   estimated.add(shiftDate(TODAY, -6), "devin", "swe:estimate", [1, 0, 0, 0, 2], 1);
-  assert.deepEqual(notes(estimated), [null, DEVIN_NOTE, DEVIN_NOTE]);
+  assert.deepEqual(notes(estimated), [undefined, DEVIN_NOTE, DEVIN_NOTE]);
 });
 
 test("the Devin cache rate is null only in the windows with a record that does not give its cache reads", () => {
@@ -550,18 +557,16 @@ test("the Devin cache rate is null only in the windows with a record that does n
   assert.equal(rolling(zero).d1.providers.find(({ id }) => id === "devin")?.cache_hit_rate, 0);
 });
 
-test("TP-25: a limit before the first prompt gives the full Devin row, and no Devin gives no row", () => {
-  const times: RouteTimes = { ...NO_TIMES, limit: { at: NOW - HOUR_MS, retryAt: NOW } };
-  const rows = devinRows(times);
-  const input = { ...EMPTY_LIMITS, devin: { root: "scanned", times } } as const;
-  assert.deepEqual(limitsOf([], QUOTAS, rolling(rows, { state: "ok" }, "scanned"), input), [{
+test("TP-25: stored prompts with no tokens give the Devin limit row, and no stored use gives none", () => {
+  const rows = devinRows();
+  rows.addPrompt(TODAY, "swe", false);
+  const input = { ...EMPTY_LIMITS, devinUncountedAt: NOW - HOUR_MS };
+  assert.deepEqual(limitsOf([], QUOTAS, rolling(rows), input), [{
     id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [],
-    use_d30: { ...inOut(0), estimated: false, prompts: 0, prompts_without_count: 0, prompts_by_model: {}, note: null, uncounted: false }, scope: "subswitch_only", root: "ok",
-    last_limit: { at: NOW - HOUR_MS, retry_at: NOW }, last_uncounted_at: null,
+    use_d30: { in: null, out: null, estimated: false, prompts: 1, prompts_without_count: 1, prompts_by_model: { swe: 1 }, note: DEVIN_NOTE, uncounted: false },
+    last_uncounted_at: NOW - HOUR_MS,
   }]);
-  const absent = { ...EMPTY_LIMITS, devin: { root: undefined, times: NO_TIMES } };
-  assert.partialDeepStrictEqual(limitsOf([], QUOTAS, rolling(rows), absent), [{ id: "devin", root: "root_missing" }]);
-  for (const usage of [rolling(new DayRows()), null]) assert.deepEqual(limitsOf([], QUOTAS, usage, absent), []);
+  for (const usage of [rolling(devinRows()), rolling(new DayRows()), null]) assert.deepEqual(limitsOf([], QUOTAS, usage, input), []);
 });
 
 const GROK_POINT = { pool: "main", window: "month", unit: "percent", over: false, pct: 20, at: NOW, resets_at: NOW + DAY_MS } as const;

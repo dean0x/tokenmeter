@@ -12,7 +12,6 @@ const FLAGS = {
   "--data-dir": { value: "<folder>", text: "Use this data folder." },
   "--claude-root": { value: "<folder>", text: "Read the Claude logs from this folder." },
   "--codex-root": { value: "<folder>", text: "Read the Codex logs from this folder." },
-  "--cursor-root": { value: "<folder>", text: "Read the Cursor records of Subswitch from this folder." },
   "--week-start": { value: "<day>", text: "First day of the week: sun, mon, tue, wed, thu, fri or sat." },
   "--backfill-ms": { value: "<ms>", text: "Time budget of the backfill, from 1000 to 600000 milliseconds." },
   "--min-age": { value: "<seconds>", text: "Skip the pass if the last good collect is not older than this." },
@@ -28,7 +27,7 @@ interface CommandInfo {
   readonly flags: readonly FlagName[];
 }
 
-const ROOT_FLAGS = ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"] as const;
+const ROOT_FLAGS = ["--data-dir", "--claude-root", "--codex-root"] as const;
 
 export const COMMANDS = {
   collect: { text: "Read new log lines and update the data folder.", flags: [...ROOT_FLAGS, "--backfill-ms", "--min-age"] },

@@ -481,24 +481,7 @@ const FIXTURE_NAMES = [
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
   "cursor-same-run.jsonl",
-  "cursor-usage.jsonl",
 ] as const;
-
-test("TP-35: the Cursor fixture probes the model, source and outcome fields", () => {
-  const rows = fixtureText("cursor-usage.jsonl").trimEnd().split("\n").map((line) => {
-    const parsed = parseJson(line);
-    assert.ok(parsed.ok);
-    const row = asRow(parsed.value);
-    assert.ok(row !== null);
-    return row;
-  });
-  for (const field of ["model", "source", "outcome"]) {
-    assert.ok(rows.some((row) => {
-      const value = row[field];
-      return typeof value === "string" && value.includes(CANARY);
-    }), field);
-  }
-});
 
 test("TP-10: the fixtures carry the canary in their text fields", () => {
   for (const name of FIXTURE_NAMES) {
@@ -510,12 +493,6 @@ test("TP-10: the fixtures carry the canary in their text fields", () => {
 test("TP-10: the JSON commands print and store no canary, and the bad lines were really read and counted", async (t) => {
   const w = makeWorld(t);
   plantSources(w, NOW - HOUR_MS);
-  const cache = w.sb.env.XDG_CACHE_HOME;
-  assert.ok(cache !== undefined);
-  const cursor = join(cache, "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
-  mkdirSync(dirname(assertGuarded(cursor)), { recursive: true, mode: 0o700 });
-  plant(cursor, fixtureText("cursor-usage.jsonl"), NOW - HOUR_MS);
-  chmodSync(cursor, 0o600);
   const dataDir = w.sb.dataDir;
   for (const step of jsonSteps(w)) {
     const run = await runHere(w, step);
@@ -526,9 +503,6 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
     assertNoCanaryStored(step.name, dataDir);
     if (step.name === "collect") {
       assertBadLinesWereRead(run.stdout);
-      const counters = countersOf(run.stdout);
-      assert.equal(counters.cursor_estimates, 1);
-      assert.equal(asRow(counters.skipped)?.bad_field, 4);
     }
     if (step.name === "status" || step.name === "usage") assertKimiRows(run.stdout);
   }
@@ -611,29 +585,13 @@ test("TP-28: no text, run ID, port or path of a Devin record is stored or printe
     assertCleanRun(step.name, run, 0);
     if (step.name === "collect") {
       const counters = countersOf(run.stdout);
-      assert.equal(asRow(counters.roots)?.devin, "scanned");
-      assert.deepEqual(counters.skipped, { devin_no_scope: 1, bad_token: 1, bad_field: 1, bad_time: 1, devin_port: 1, devin_route: 1 });
-      // Counted: the first record, the two limits, the one with no run ID, the estimate and the rotated file.
-      assert.deepEqual([counters.counted, counters.before_horizon, counters.skipped_long, counters.bad_json, counters.not_object], [6, 1, 1, 1, 1]);
+      // Nothing of the folder is read: only the copy in the transcript is skipped.
+      assert.deepEqual([counters.skipped, counters.counted, asRow(counters.roots)?.devin], [{ devin_route: 1 }, 0, undefined]);
     }
-    if (step.name === "status") {
-      const limits = asRow(jsonObject(run.stdout).data)?.limits;
-      assert.ok(Array.isArray(limits));
-      assert.partialDeepStrictEqual(limits.find((row) => asRow(row)?.id === "devin"), {
-        use_d30: { in: 66, out: 42, uncounted: true, estimated: true }, last_limit: { retry_at: NOW - 3 * HOUR_MS + 60_000 },
-      });
-    }
+    if (step.name === "status") assert.doesNotMatch(run.stdout, /devin/i);
   }
   assertCleanRun("statusline", runChild(["statusline"], w.sb.env, statuslineJson(false), [clockAt(NOW)]), 0);
   assertNoDevinDetail(JSON.stringify(readHud(BIN, () => ok(null), { env: w.sb.env, deps: DEPS })), "hud");
-
-  // A new record makes the next pass read the dedupe file of its day, and that file is damaged.
-  const damaged = `devin-dedupe-${FIXTURE_DATE}.json`;
-  writeFileSync(join(w.sb.dataDir, damaged), JSON.stringify({ version: 2, entries: { invalid: [] } }));
-  plantDevin(join(devin, "48732", "devin-usage.jsonl"), oneLine(`late-${CANARY}`));
-  const stopped = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
-  assertCleanRun("collect that stops", stopped, 1);
-  assert.partialDeepStrictEqual(jsonObject(stopped.stdout).error, { code: "store_corrupt" });
 });
 
 function plantMadeSessions(w: World, repo: string): string {

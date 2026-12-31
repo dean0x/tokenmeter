@@ -19,7 +19,6 @@ import {
   LOCK_REFRESH_MS,
   type Result,
   type ScanId,
-  type TokenRecord,
   MAX_ENTRIES_PER_FOLDER,
   SCAN_BUDGET_BYTES,
   SCAN_BUDGET_MS,
@@ -27,7 +26,6 @@ import {
   err,
   ok,
   routeOfClaudeKey,
-  scanEnabled,
   scanIds as SCAN_SOURCES,
 } from "./core.ts";
 import { TRANSCRIPT_READ_ROUTES, cutoffDateOf } from "./days.ts";
@@ -35,7 +33,6 @@ import {
   type FsDeps,
   type FsError,
   type Lock,
-  STRICT_FILE_CAP_BYTES,
   acquireLock,
   attemptFs,
   defaultDeps,
@@ -45,7 +42,7 @@ import {
   refreshLock,
   releaseLock,
 } from "./fsafe.ts";
-import { SUBSWITCH_LINE_CAP_BYTES, type Row, type RowScan, readRows } from "./lines.ts";
+import { type Row, type RowScan, readRows } from "./lines.ts";
 import { type MadeCapture, type MadeRecord, type RepoLookup, captureMadeTasks, loadMadeRecords, madeTasksText } from "./made-tasks.ts";
 import { type Zone, localZone } from "./periods.ts";
 import { type RepoLookupOptions, type RepoResult, createRepoLookup } from "./repo.ts";
@@ -58,8 +55,6 @@ import {
   UNKNOWN_FOLDER,
   claudeCallParser,
   parseClaudeRow,
-  parseCursorRow,
-  parseDevinRow,
   parseKimiRow,
   stepCodexRow,
 } from "./sources.ts";
@@ -74,10 +69,8 @@ import {
   Store,
   type StoreError,
   type StoreRowCounters,
-  type SubswitchRoute,
   fileKeyOf,
   horizonStartMs,
-  isSubswitchRoute,
   slotOf,
 } from "./store.ts";
 
@@ -92,12 +85,8 @@ export interface CollectRoots {
   readonly claude: string | null;
   // Absolute path of the Codex sessions folder, or null to skip it.
   readonly codex: string | null;
-  // Absolute path of the Cursor usage folder. Omit it for a transcript-only pass.
-  readonly cursor?: string | null;
   // Absolute path of the Kimi sessions folder.
   readonly kimi?: string | null;
-  // Absolute path of the Devin usage folder.
-  readonly devin?: string | null;
 }
 
 type RootStates = Readonly<Record<Provider, RootState> & Partial<Record<Exclude<ScanId, Provider>, RootState>>>;
@@ -133,6 +122,8 @@ export interface CollectInput {
   readonly maxBackfillMs?: number;
   readonly maxBackfillKeys?: number;
   readonly made?: MadeMode & { readonly repo: RepoInput | null };
+  // The time of an earlier pass that did not read all Devin use.
+  readonly devinUnreadAt?: number;
 }
 
 export interface CollectError {
@@ -159,8 +150,6 @@ export interface RowCounts extends StoreRowCounters {
   // Codex events counted for the first time whose cache write count was not valid.
   // The count was taken as 0 and the event stays counted.
   readonly codexCacheInvalid: number;
-  readonly cursorEstimates: number;
-  readonly cursorDayFull: number;
 }
 
 // The one-time backfill of the day rows from the logs. It runs in the first
@@ -204,7 +193,6 @@ export interface CollectReport {
   readonly skippedLinks: number;
   readonly unreadable: number;
   readonly cappedFolders: number;
-  readonly cursorPortsCapped: number;
   readonly prunedFiles: number;
   // Stays 0 unless the store files disagree. For the doctor.
   readonly bucketUnderflow: number;
@@ -213,10 +201,6 @@ export interface CollectReport {
   // Codex limit samples of this pass, in time order, for the caller to store.
   readonly codexQuota: readonly CodexQuotaSample[];
 }
-
-// The code in `skipped` while a pass cannot read all of the Devin folder. Released
-// builds accept a code that they do not know.
-export const DEVIN_UNREAD = "devin_unread";
 
 export const DEFAULT_BUDGET: CollectBudget = { bytes: SCAN_BUDGET_BYTES, ms: SCAN_BUDGET_MS };
 
@@ -230,19 +214,14 @@ export const CODEX_PREFILTER: readonly string[] = ["token_count", "token_usage_r
 // A request row comes shortly before its answer row.
 const CLAUDE_CALLS_LOOK_BACK_BYTES = 1024 * 1024;
 const CODEX_META_READ_MAX_BYTES = 64 * 1024;
-const SUBSWITCH_PREFILTER: readonly string[] = ['"outcome"'];
 const KIMI_PREFILTER: readonly string[] = ['"usage.record"'];
 const KIMI_WORK_DIR = /^wd_.+_[0-9a-f]{12}$/s;
 const KIMI_SESSION_DIR = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KIMI_WALK_MAX_ENTRIES = 100_000;
 export const KIMI_WIRE_CAP_BYTES = 256 * 1024 * 1024;
-const SUBSWITCH_PORT = /^[1-9][0-9]{0,4}$/;
-const SUBSWITCH_MAX_PORT = 65_535;
-const SUBSWITCH_MAX_PORTS = 64;
-const SUBSWITCH_FILE_SUFFIXES = ["", ...Array.from({ length: 7 }, (_, i) => `.${i + 1}`)];
 // The size cap of a file that must pass the strict owner checks. Null: a transcript, with the open checks.
 const STRICT_FILE_CAPS: Readonly<Record<ScanId, number | null>> = {
-  claude: null, codex: null, cursor: STRICT_FILE_CAP_BYTES, kimi: KIMI_WIRE_CAP_BYTES, devin: STRICT_FILE_CAP_BYTES,
+  claude: null, codex: null, kimi: KIMI_WIRE_CAP_BYTES,
 };
 const MAX_FILES_PER_PASS = 100_000;
 export const SUBAGENTS_FOLDER = "subagents";
@@ -260,8 +239,7 @@ const TWO_DIGITS = /^\d{2}$/;
 type Source =
   // `calls` marks the file with the requests that shorten a conversation.
   | { readonly provider: "claude"; readonly parent?: string; readonly calls?: true }
-  | { readonly provider: Exclude<ScanId, "claude" | SubswitchRoute> }
-  | { readonly provider: SubswitchRoute; readonly port: number };
+  | { readonly provider: Exclude<ScanId, "claude"> };
 type ScanSource = Source["provider"];
 const MADE_SOURCES = ["claude", "codex"] as const;
 
@@ -269,7 +247,6 @@ export type Candidate = Source & {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
-  readonly birthtimeMs: number;
   readonly dev: number;
   readonly ino: number;
 };
@@ -292,11 +269,7 @@ export interface Finder {
   readonly foundBy: Set<ScanSource>;
   skippedLinks: number;
   cappedFolders: number;
-  readonly portsCapped: Record<SubswitchRoute, number>;
-  readonly invalidPorts: Record<SubswitchRoute, number>;
   routeUnreadable: number;
-  // The Subswitch routes with a file or folder that the listing did not take.
-  readonly refused: Set<SubswitchRoute>;
   // True when the listing of a provider may have missed files. Its ledger is then kept whole.
   readonly incomplete: Set<ScanSource>;
   // True inside the Codex folders from before the horizon. Few of them hold new rows, so
@@ -358,23 +331,10 @@ function openOwnedRoot(root: string | null, uid: number, onLink?: () => void): O
   return { state: "scanned", real: realRoot.value };
 }
 
-export { localRootStateOf as cursorRootStateOf };
+
 
 export function localRootStateOf(root: string | null, uid: number): RootState {
   return openOwnedRoot(root, uid).state;
-}
-
-// A user without Devin has no folder. That is "missing" also when its parent is not safe.
-function openDevinRoot(root: string | null, uid: number): OpenedRoot {
-  if (root !== null && isAbsolute(root)) {
-    const info = lstatEntry(resolve(root));
-    if (!info.ok && info.error.code === "not_found") return { state: "missing", real: null };
-  }
-  return openOwnedRoot(root, uid);
-}
-
-export function devinRootStateOf(root: string | null, uid: number): RootState {
-  return openDevinRoot(root, uid).state;
 }
 
 function isInside(realRoot: string, path: string): boolean {
@@ -391,15 +351,6 @@ function markUnavailable(finder: Finder, provider: ScanSource): void {
 function haltWalk(finder: Finder, provider: ScanSource): void {
   finder.halted.add(provider);
   finder.incomplete.add(provider);
-}
-
-function noteRefused(finder: Finder, provider: ScanSource): void {
-  if (isSubswitchRoute(provider)) finder.refused.add(provider);
-}
-
-// Use of the route can be in a file or folder that the listing did not take.
-function missesUse(finder: Finder, route: SubswitchRoute): boolean {
-  return finder.incomplete.has(route) || finder.refused.has(route);
 }
 
 // Collect checks its deadline only after it finds a file for this provider.
@@ -461,7 +412,6 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   const stats = info.value;
   if (stats.isSymbolicLink()) {
     finder.skippedLinks += 1;
-    noteRefused(finder, provider);
     return;
   }
   // Refused files must not spend the one-time backfill budget.
@@ -473,13 +423,12 @@ function addFile(finder: Finder, source: Source, path: string, checkAge: boolean
   }
   if (!stats.isFile() || (checkAge && stats.mtimeMs < finder.horizonMs)) return;
   if (realRoot !== undefined && !isInside(realRoot, path)) {
-    noteRefused(finder, provider);
     if (STRICT_FILE_CAPS[provider] !== null) finder.routeUnreadable += 1;
     else markUnavailable(finder, provider);
     return;
   }
-  const { size, mtimeMs, birthtimeMs, dev, ino } = stats;
-  finder.found.push({ ...source, path, size, mtimeMs, birthtimeMs, dev, ino });
+  const { size, mtimeMs, dev, ino } = stats;
+  finder.found.push({ ...source, path, size, mtimeMs, dev, ino });
   finder.foundBy.add(provider);
 }
 
@@ -574,40 +523,15 @@ function enterOwnedFolder(finder: Finder, provider: LocalRoute, path: string): b
   const info = lstatEntry(path);
   if (info.ok && info.value.isSymbolicLink()) {
     finder.skippedLinks += 1;
-    noteRefused(finder, provider);
     return false;
   }
   const real = info.ok && isOwnedFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
   if (real?.ok && real.value === path) return true;
-  if (isSubswitchRoute(provider) || info.ok || info.error.code !== "not_found") {
+  if (info.ok || info.error.code !== "not_found") {
     finder.routeUnreadable += 1;
     finder.incomplete.add(provider);
   }
   return false;
-}
-
-function findSubswitch(finder: Finder, source: SubswitchRoute, realRoot: string): void {
-  let ports = 0;
-  for (const name of listFolder(finder, source, realRoot)) {
-    const port = Number(name);
-    if (!SUBSWITCH_PORT.test(name) || port > SUBSWITCH_MAX_PORT) {
-      finder.invalidPorts[source] += 1;
-      continue;
-    }
-    ports += 1;
-    if (ports > SUBSWITCH_MAX_PORTS) {
-      finder.portsCapped[source] += 1;
-      finder.incomplete.add(source);
-      continue;
-    }
-    if (walkStopped(finder, source)) continue;
-    const path = join(realRoot, name);
-    if (!enterOwnedFolder(finder, source, path)) continue;
-    for (const suffix of SUBSWITCH_FILE_SUFFIXES) {
-      if (walkStopped(finder, source)) break;
-      addFile(finder, { provider: source, port }, join(path, `${source}-usage${suffix}.jsonl`), true, path);
-    }
-  }
 }
 
 // sessions/wd_<dirname>_<hash>/session_<uuid>/agents/main/wire.jsonl.
@@ -727,10 +651,7 @@ export function makeFinder(horizonMs: number, maxEntries: number, maxFiles: numb
     foundBy: new Set(),
     skippedLinks: 0,
     cappedFolders: 0,
-    portsCapped: { cursor: 0, devin: 0 },
-    invalidPorts: { cursor: 0, devin: 0 },
     routeUnreadable: 0,
-    refused: new Set(),
     incomplete: new Set(),
     inOldFolder: false,
     unavailable: new Set(),
@@ -739,7 +660,6 @@ export function makeFinder(horizonMs: number, maxEntries: number, maxFiles: numb
 }
 
 const SESSION_MAX_FILES = 256;
-type SessionSource = Exclude<ScanSource, SubswitchRoute>;
 
 export interface SessionFileSearch {
   readonly state: RootState;
@@ -748,7 +668,7 @@ export interface SessionFileSearch {
 }
 
 function findSessionFiles(
-  provider: SessionSource,
+  provider: ScanSource,
   root: string | null,
   horizonMs: number,
   deadlineMs: number,
@@ -789,23 +709,17 @@ function discover(input: CollectInput, horizonMs: number, clock: WalkClock, uid:
   // Claude files can hold rows for any transcript route, including Codex.
   const claude = openRoot(backfill === null || TRANSCRIPT_READ_ROUTES.some((route) => backfill.includes(route)) ? input.roots.claude : null);
   const codex = openRoot(backfill === null || backfill.includes("codex") ? input.roots.codex : null);
-  const cursor = openOwnedRoot(backfill === null || backfill.includes("cursor") ? input.roots.cursor ?? null : null, uid);
   const kimi = openOwnedRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
     finder.skippedLinks += 1;
   });
-  const devin = openDevinRoot(backfill === null || backfill.includes("devin") ? input.roots.devin ?? null : null, uid);
   if (claude.real !== null) findClaude(finder, claude.real);
   if (codex.real !== null) findCodex(finder, codex.real);
-  if (cursor.real !== null) findSubswitch(finder, "cursor", cursor.real);
   if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
-  if (devin.real !== null) findSubswitch(finder, "devin", devin.real);
   return {
     candidates: [...finder.found].sort(newestFirst),
     roots: {
       claude: claude.state, codex: codex.state,
-      ...(input.roots.cursor === undefined ? {} : { cursor: cursor.state }),
       ...(input.roots.kimi === undefined ? {} : { kimi: kimi.state }),
-      ...(input.roots.devin === undefined || devin.state === "missing" ? {} : { devin: devin.state }),
     },
     finder,
   };
@@ -952,8 +866,6 @@ interface Pass {
   // The backfill counts these routes before the horizon. Null means a normal
   // scan, which counts all routes from the horizon on.
   readonly backfill: Store["pendingBackfillRoutes"] | null;
-  // The backfill before this scan counted the Devin records from before the horizon.
-  readonly devinBackfilled: boolean;
   // The first store error. Once set, the rest of the rows are not counted.
   failure: StoreError | null;
 }
@@ -1091,107 +1003,6 @@ function scanCodex(
   return scanned.ok ? ok({ scan: scanned.value, codex: state }) : scanned;
 }
 
-type SubswitchFile = Candidate & { readonly provider: SubswitchRoute };
-
-function isSubswitchFile(file: Candidate): file is SubswitchFile {
-  return isSubswitchRoute(file.provider);
-}
-
-function takeCursorRow(pass: Pass, { port }: SubswitchFile, row: Row, raw: Uint8Array): void {
-  const parsed = parseCursorRow(row, pass.nowMs);
-  if (!parsed.ok) {
-    noteSkip(pass.tally, parsed.error);
-    return;
-  }
-  const entry = parsed.value;
-  if (pass.backfill !== null) {
-    if (entry.at < pass.horizonMs) pass.store.backfillCursor(port, raw, entry);
-    return;
-  }
-  if (entry.at < pass.horizonMs) {
-    pass.tally.beforeHorizon += 1;
-    return;
-  }
-  const applied = pass.store.applyCursor(port, raw, entry);
-  if (!applied.ok) {
-    pass.failure = applied.error;
-    return;
-  }
-  if (applied.value !== "day_full") noteApplied(pass.tally, applied.value);
-}
-
-// The writer adds lines at the end, so no line is newer than its file.
-function latestLineTime(pass: Pass, file: SubswitchFile): number {
-  return Math.floor(Math.min(file.mtimeMs, pass.nowMs));
-}
-
-const NO_TOKENS: TokenRecord = { input: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 };
-
-// The times come first, so that no later check can hide a limit or the sign "not complete".
-function takeDevinRow(pass: Pass, file: SubswitchFile, row: Row, raw: Uint8Array): void {
-  const parsed = parseDevinRow(row, pass.nowMs);
-  if (!parsed.ok) {
-    noteSkip(pass.tally, parsed.error);
-    pass.store.noteTimes("devin", { uncountedAt: latestLineTime(pass, file) });
-    return;
-  }
-  const { port } = file;
-  const { at, cacheUnknown, limit, model, requestedModel, runId, sent, skip, tokens, uncounted } = parsed.value;
-  const noteUncounted = (): void => pass.store.noteTimes("devin", { uncountedAt: at });
-  if (limit !== null) pass.store.noteTimes("devin", { limit });
-  if (uncounted) noteUncounted();
-  if (cacheUnknown) pass.store.noteTimes("devin", { cacheUnknownAt: at });
-  if (skip !== null) noteSkip(pass.tally, skip);
-  if (skip === "bad_field" || !sent) return;
-
-  // A prompt counts, also when its record adds no tokens.
-  const use = { at, model, runId, tokens: tokens ?? NO_TOKENS };
-  if (pass.backfill !== null) {
-    if (at >= pass.horizonMs) return;
-    const outcome = pass.store.backfillDevin(port, raw, use, requestedModel);
-    if (outcome !== "added" && outcome !== "skipped") noteUncounted();
-    return;
-  }
-  if (at < pass.horizonMs) {
-    pass.tally.beforeHorizon += 1;
-    // Only a backfill can count such a record. With no backfill in this pass, the
-    // record can be one that no pass read in time.
-    if (!pass.devinBackfilled) noteUncounted();
-    return;
-  }
-  const applied = pass.store.applyDevin(port, raw, use);
-  if (!applied.ok) {
-    pass.failure = applied.error;
-    return;
-  }
-  if (applied.value === "day_full" || applied.value === "stored_reply" || applied.value === "no_sum") {
-    noteUncounted();
-    if (applied.value !== "no_sum") noteSkip(pass.tally, `devin_${applied.value}`);
-    return;
-  }
-  if (tokens !== null) noteApplied(pass.tally, applied.value);
-}
-
-const SUBSWITCH_ROW_HANDLERS: Readonly<Record<SubswitchRoute, typeof takeCursorRow>> = {
-  cursor: takeCursorRow, devin: takeDevinRow,
-};
-
-function scanSubswitch(pass: Pass, file: SubswitchFile, start: number, maxBytes: number): Result<FileScan, FsError> {
-  const { provider } = file;
-  const takeRow = SUBSWITCH_ROW_HANDLERS[provider];
-  const scanned = readRows(file.path, {
-    offset: start, maxBytes, strict: true, lineCap: SUBSWITCH_LINE_CAP_BYTES, prefilter: SUBSWITCH_PREFILTER, identity: file,
-  }, (row, raw) => {
-    if (pass.failure === null) takeRow(pass, file, row, raw);
-  }, pass.deps);
-  if (!scanned.ok) return scanned;
-  const { lines, rows, skippedLong } = scanned.value;
-  if (provider === "devin" && lines - rows + skippedLong > 0) {
-    pass.store.noteTimes("devin", { uncountedAt: latestLineTime(pass, file) });
-  }
-  return ok({ scan: scanned.value, codex: CODEX_INITIAL_STATE });
-}
-
 function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number): Result<FileScan, FsError> {
   const scanned = readRows(file.path, {
     offset: start, maxBytes, strict: true, strictFileCapBytes: KIMI_WIRE_CAP_BYTES, prefilter: KIMI_PREFILTER, identity: file,
@@ -1223,7 +1034,6 @@ function scanKimi(pass: Pass, file: Candidate, start: number, maxBytes: number):
 function scanFile(
   pass: Pass, file: Candidate, start: number, maxBytes: number, codex: CodexFileState, marks: CapturePosition = {},
 ): Result<FileScan, FsError> {
-  if (isSubswitchFile(file)) return scanSubswitch(pass, file, start, maxBytes);
   if (file.provider === "claude") return scanClaude(pass, file, start, maxBytes, marks.replayEnd);
   return file.provider === "kimi" ? scanKimi(pass, file, start, maxBytes) : scanCodex(pass, file, start, maxBytes, codex, marks.made);
 }
@@ -1233,10 +1043,6 @@ function scanFile(
 function startOffset(saved: LedgerEntry | undefined, file: Candidate): number {
   if (saved === undefined || saved.provider !== file.provider) return 0;
   if (file.provider === "claude" && (saved.rev ?? 0) < CLAUDE_PARSER_REV) return 0;
-  // Rotation can free an inode for a new file of the same size. If the file
-  // changed and we cannot confirm its age, replay it through run dedupe.
-  if (isSubswitchRoute(file.provider) && saved.mtimeMs !== file.mtimeMs &&
-      (saved.mtimeMs === null || file.birthtimeMs === 0 || file.birthtimeMs > saved.mtimeMs)) return 0;
   const replaced = saved.dev !== file.dev || saved.ino !== file.ino || file.size < saved.offset;
   return replaced ? 0 : saved.offset;
 }
@@ -1337,13 +1143,6 @@ function holdLock(hold: LockHold, deps: FsDeps, nowMs: number, force: boolean): 
 
 const NO_BACKFILL: BackfillReport = { ran: false, files: 0, rows: 0, cut: false };
 
-interface BackfillScan {
-  readonly report: BackfillReport;
-  readonly oldSubswitchUnreadable: number;
-  // Only failures from files that the normal mtime filter will not visit.
-  readonly oldSubswitchRows: Tally;
-}
-
 interface BackfillTimes {
   readonly startMs: number;
   // The horizon of the 15 minute rows: the backfill takes the rows before it.
@@ -1391,23 +1190,19 @@ function runBackfill(
   { startMs, horizonMs, zone }: BackfillTimes,
   hold: LockHold,
   store: Store,
-): Result<BackfillScan, CollectError> {
+): Result<BackfillReport, CollectError> {
   const limitMs = input.maxBackfillMs ?? BACKFILL_BUDGET_MS;
   // A day of slack: a local day starts at most 14 hours from UTC midnight.
   const floorMs = Date.parse(`${cutoffDateOf(zone, startMs)}T00:00:00Z`) - DAY_MS;
   const backfill = store.pendingBackfillRoutes;
   const found = discover(input, floorMs, { nowMs: deps.nowMs, deadlineMs: startMs + limitMs }, deps.uid, backfill);
   const pass: Pass = {
-    store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, devinBackfilled: false, failure: null,
+    store, deps, nowMs: startMs, horizonMs, tally: newTally(), quota: [], backfill, failure: null,
   };
-  const readsDevin = backfill.includes("devin");
-  const unreadDevin = new Set(found.candidates.filter((file) => file.provider === "devin" && file.size > 0));
   let cut = SCAN_SOURCES.some((source) => found.finder.incomplete.has(source) || found.roots[source] === "unsafe");
   const byteLimit = input.maxBackfillBytes ?? BACKFILL_BUDGET_BYTES;
   let bytesLeft = byteLimit;
   let files = 0;
-  let oldSubswitchUnreadable = 0;
-  const oldSubswitchPass = { ...pass, tally: newTally() };
   for (const file of backfillOrder(found.candidates, horizonMs)) {
     if (file.size === 0) continue;
     if (bytesLeft < byteLimit) {
@@ -1423,25 +1218,16 @@ function runBackfill(
     // A failed read can already have consumed part of its allowance.
     bytesLeft -= allowed;
     if (allowed < file.size) cut = true;
-    // Report file and line failures that the normal mtime filter would hide.
-    const oldSubswitchFile = isSubswitchRoute(file.provider) && file.mtimeMs < horizonMs;
-    const scanned = scanFile(oldSubswitchFile ? oldSubswitchPass : pass, file, 0, allowed, CODEX_INITIAL_STATE);
+    const scanned = scanFile(pass, file, 0, allowed, CODEX_INITIAL_STATE);
     if (!scanned.ok) {
-      if (oldSubswitchFile) oldSubswitchUnreadable += 1;
       cut = true;
       continue;
     }
-    if (oldSubswitchFile) noteScan(oldSubswitchPass.tally, scanned.value.scan);
-    if (allowed === file.size) unreadDevin.delete(file);
     files += 1;
   }
-  // No later pass counts an old record that this backfill did not reach.
-  const missedUntil = readsDevin && (store.lostDays || found.roots.devin !== "scanned" || missesUse(found.finder, "devin")) ? [horizonMs - 1] : [];
-  for (const file of unreadDevin) missedUntil.push(Math.floor(Math.min(file.mtimeMs, horizonMs - 1)));
-  for (const uncountedAt of missedUntil) store.noteTimes("devin", { uncountedAt });
   const done = store.finishBackfill(cut);
   if (!done.ok) return err(toCollectError(done.error));
-  return ok({ report: { ran: true, files, rows: done.value.rows, cut: done.value.cut }, oldSubswitchUnreadable, oldSubswitchRows: oldSubswitchPass.tally });
+  return ok({ ran: true, files, rows: done.value.rows, cut: done.value.cut });
 }
 
 function repoLookupOf(
@@ -1461,34 +1247,26 @@ function repoLookupOf(
 }
 
 function runPass(
-  wanted: CollectInput,
+  input: CollectInput,
   deps: FsDeps,
   startMs: number,
   hold: LockHold,
 ): Result<CollectReport, CollectError> {
-  const zone = wanted.zone ?? localZone();
-  // This look at the Devin folder decides if the pass reads it and sets its mark. A
-  // folder that is not safe is not read. Each listing looks at the folder again.
-  const { devin: devinRoot = null, ...otherRoots } = wanted.roots;
-  const devinState = devinRootStateOf(devinRoot, deps.uid);
-  const input = devinState === "scanned" ? wanted : { ...wanted, roots: otherRoots };
-  const scanFlags = { readCursor: typeof input.roots.cursor === "string", readDevin: devinState === "scanned" };
+  const zone = input.zone ?? localZone();
   const opened = Store.open(input.dataDir, {
-    zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, ...scanFlags,
+    zone, nowMs: startMs, backfillKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS,
   }, deps);
   if (!opened.ok) return err(toCollectError(opened.error));
   const store = opened.value;
 
   const horizonMs = horizonStartMs(startMs);
-  let backfill: BackfillScan = { report: NO_BACKFILL, oldSubswitchUnreadable: 0, oldSubswitchRows: newTally() };
-  const devinBackfilled = store.pendingBackfillRoutes.includes("devin");
+  let backfill = NO_BACKFILL;
   if (store.needsBackfill) {
     const done = runBackfill(input, deps, { startMs, horizonMs, zone }, hold, store);
     if (!done.ok) return done;
     backfill = done.value;
   }
-  // The new mark has no signs of the records that an earlier pass read and did not count.
-  if (devinBackfilled) store.ledgerRestart("devin");
+  if (input.devinUnreadAt !== undefined) store.noteDevinUnread(input.devinUnreadAt);
 
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
@@ -1503,31 +1281,27 @@ function runPass(
     ? captureMadeTasks(made.records, scanStartMs, repoLookupOf(input.made.repo, made.records, deadlineMs, deps, repoCounts),
       input.made.frozen, savedHeld ?? nextHeld) : undefined;
   const pass: Pass = {
-    store, deps, nowMs: scanStartMs, horizonMs, tally: backfill.oldSubswitchRows, quota: [], backfill: null, devinBackfilled, failure: null,
+    store, deps, nowMs: scanStartMs, horizonMs, tally: newTally(), quota: [], backfill: null, failure: null,
     ...(capture === undefined ? {} : { made: capture }),
   };
   let logsUnavailable = MADE_SOURCES.some((source) => found.finder.unavailable.has(source) || found.roots[source] === "unsafe");
   let madeReplayPending = false;
-  if (found.finder.invalidPorts.cursor > 0) pass.tally.skipped["cursor_port"] = found.finder.invalidPorts.cursor;
-  if (found.finder.invalidPorts.devin > 0) pass.tally.skipped["devin_port"] = found.finder.invalidPorts.devin;
-  if (found.finder.portsCapped.devin > 0) pass.tally.skipped["devin_ports_capped"] = found.finder.portsCapped.devin;
   const seen = new Map(SCAN_SOURCES.map((source) => [source, new Set<string>()]));
 
   let stoppedBy: CollectReport["stoppedBy"] = "none";
   let bytesLeft = input.budget.bytes;
   let bytesRead = 0;
   let filesRead = 0;
-  let devinUnread = devinState === "scanned" && (found.roots.devin !== "scanned" || missesUse(found.finder, "devin"));
-  let unreadable = found.finder.routeUnreadable + backfill.oldSubswitchUnreadable;
+  let unreadable = found.finder.routeUnreadable;
   let totalBytes = 0;
-  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, cursor: 0, kimi: 0, devin: 0 };
+  const backlogBySource: Record<ScanSource, number> = { claude: 0, codex: 0, kimi: 0 };
 
   for (const file of found.candidates) {
     const fileKey = fileKeyOf(file.path);
     const keys = seen.get(file.provider);
     if (keys === undefined) return err({ code: "internal_error", file: null });
     keys.add(fileKey);
-    const saved = isSubswitchRoute(file.provider) ? store.ledgerGetSubswitch(file.provider, file.dev, file.ino) : store.ledgerGet(fileKey);
+    const saved = store.ledgerGet(fileKey);
     const start = startOffset(saved, file);
     const remaining = file.size - start;
     totalBytes += file.size;
@@ -1563,7 +1337,6 @@ function runPass(
     if (pass.failure !== null) return err(toCollectError(pass.failure));
     if (!scanned.ok) {
       if (MADE_SOURCES.some((source) => source === file.provider)) logsUnavailable = true;
-      if (file.provider === "devin") devinUnread = true;
       unreadable += 1;
       continue;
     }
@@ -1582,7 +1355,6 @@ function runPass(
   // horizon, so that a listing which stays incomplete cannot grow the ledger
   // without end.
   for (const provider of SCAN_SOURCES) {
-    if (!scanEnabled(provider, scanFlags)) continue;
     const keys = seen.get(provider);
     if (keys === undefined) return err({ code: "internal_error", file: null });
     if (found.roots[provider] === "scanned" && !found.finder.incomplete.has(provider)) {
@@ -1591,8 +1363,6 @@ function runPass(
       store.ledgerDropOlder(provider, keys, horizonMs);
     }
   }
-
-  if (devinUnread || backlogBySource.devin > 0) pass.tally.skipped[DEVIN_UNREAD] = 1;
 
   const result = capture?.finish();
   const nextRecords = result?.records ?? (input.made?.mode === "clear" && made?.state === "ready" ? [] : undefined);
@@ -1625,7 +1395,7 @@ function runPass(
     sessionListingIncomplete: listingIncomplete,
     // A budget cut in the last file leaves backlog without a next file to stop at.
     stoppedBy: stoppedBy === "none" && backlogBytes > 0 ? "bytes" : stoppedBy,
-    roots: devinState === "unsafe" ? { ...found.roots, devin: devinState } : found.roots,
+    roots: found.roots,
     files: found.candidates.length,
     filesRead,
     bytesRead,
@@ -1643,17 +1413,14 @@ function runPass(
       notObject: tally.notObject,
       skippedLong: tally.skippedLong,
       codexCacheInvalid: tally.codexCacheInvalid,
-      cursorEstimates: store.cursorEstimates,
-      cursorDayFull: store.cursorDayFull,
     },
     skippedLinks: found.finder.skippedLinks,
     unreadable,
     cappedFolders: found.finder.cappedFolders,
-    cursorPortsCapped: found.finder.portsCapped.cursor,
     prunedFiles: flushed.value.pruned,
     bucketUnderflow: store.bucketUnderflow,
     filesWritten: flushed.value.written,
-    backfill: backfill.report,
+    backfill,
     codexQuota: [...pass.quota].sort(sampleOrder),
   });
 }
