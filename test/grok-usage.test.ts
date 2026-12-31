@@ -636,6 +636,23 @@ test("a file in the group folder is no session", (t) => {
   assert.equal(w.uncountedAt(), null);
 });
 
+test("a group folder whose sessions can not be opened sets the sign", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, DAY_ONE, { [A]: [100, 10] })] });
+  const group = join(w.home, "sessions", "group");
+  // The names can be listed, but nothing below them can be reached.
+  chmodSync(group, 0o600);
+  try {
+    const report = w.run();
+
+    assert.equal(report.unreadable, 1);
+    assert.deepEqual(w.days(), []);
+    assert.equal(w.uncountedAt(), NOW);
+  } finally {
+    chmodSync(group, 0o700);
+  }
+});
+
 test("a missing Grok home gives no use and no sign, and an unsafe one gives a sign", (t) => {
   const w = grokRun(t);
   const missing = w.run();
@@ -708,6 +725,25 @@ test("a counted turn that left the horizon sets no sign in its file or in a fork
     assert.deepEqual([report.rows.beforeHorizon, report.rows.counted], [1, 1], name);
     assert.equal(w.uncountedAt(), null, name);
   }
+});
+
+test("a turn that grew past midnight does not count again when only its first day left the horizon", (t) => {
+  const w = grokRun(t);
+  w.session("one", { turns: [turn(1, "2026-11-23T23:59:00.000Z", { [A]: [100, 10] })] });
+  w.run();
+  // The new model comes first, so that it holds the name of the whole turn.
+  const grown = turn(1, "2026-11-24T00:04:00.000Z", { [B]: [40, 4], [A]: [300, 30] });
+  w.session("one", { turns: [grown] });
+  w.run();
+  const counted = ["11-23 grok|grok-a 300/30", "11-24 grok|grok-b 40/4"];
+  assert.deepEqual(w.days(), counted);
+
+  w.session("one", { turns: [grown], atMs: NEXT_MONTH - 1000 });
+  w.session("fork", { turns: [grown], atMs: NEXT_MONTH - 1000 });
+  const report = runAt(w, NEXT_MONTH);
+
+  assert.deepEqual([report.rows.counted, report.rows.repeats], [0, 4]);
+  assert.deepEqual(w.days(), counted);
 });
 
 test("an old turn that the first read took sets no sign when a later pass reaches its file", (t) => {

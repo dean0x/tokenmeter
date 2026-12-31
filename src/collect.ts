@@ -358,8 +358,6 @@ function openOwnedRoot(root: string | null, uid: number, onLink?: () => void): O
   return { state: "scanned", real: realRoot.value };
 }
 
-
-
 export function localRootStateOf(root: string | null, uid: number): RootState {
   return openOwnedRoot(root, uid).state;
 }
@@ -602,12 +600,14 @@ function noteGrokSign(holder: { grokSignAt: number | null }, at: number): void {
 }
 
 // An owned folder of the Grok home. A folder or a link that is refused sets the
-// sign at its time. A file is passed over.
+// sign at its time, or at the time of the pass when that is not readable. A file
+// is passed over.
 function enterGrokFolder(finder: Finder, path: string): boolean {
   const info = lstatEntry(path);
   if (info.ok && !info.value.isDirectory() && !info.value.isSymbolicLink()) return false;
   if (enterOwnedFolder(finder, "grok", path)) return true;
   if (info.ok) noteGrokSign(finder, info.value.mtimeMs);
+  else if (info.error.code !== "not_found") noteGrokSign(finder, finder.clock.nowMs());
   return false;
 }
 

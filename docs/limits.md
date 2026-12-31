@@ -221,7 +221,7 @@ Both counts stay stored. Tasks, calibration and forecasts read the rows of the C
 | The first read of old sessions stopped before its end | None |
 
 For `grok_no_mark`, the count can also be too high.
-The sign has the time of the session. For an unsafe home or a stopped scan, it has the time of the `collect`.
+The sign has the time of the session. For an unsafe home, a stopped scan or a folder that can not be opened, it has the time of the `collect`.
 A skipped subagent sets no sign.
 
 ### Check the source

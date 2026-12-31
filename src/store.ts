@@ -521,6 +521,11 @@ function grokFormEnd(split: boolean, at: number): string {
   return grokName("form-end", split ? "split" : "whole", String(at));
 }
 
+// The key of one model of a turn, by its end.
+function grokEndKey(at: number, model: string): string {
+  return grokName("end", String(at), model);
+}
+
 function grokEntry(at: number, model: string, tokens: TokenRecord): DedupeEntry {
   return [slotOf(at), model, UNKNOWN_FOLDER, tokens.input, tokens.cacheWrite5m, tokens.cacheWrite1h, tokens.cacheRead, tokens.output];
 }
@@ -551,7 +556,6 @@ export type GrokOutcome = Applied | "day_full" | "other_form";
 function mergeGrokTurn(
   index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
 ): Result<GrokOutcome[], StoreError> {
-  const at = String(turn.at);
   const formNames = (split: boolean): string[] =>
     [grokFormEnd(split, turn.at), grokName("form-turn", split ? "split" : "whole", session, turn.ref)];
   const otherNames = formNames(!turn.split);
@@ -564,7 +568,7 @@ function mergeGrokTurn(
   const outcomes: GrokOutcome[] = [];
   for (const { model, tokens } of turn.uses) {
     const incoming = grokEntry(turn.at, model, tokens);
-    const key = grokName("end", at, model);
+    const key = grokEndKey(turn.at, model);
     const turnName = grokName("turn", session, turn.ref, model);
     const found = index.find(turnName) ?? index.find(key);
     const held = found === undefined ? undefined : index.entryAt(found);
@@ -1368,7 +1372,10 @@ export class Store {
       }
       this.#grokLoaded = true;
     }
-    return mergeGrokTurn(this.#grok, session, turn, {
+    const fresh = this.#withoutPastUses(turn);
+    if (!fresh.ok) return fresh;
+    const known = turn.uses.slice(fresh.value.uses.length).map((): GrokOutcome => "repeat");
+    const merged = mergeGrokTurn(this.#grok, session, fresh.value, {
       open: (day) => this.#openGrokDay(day),
       add: (entry) => {
         const prepared = this.#prepareEntry(GROK, entry);
@@ -1380,6 +1387,33 @@ export class Store {
       },
       swap: (held, next) => this.#swapTokens(GROK, held, next),
     });
+    return merged.ok ? ok([...known, ...merged.value]) : merged;
+  }
+
+  // A turn that grew past midnight is named in the day of its first end. When only
+  // that day has left the horizon, the uses that it names must not count again.
+  #withoutPastUses(turn: GrokTurn): Result<GrokTurn, StoreError> {
+    const day = dayOfSlot(slotOf(turn.at));
+    if (day !== this.#horizonDay) return ok(turn);
+    const past = this.#pastGrokNames(day - 1);
+    if (!past.ok) return past;
+    const names = past.value;
+    const otherForm = names.has(grokFormEnd(!turn.split, turn.at));
+    return ok({ ...turn, uses: otherForm ? [] : turn.uses.filter(({ model }) => !names.has(grokEndKey(turn.at, model))) });
+  }
+
+  // The later names of the turns of a kept day before the horizon.
+  #pastGrokNames(day: number): Result<ReadonlyMap<string, string>, StoreError> {
+    const held = this.#grokPastNames.get(day);
+    if (held !== undefined) return ok(held);
+    if (!this.#grokPast.has(day)) return ok(new Map());
+    const name = dedupeFileName(GROK, day);
+    const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+    if (!read.ok) return read;
+    const parsed = read.value === undefined ? ok(emptyGrokDay()) : parseGrokDay(name, day, read.value);
+    if (!parsed.ok) return parsed;
+    this.#grokPastNames.set(day, parsed.value.aliases);
+    return ok(parsed.value.aliases);
   }
 
   // True for a turn before the horizon that was counted: the backfill took it, or
@@ -1391,20 +1425,9 @@ export class Store {
     const day = dayOfSlot(slotOf(turn.at));
     // A turn that grew past midnight is named in the day of its first end.
     for (const near of [day, day - 1]) {
-      if (!this.#grokPast.has(near)) continue;
-      let held = this.#grokPastNames.get(near);
-      if (held === undefined) {
-        const name = dedupeFileName(GROK, near);
-        const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
-        if (!read.ok) return read;
-        if (read.value === undefined) continue;
-        const parsed = parseGrokDay(name, near, read.value);
-        if (!parsed.ok) return parsed;
-        held = parsed.value.aliases;
-        this.#grokPastNames.set(near, held);
-      }
-      const known = held;
-      if (names.some((entry) => known.has(entry))) return ok(true);
+      const past = this.#pastGrokNames(near);
+      if (!past.ok) return past;
+      if (names.some((entry) => past.value.has(entry))) return ok(true);
     }
     return ok(false);
   }
