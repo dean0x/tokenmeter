@@ -51,6 +51,8 @@ jobs:
       - run: npm run build
       - name: Test the installed tarball
         shell: bash
+        env:
+          NODE_VERSION: ${{ matrix.node }}
         run: |
           smoke=$(mktemp -d)
           # The npm of Node 22.0 prints the prepack output on stdout, also with --json.
@@ -77,3 +79,27 @@ jobs:
           "$bin" cost --format json --claude-root "$smoke/claude" --codex-root "$smoke/codex" > cost.json || cost_exit=$?
           test "$cost_exit" -eq 1
           jq -se 'length == 1 and all(.[]; .schema == "tokenmeter.v1" and .ok == false and .error.code == "session_not_found")' cost.json
+
+          # Devin's own stores, with made-up data. The database has one reply of 10 input,
+          # 2 cache write, 3 cache read and 5 output tokens, and so has the log.
+          export HOME="$smoke/home" DEVIN_SESSIONS_DIR="$smoke/devin" TOKENMETER_DATA_DIR="$smoke/devin-data"
+          unset XDG_DATA_HOME
+          devin="$DEVIN_SESSIONS_DIR/cli"
+          mkdir -p "$HOME" "$devin"
+          if [ "$NODE_VERSION" = "22.0.0" ]; then
+            # This Node has no SQLite: a file with the name of the database is enough.
+            touch "$devin/sessions.db"
+            mkdir -p "$devin/sessions/made"
+            printf '{"kind":"node","node":{"id":1,"message":{"role":"assistant","metadata":{"request_id":"made-1","generation_model":"swe-test","created_at":"%s","metrics":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":3,"cache_creation_tokens":2}}}}}\n' \
+              "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$devin/sessions/made/log.jsonl"
+            reason='"node_old"'
+          else
+            node "$GITHUB_WORKSPACE/test/fixtures/devin-db.ts" make "$devin/sessions.db"
+            reason=null
+          fi
+          "$bin" collect --claude-root "$smoke/claude" --codex-root "$smoke/codex" > collect.json 2> collect.err
+          cat collect.err
+          if [ "$NODE_VERSION" = "22.0.0" ]; then test ! -s collect.err; fi
+          "$bin" status > status.json
+          jq -e --argjson reason "$reason" '[.data.rolling.d7.providers[] | select(.id == "devin")
+              | [.raw.input, .raw.cache_write, .raw.cache_read, .raw.output, .reason]] == [[10, 2, 3, 5, $reason]]' status.json

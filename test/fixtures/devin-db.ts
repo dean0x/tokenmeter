@@ -1,6 +1,8 @@
 // Made-up Devin databases, and a process that writes one next to a reader.
 //
-// As a script it takes a mode and the path of a database that exists:
+// As a script it takes a mode and the path of a database, which exists for all
+// modes but "make":
+//   make <path>     makes a database with one reply
 //   hold <path>     adds rows that are only in the -wal, then keeps the database open
 //   journal <path>  starts a large write with a rollback journal, then stops in it
 //   vacuum <path>   deletes the first 300 rows, rewrites the file and closes
@@ -102,6 +104,8 @@ function waitForKill(): void {
 }
 
 function run(mode: string, path: string): void {
+  // The reply has the time of now, so that it is in the rolling windows.
+  if (mode === "make") return makeDevinDb(path, [userMessage(), reply({ at: new Date().toISOString() })]);
   const db = new DatabaseSync(path);
   if (mode === "hold") {
     db.exec("PRAGMA wal_autocheckpoint=0");
