@@ -2,12 +2,15 @@
 import { type CollectState, forecastFrom, projectForecast } from "./analysis.ts";
 import type { SwitchSetting } from "./config.ts";
 import { FIVE_HOUR_MS, PROVIDERS_REGISTRY, ROUTES, type LimitId, type LimitWindow, type RefreshableId, type ViewId, isTranscriptId, providerOf, storedOnlyIds, viewIds } from "./core.ts";
-import { type DayRows, type DayTotals, localDateOf, shiftDate, topModels, zeroColumns } from "./days.ts";
+import { type DayRows, type DayTotals, localDateOf, oneGrokCount, shiftDate, topModels, zeroColumns } from "./days.ts";
 import { type ProviderGood, type ProviderWindow, type StoredProviderWindow, judgeProvider, sameLimitPeriod } from "./limits-store.ts";
 import { HOUR_MS, type Zone } from "./periods.ts";
 import { costOf } from "./prices.ts";
 import type { CodexQuotaReading, LatestQuotas, QuotaReading } from "./quota.ts";
-import { type DevinUseJson, type TotalJson, addDay, addDevinPrompts, addInto, datesInHorizon, devinUseJson, familyWeight, newSum, totalJson, totalOf } from "./rollup.ts";
+import {
+  type DevinUseJson, type GrokUseJson, type TotalJson, addDay, addDevinPrompts, addInto, addLeftOut, datesInHorizon, devinUseJson,
+  familyWeight, grokUseJson, newSum, totalJson, totalOf,
+} from "./rollup.ts";
 import { type ForecastJson, type QuotaJson, type QuotaPointJson, type QuotaSource, type SubscriptionJson, forecastJson } from "./status.ts";
 
 export const PROVIDER_IDS = viewIds;
@@ -21,7 +24,7 @@ const MODEL_LIMIT = 16;
 const NO_COLUMNS: readonly number[] = [];
 
 interface CountedProviderJson extends TotalJson {
-  readonly id: Exclude<ProviderId, "devin">;
+  readonly id: Exclude<ProviderId, "devin" | "grok">;
   readonly cache_hit_rate: number | null;
 }
 
@@ -32,7 +35,14 @@ interface DevinProviderJson extends DevinUseJson {
   readonly uncounted: boolean;
 }
 
-type ProviderJson = CountedProviderJson | DevinProviderJson;
+interface GrokProviderJson extends GrokUseJson {
+  readonly id: "grok";
+  readonly cache_hit_rate: number | null;
+  // The sum can be too low.
+  readonly uncounted: boolean;
+}
+
+type ProviderJson = CountedProviderJson | DevinProviderJson | GrokProviderJson;
 
 interface ModelJson extends TotalJson {
   readonly model: string;
@@ -91,8 +101,7 @@ export function rollingOf({ rows, zone, nowMs, collect, devinUnread = false }: R
   const first = dates[0];
   const cutThrough = rows.cutThrough;
   const { uncountedAt, cacheUnknownAt } = rows.timesOf("devin", nowMs);
-  // Grok tokens are not counted, so no window has a Grok entry.
-  const ids = PROVIDER_IDS.filter((id) => id !== "grok");
+  const grokUncountedAt = rows.timesOf("grok", nowMs).uncountedAt;
   function windowOf(days: number): WindowJson {
     const start = shiftDate(today, 1 - days);
     const holds = (at: number | null): boolean => at !== null && localDateOf(zone, at) >= start;
@@ -101,20 +110,26 @@ export function rollingOf({ rows, zone, nowMs, collect, devinUnread = false }: R
     for (const date of dates) {
       if (date < start) continue;
       addDevinPrompts(sum, rows.promptsOn(date));
-      const day = rows.get(date);
-      if (day === undefined) continue;
+      const stored = rows.get(date);
+      if (stored === undefined) continue;
+      const { day, leftOut } = oneGrokCount(stored);
+      addLeftOut(sum, leftOut);
       addDay(sum, day, KNOWN_ROUTES);
       addProxyDay(proxy, day);
     }
-    const providers = ids.flatMap((id): ProviderJson[] => {
+    const providers = PROVIDER_IDS.flatMap((id): ProviderJson[] => {
       const direct = sum.routes.get(id);
       const relay = proxy.get(id);
       const columns = [...(direct ?? relay ?? NO_COLUMNS)];
       const unused = columns.every((value) => value === 0) && (id !== "devin" || sum.devinPrompts.size === 0);
       if (unused && storedOnlyIds.has(id)) return [];
+      // A user with no Grok use and no Grok sign has no Grok entry.
+      const grokUncounted = id === "grok" && holds(grokUncountedAt);
+      if (unused && id === "grok" && !grokUncounted) return [];
       if (id === "kimi" && direct !== undefined && relay !== undefined) addInto(columns, relay);
       const counts = totalJson(columns, sum.pricedRoutes.get(id) ?? costOf(id, columns));
       const cache_hit_rate = counts.in === 0 ? null : counts.raw.cache_read / counts.in;
+      if (id === "grok") return [{ id, ...grokUseJson(counts, sum, grokUncounted), cache_hit_rate, uncounted: grokUncounted }];
       if (id !== "devin") return [{ id, ...counts, cache_hit_rate }];
       const uncounted = devinUnread || holds(uncountedAt);
       return [{ id, ...devinUseJson(sum, uncounted), cache_hit_rate: holds(cacheUnknownAt) ? null : cache_hit_rate, uncounted }];
@@ -222,8 +237,8 @@ function providerLimit(id: RefreshableId, use: UseJson | null, hasUse: boolean, 
   const { outcome, last_attempt_at: _attempt, windows, ...availability } = judgeProvider(input.state, input.good, { id, setting: "on" }, input.nowMs);
   // Omit an unused, absent tool unless it has a last-good window.
   if (!hasUse && availability.last_good_at === null && outcome === "missing") return null;
-  // Grok has a row only with a current value, so a user without Grok sees nothing.
-  if (id === "grok" && availability.state !== "known") return null;
+  // Grok has a row only with a current value or with use, so a user without Grok sees nothing.
+  if (id === "grok" && availability.state !== "known" && !hasUse) return null;
   const saved = input.good.ok ? input.good.value[id] : undefined;
   return {
     id, has_limit: true, use_d30: use, ...availability, plan: saved?.plan ?? "other",

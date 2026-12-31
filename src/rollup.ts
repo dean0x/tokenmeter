@@ -35,7 +35,7 @@ import {
 } from "./core.ts";
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import {
-  type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, topPrompts, zeroColumns,
+  type DayRows, type DayTotals, type LeftOut, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, topPrompts, zeroColumns,
 } from "./days.ts";
 import { type Zone, localDayStart } from "./periods.ts";
 import { type PriceRoute, costOf, costOfFamily, isPriceRoute, tokensFromColumns } from "./prices.ts";
@@ -101,6 +101,15 @@ export interface DevinUseJson {
 export const DEVIN_NOTE =
   "Devin gives no full token count. The numbers here can be missing, too low or an estimate.";
 
+export const GROK_LEFT_OUT_NOTE = "For each day, the larger Grok count shows and the smaller one is left out.";
+export const GROK_UNCOUNTED_NOTE = "The Grok count can be too low.";
+
+// Grok use, and the tokens of the smaller counts that are in no sum.
+export interface GrokUseJson extends TotalJson {
+  readonly left_out: LeftOut;
+  readonly note: string | null;
+}
+
 type InOut = readonly [input: number, output: number];
 
 export interface PeriodModelJson extends TotalJson {
@@ -152,10 +161,14 @@ export interface Sum {
   devinEstimated: boolean;
   // The Devin prompts by family name.
   readonly devinPrompts: PromptCounts;
+  readonly grokLeftOut: { in: number; out: number };
 }
 
 export function newSum(): Sum {
-  return { routes: new Map(), pricedRoutes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map() };
+  return {
+    routes: new Map(), pricedRoutes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map(),
+    grokLeftOut: { in: 0, out: 0 },
+  };
 }
 
 export function addInto(target: number[], columns: readonly number[]): void {
@@ -261,6 +274,17 @@ export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, unco
     prompts_by_model: Object.fromEntries(byModel.map(([model, count]) => [model, count.prompts])),
     note: withoutCount > 0 || devinEstimated || uncounted ? DEVIN_NOTE : null,
   };
+}
+
+export function addLeftOut(sum: Sum, { in: input, out }: LeftOut): void {
+  sum.grokLeftOut.in += input;
+  sum.grokLeftOut.out += out;
+}
+
+// `uncounted` says that the caller knows of use that is possibly not in the sum.
+export function grokUseJson(counts: TotalJson, { grokLeftOut }: Sum, uncounted = false): GrokUseJson {
+  const note = grokLeftOut.in > 0 || grokLeftOut.out > 0 ? GROK_LEFT_OUT_NOTE : uncounted ? GROK_UNCOUNTED_NOTE : null;
+  return { ...counts, left_out: { ...grokLeftOut }, note };
 }
 
 export function familyWeight(name: string, family: FamilySum): number {

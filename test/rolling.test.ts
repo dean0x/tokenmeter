@@ -9,7 +9,7 @@ import { type LimitOutcome, readProviderLimits, writeProviderLimits } from "../s
 import { zoneNamed } from "../src/periods.ts";
 import type { LatestQuotas } from "../src/quota.ts";
 import { PROVIDER_IDS, limitsOf, providerOf, rollingOf } from "../src/rolling.ts";
-import { DEVIN_NOTE } from "../src/rollup.ts";
+import { DEVIN_NOTE, GROK_LEFT_OUT_NOTE, GROK_UNCOUNTED_NOTE } from "../src/rollup.ts";
 import type { StatusData } from "../src/status.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
 
@@ -625,4 +625,79 @@ test("no rolling window has a Grok entry, also when the Grok limit is known", ()
   const usage = rolling(rows);
   assert.equal(grok(grokLimits("ok"), usage)?.id, "grok");
   for (const window of [usage.d1, usage.d7, usage.d30]) assert.deepEqual(window.providers.map(({ id }) => id), IDS);
+});
+
+// ---------------------------------------------------------------------------
+// Grok
+// ---------------------------------------------------------------------------
+
+function useRows(rows: DayRows, entries: readonly (readonly [daysAgo: number, route: string, model: string, input: number, output: number])[]): DayRows {
+  for (const [daysAgo, route, model, input, output] of entries) rows.add(shiftDate(TODAY, -daysAgo), route, model, [input, 0, 0, 0, output], 1);
+  return rows;
+}
+
+function grokEntry(window: ReturnType<typeof rolling>["d1"]) {
+  const entry = window.providers.find(({ id }) => id === "grok");
+  return entry !== undefined && entry.id === "grok"
+    ? { in: entry.in, out: entry.out, left_out: entry.left_out, note: entry.note, uncounted: entry.uncounted }
+    : undefined;
+}
+
+test("each window adds the larger Grok count of each day and says what it left out", () => {
+  const rows = useRows(new DayRows(), [
+    [0, "grok", "grok-4", 100, 10], [0, "proxy", "x-ai/grok-4", 30, 3], [0, "proxy", "constructor", 5, 1],
+    [0, "claude", "opus", 7, 1],
+    [6, "grok", "grok-4", 10, 1], [6, "claude", "grok-4", 200, 20],
+    [20, "proxy", "Grokking-model", 8, 2],
+  ]);
+  const before = JSON.stringify(rows.toJson());
+
+  const { d1, d7, d30 } = rolling(rows);
+
+  assert.deepEqual([d1, d7, d30].map(grokEntry), [
+    { in: 100, out: 10, left_out: inOut(30, 3), note: GROK_LEFT_OUT_NOTE, uncounted: false },
+    { in: 300, out: 30, left_out: inOut(40, 4), note: GROK_LEFT_OUT_NOTE, uncounted: false },
+    { in: 308, out: 32, left_out: inOut(40, 4), note: GROK_LEFT_OUT_NOTE, uncounted: false },
+  ]);
+  const row = (id: string) => d30.providers.find((provider) => provider.id === id);
+  assert.deepEqual([row("proxy_other")?.in, row("claude")?.in, row("together")?.in], [5, 7, 0]);
+  assert.deepEqual(d30.models.map(({ model, in: input }) => [model, input]).sort(), [
+    ["constructor", 5], ["grok-4", 300], ["grokking-model", 8], ["opus", 7],
+  ]);
+  for (const window of [d1, d7, d30]) {
+    const sum = (key: "in" | "out") => window.providers.reduce((total, provider) => total + (provider[key] ?? 0), 0);
+    assert.deepEqual([sum("in"), sum("out")], [window.total.in, window.total.out], window.start);
+  }
+  assert.equal(d30.total.in, 320);
+  assert.equal(d30.total.raw.weighted, d30.providers.reduce((total, provider) => total + (provider.raw?.weighted ?? 0), 0));
+  assert.equal(JSON.stringify(rows.toJson()), before);
+});
+
+test("the Grok sign and note are in the windows that hold the time of the sign", () => {
+  const at = Date.parse("2026-11-28T12:00:00Z");
+  const marked = () => new DayRows(new Map<string, DayMark>([["grok", { cutThrough: null, last_uncounted_at: at }]]));
+  const note = GROK_UNCOUNTED_NOTE;
+
+  const signOnly = rolling(marked());
+  const withUse = rolling(useRows(marked(), [[0, "grok", "grok-4", 3, 1]]));
+
+  assert.equal(grokEntry(signOnly.d1), undefined);
+  assert.deepEqual(grokEntry(signOnly.d7), { in: 0, out: 0, left_out: inOut(0), note, uncounted: true });
+  assert.deepEqual(grokEntry(withUse.d1), { in: 3, out: 1, left_out: inOut(0), note: null, uncounted: false });
+  assert.deepEqual(grokEntry(withUse.d30), { in: 3, out: 1, left_out: inOut(0), note, uncounted: true });
+});
+
+test("Grok has a limit row when only its use is known", () => {
+  const usage = rolling(useRows(new DayRows(), [[0, "grok", "grok-4", 3, 1]]));
+  const known = grokLimits("ok");
+
+  const unread = grok({ ...known, state: ok({}), good: ok({}) }, usage);
+  const failed = grok(grokLimits("error", NOW, NOW - HOUR_MS), usage);
+  const off = grok({ ...known, switches: { grok_limits: "off" } }, usage);
+
+  for (const row of [unread, failed]) {
+    assert.ok(row !== undefined && "state" in row && "windows" in row);
+    assert.deepEqual([row.state, row.windows, row.use_d30], ["unknown", [], inOut(3, 1)]);
+  }
+  assert.deepEqual(off, { id: "grok", has_limit: false, use_d30: inOut(3, 1) });
 });
