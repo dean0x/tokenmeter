@@ -5,21 +5,19 @@
 // It never changes a file of the store. It opens the database one time, in the way
 // that the side files ask for, and it takes the state of those files by lstat only.
 
-import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type Result, asRow, err, isPlainModel, ok, parseJson, sanitizeTime, sanitizeTokens } from "./core.ts";
+import { type Result, asRow, err, ok, parseJson } from "./core.ts";
 import {
-  DEVIN_DB_NAME, DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinCounts, type DevinEnd, type DevinFileMark, type DevinHelperState,
-  type DevinRefused, type DevinReply, type DevinRequest, type DevinRowFault,
+  DEVIN_DB_NAME, DEVIN_MAX_BUDGET_MS, DEVIN_MAX_ROWS, type DevinEnd, type DevinFileMark, type DevinHelperState,
+  type DevinRefused, type DevinReply, type DevinRequest, type DevinRowFault, devinRefused, devinReplyOf,
 } from "./devin-store.ts";
 import { defaultDeps, isOwnSharedFile, isOwnedFolder, lstatEntry } from "./fsafe.ts";
 
 const PAGE_ROWS = 500;
 const ROW_MAX_BYTES = 8 * 1024 * 1024;
-const ID_MAX_BYTES = 200;
 const PATH_MAX_CHARS = 4096;
 const REQUEST_MAX_BYTES = 64 * 1024;
 const BUSY_MS = 100;
@@ -122,45 +120,11 @@ const PAGE_SQL = `
   END AS fields
   FROM message_nodes WHERE row_id >= ? ORDER BY row_id LIMIT ?`;
 
-const absent = (value: unknown): value is null => value === null;
-
-// Null while the reply has no input and no output count.
-function countsOf(
-  input: unknown, output: unknown, cacheRead: unknown, cacheWrite: unknown, context: unknown,
-): Result<DevinCounts | null, "bad_count" | "bad_check"> {
-  const read = sanitizeTokens(cacheRead ?? 0);
-  const write = sanitizeTokens(cacheWrite ?? 0);
-  if (!read.ok || !write.ok) return err("bad_count");
-  if (absent(input) && absent(output)) return ok(null);
-  const fresh = sanitizeTokens(input);
-  const out = sanitizeTokens(output);
-  if (!fresh.ok || !out.ok) return err("bad_count");
-  if (!absent(context) && context !== fresh.value + read.value + write.value) return err("bad_check");
-  return ok({ input: fresh.value, cacheRead: read.value, cacheWrite: write.value, output: out.value });
-}
-
-type Line = DevinReply | DevinRefused;
-
-const refused = (row: number, fault: DevinRowFault, atMs: number | null = null): DevinRefused => ({ row, fault, atMs });
-
-const isObjectOrAbsent = (type: unknown): boolean => type === null || type === "object" || type === "null";
-
 // Null for a row of another role.
-function lineOf(row: number, fields: string, nowMs: number): Line | null {
-  if (!fields.startsWith("[")) return refused(row, fields as DevinRowFault);
+function lineOf(row: number, fields: string, nowMs: number): DevinReply | DevinRefused | null {
+  if (!fields.startsWith("[")) return devinRefused(row, fields as DevinRowFault);
   const [metadata, metrics, values] = JSON.parse(fields) as [unknown, unknown, readonly unknown[]];
-  const [role, id, model, created, input, output, cacheRead, cacheWrite, context] = values;
-  if (typeof role !== "string") return refused(row, "bad_type");
-  if (role !== "assistant") return null;
-  const time = sanitizeTime(created, nowMs);
-  const atMs = time.ok ? time.value : null;
-  if (!isObjectOrAbsent(metadata) || !isObjectOrAbsent(metrics)) return refused(row, "bad_type", atMs);
-  const counts = countsOf(input, output, cacheRead, cacheWrite, context);
-  if (!counts.ok) return refused(row, counts.error, atMs);
-  if (!absent(id) && (typeof id !== "string" || id === "" || Buffer.byteLength(id) > ID_MAX_BYTES)) return refused(row, "bad_id", atMs);
-  if (atMs === null && (!absent(created) || counts.value !== null)) return refused(row, "bad_time");
-  const key = typeof id === "string" ? createHash("sha256").update(id).digest("hex") : null;
-  return { row, key, model: isPlainModel(model) ? model : "other", atMs, counts: counts.value };
+  return devinReplyOf(row, metadata, metrics, values, nowMs);
 }
 
 // ---------------------------------------------------------------------------

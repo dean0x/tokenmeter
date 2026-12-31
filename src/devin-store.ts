@@ -5,9 +5,12 @@
 // The exchange: the request is one JSON text. The answer is one JSON line for each
 // reply or refused row, then exactly one line {"end": ...}.
 
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { DEVIN_ANSWER_MAX_BYTES, TOKEN_MAX, asRow, isPlainModel, parseJson } from "./core.ts";
+import {
+  DEVIN_ANSWER_MAX_BYTES, type Result, TOKEN_MAX, asRow, err, isPlainModel, ok, parseJson, sanitizeTime, sanitizeTokens,
+} from "./core.ts";
 import { attemptFs, lstatEntry } from "./fsafe.ts";
 import type { runDevinHelper } from "./spawn.ts";
 
@@ -134,6 +137,54 @@ export function devinPlaces(env: Readonly<Record<string, string | undefined>>, h
     if (!places.has(key) || path === key) places.set(key, path);
   }
   return [...places.values()];
+}
+
+// ---------------------------------------------------------------------------
+// The checks of one reply, the same for a row of the database and a line of a log
+// ---------------------------------------------------------------------------
+
+const ID_MAX_BYTES = 200;
+
+export const devinRefused = (row: number, fault: DevinRowFault, atMs: number | null = null): DevinRefused => ({ row, fault, atMs });
+
+const isAbsent = (value: unknown): value is null => value === null;
+const isObjectOrAbsent = (type: unknown): boolean => type === null || type === "object" || type === "null";
+
+// Null while the reply has no input and no output count.
+function replyCounts(
+  input: unknown, output: unknown, cacheRead: unknown, cacheWrite: unknown, context: unknown,
+): Result<DevinCounts | null, "bad_count" | "bad_check"> {
+  const read = sanitizeTokens(cacheRead ?? 0);
+  const write = sanitizeTokens(cacheWrite ?? 0);
+  if (!read.ok || !write.ok) return err("bad_count");
+  if (isAbsent(input) && isAbsent(output)) return ok(null);
+  const fresh = sanitizeTokens(input);
+  const out = sanitizeTokens(output);
+  if (!fresh.ok || !out.ok) return err("bad_count");
+  if (!isAbsent(context) && context !== fresh.value + read.value + write.value) return err("bad_check");
+  return ok({ input: fresh.value, cacheRead: read.value, cacheWrite: write.value, output: out.value });
+}
+
+// Null for a reply of another role. `metadata` and `metrics` are the JSON types of
+// those two objects, null when absent. `values` holds the role, the request ID, the
+// model, the time and the five counts, each null when absent.
+export function devinReplyOf(
+  row: number, metadata: unknown, metrics: unknown, values: readonly unknown[], nowMs: number,
+): DevinReply | DevinRefused | null {
+  const [role, id, model, created, input, output, cacheRead, cacheWrite, context] = values;
+  if (typeof role !== "string") return devinRefused(row, "bad_type");
+  if (role !== "assistant") return null;
+  const time = sanitizeTime(created, nowMs);
+  const atMs = time.ok ? time.value : null;
+  if (!isObjectOrAbsent(metadata) || !isObjectOrAbsent(metrics)) return devinRefused(row, "bad_type", atMs);
+  const counts = replyCounts(input, output, cacheRead, cacheWrite, context);
+  if (!counts.ok) return devinRefused(row, counts.error, atMs);
+  if (!isAbsent(id) && (typeof id !== "string" || id === "" || Buffer.byteLength(id) > ID_MAX_BYTES)) {
+    return devinRefused(row, "bad_id", atMs);
+  }
+  if (atMs === null && (!isAbsent(created) || counts.value !== null)) return devinRefused(row, "bad_time");
+  const key = typeof id === "string" ? createHash("sha256").update(id).digest("hex") : null;
+  return { row, key, model: isPlainModel(model) ? model : "other", atMs, counts: counts.value };
 }
 
 // ---------------------------------------------------------------------------
