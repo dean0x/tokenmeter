@@ -9,7 +9,8 @@
 // also holds `prompts`, the prompts of each day by model (see PromptCount). A rebuilt
 // one has `logs_unread_before`: an older release then reads its logs from before then.
 // The Grok mark holds `taken_before` when its backfill took old turns: all from
-// before that time.
+// before that time. The Devin mark also holds `native`, the state of the reads of
+// Devin's own database (devin-pass.ts checks it).
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -36,6 +37,8 @@ export const TRANSCRIPT_READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
 const baseReadRoutes: ReadonlySet<string> = new Set(TRANSCRIPT_READ_ROUTES);
 const additionalScanRoutes = scanIds.filter((id) => !baseReadRoutes.has(id));
 export const READ_ROUTES = [...TRANSCRIPT_READ_ROUTES, ...additionalScanRoutes] as const;
+// The routes that get new use. Devin is apart: the backfill never reads it.
+export const WRITTEN_ROUTES = [...READ_ROUTES, "devin"] as const;
 
 const DAY_MS = 86_400_000;
 const DATE_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -327,6 +330,28 @@ export class DayRows {
     const saved = this.timesOf(route, nowMs).uncountedAt;
     if (mark === undefined || time === null || (saved !== null && saved >= time)) return;
     this.#marks.set(route, { ...mark, last_uncounted_at: time });
+    this.#dirty = true;
+  }
+
+  // A field of a mark that its owner checks when it reads it.
+  field(route: string, name: string): unknown {
+    const mark = this.#marks.get(route);
+    return mark !== undefined && Object.hasOwn(mark, name) ? mark[name] : undefined;
+  }
+
+  // A route with no mark keeps no field. The same value again changes nothing.
+  setField(route: string, name: string, value: unknown): void {
+    const mark = this.#marks.get(route);
+    if (mark === undefined || JSON.stringify(this.field(route, name)) === JSON.stringify(value)) return;
+    this.#marks.set(route, { ...mark, [name]: value });
+    this.#dirty = true;
+  }
+
+  // The use of a route up to `date` can be incomplete. A later date stays.
+  raiseCutThrough(route: string, date: string): void {
+    const mark = this.#marks.get(route);
+    if (mark === undefined || (mark.cutThrough !== null && mark.cutThrough >= date)) return;
+    this.#marks.set(route, { ...mark, cutThrough: date });
     this.#dirty = true;
   }
 

@@ -1,7 +1,7 @@
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { win32 } from "node:path";
-import { assertBinPaths, assertChildEnv, isSandboxPath } from "../sandbox.ts";
+import { join, win32 } from "node:path";
+import { REPO_ROOT, assertBinPaths, assertChildEnv, isSandboxPath } from "../sandbox.ts";
 
 const MESSAGE = "Keychain access is disabled in tests";
 const METHODS = ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"];
@@ -9,6 +9,21 @@ const SECURITY_WORD = /(?:^|[\s/\\'"`;&|()<>=])security(?=$|[\s'"`;&|()<>])/i;
 
 function mentionsKeychain(text) {
   return typeof text === "string" && (text.includes("find-generic-password") || SECURITY_WORD.test(text));
+}
+
+const DEVIN_HELPERS = [join(REPO_ROOT, "src", "devin-read.ts"), join(REPO_ROOT, "dist", "devin-read.js")];
+
+// The one start with an empty environment: the Devin helper of this repo. It opens
+// only the database of its request, which must be in the sandbox.
+function isDevinHelperStart(name, file, args, options) {
+  if (name !== "spawnSync" || file !== process.execPath || options?.shell !== false || options.cwd !== "/") return false;
+  if (args.length !== 2 || args[0] !== "--no-warnings" || !DEVIN_HELPERS.includes(args[1])) return false;
+  if (!options.env || Object.keys(options.env).length > 0) return false;
+  try {
+    return isSandboxPath(JSON.parse(options.input).path);
+  } catch {
+    return false;
+  }
 }
 
 export function installChildGuard(onAttempt = () => {}) {
@@ -30,7 +45,7 @@ export function installChildGuard(onAttempt = () => {}) {
       const toolFixture = name === "spawn" && options?.shell === false && options.detached === true &&
         ["codex", "agy", "grok"].includes(tool) && isSandboxPath(fileName) &&
         (isSandboxPath(options.cwd) || (tool === "grok" && options.cwd === "/"));
-      assertChildEnv(options?.env, {}, toolFixture);
+      if (!isDevinHelperStart(name, file, args, options)) assertChildEnv(options?.env, {}, toolFixture);
       const isBin = (value) => typeof value === "string" && /[/\\]bin[/\\]tokenmeter\.js$/.test(value);
       const binIndex = args.findIndex(isBin);
       if (isBin(fileName)) assertBinPaths(args);

@@ -70,6 +70,7 @@ import { isConfigKey, isSwitchSetting, readSwitch, readSwitches, writeSwitch, ty
 import {
   type CollectBudget,
   type CollectError,
+  type CollectInput,
   type CollectReport,
   type CollectRoots,
   type MadeMode,
@@ -80,7 +81,9 @@ import {
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
-import { localDateOf } from "./days.ts";
+import { DayRows, localDateOf } from "./days.ts";
+import { type DevinInput, devinReasonOf, devinStatesOf } from "./devin-pass.ts";
+import { devinFolders, devinPlaces } from "./devin-store.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -436,7 +439,14 @@ function noteField(...notes: ReadonlyArray<string | null>): { readonly note?: st
   return shown.length === 0 ? {} : { note: shown.join(" ") };
 }
 
-function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
+// The process module is loaded only for a database that is there.
+async function devinInputOf({ env, homeDir }: CliIo): Promise<DevinInput> {
+  const places = devinPlaces(env, homeDir);
+  const start = places.length === 0 ? null : (await import("./spawn.ts")).runDevinHelper;
+  return { places, folders: devinFolders(env, homeDir), start, nodeVersion: process.versions.node };
+}
+
+async function collectCommand(ctx: Ctx): Promise<Result<unknown, ErrorRecord>> {
   const { deps } = ctx.io;
   const flag = ctx.flags.get("--backfill-ms");
   let maxBackfillMs = BACKFILL_BUDGET_MS;
@@ -453,6 +463,7 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const dir = dataDirOf(ctx, true);
   if (!dir.ok) return dir;
   const dataDir = dir.value;
+  const devin = await devinInputOf(ctx.io);
   const startMs = minAgeMs === null ? deps.nowMs() : null;
   const result = withCollectLock(dataDir, deps, (lock) => {
     if (minAgeMs !== null) {
@@ -466,7 +477,7 @@ function collectCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
         return ok({ skipped: true });
       }
     }
-    return collectAndPublish(ctx, dataDir, lock, maxBackfillMs, startMs ?? deps.nowMs());
+    return collectAndPublish(ctx, dataDir, lock, { maxBackfillMs, devin }, startMs ?? deps.nowMs());
   });
   if (result.ok) return result;
   return "hint" in result.error ? err(result.error) : fail(result.error.code);
@@ -495,7 +506,9 @@ function devinUnreadAt(dataDir: string, deps: FsDeps): { readonly devinUnreadAt?
   return data && skipped > 0 ? { devinUnreadAt: data.collect.at } : {};
 }
 
-function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
+function collectAndPublish(
+  ctx: Ctx, dataDir: string, lock: Lock, limits: Pick<CollectInput, "maxBackfillMs" | "devin">, startMs: number,
+): Result<unknown, ErrorRecord> {
   const { deps, zone, budget, homeDir } = ctx.io;
   const tasks = loadTaskWindows(dataDir, deps);
   const history = loadTaskHistory(dataDir, deps);
@@ -503,7 +516,7 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   const repo = mode.mode === "make" && readSwitch(dataDir, "repo_tags", deps) === "on" ? { home: homeDir } : null;
   // With an unreadable task file, only the capture of new spans may touch the session store.
   const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo } } : {};
-  const input = { dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made, ...devinUnreadAt(dataDir, deps) };
+  const input = { dataDir, roots: rootsOf(ctx), budget, zone, ...limits, ...made, ...devinUnreadAt(dataDir, deps) };
   const scanned = collectLocked(input, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();
@@ -902,6 +915,21 @@ function doctorLimits(dataDir: string, nowMs: number, deps: FsDeps) {
   }));
 }
 
+// The Devin stores that are there now, each with the state of the last pass. Null
+// with no store. It looks at names only and opens no file of Devin. A days file
+// that cannot be read gives no state.
+function doctorDevin({ io: { deps, env, homeDir } }: Ctx, dataDir: string) {
+  const found = [
+    ...devinPlaces(env, homeDir).map((path) => ({ path, kind: "database" })),
+    ...devinFolders(env, homeDir).map((path) => ({ path, kind: "sessions" })),
+  ];
+  if (found.length === 0) return null;
+  const rows = loadDayRows(dataDir, deps);
+  const states = devinStatesOf(rows.ok ? rows.value : new DayRows());
+  const stores = found.map(({ path, kind }) => ({ kind, state: states.get(fileKeyOf(path)) ?? null }));
+  return { reason: devinReasonOf(states), stores };
+}
+
 function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const { deps } = ctx.io;
   const dir = dataDirOf(ctx, false);
@@ -924,6 +952,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
   const roots = rootsOf(ctx);
   const grokRoot = localRootStateOf(roots.grok ?? null, deps.uid);
   const grokFiles = grokFileCount(dataDir, deps);
+  const devin = doctorDevin(ctx, dataDir);
   const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
@@ -942,6 +971,7 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     },
     // A user with no Grok folder sees no Grok counts. Null says that the ledger is not readable.
     ...(grokRoot === "missing" ? {} : { grok: { files: grokFiles.ok ? grokFiles.value : null } }),
+    ...(devin === null ? {} : { devin }),
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
       windows: tasks.value.windows.length,

@@ -53,6 +53,7 @@ Both have room to spare here. That's the moment to start something big.
 | **Gemini** | Week and five-hour window, with forecasts | Runs through a local proxy |
 | **Kimi** | Week, five-hour and month windows, with forecasts | Kimi sessions, and runs through a local proxy |
 | **Grok** | Week or month limit, with forecasts | Grok Build sessions on this computer |
+| **Devin** | None | Devin CLI use, from Devin's own files on this computer |
 
 Claude, Codex and Grok need no switch. The Grok limit needs a scheduled `tokenmeter hud`, with `grok` on its `PATH`. It runs `grok usage --json` at most once per hour per data folder. To turn it off, run `tokenmeter config grok_limits off`.
 

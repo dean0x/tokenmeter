@@ -8,7 +8,7 @@ Model-scoped weekly limits (Opus, Sonnet) and Claude Desktop transcripts do not.
 The Claude quota comes from the status line, with `record` or `statusline`.
 `collect` reads Claude `.jsonl` transcripts and Codex `rollout-*.jsonl` session logs at the roots in [Commands](commands.md).
 It also reads `<session>/subagents/model-calls/calls.jsonl.record`, where Claude Code from 2.1.339 writes the requests that shorten a conversation (compacts).
-For the files of Kimi and Grok Build, see [Token counts by agent](limits.md#token-counts-by-agent).
+For the files of Kimi, Grok Build and Devin CLI, see [Token counts by agent](limits.md#token-counts-by-agent).
 A compact counts one time, as a request of its session. Only a compact with a Claude model and a token count in the log counts.
 A Codex compact counts from Codex 0.153.0. Older logs do not show the use of a compact.
 It gets Codex quota from the session logs. The [refresh](limits.md#provider-limits-and-refresh) can also read current limits from Codex.
@@ -179,10 +179,11 @@ All `rolling` totals come from log day rows only, including Codex totals.
 The `kimi` provider row adds direct Kimi use and Kimi relay use. The total counts each source once.
 
 - `providers` lists `claude`, `codex`, `gemini`, `kimi`, `together` and `proxy_other` in that order, even when they have no use.
-  With stored use in the window, `cursor` comes after `codex`, and `devin` comes after `kimi`.
+  With stored use in the window, `cursor` comes after `codex`, and `devin` comes after `kimi`. With a `reason`, `devin` shows also with no use.
   `grok` comes before `together`, with Grok use or a Grok sign in the window.
   Each entry has `id`, `raw`, `in` and `out`. The counts use the same fields as the period totals.
-- The `devin` entry also has `estimated`, `uncounted`, the prompt counts and a `note`. Its token fields can be `null`.
+- The `devin` entry also has `estimated`, `uncounted`, `reason`, the prompt counts and a `note`. Its token fields can be `null`.
+  `reason` is `format`, `unsafe`, `unreadable`, `node_old`, `backlog` or `null`. See [The reason](limits.md#the-reason).
 - The `grok` entry also has `left_out`, `note` and `uncounted`:
   - `left_out` is `{in, out}`: the Grok tokens of the smaller counts, which are in no total. See [One count of Grok use](limits.md#one-count-of-grok-use).
   - `note` is `"For each day, the larger Grok count shows and the smaller one is left out."` if `left_out` is not zero.
@@ -234,9 +235,9 @@ It is `null` if `rolling` is `null` or has no entry for the provider.
   A delta forecast has `basis: "two samples"`. A null forecast can have `forecast_reason: "few_samples"`, `"reset_between"` or `"negative"`.
   The reason is `"reset_between"` after a reset, also if the used percent falls by more than two points before the reset time. The forecast comes back with the second sample after the reset, at least 10 minutes later.
   The reason is `"negative"` if the used percent falls by one or two points in the same reset period.
-- Devin appears only with stored use in `d30`. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
-  It also has `last_uncounted_at`. Its `use_d30` also has `uncounted`, `estimated`, the prompt counts and the `note`.
-  See [Cursor and Devin](limits.md#cursor-and-devin).
+- Devin appears with stored use in `d30`, or with a `reason` for its data. Its row has `has_limit: true`, `state: "unknown"`, `reason: "no_percent"`, `last_good_at: null` and an empty `windows` list.
+  It also has `last_uncounted_at`. Its `use_d30` also has `uncounted`, `reason`, `estimated`, the prompt counts and the `note`.
+  See [Devin CLI](limits.md#devin-cli).
 - Grok appears with a current value or with use in `d30`. Its switch `grok_limits` is on by default.
   With a current value, its row has `has_limit: true`, `state: "known"`, `reason: null`, `last_good_at`, `plan` and `windows`.
   It has one pool, `main`, with a `week` or `month` window. The window fields and forecasts are those of the other provider windows.
@@ -315,7 +316,7 @@ The normal scan does not change a day older than that horizon. A route's first b
 If you change the time zone, the days already stored keep their dates. New rows use the new zone.
 Damage to `days.json` gives `store_corrupt` in `collect`, a newer version gives `store_newer`, as for every other store file.
 If only `days.json` is damaged, delete that one file. The next `collect` builds it again with the backfill. The other store files stay as they are.
-Old Devin prompts can be lost, because `collect` reads no Devin log. See [Cursor and Devin](limits.md#cursor-and-devin).
+Devin prompts that an older version saved can be lost, because `collect` reads no record of them. See [Devin CLI](limits.md#devin-cli).
 Old Grok use of sessions that are gone can be lost too. See [When the count can be too low](limits.md#when-the-count-can-be-too-low).
 
 ### The periods of status and usage
@@ -345,7 +346,8 @@ A row has these fields:
 - `subs`: `claude`, `codex`, any other route with use, and `total`. The total adds all routes from the logs.
   The `grok` entry also has `left_out` and `note`. `note` is the sentence about the left-out tokens, else `null`.
   A period has no `uncounted`, and its `note` does not say that the count can be too low. See [`rolling`](#rolling-windows-providers-and-limits) for that.
-  The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. See [Cursor and Devin](limits.md#cursor-and-devin).
+  The `devin` entry also has `estimated`, the prompt counts and a `note`. Its token fields can be `null`. It has no `uncounted` and no `reason`.
+  See [Devin CLI](limits.md#devin-cli).
   If a route name is `total`, its own entry uses `route:total`.
 - `models`: the totals by family name, largest first. A family can combine models from more than one route.
   A day row has at most 40 families. A week or month row has at most 16. `subs` totals include all models.

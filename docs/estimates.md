@@ -52,7 +52,7 @@ It uses the type and the features to find similar tasks. See [The estimate](#the
 Set `subscription` to a provider ID to select it. The default is `claude`.
 The accepted IDs are `claude`, `codex`, `proxy`, `cursor`, `gemini`, `kimi`, `devin`, `grok`, `together` and `proxy_other`.
 Claude and Codex keep the transcript estimate shape. Other IDs return the provider estimate shape in `estimates`.
-A provider with no estimate data returns `basis: "none"` and a reason.
+A provider with no estimate data returns `basis: "none"` and a reason. Devin use from [Devin's own files](limits.md#devin-cli) does not count toward tasks, so `devin` has no estimate basis.
 If `estimate` cannot read `tasks-archive.jsonl`, it uses only `tasks.jsonl` and adds a `note` to the result for any provider.
 
 A task or item can have a `project` tag, for example `"tags": {"project": "alpha"}`.

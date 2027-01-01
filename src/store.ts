@@ -8,6 +8,8 @@
 //   codex-dedupe-YYYY-MM-DD.json  Codex, by the day of the first-seen event
 //   cursor-dedupe-YYYY-MM-DD.json  Cursor use of an earlier build, only pruned by age
 //   devin-dedupe-YYYY-MM-DD.json  Devin prompts of an earlier build, by their UTC day
+//   devindb-dedupe-YYYY-MM-01.json  requests of Devin's own database, by the UTC month
+//                              of their first copy; YYYY is the year of that month plus 1000
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
 //
@@ -41,6 +43,7 @@ import {
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
+  DEVIN_ROUTE_ID_PREFIX,
   ESTIMATE_SUFFIX,
   FOLDER_KEY_MAX,
   HORIZON_DAYS,
@@ -57,13 +60,14 @@ import {
   TOKEN_BUCKETS,
   type TokenRecord,
   err,
+  familyOf,
   isProxyKey,
   isTranscriptId as isSubscriptionRoute,
   ok,
   routeOfClaudeKey,
 } from "./core.ts";
 import {
-  DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES,
+  DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES, WRITTEN_ROUTES,
   cutoffDateOf, isDateName, localDateOf,
 } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
@@ -101,6 +105,14 @@ function isLocalRoute(route: string): route is LocalRoute {
 }
 // A Grok turn can grow in place, so its route keeps names beside its entries.
 const GROK = "grok";
+// The ledger name of the logs of Devin's folder store. It is no route.
+export const DEVIN_LOG = "devinlog";
+// The requests of Devin's own database. The name is not the Devin dedupe name:
+// 0.19.0 counts each entry of those as a prompt. They stay as long as the day rows,
+// so that a copy of an old request is known.
+const DEVIN_DB = "devindb";
+const DEVIN_NAME_YEARS_AHEAD = 1000;
+const DEVIN_MONTH_MAX_KEYS = 200_000;
 // The entries and aliases of one Grok dedupe day, together. The file stays far under its cap.
 const GROK_DAY_MAX_NAMES = 200_000;
 
@@ -200,6 +212,26 @@ export function dedupeFileName(route: string, day: number): string {
   return `${route === "claude" ? "" : `${route}-`}dedupe-${dayName(day)}.json`;
 }
 
+// The file of one month of Devin requests has that year plus 1000 in its name. 0.19.0
+// and older remove each dedupe file with a date before their floor, and after the
+// update back a copy of a removed request counts again. A date that far ahead is never
+// before the floor, and their check of a journal accepts the name. `month` is the day
+// number of the first day of the month.
+function devinFileName(month: number): string {
+  const real = new Date(month * DAY_MS);
+  return dedupeFileName(DEVIN_DB, Date.UTC(real.getUTCFullYear() + DEVIN_NAME_YEARS_AHEAD, real.getUTCMonth(), 1) / DAY_MS);
+}
+
+// The month of such a file, or null for a name that devinFileName does not make.
+function devinFileMonth(name: string): number | null {
+  const day = dayFromName(DEDUPE_NAME.exec(name)?.[2] ?? "");
+  if (day === null) return null;
+  const ahead = new Date(day * DAY_MS);
+  const month = Date.UTC(ahead.getUTCFullYear() - DEVIN_NAME_YEARS_AHEAD, ahead.getUTCMonth(), 1) / DAY_MS;
+  // No request is from before 1970.
+  return month >= 0 && devinFileName(month) === name ? month : null;
+}
+
 export function bucketsFileName(month: string): string {
   return `buckets-${month}.json`;
 }
@@ -284,7 +316,27 @@ type LocalLedgerEntry = LedgerPosition & {
   readonly made?: never;
 };
 
-export type LedgerEntry = LocalLedgerEntry | (LedgerPosition & (
+// The replies of a log that wait and have no time: the pass that saw them first,
+// and where the last line of them starts.
+export interface DevinWait {
+  readonly since: number;
+  readonly row: number;
+}
+
+// The position in a log of Devin's folder store. An earlier release does not know
+// this name, so it keeps the entry as it is.
+type DevinLedgerEntry = LedgerPosition & {
+  readonly provider: typeof DEVIN_LOG;
+  readonly codex: null;
+  readonly rev?: never;
+  readonly replayEnd?: never;
+  readonly made?: never;
+  readonly wait?: DevinWait;
+  // True when the next pass reads the log again, also with no change.
+  readonly again?: true;
+};
+
+export type LedgerEntry = LocalLedgerEntry | DevinLedgerEntry | (LedgerPosition & (
   | { readonly provider: "claude"; readonly rev: number; readonly codex: null; readonly replayEnd?: number; readonly made?: never }
   | { readonly provider: "codex"; readonly rev?: never; readonly codex: CodexSnapshot; readonly replayEnd?: never; readonly made?: true }
 ));
@@ -423,6 +475,59 @@ function loadDedupeDay(
   const read = readJson(dataDir, name, FILE_CAPS.dedupe, deps);
   if (!read.ok) return read;
   return read.value === undefined ? ok(new Map()) : parseDedupeDay(name, provider, day, read.value, made);
+}
+
+// The requests of one month. `entries` are in the 15 minute rows and the day rows,
+// and `older`, from before the horizon of the 15 minute rows, in the day rows only.
+// `leftOut` has keys with no counts, of requests that were not counted because they
+// can be counted already.
+interface DevinMonth {
+  readonly entries: Map<string, DedupeEntry>;
+  readonly older: Map<string, DedupeEntry>;
+  readonly leftOut: Set<string>;
+}
+
+function emptyDevinMonth(): DevinMonth {
+  return { entries: new Map(), older: new Map(), leftOut: new Set() };
+}
+
+const devinKeysIn = (month: DevinMonth): number => month.entries.size + month.older.size + month.leftOut.size;
+
+// `month` is the day number of the first day of the month.
+interface DevinHome {
+  readonly month: number;
+  readonly rows: boolean;
+}
+
+function parseDevinMonth(name: string, month: number, parsed: unknown): Result<DevinMonth, StoreError> {
+  const body = openVersioned(name, parsed);
+  if (!body.ok) return body;
+  const parts: Map<string, DedupeEntry>[] = [];
+  for (const field of ["entries", "older"]) {
+    const saved = asObject(body.value[field]);
+    if (saved === null) return failure("store_corrupt", name);
+    const part = new Map<string, DedupeEntry>();
+    for (const [key, value] of Object.entries(saved)) {
+      const slot = Array.isArray(value) && isCount(value[0]) ? value[0] : null;
+      const entry = slot === null || !LEDGER_KEY.test(key) || devinMonthOf(slot) !== month
+        ? null : parseEntry(value, dayOfSlot(slot));
+      if (entry === null) return failure("store_corrupt", name);
+      part.set(key, entry);
+    }
+    parts.push(part);
+  }
+  // A file with no such list is from before the list.
+  const list = body.value["left_out"] === undefined ? [] : body.value["left_out"];
+  if (!Array.isArray(list) || !list.every((key): key is string => typeof key === "string" && LEDGER_KEY.test(key))) {
+    return failure("store_corrupt", name);
+  }
+  const [entries = new Map<string, DedupeEntry>(), older = new Map<string, DedupeEntry>()] = parts;
+  const read: DevinMonth = { entries, older, leftOut: new Set(list) };
+  return devinKeysIn(read) > DEVIN_MONTH_MAX_KEYS ? failure("store_corrupt", name) : ok(read);
+}
+
+function devinMonthOf(slot: number): number {
+  return Date.parse(`${monthName(slot)}-01T00:00:00Z`) / DAY_MS;
 }
 
 // The Grok turns of one UTC day. An entry sits under the first key of its turn
@@ -906,6 +1011,20 @@ function parseSnapshot(value: unknown): CodexSnapshot | null {
 
 type StoredLedgerEntry = LedgerEntry | { readonly unread: Json };
 
+function parseDevinLogEntry(body: Readonly<Record<string, unknown>>, position: LedgerPosition): DevinLedgerEntry | null {
+  const { wait, again } = body;
+  if (again !== undefined && again !== true) return null;
+  const held = wait === undefined ? null : asObject(wait);
+  const since = held?.["since"];
+  const row = held?.["row"];
+  if (wait !== undefined && !(isCount(since) && isCount(row))) return null;
+  return {
+    provider: DEVIN_LOG, ...position, codex: null,
+    ...(isCount(since) && isCount(row) ? { wait: { since, row } } : {}),
+    ...(again === true ? { again } : {}),
+  };
+}
+
 function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   const body = asObject(value);
   if (body === null) return null;
@@ -918,6 +1037,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (!isCount(rev)) return null;
   const position = { dev, ino, size, offset, mtimeMs };
   if (isLocalRoute(provider) || provider === GROK) return codex === null ? { provider, ...position, codex: null } : null;
+  if (provider === DEVIN_LOG) return codex === null ? parseDevinLogEntry(body, position) : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
@@ -973,6 +1093,8 @@ interface DayFiles {
   readonly grokPast: readonly number[];
   readonly expired: readonly string[];
   readonly holdsDevin: boolean;
+  // The first day of each month with requests of Devin's own database.
+  readonly devinMonths: readonly number[];
 }
 
 function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreError> {
@@ -984,13 +1106,21 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
   const inHorizon: DayFile[] = [];
   const expired: string[] = [];
   const grokPast: number[] = [];
+  const devinMonths: number[] = [];
+  // A month before this one has no day that a day row can still have.
+  const devinFloorDay = Math.floor(nowMs / DAY_MS) - DAYS_HORIZON_DAYS - 31;
   let holdsDevin = false;
   for (const name of [...listing.value.names].sort()) {
     const match = DEDUPE_NAME.exec(name);
     const day = match === null ? null : dayFromName(match[2] ?? "");
     if (match === null || day === null) continue;
     if (match[1] === "devin") holdsDevin = true;
-    if (day < floorDay) {
+    if (match[1] === DEVIN_DB) {
+      const month = devinFileMonth(name);
+      if (month === null) continue;
+      if (month < devinFloorDay) expired.push(name);
+      else devinMonths.push(month);
+    } else if (day < floorDay) {
       expired.push(name);
     } else if (day >= horizonDay) {
       const provider = match[1] ?? "claude";
@@ -999,7 +1129,7 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
       grokPast.push(day);
     }
   }
-  return ok({ inHorizon, grokPast, expired, holdsDevin });
+  return ok({ inHorizon, grokPast, expired, holdsDevin, devinMonths });
 }
 
 // Doctor only: the count of the Grok usage files that the ledger holds.
@@ -1076,6 +1206,8 @@ function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
   if (a.size !== b.size || a.offset !== b.offset || a.mtimeMs !== b.mtimeMs || a.rev !== b.rev) return false;
   if (a.replayEnd !== b.replayEnd || a.made !== b.made) return false;
+  if (a.provider === DEVIN_LOG && b.provider === DEVIN_LOG
+    && (a.again !== b.again || a.wait?.since !== b.wait?.since || a.wait?.row !== b.wait?.row)) return false;
   if (a.codex === null || b.codex === null) return a.codex === b.codex;
   return (
     a.codex.metaSeen === b.codex.metaSeen &&
@@ -1135,6 +1267,14 @@ export class Store {
   // The Grok turns before the horizon that the backfill collects.
   readonly #oldGrok = new GrokIndex();
   #grokLoaded = false;
+  // The requests of Devin's own database, read when the first one is asked for.
+  readonly #devinMonthFiles: readonly number[];
+  readonly #devinMonths = new Map<number, DevinMonth>();
+  readonly #devinHomes = new Map<string, DevinHome>();
+  // The keys with no counts, of all months.
+  readonly #devinLeftOut = new Set<string>();
+  readonly #devinDirty = new Set<number>();
+  #devinLoaded = false;
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
   readonly #claude = new Map<number, Map<string, DedupeEntry>>();
@@ -1158,6 +1298,7 @@ export class Store {
   readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { kimi: new Map() };
   #oldLocalCount = 0;
   readonly #keyLimit: number;
+  readonly #nowMs: number;
   // The first instant and the month of the 15 minute rows. A bucket month before
   // it is not read by collect.
   readonly #horizonMs: number;
@@ -1189,12 +1330,14 @@ export class Store {
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
     this.#grokDays = files.inHorizon.filter((f) => f.provider === GROK).map((f) => f.day);
     this.#grokPast = new Set(files.grokPast);
+    this.#devinMonthFiles = files.devinMonths;
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
     this.#days = days;
     this.#zone = setup.zone;
     this.#cutoffDate = cutoffDateOf(setup.zone, setup.nowMs);
     this.#keyLimit = setup.backfillKeys;
+    this.#nowMs = setup.nowMs;
     this.#horizonMs = horizonStartMs(setup.nowMs);
     this.#horizonMonth = monthName(slotOf(this.#horizonMs));
     this.#horizonDay = horizonDayOf(setup.nowMs);
@@ -1235,6 +1378,12 @@ export class Store {
     const holdsDevin = files.value.holdsDevin || store.#days.dates().some((date) => store.#days.get(date)?.routes.has("devin"));
     if (holdsDevin && !store.#days.hasMark("devin")) {
       const restored = store.#restoreDevin();
+      if (!restored.ok) return restored;
+    }
+    // Each flush with a request of Devin's database writes the native part of the
+    // mark. Requests with no such part say that days.json was lost.
+    if (files.value.devinMonths.length > 0 && store.devinNative() === undefined) {
+      const restored = store.#restoreDevinRequests();
       if (!restored.ok) return restored;
     }
     return ok(store);
@@ -1424,6 +1573,20 @@ export class Store {
     return ok(null);
   }
 
+  // The buckets give back the requests in the 15 minute rows. The older ones are
+  // only here. The mark has no list of dates any more: the next read builds it again.
+  #restoreDevinRequests(): Result<null, StoreError> {
+    const loaded = this.#loadDevinRequests();
+    if (!loaded.ok) return loaded;
+    this.#days.markBackfilled("devin", null, this.#horizonMs);
+    for (const { older } of this.#devinMonths.values()) {
+      for (const entry of older.values()) this.#addDayOnly(entry, 1);
+    }
+    this.saveDevinNative({ rebuild: true });
+    this.noteUncounted("devin", this.#deps.nowMs());
+    return ok(null);
+  }
+
   // Adds the collected rows to the day rows and marks the backfill as done. It
   // runs once: the next open finds the mark. `cut` says that the scan ended
   // before it had read everything; the mark then keeps the last day that the
@@ -1474,6 +1637,175 @@ export class Store {
   // The time of the saved sign of a route, or null.
   uncountedAt(route: typeof GROK): number | null {
     return this.#days.timesOf(route, this.#deps.nowMs()).uncountedAt;
+  }
+
+  // --- the requests of Devin's own database ---
+
+  // The native part of the Devin mark, as saved. Its owner checks it.
+  devinNative(): unknown {
+    return this.#days.field("devin", "native");
+  }
+
+  // Makes the Devin mark first: a sign or a count needs it.
+  saveDevinNative(value: unknown): void {
+    this.#days.markBackfilled("devin", null);
+    this.#days.setField("devin", "native", value);
+  }
+
+  // True when an earlier build lost the days file and made the Devin mark again.
+  devinMarkRebuilt(): boolean {
+    return this.#days.field("devin", "logs_unread_before") !== undefined;
+  }
+
+  cutDevin(date: string): void {
+    this.#days.raiseCutThrough("devin", date);
+  }
+
+  hasDevinTokens(date: string): boolean {
+    return this.#days.get(date)?.routes.has("devin") === true;
+  }
+
+  // What says which dates hold Devin use of an earlier build. `dates` have Devin
+  // tokens that no request here gave, or a reply of a Devin run in the Claude log.
+  // `proxy` has the models of the proxy rows of each date, or "*" when the row
+  // does not name all of its use.
+  devinOldUse(): Result<{ readonly dates: readonly string[]; readonly proxy: ReadonlyMap<string, readonly string[]> }, StoreError> {
+    const loaded = this.#loadDevinRequests();
+    if (!loaded.ok) return loaded;
+    const native = new Map<string, number[]>();
+    for (const month of this.#devinMonths.values()) {
+      for (const entry of [...month.entries.values(), ...month.older.values()]) {
+        const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
+        const sum = native.get(date);
+        native.set(date, columnsOf(entry).map((count, column) => count + (sum?.[column] ?? 0)));
+      }
+    }
+    const dates = new Set<string>();
+    const proxy = new Map<string, readonly string[]>();
+    for (const date of this.#days.dates()) {
+      const day = this.#days.get(date);
+      if (day?.routes.get("devin")?.some((count, column) => count > (native.get(date)?.[column] ?? 0))) dates.add(date);
+      const total = day?.routes.get("proxy");
+      if (day === undefined || total === undefined) continue;
+      const names = new Set<string>();
+      const named = total.map(() => 0);
+      for (const [key, columns] of day.models) {
+        if (!key.startsWith("proxy|")) continue;
+        const model = key.slice("proxy|".length);
+        names.add(model === "other" ? "*" : familyOf("proxy", model));
+        columns.forEach((count, column) => { named[column] = (named[column] ?? 0) + count; });
+      }
+      if (total.some((count, column) => count > (named[column] ?? 0))) names.add("*");
+      proxy.set(date, [...names].sort());
+    }
+    for (let day = dedupeFloorDayOf(this.#nowMs); day <= this.#lastDay; day += 1) {
+      const replies = this.#dedupeDay("claude", day);
+      if (!replies.ok) return replies;
+      for (const [key, entry] of replies.value) {
+        if (key.startsWith(DEVIN_ROUTE_ID_PREFIX)) dates.add(localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS));
+      }
+    }
+    return ok({ dates: [...dates].sort(), proxy });
+  }
+
+  holdsDevinRequest(key: string): Result<boolean, StoreError> {
+    const loaded = this.#loadDevinRequests();
+    return loaded.ok ? ok(this.#devinHomes.has(key) || this.#devinLeftOut.has(key)) : loaded;
+  }
+
+  // Keeps only the key of a request that is not counted, in the month of `slot`. A
+  // copy with another time is then not counted either.
+  leaveOutDevinRequest(key: string, slot: number): Result<"kept" | "full", StoreError> {
+    const known = this.holdsDevinRequest(key);
+    if (!known.ok) return known;
+    if (known.value) return ok("kept");
+    const month = devinMonthOf(slot);
+    const held = this.#devinMonths.get(month) ?? emptyDevinMonth();
+    if (devinKeysIn(held) >= DEVIN_MONTH_MAX_KEYS) return ok("full");
+    held.leftOut.add(key);
+    this.#devinMonths.set(month, held);
+    this.#devinLeftOut.add(key);
+    this.#devinDirty.add(month);
+    return ok("kept");
+  }
+
+  // One request of Devin, by a key of 64 hex digits, one time over all days. A
+  // copy with a larger sum of the counts replaces it on the day of the first copy.
+  // `rows` puts a new one in the 15 minute rows also, else in its day row only.
+  applyDevinNative(key: string, incoming: DedupeEntry, rows: boolean): Result<Applied | "full", StoreError> {
+    const loaded = this.#loadDevinRequests();
+    if (!loaded.ok) return loaded;
+    const home = this.#devinHomes.get(key);
+    if (home !== undefined) return this.#replaceDevinRequest(key, home, incoming);
+    if (this.#devinLeftOut.has(key)) return ok("repeat");
+    if (!this.#validBucket("devin", incoming)) return ok("bad_key");
+    const month = devinMonthOf(incoming[SLOT_INDEX]);
+    const held = this.#devinMonths.get(month) ?? emptyDevinMonth();
+    if (devinKeysIn(held) >= DEVIN_MONTH_MAX_KEYS) return ok("full");
+    let fitted = incoming;
+    if (rows) {
+      const folded = this.#foldEntry("devin", incoming);
+      if (!folded.ok) return folded;
+      fitted = folded.value;
+      const added = this.#addTokens("devin", fitted, 1);
+      if (!added.ok) return added;
+    } else {
+      this.#addDayOnly(fitted, 1);
+    }
+    (rows ? held.entries : held.older).set(key, fitted);
+    this.#devinMonths.set(month, held);
+    this.#devinHomes.set(key, { month, rows });
+    this.#devinDirty.add(month);
+    return this.#applied("added", incoming, fitted);
+  }
+
+  #replaceDevinRequest(key: string, home: DevinHome, incoming: DedupeEntry): Result<Applied, StoreError> {
+    const month = this.#devinMonths.get(home.month);
+    const part = home.rows ? month?.entries : month?.older;
+    const held = part?.get(key);
+    if (part === undefined || held === undefined) return failure("internal_error", devinFileName(home.month));
+    if (totalOf(incoming) <= totalOf(held)) return ok("repeat");
+    // The counts and the model of the larger copy, at the place of the first.
+    let next = mergeEntries(held, incoming, true, false);
+    if (home.rows) {
+      const folded = this.#foldEntry("devin", next);
+      if (!folded.ok) return folded;
+      next = folded.value;
+      const swapped = this.#swapTokens("devin", held, next);
+      if (!swapped.ok) return swapped;
+    } else {
+      this.#addDayOnly(held, -1);
+      this.#addDayOnly(next, 1);
+    }
+    part.set(key, next);
+    this.#devinDirty.add(home.month);
+    return this.#applied("replaced", incoming, next);
+  }
+
+  // A row from before the horizon of the 15 minute rows has a day row only. A day
+  // past the day horizon has none.
+  #addDayOnly(entry: DedupeEntry, sign: 1 | -1): void {
+    const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
+    if (date >= this.#cutoffDate) this.#days.add(date, "devin", entry[MODEL_INDEX], columnsOf(entry), sign);
+  }
+
+  #loadDevinRequests(): Result<null, StoreError> {
+    if (this.#devinLoaded) return ok(null);
+    for (const month of this.#devinMonthFiles) {
+      const name = devinFileName(month);
+      const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+      if (!read.ok) return read;
+      if (read.value === undefined) continue;
+      const parsed = parseDevinMonth(name, month, read.value);
+      if (!parsed.ok) return parsed;
+      this.#devinMonths.set(month, parsed.value);
+      for (const [rows, part] of [[true, parsed.value.entries], [false, parsed.value.older]] as const) {
+        for (const key of part.keys()) this.#devinHomes.set(key, { month, rows });
+      }
+      for (const key of parsed.value.leftOut) this.#devinLeftOut.add(key);
+    }
+    this.#devinLoaded = true;
+    return ok(null);
   }
 
   // --- ledger ---
@@ -1807,7 +2139,7 @@ export class Store {
 
   // Adds (+1) or removes (-1) the five buckets of an entry. A bucket that would
   // go below 0 stops at 0 and is counted: it means the files disagree.
-  #addTokens(provider: (typeof READ_ROUTES)[number], entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
+  #addTokens(provider: (typeof WRITTEN_ROUTES)[number], entry: DedupeEntry, sign: 1 | -1): Result<null, StoreError> {
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const key = bucketKey(entry[SLOT_INDEX], provider, entry[MODEL_INDEX], entry[FOLDER_INDEX]);
@@ -1837,7 +2169,7 @@ export class Store {
     return ok(null);
   }
 
-  #swapTokens(provider: (typeof READ_ROUTES)[number], from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
+  #swapTokens(provider: (typeof WRITTEN_ROUTES)[number], from: DedupeEntry, to: DedupeEntry): Result<null, StoreError> {
     const removed = this.#addTokens(provider, from, -1);
     return removed.ok ? this.#addTokens(provider, to, 1) : removed;
   }
@@ -1853,6 +2185,7 @@ export class Store {
   // written. Then removes expired days.
   flush(madeText?: string): Result<FlushStats, StoreError> {
     if (this.#promptsAdded && !this.#days.hasMark("devin")) return failure("internal_error", DAYS_FILE);
+    if (this.#devinDirty.size > 0 && this.devinNative() === undefined) return failure("internal_error", DAYS_FILE);
     const pending: PendingFile[] = [];
     const add: AddPending = (name, cap, value) => {
       const text = JSON.stringify(value);
@@ -1871,6 +2204,14 @@ export class Store {
     if (!addedCodex.ok) return addedCodex;
     const addedGrok = this.#flushGrok(add);
     if (!addedGrok.ok) return addedGrok;
+    for (const month of [...this.#devinDirty].sort((a, b) => a - b)) {
+      const held = this.#devinMonths.get(month);
+      const added = add(devinFileName(month), FILE_CAPS.dedupe, {
+        version: STORE_VERSION, entries: Object.fromEntries(held?.entries ?? []), older: Object.fromEntries(held?.older ?? []),
+        left_out: [...(held?.leftOut ?? [])],
+      });
+      if (!added.ok) return added;
+    }
     for (const name of [...this.#monthsDirty].sort()) {
       const month = this.#months.get(name);
       if (month === undefined) return failure("internal_error", ".");
@@ -1879,7 +2220,7 @@ export class Store {
     }
     this.#days.prune(this.#cutoffDate);
     if (this.#days.dirty) {
-      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(READ_ROUTES));
+      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(WRITTEN_ROUTES));
       if (!added.ok) return added;
     }
     let madeRefused = false;

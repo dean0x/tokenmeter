@@ -3,15 +3,16 @@
 // Finds source files inside the horizon, newest first, reads the
 // new lines of each within a byte and time budget, and counts them into the
 // store. The roots, the budget, the clock and the data folder are parameters:
-// nothing here reads a default home path.
+// nothing here reads a default home path. devin-pass.ts counts Devin's folder
+// stores and databases, after the backfill of the logs.
 //
 // The pass keeps its changes in memory and writes them at the end. An error
 // before that point (a damaged or newer store file, a held lock) writes nothing.
 // The pass refreshes its lock while it works. It checks that it still holds the
 // lock right before the write: a lock that another pass took over writes nothing.
 
-import { type Stats, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute, join, sep } from "node:path";
 import {
   BACKFILL_BUDGET_BYTES,
   BACKFILL_BUDGET_MS,
@@ -30,6 +31,7 @@ import {
   scanIds as SCAN_SOURCES,
 } from "./core.ts";
 import { TRANSCRIPT_READ_ROUTES, cutoffDateOf } from "./days.ts";
+import { type DevinInput, runDevinPass } from "./devin-pass.ts";
 import {
   type FsDeps,
   type FsError,
@@ -42,6 +44,8 @@ import {
   isOwnSharedFile,
   lstatEntry,
   listDir,
+  openOwnedRoot,
+  ownedFolderEntry,
   readStrictText,
   refreshLock,
   releaseLock,
@@ -133,6 +137,8 @@ export interface CollectInput {
   readonly made?: MadeMode & { readonly repo: RepoInput | null };
   // The time of an earlier pass that did not read all Devin use.
   readonly devinUnreadAt?: number;
+  // Devin's folder stores and databases. With no value, the pass does no Devin work.
+  readonly devin?: DevinInput;
 }
 
 export interface CollectError {
@@ -329,37 +335,12 @@ export function rootStateOf(root: string | null): RootState {
   return openRoot(root).state;
 }
 
-function isOwnedFolder(info: Stats, uid: number): boolean {
-  return info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0;
-}
-
-function ownedFolderState(path: string, uid: number, onLink?: () => void): RootState {
-  const info = lstatEntry(path);
-  if (!info.ok) return info.error.code === "not_found" ? "missing" : "unsafe";
-  if (info.value.isSymbolicLink()) onLink?.();
-  return isOwnedFolder(info.value, uid) ? "scanned" : "unsafe";
-}
-
-function openOwnedRoot(root: string | null, uid: number, onLink?: () => void): OpenedRoot {
-  if (root === null) return { state: "skipped", real: null };
-  if (!isAbsolute(root)) return { state: "unsafe", real: null };
-  const path = resolve(root);
-  const parent = dirname(path);
-  const parentState = ownedFolderState(parent, uid, onLink);
-  if (parentState !== "scanned") return { state: parentState, real: null };
-  const rootState = ownedFolderState(path, uid, onLink);
-  if (rootState !== "scanned") return { state: rootState, real: null };
-
-  const realParent = attemptFs(() => realpathSync.native(parent));
-  const realRoot = attemptFs(() => realpathSync.native(path));
-  if (!realParent.ok || !realRoot.ok || realRoot.value !== join(realParent.value, basename(path))) {
-    return { state: "unsafe", real: null };
-  }
-  return { state: "scanned", real: realRoot.value };
+function openLocalRoot(root: string | null, uid: number, onLink?: () => void): OpenedRoot {
+  return root === null ? { state: "skipped", real: null } : openOwnedRoot(root, uid, onLink);
 }
 
 export function localRootStateOf(root: string | null, uid: number): RootState {
-  return openOwnedRoot(root, uid).state;
+  return openLocalRoot(root, uid).state;
 }
 
 function isInside(realRoot: string, path: string): boolean {
@@ -550,18 +531,13 @@ function walkCodexDays(finder: Finder, realRoot: string): void {
 }
 
 function enterOwnedFolder(finder: Finder, provider: LocalRoute | "grok", path: string): boolean {
-  const info = lstatEntry(path);
-  if (info.ok && info.value.isSymbolicLink()) {
-    finder.skippedLinks += 1;
-    return false;
-  }
-  const real = info.ok && isOwnedFolder(info.value, finder.uid) ? attemptFs(() => realpathSync.native(path)) : null;
-  if (real?.ok && real.value === path) return true;
-  if (info.ok || info.error.code !== "not_found") {
+  const entry = ownedFolderEntry(path, finder.uid);
+  if (entry === "link") finder.skippedLinks += 1;
+  if (entry === "file" || entry === "refused") {
     finder.routeUnreadable += 1;
     finder.incomplete.add(provider);
   }
-  return false;
+  return entry === "entered";
 }
 
 // sessions/wd_<dirname>_<hash>/session_<uuid>/agents/main/wire.jsonl.
@@ -808,7 +784,7 @@ function findSessionFiles(
   walk: (finder: Finder, realRoot: string) => void,
 ): Result<SessionFileSearch, FsError> {
   if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(horizonMs)) return err({ code: "bad_input", sys: null });
-  const { state, real } = provider === "kimi" ? openOwnedRoot(root, deps.uid) : openRoot(root);
+  const { state, real } = provider === "kimi" ? openLocalRoot(root, deps.uid) : openRoot(root);
   const finder = makeFinder(horizonMs, MAX_ENTRIES_PER_FOLDER, SESSION_MAX_FILES, { nowMs: deps.nowMs, deadlineMs }, false, deps.uid);
   if (real !== null) walk(finder, real);
   return ok({ state, candidates: finder.found.sort(newestFirst), incomplete: finder.incomplete.has(provider) });
@@ -845,7 +821,7 @@ function discover(
   // Claude files can hold rows for any transcript route, including Codex.
   const claude = openRoot(backfill === null || TRANSCRIPT_READ_ROUTES.some((route) => backfill.includes(route)) ? input.roots.claude : null);
   const codex = openRoot(backfill === null || backfill.includes("codex") ? input.roots.codex : null);
-  const kimi = openOwnedRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
+  const kimi = openLocalRoot(backfill === null || backfill.includes("kimi") ? input.roots.kimi ?? null : null, uid, () => {
     finder.skippedLinks += 1;
   });
   if (claude.real !== null) findClaude(finder, claude.real);
@@ -853,7 +829,7 @@ function discover(
   if (kimi.real !== null) findKimi(finder, kimi.real, backfill === null);
   finder.grokSignAt = grokSignAt;
   const grokHome = backfill === null || backfill.includes("grok") ? input.roots.grok ?? null : null;
-  const grok = openOwnedRoot(grokHome, uid, () => {
+  const grok = openLocalRoot(grokHome, uid, () => {
     finder.skippedLinks += 1;
   });
   if (grok.real !== null) {
@@ -1503,12 +1479,27 @@ function runPass(
     if (!done.ok) return done;
     backfill = done.value;
   }
+  // After the backfill, whose cut is final: the long reads of Devin get the rest of
+  // its time.
+  let devinScanMs = 0;
+  if (input.devin !== undefined) {
+    const backfillRestMs = (input.maxBackfillMs ?? BACKFILL_BUDGET_MS) - (deps.nowMs() - startMs);
+    const read = runDevinPass(input.devin, {
+      store, zone, nowMs: deps.nowMs, startMs, horizonMs, cutoffDate: cutoffDateOf(zone, startMs),
+      maxKeys: input.maxBackfillKeys ?? BACKFILL_MAX_KEYS, backfillRestMs: Math.max(0, backfillRestMs),
+      scanMs: input.budget.ms, backfillRan: backfill.ran, deps, maxSessions: input.maxEntriesPerFolder ?? MAX_ENTRIES_PER_FOLDER,
+      beforeStart: () => holdLock(hold, deps, deps.nowMs(), false),
+    });
+    if (!read.ok) return err({ code: read.error.code, file: read.error.file });
+    devinScanMs = read.value;
+  }
   if (input.devinUnreadAt !== undefined) store.noteUncounted("devin", input.devinUnreadAt);
 
   // The normal scan starts after the backfill: its budget and the latest time of a
   // row it accepts count from this moment, not from the start of the pass.
   const scanStartMs = deps.nowMs();
-  const deadlineMs = scanStartMs + input.budget.ms;
+  const scanMs = Math.max(0, input.budget.ms - devinScanMs);
+  const deadlineMs = scanStartMs + scanMs;
   const found = discover(input, horizonMs, { nowMs: deps.nowMs, deadlineMs }, deps, null, store.uncountedAt("grok"));
   const made = input.made === undefined ? undefined : loadMadeRecords(input.dataDir, deps);
   const repoCounts: RepoCounts = { found: 0, none: 0, refused: 0, skipped: 0 };
@@ -1561,7 +1552,7 @@ function runPass(
     }
     if (filesRead > 0) {
       const nowMs = deps.nowMs();
-      if (nowMs - scanStartMs >= input.budget.ms) {
+      if (nowMs - scanStartMs >= scanMs) {
         stoppedBy = "time";
         backlogBySource[file.provider] += remaining;
         continue;

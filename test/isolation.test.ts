@@ -122,3 +122,23 @@ test("the cost proof compares the thread total of a compressed log", NEEDS_ZSTD,
   await proveCodex(folders.value, 1);
   assert.match(printed.join("\n"), /^equal: main: 1$/m);
 });
+
+// Each of these names a place of Devin, so a test that keeps one can read a real store.
+const DEVIN_PLACE_VARIABLES = ["DEVIN_SESSIONS_DIR", "XDG_DATA_HOME"] as const;
+
+test("no test environment holds a variable that names a place of Devin", (t) => {
+  const box = makeSandbox(t);
+  const isolate = new URL("./isolate.ts", import.meta.url).href;
+  const report = "import { writeSync } from 'node:fs'; writeSync(1, JSON.stringify(process.env)); process.exit(0);";
+  // The values stay inside the sandbox for the child check.
+  const shell = Object.fromEntries(DEVIN_PLACE_VARIABLES.map((name) => [name, box.path("shell", name)]));
+  const child = spawnSync(process.execPath, [`--import=${isolate}`, `--import=data:text/javascript,${encodeURIComponent(report)}`],
+    { env: { ...box.env, ...shell }, encoding: "utf8", timeout: 8_000 });
+  assert.equal(child.status, 0, child.stderr);
+  const worker: Record<string, string | undefined> = JSON.parse(child.stdout);
+  const outside = join(SANDBOX_BASE, "..", "test");
+  for (const name of DEVIN_PLACE_VARIABLES) {
+    assert.deepEqual([name in worker, name in box.env, name in process.env], [false, false, false], name);
+    assert.throws(() => assertChildEnv({ ...box.env, [name]: outside }), /sandbox/, name);
+  }
+});

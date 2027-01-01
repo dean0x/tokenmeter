@@ -116,6 +116,13 @@ export const RESET_TOLERANCE_MS = MINUTE_MS;
 // Line reader (3.3)
 export const CHUNK_BYTES = 64 * KIB;
 export const LINE_CAP_BYTES = MIB;
+// The most time and the most answer text of one start of the Devin helper.
+export const DEVIN_RUN_MAX_MS = 25_000;
+export const DEVIN_ANSWER_MAX_BYTES = 16 * MIB;
+// The longest line and the largest log of Devin's folder store. A line is as large
+// as a row of the database can be, and no reader takes a longer one.
+export const DEVIN_LINE_CAP_BYTES = 8 * MIB;
+export const DEVIN_LOG_CAP_BYTES = 4096 * MIB;
 export const TOKEN_MAX = 1e8;
 export const FOLDER_KEY_MAX = 200;
 export const EARLIEST_TIME_MS = Date.UTC(2020, 0, 1);
@@ -428,7 +435,8 @@ export const snapshotRoute = {
   grok: "none",
 } as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
 
-// No build reads the use of these now. A row of one of them shows only stored use.
+// Tools with no limits and no estimates. A row of one of them shows only with
+// stored use, or for Devin with a reason why its data is not all read.
 export const storedOnlyIds: ReadonlySet<string> = new Set<RegistryId>(["cursor", "devin"]);
 
 export function providerOf(route: RouteId, rawModel: string): ViewId {

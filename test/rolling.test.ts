@@ -532,13 +532,84 @@ test("TP-13: a prompt with no known count sets the sign only in the windows that
   assert.deepEqual(devinSigns(devinRows({ ...NO_TIMES, uncountedAt: NOW }), true).map(({ uncounted }) => uncounted), [undefined, undefined, undefined]);
 });
 
-test("each window with a Devin estimate or the sign has the note, and a window with neither has none", () => {
+// The Devin mark as a pass saves it, with one store for each state.
+function devinStores(...states: readonly string[]): DayRows {
+  const stores = Object.fromEntries(states.map((state, index) => [index.toString(16).repeat(64), {
+    db: null, wal: null, next: 0, max: null, faultSince: null, wait: null, state, clean: false, old: true, cuts: 0,
+  }]));
+  return new DayRows(new Map<string, DayMark>([["devin", { cutThrough: null, native: { stores } }]]));
+}
+
+function devinEntries(rows: DayRows) {
+  const { d1, d7, d30 } = rolling(rows);
+  return [d1, d7, d30].map(({ providers }) => {
+    const entry = providers.find((provider) => provider.id === "devin");
+    return entry?.id === "devin" ? entry : undefined;
+  });
+}
+
+test("with a reason each window has a Devin entry, also with no use", () => {
+  const notes = {
+    format: "Devin's data has a form that Token Meter does not know.",
+    unsafe: "A Devin file or folder is not safe to read.",
+    unreadable: "Token Meter can not read all of Devin's data.",
+    node_old: "Devin's database needs Node 22.15 or later (23.10 or later in line 23).",
+    backlog: "collect has not read all Devin use yet.",
+  };
+
+  for (const [reason, note] of Object.entries(notes)) {
+    for (const entry of devinEntries(devinStores("ok", reason))) {
+      assert.deepEqual(entry, {
+        id: "devin", raw: { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, weighted: 0 }, in: 0, out: 0,
+        estimated: false, prompts: 0, prompts_without_count: 0, prompts_by_model: {}, note, cache_hit_rate: null,
+        uncounted: true, reason,
+      });
+    }
+  }
+});
+
+test("one reason stands for all Devin stores, the first of format, unsafe, unreadable, node_old and backlog", () => {
+  const order = ["format", "unsafe", "unreadable", "node_old", "backlog"];
+
+  for (const [index, first] of order.entries()) {
+    const [entry] = devinEntries(devinStores("ok", ...order.slice(index).reverse()));
+    assert.equal(entry?.reason, first);
+  }
+});
+
+test("with all stores ok, or a saved part that cannot be read, the Devin entry needs use and has no reason", () => {
+  const unreadable = [
+    new DayRows(new Map<string, DayMark>([["devin", { cutThrough: null, native: "format" }]])),
+    new DayRows(new Map<string, DayMark>([["devin", { cutThrough: null, native: { stores: { ["0".repeat(64)]: { state: "format" } } } }]])),
+    devinStores("closed"),
+  ];
+
+  for (const rows of [devinStores("ok", "ok"), ...unreadable]) {
+    assert.deepEqual(devinEntries(rows), [undefined, undefined, undefined]);
+    const [entry] = devinEntries(usedToday(rows));
+    assert.deepEqual([entry?.reason, entry?.uncounted, entry?.note], [null, false, null]);
+  }
+});
+
+test("the note of a reason comes first, then that of prompts with no full count, then that of the sign", () => {
+  const sign: RouteTimes = { uncountedAt: NOW, cacheUnknownAt: null };
+  const prompted = devinRows(sign);
+  prompted.addPrompt(TODAY, "swe", false);
+  const reasoned = devinStores("backlog");
+  reasoned.addPrompt(TODAY, "swe", false);
+
+  assert.deepEqual([reasoned, prompted, usedToday(devinRows(sign))].map((rows) => devinEntries(rows)[0]?.note),
+    ["collect has not read all Devin use yet.", DEVIN_NOTE, "The Devin count can be too low."]);
+});
+
+test("each window with a Devin estimate or the sign has a note, and a window with neither has none", () => {
   const notes = (rows: DayRows) => [rolling(rows).d1, rolling(rows).d7, rolling(rows).d30].map(({ providers }) => {
     const entry = providers.find((provider) => provider.id === "devin");
     return entry !== undefined && "note" in entry ? entry.note : undefined;
   });
   assert.deepEqual(notes(usedToday(devinRows())), [null, null, null]);
-  assert.deepEqual(notes(usedToday(devinRows({ ...NO_TIMES, uncountedAt: NOW - 3 * DAY_MS }))), [null, DEVIN_NOTE, DEVIN_NOTE]);
+  const tooLow = "The Devin count can be too low.";
+  assert.deepEqual(notes(usedToday(devinRows({ ...NO_TIMES, uncountedAt: NOW - 3 * DAY_MS }))), [null, tooLow, tooLow]);
   const estimated = devinRows();
   estimated.add(shiftDate(TODAY, -6), "devin", "swe:estimate", [1, 0, 0, 0, 2], 1);
   assert.deepEqual(notes(estimated), [undefined, DEVIN_NOTE, DEVIN_NOTE]);
@@ -563,7 +634,10 @@ test("TP-25: stored prompts with no tokens give the Devin limit row, and no stor
   const input = { ...EMPTY_LIMITS, devinUncountedAt: NOW - HOUR_MS };
   assert.deepEqual(limitsOf([], QUOTAS, rolling(rows), input), [{
     id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [],
-    use_d30: { in: null, out: null, estimated: false, prompts: 1, prompts_without_count: 1, prompts_by_model: { swe: 1 }, note: DEVIN_NOTE, uncounted: false },
+    use_d30: {
+      in: null, out: null, estimated: false, prompts: 1, prompts_without_count: 1, prompts_by_model: { swe: 1 }, note: DEVIN_NOTE,
+      uncounted: false, reason: null,
+    },
     last_uncounted_at: NOW - HOUR_MS,
   }]);
   for (const usage of [rolling(devinRows()), rolling(new DayRows()), null]) assert.deepEqual(limitsOf([], QUOTAS, usage, input), []);

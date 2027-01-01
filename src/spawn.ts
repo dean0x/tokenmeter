@@ -1,9 +1,9 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { createHash } from "node:crypto";
 import { accessSync, constants, realpathSync, statSync, type Stats } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { err, ok, type Result } from "./core.ts";
+import { delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { DEVIN_ANSWER_MAX_BYTES, DEVIN_RUN_MAX_MS, err, ok, type Result } from "./core.ts";
 import { defaultDeps, readOwnFile, writeOwnFile } from "./fsafe.ts";
 
 const MAX_PATH_BYTES = 64 * 1024;
@@ -449,6 +449,31 @@ export async function runGrok(grok: ResolvedGrok, args: GrokArgs, options: GrokR
   else if (args.length === 2 && args[0] === "usage" && args[1] === "--json") fixed = GROK_USAGE_ARGS;
   else return err("error");
   return runTool(grok, { tool: "grok", args: fixed }, { ...options, cwd: GROK_CWD }, TEXT_EXCHANGE);
+}
+
+// The Devin helper is this program's own module beside this one: .js in a build.
+const DEVIN_HELPER = join(import.meta.dirname, `devin-read${extname(import.meta.filename)}`);
+
+// One synchronous start of the Devin helper, for the synchronous collect. The
+// request goes in on stdin: other processes can see the arguments of a process.
+export function runDevinHelper(
+  input: string, { timeoutMs, maxBytes }: RunLimits,
+): Result<string, "timeout" | "output_limit" | "error"> {
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > DEVIN_RUN_MAX_MS) return err("error");
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > DEVIN_ANSWER_MAX_BYTES) return err("error");
+  try {
+    // The helper gets no variable, and its stderr can hold a path, so no one reads it.
+    const child = spawnSync(process.execPath, ["--no-warnings", DEVIN_HELPER], {
+      input, env: {}, cwd: "/", shell: false, stdio: ["pipe", "pipe", "ignore"],
+      encoding: "utf8", timeout: timeoutMs, maxBuffer: maxBytes, killSignal: "SIGKILL",
+    });
+    const code = (child.error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ETIMEDOUT") return err("timeout");
+    if (code === "ENOBUFS") return err("output_limit");
+    return code === undefined && child.status === 0 ? ok(child.stdout) : err("error");
+  } catch {
+    return err("error");
+  }
 }
 
 export type CodexVersionError = CodexRunError | "old" | "shape";
