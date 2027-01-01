@@ -370,6 +370,7 @@ With more than one reason, the first one in this table shows. `tokenmeter doctor
 With a `reason`, the Devin entry shows in `rolling.providers` and `limits`, also with no use.
 With no Devin store, or with all stores `ok`, and no stored use, there is no Devin row.
 `periods` show Devin only with use.
+`collect.state`, `progress_pct`, `complete` and `full` do not include Devin's data. They can say that all is read while Devin has a `reason`.
 
 ### The Devin fields
 
