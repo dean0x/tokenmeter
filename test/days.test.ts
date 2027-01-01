@@ -11,9 +11,9 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, PROMPT_MODELS_MAX, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
+import { DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, MODEL_NAME_MAX, PROMPT_MODELS_MAX, ROUTES, type Result, SCAN_BUDGET_BYTES, SCAN_BUDGET_MS, SLOT_MS } from "../src/core.ts";
 import { type CollectInput, type CollectReport, collect } from "../src/collect.ts";
-import { DAYS_FILE, DayRows, READ_ROUTES, localDateOf } from "../src/days.ts";
+import { DAYS_FILE, type DayTotals, DayRows, localDateOf, oneGrokCount } from "../src/days.ts";
 import { type FsDeps, defaultDeps, prepareDataDir } from "../src/fsafe.ts";
 import { type Zone, zoneNamed } from "../src/periods.ts";
 import { type DedupeEntry, FILE_CAPS, Store, bucketKey, bucketsFileName, loadBucketMonth, loadDayRows, parseBucketKey, slotOf } from "../src/store.ts";
@@ -452,16 +452,13 @@ test("TP-5, TP-47: on an existing days file, only a pending route gets a backfil
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.days[date].routes, { claude: cols, codex: cols, proxy: cols });
   assert.deepEqual(saved.days[next].routes, { proxy: cols });
-  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
+  assert.deepEqual(saved.marks, { ...V2_MARKS, proxy: { cutThrough: null }, kimi: { cutThrough: null }, grok: { cutThrough: null } });
 });
 
-test("only an enabled Cursor scan adds Cursor to the pending backfill routes", (t) => {
+test("no pass backfills Cursor or Devin", (t) => {
   const w = makeWorld(t);
-  const setup = { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 };
-  const base = ["claude", "codex", "proxy"];
-  assert.deepEqual(must(Store.open(w.data, setup, DEPS)).pendingBackfillRoutes, [...base, "kimi"]);
-  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: false }, DEPS)).pendingBackfillRoutes, [...base, "kimi"]);
-  assert.deepEqual(must(Store.open(w.data, { ...setup, readCursor: true }, DEPS)).pendingBackfillRoutes, [...base, "cursor", "kimi"]);
+  const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
+  assert.deepEqual(store.pendingBackfillRoutes, ["claude", "codex", "proxy", "kimi", "grok"]);
 });
 
 test("TP-5: when days.json is absent, open rebuilds the proxy day totals from buckets", (t) => {
@@ -527,7 +524,10 @@ test("TP-8, TP-47: a v1 store backfills once without a cursor mark or any new su
     routes: { claude: row.claude, codex: row.codex, proxy: [100, 0, 0, 30, 3] },
     models: { "proxy|k3.1-pro": [100, 0, 0, 30, 3] },
   } });
-  assert.deepEqual(saved.marks, { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } });
+  assert.deepEqual(saved.marks, {
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null },
+    grok: { cutThrough: null },
+  });
 });
 
 test("a folder with no source file gets an empty days file and the backfill is marked done", (t) => {
@@ -535,7 +535,11 @@ test("a folder with no source file gets an empty days file and the backfill is m
   const first = passOk(w);
   assert.deepEqual(first.backfill, { ran: true, files: 0, rows: 0, cut: false });
   const body = JSON.parse(readFileSync(join(w.data, DAYS_FILE), "utf8")) as unknown;
-  assert.deepEqual(body, { version: 2, marks: { claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null } }, days: {} });
+  const marks = {
+    claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: null }, kimi: { cutThrough: null },
+    grok: { cutThrough: null },
+  };
+  assert.deepEqual(body, { version: 2, marks, days: {} });
   assert.equal(passOk(w).backfill.ran, false);
 });
 
@@ -589,6 +593,7 @@ test("TP-6: a timed backfill marks the pending proxy route and does not run twic
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.deepEqual(saved.marks, {
     claude: { cutThrough: null }, codex: { cutThrough: null }, proxy: { cutThrough: "2026-10-24" }, kimi: { cutThrough: "2026-10-24" },
+    grok: { cutThrough: "2026-10-24" },
   });
   put(claudeFile(w, "new"), claudeLine({ id: "new", at: "2026-11-03T08:00:00Z", output: 6 }));
   const next = passOk(w);
@@ -837,7 +842,8 @@ test("TP-23, TP-31: 800 days with 40 models and all routes fit the day file cap"
   const w = makeWorld(t);
   const rows = new DayRows(true);
   const dayCount = 2 * DAYS_HORIZON_DAYS;
-  const routes = READ_ROUTES;
+  // Saved days can also hold the routes that no pass reads now.
+  const routes = ROUTES;
   assert.ok(routes.includes("devin"));
   const columns = Array.from({ length: 5 }, () => Number.MAX_SAFE_INTEGER);
   const models = Object.fromEntries(Array.from({ length: DAYS_MAX_MODELS }, (_, i) => [
@@ -998,7 +1004,7 @@ for (const [name, body] of BAD_BODIES) {
   });
 }
 
-test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cursor off", (t) => {
+test("TP-4: direct Kimi use reaches day rows and the historical backfill", (t) => {
   const w = makeWorld(t);
   const kimi = join(w.sb.home, ".kimi-code", "sessions");
   const path = join(kimi, "wd_project_012345abcdef", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
@@ -1006,27 +1012,23 @@ test("TP-4: direct Kimi use reaches day rows and the historical backfill with Cu
     usage: { inputOther: 6735, output: 71, inputCacheRead: 12288, inputCacheCreation: 71 }, usageScope: "turn", time: Date.parse(iso) });
   put(path, `${line("2026-11-03T08:00:00Z")}\n${line("2026-10-10T08:00:00Z")}\n`);
   chmodSync(path, 0o600);
-  passOk(w, { roots: { claude: null, codex: null, cursor: null, kimi } });
+  passOk(w, { roots: { claude: null, codex: null, kimi } });
   const rows = dayRows(w);
   for (const date of ["2026-10-10", "2026-11-03"]) {
     assert.deepEqual(rows.get(date)?.routes.get("kimi"), [6735, 71, 0, 12288, 71]);
   }
 });
 
-test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a later limit replaces it", (t) => {
-  const limitMs = NOW - HOUR_MS;
-  const absent = { uncountedAt: null, cacheUnknownAt: null, limit: null };
+test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a later sign replaces it", (t) => {
+  const atMs = NOW - HOUR_MS;
+  const absent = { uncountedAt: null, cacheUnknownAt: null };
   for (const [times, expected] of [
-    ['"last_uncounted_at":9e15,"limit_at":9e15,"limit_retry_at":9e15', absent],
-    [`"last_uncounted_at":${NOW + 2 * MINUTE_MS},"limit_at":${NOW + 2 * MINUTE_MS}`, absent],
-    ['"last_uncounted_at":"soon","limit_at":"soon","limit_retry_at":"soon"', absent],
-    ['"last_uncounted_at":-1,"limit_at":-1,"limit_retry_at":-1', absent],
-    [`"__proto__":{"last_uncounted_at":${limitMs},"limit_at":${limitMs}}`, absent],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + 1500}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
-    [`"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS + 1000}`, { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: null } }],
-    [`"last_uncounted_at":true,"limit_at":${limitMs},"limit_retry_at":${limitMs + DAY_MS}`,
-      { uncountedAt: null, cacheUnknownAt: null, limit: { at: limitMs, retryAt: limitMs + DAY_MS } }],
+    ['"last_uncounted_at":9e15,"cache_unknown_at":9e15', absent],
+    [`"last_uncounted_at":${NOW + 2 * MINUTE_MS},"cache_unknown_at":${NOW + 2 * MINUTE_MS}`, absent],
+    ['"last_uncounted_at":"soon","cache_unknown_at":"soon"', absent],
+    ['"last_uncounted_at":-1,"cache_unknown_at":-1', absent],
+    [`"__proto__":{"last_uncounted_at":${atMs},"cache_unknown_at":${atMs}}`, absent],
+    [`"last_uncounted_at":true,"cache_unknown_at":${atMs}`, { uncountedAt: null, cacheUnknownAt: atMs }],
   ] as const) {
     const w = makeWorld(t);
     writeFileSync(join(w.data, DAYS_FILE), `{"version":2,"marks":{"devin":{"cutThrough":null,${times}}},"days":{}}`, { mode: 0o600 });
@@ -1034,9 +1036,68 @@ test("TP-17: a damaged time in a mark reads as absent, collect stays ok, and a l
     assert.deepEqual(dayRows(w).timesOf("devin", NOW), expected, times);
 
     const store = must(Store.open(w.data, { zone: NEW_YORK, nowMs: NOW, backfillKeys: 10 }, DEPS));
-    const limit = { at: limitMs + MINUTE_MS, retryAt: limitMs + 2 * MINUTE_MS };
-    store.noteTimes("devin", { uncountedAt: null, cacheUnknownAt: null, limit });
+    store.noteUncounted("devin", atMs + MINUTE_MS);
     must(store.flush());
-    assert.deepEqual(dayRows(w).timesOf("devin", NOW), { uncountedAt: null, cacheUnknownAt: null, limit }, times);
+    assert.deepEqual(dayRows(w).timesOf("devin", NOW), { ...expected, uncountedAt: atMs + MINUTE_MS }, times);
+  }
+});
+
+// A made-up day, as [route, model, input, output, cache read] rows.
+function grokDay(rows: readonly (readonly [string, string, number, number, number?])[]): DayTotals {
+  const days = new DayRows();
+  for (const [route, model, input, output, cacheRead = 0] of rows) days.add("2026-12-01", route, model, [input, 0, 0, cacheRead, output], 1);
+  const day = days.get("2026-12-01");
+  assert.ok(day !== undefined);
+  return day;
+}
+
+// Each route and model row, as "input/output" with the cache reads in the input.
+function counts(of: ReadonlyMap<string, readonly number[]>): Record<string, string> {
+  return Object.fromEntries([...of].map(([key, [input = 0, , , cacheRead = 0, output = 0]]) => [key, `${input + cacheRead}/${output}`]));
+}
+
+const view = (day: DayTotals) => ({ routes: counts(day.routes), models: counts(day.models) });
+
+test("the own Grok count shows when it is the larger one, and the logged one leaves its routes and models", () => {
+  const day = grokDay([
+    ["grok", "grok-4", 100, 10], ["claude", "grok-4", 30, 3], ["claude", "opus", 7, 1],
+    ["proxy", "x-ai/Grok-4", 20, 2], ["proxy", "constructor", 5, 1],
+  ]);
+  const before = view(day);
+
+  const one = oneGrokCount(day);
+
+  assert.deepEqual(view(one.day), {
+    routes: { grok: "100/10", claude: "7/1", proxy: "5/1" },
+    models: { "grok|grok-4": "100/10", "claude|opus": "7/1", "proxy|constructor": "5/1" },
+  });
+  assert.deepEqual([one.logWins, one.leftOut], [false, { in: 50, out: 5 }]);
+  assert.deepEqual(view(day), before);
+});
+
+test("the logged Grok count shows as Grok when it is the larger one", () => {
+  const day = grokDay([["grok", "grok-4", 10, 1], ["claude", "grok-4", 30, 3], ["proxy", "vendor/GROKking-model", 20, 2]]);
+  const before = view(day);
+
+  const one = oneGrokCount(day);
+
+  assert.deepEqual(view(one.day), {
+    routes: { grok: "50/5" }, models: { "grok|grok-4": "30/3", "grok|vendor/GROKking-model": "20/2" },
+  });
+  assert.deepEqual([one.logWins, one.leftOut], [true, { in: 10, out: 1 }]);
+  assert.deepEqual(view(day), before);
+});
+
+test("the two Grok counts compare input plus output of the day, and the own count wins a tie", () => {
+  const cases: readonly (readonly [string, Parameters<typeof grokDay>[0], boolean, number, number])[] = [
+    ["a tie", [["grok", "grok-4", 30, 3], ["claude", "grok-4", 3, 30]], false, 3, 30],
+    ["cache reads count", [["grok", "grok-4", 1, 0, 100], ["claude", "grok-4", 50, 40]], false, 50, 40],
+    ["no own use", [["claude", "grok-4", 30, 3]], true, 0, 0],
+    ["no logged use", [["grok", "grok-4", 30, 3], ["claude", "opus", 7, 1]], false, 0, 0],
+    ["output decides", [["grok", "grok-4", 100, 10], ["claude", "grok-4", 90, 90]], true, 100, 10],
+  ];
+  for (const [name, rows, logWins, input, output] of cases) {
+    const one = oneGrokCount(grokDay(rows));
+    assert.deepEqual([one.logWins, one.leftOut], [logWins, { in: input, out: output }], name);
   }
 });

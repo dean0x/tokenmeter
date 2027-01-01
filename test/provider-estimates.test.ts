@@ -11,7 +11,7 @@ import { appendProviderEstimateLines, readProviderEstimateLog, type ProviderLogL
 import { acquireLock, defaultDeps, prepareDataDir, releaseLock } from "../src/fsafe.ts";
 import { judgeProvider, readLimitsState, readProviderLimits, readProviderSamples, writeLimitsState, writeProviderLimits,
   type ProviderWindow } from "../src/limits-store.ts";
-import { newProviderLogLines, readProviderEstimates, readTaskDeltas, readTaskSamples, type ProviderEstimate } from "../src/provider-estimates.ts";
+import { newProviderLogLines, readProviderEstimates, readProviderQueue, readTaskDeltas, readTaskSamples, type ProviderEstimate } from "../src/provider-estimates.ts";
 import { buildStatus, type BuildInput } from "../src/status.ts";
 import { attribute, type TaskEntry } from "../src/tasks.ts";
 import { installSuiteGuard, makeSandbox } from "./helpers.ts";
@@ -248,15 +248,18 @@ test("TP-38: known Grok limits supply no estimate range, self-check or task delt
   assert.deepEqual(data.tasks.flatMap(({ pool_deltas }) => pool_deltas ?? []), []);
 });
 
-test("Cursor has an estimate row and a queue row with no basis", () => {
+test("Cursor and Devin have no estimate row and no queue row, also from an older snapshot", () => {
   const { data } = buildStatus(input(Array.from({ length: 5 }, (_, i) => task(i)), []));
-  assert.partialDeepStrictEqual(data.provider_estimates?.find(({ subscription }) => subscription === "cursor"), {
-    unit: "pct", basis: "none", reason: "no_limits", low: null, typical: null, high: null, n: 0,
-  });
-  assert.partialDeepStrictEqual(data.provider_queue?.find(({ subscription }) => subscription === "cursor"), {
-    unit: "pct_window", reason: "no_limits", expected: null,
-  });
-  assert.equal(data.self_check_by_provider?.some(({ subscription }) => subscription === "cursor"), false);
+  for (const id of ["cursor", "devin"]) {
+    assert.equal(data.provider_estimates?.some(({ subscription }) => subscription === id), false, id);
+    assert.equal(data.provider_queue?.some(({ subscription }) => subscription === id), false, id);
+    assert.equal(data.self_check_by_provider?.some(({ subscription }) => subscription === id), false, id);
+  }
+  const [estimate] = data.provider_estimates ?? [];
+  const [queue] = data.provider_queue ?? [];
+  assert.ok(estimate !== undefined && queue !== undefined);
+  assert.deepEqual(readProviderEstimates([estimate, { ...estimate, subscription: "cursor" }]), [estimate]);
+  assert.deepEqual(readProviderQueue([queue, { ...queue, subscription: "devin" }]), [queue]);
 });
 
 test("TP-38: task estimates do not load samples from a known Grok month", (t) => {

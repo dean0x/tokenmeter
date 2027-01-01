@@ -50,10 +50,9 @@ Both have room to spare here. That's the moment to start something big.
 |---|---|---|
 | **Claude** | Week with a forecast, five-hour window | Claude Code sessions and their subagents |
 | **Codex** | Week and five-hour window, both with a forecast | Sessions here, plus your account total from every machine |
-| **Cursor** | Not shown | Runs through [Subswitch](https://github.com/dean0x/subswitch) |
 | **Gemini** | Week and five-hour window, with forecasts | Runs through a local proxy |
 | **Kimi** | Week, five-hour and month windows, with forecasts | Kimi sessions, and runs through a local proxy |
-| **Grok** | Week or month limit, with forecasts | Not counted |
+| **Grok** | Week or month limit, with forecasts | Grok Build sessions on this computer |
 
 Claude, Codex and Grok need no switch. The Grok limit needs a scheduled `tokenmeter hud`, with `grok` on its `PATH`. It runs `grok usage --json` at most once per hour per data folder. To turn it off, run `tokenmeter config grok_limits off`.
 
@@ -132,6 +131,6 @@ You need Node.js 22 or later. The Claude forecast comes with a Claude Pro, Max o
 
 [Setup](https://github.com/dean0x/tokenmeter/blob/main/docs/setup.md) · [Commands](https://github.com/dean0x/tokenmeter/blob/main/docs/commands.md) · [Limits and providers](https://github.com/dean0x/tokenmeter/blob/main/docs/limits.md) · [Estimates](https://github.com/dean0x/tokenmeter/blob/main/docs/estimates.md) · [JSON output](https://github.com/dean0x/tokenmeter/blob/main/docs/json-output.md) · [Your data](https://github.com/dean0x/tokenmeter/blob/main/docs/data.md) · [What it reads and contacts](https://github.com/dean0x/tokenmeter/blob/main/SECURITY.md#what-tokenmeter-reads-and-contacts) · [Contributing](https://github.com/dean0x/tokenmeter/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/dean0x/tokenmeter/blob/main/CHANGELOG.md)
 
-Built by [Dean Sharon](https://github.com/dean0x). Works great with [Subswitch](https://github.com/dean0x/subswitch), which runs your Claude Code subagents on other models.
+Built by [Dean Sharon](https://github.com/dean0x).
 
 MIT license.

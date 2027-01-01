@@ -73,17 +73,14 @@ import {
   type CollectReport,
   type CollectRoots,
   type MadeMode,
-  type RootState,
   DEFAULT_BUDGET,
-  DEVIN_UNREAD,
   collectLocked,
-  devinRootStateOf,
   localRootStateOf,
   refreshCollectLock,
   rootStateOf,
   withCollectLock,
 } from "./collect.ts";
-import { NO_ROUTE_TIMES, localDateOf } from "./days.ts";
+import { localDateOf } from "./days.ts";
 import {
   type EstimateLogRead,
   type MonthAccess,
@@ -133,6 +130,7 @@ import {
   overlayLatestQuota,
   pricesJson,
   progressPercent,
+  DEVIN_UNREAD,
   readSnapshot,
   withTopModels,
   writeSnapshot,
@@ -142,6 +140,7 @@ import {
   STORE_FILE,
   type StoreError,
   crossDayClaudeKeys,
+  grokFileCount,
   fileKeyOf,
   horizonStartMs,
   loadDayRows,
@@ -360,16 +359,18 @@ interface Ctx {
 function rootsOf(ctx: Ctx): CollectRoots {
   const claude = ctx.flags.get("--claude-root");
   const codex = ctx.flags.get("--codex-root");
-  const cursor = ctx.flags.get("--cursor-root");
-  const xdgCache = ctx.io.env["XDG_CACHE_HOME"];
-  const cache = xdgCache !== undefined && isAbsolute(xdgCache) ? xdgCache : join(ctx.io.homeDir, ".cache");
   return {
     claude: resolve(claude ?? join(ctx.io.homeDir, ".claude", "projects")),
     codex: resolve(codex ?? join(ctx.io.homeDir, ".codex", "sessions")),
-    cursor: resolve(cursor ?? join(cache, "subswitch", "cursor-usage")),
     kimi: resolve(ctx.io.homeDir, ".kimi-code", "sessions"),
-    devin: resolve(cache, "subswitch", "devin-usage"),
+    grok: grokHomeOf(ctx.io.env, ctx.io.homeDir),
   };
+}
+
+function grokHomeOf(env: CliIo["env"], homeDir: string): string {
+  // An absolute GROK_HOME, else the folder ".grok" of the user.
+  const set = env["GROK_HOME"];
+  return set !== undefined && isAbsolute(set) ? resolve(set) : resolve(homeDir, ".grok");
 }
 
 function sessionRootsOf(ctx: Ctx): SessionRoots {
@@ -485,6 +486,15 @@ function madeModeOf(tasks: StoredTasks | null, history: TaskHistory | null): Mad
   return { mode: "make", frozen: ids };
 }
 
+// An earlier build says in its report that it did not read all Devin use. The next
+// report replaces that one, so the store keeps the time of that pass.
+function devinUnreadAt(dataDir: string, deps: FsDeps): { readonly devinUnreadAt?: number } {
+  const saved = readSnapshot(dataDir, deps);
+  const data = saved.ok ? saved.value?.data : null;
+  const skipped = saved.ok ? saved.value?.report?.skipped[DEVIN_UNREAD] ?? 0 : 0;
+  return data && skipped > 0 ? { devinUnreadAt: data.collect.at } : {};
+}
+
 function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs: number, startMs: number): Result<unknown, ErrorRecord> {
   const { deps, zone, budget, homeDir } = ctx.io;
   const tasks = loadTaskWindows(dataDir, deps);
@@ -493,7 +503,8 @@ function collectAndPublish(ctx: Ctx, dataDir: string, lock: Lock, maxBackfillMs:
   const repo = mode.mode === "make" && readSwitch(dataDir, "repo_tags", deps) === "on" ? { home: homeDir } : null;
   // With an unreadable task file, only the capture of new spans may touch the session store.
   const made = mode.mode === "make" || (tasks.ok && history.ok) ? { made: { ...mode, repo } } : {};
-  const scanned = collectLocked({ dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made }, deps, lock, startMs);
+  const input = { dataDir, roots: rootsOf(ctx), budget, zone, maxBackfillMs, ...made, ...devinUnreadAt(dataDir, deps) };
+  const scanned = collectLocked(input, deps, lock, startMs);
   if (!scanned.ok) return err(stopOn(dataDir, scanned.error, deps));
   const nowMs = deps.nowMs();
   const quota = storeCodexQuota(dataDir, scanned.value.codexQuota, deps);
@@ -706,7 +717,6 @@ interface Current {
   readonly dataDir: string;
   readonly data: StatusOutputData;
   readonly account: AccountUsage | null;
-  readonly devinRoot: RootState | undefined;
   readonly devinUnread: boolean;
   readonly quotas: LatestQuotas;
   readonly providers: ReturnType<typeof providerLimitInputs>;
@@ -725,7 +735,7 @@ function currentStatus(ctx: Ctx): Result<Current, ErrorRecord> {
   const account = readAccountUsage(dataDir, nowMs, deps);
   const { report } = loaded.value.snapshot;
   return ok({
-    dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account, devinRoot: report?.roots.devin,
+    dataDir, data: overlayCodexAccount(withQuota, account, zone, nowMs), account,
     devinUnread: (report?.skipped[DEVIN_UNREAD] ?? 0) > 0, quotas, providers, nowMs,
   });
 }
@@ -784,14 +794,14 @@ function withPeriods(ctx: Ctx, shape: (data: StatusOutputData) => StatusData): R
   if (!weekStart.ok) return weekStart;
   const current = currentStatus(ctx);
   if (!current.ok) return current;
-  const { dataDir, data, devinRoot, devinUnread, quotas, providers, nowMs } = current.value;
+  const { dataDir, data, devinUnread, quotas, providers, nowMs } = current.value;
   const { deps, zone } = ctx.io;
   const rows = loadDayRows(dataDir, deps);
   const rolling_error = rows.ok ? null : rows.error.code;
   if (rolling_error === "internal_error") return fail(rolling_error);
-  const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinRoot, devinUnread }) : null;
-  const devin = { root: devinRoot, times: rows.ok ? rows.value.timesOf("devin", nowMs) : NO_ROUTE_TIMES };
-  const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devin });
+  const rolling = rows.ok ? rollingOf({ rows: rows.value, zone, nowMs, collect: data.collect, devinUnread }) : null;
+  const devinUncountedAt = rows.ok ? rows.value.timesOf("devin", nowMs).uncountedAt : null;
+  const limits = limitsOf(data.subscriptions, quotas, rolling, { ...providers, nowMs, devinUncountedAt });
   const prices = pricesJson(data);
   const shaped = { ...shape(data), rolling, rolling_error, limits, prices };
   const room = statusRowsBudget(shaped);
@@ -912,7 +922,8 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
 
   const snap = snapshot.value;
   const roots = rootsOf(ctx);
-  const devin = devinRootStateOf(roots.devin ?? null, deps.uid);
+  const grokRoot = localRootStateOf(roots.grok ?? null, deps.uid);
+  const grokFiles = grokFileCount(dataDir, deps);
   const codex = snap?.data?.subscriptions.find((sub) => sub.id === "codex") ?? null;
   const pool = poolFromEnv(ctx.io.env);
   return ok({
@@ -926,10 +937,11 @@ function doctorCommand(ctx: Ctx): Result<unknown, ErrorRecord> {
     roots: {
       claude: rootStateOf(roots.claude),
       codex: rootStateOf(roots.codex),
-      cursor: localRootStateOf(roots.cursor ?? null, deps.uid),
       kimi: localRootStateOf(roots.kimi ?? null, deps.uid),
-      ...(devin === "missing" ? {} : { devin }),
+      grok: grokRoot,
     },
+    // A user with no Grok folder sees no Grok counts. Null says that the ledger is not readable.
+    ...(grokRoot === "missing" ? {} : { grok: { files: grokFiles.ok ? grokFiles.value : null } }),
     quota: { claude: claudeQuotaJson(readLatestQuota(dataDir, nowMs, deps)), codex: codex?.quota ?? null },
     tasks: {
       windows: tasks.value.windows.length,

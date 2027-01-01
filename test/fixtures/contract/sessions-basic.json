@@ -14,10 +14,6 @@
         "state": "scanned"
       },
       {
-        "id": "cursor",
-        "state": "no_local_figure"
-      },
-      {
         "id": "gemini",
         "state": "no_local_figure"
       },

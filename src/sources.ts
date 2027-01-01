@@ -13,21 +13,18 @@ import {
   CODEX_PROXY_KEY_TAG,
   CURSOR_ROUTE_ID_PREFIX,
   DEVIN_ROUTE_ID_PREFIX,
-  ESTIMATE_SUFFIX,
   KIMI_MODEL_IDS,
   MODEL_NAME_MAX,
   RESERVED_KEY_TAGS,
-  type ReportedLimit,
   type Result,
   type TokenRecord,
   asRow,
   err,
   folderKey as toFolderKey,
-  isLimitRetry,
-  isSubswitchModel,
+  isPlainModel,
   ok,
+  parseJson,
   quotaPoint,
-  rawTokens,
   sanitizeEpochMs,
   sanitizeModel,
   sanitizeTime,
@@ -54,11 +51,7 @@ export const SKIP_REASONS = [
   "shared_id",
   "bad_token",
   "bad_time",
-  "bad_version",
   "bad_field",
-  "cursor_error",
-  "devin_error",
-  "devin_no_scope",
   "ignored_type",
   "repeat_event",
   "other_limit",
@@ -122,7 +115,8 @@ function claudeKeySuffix(messageId: string, rawRequestId: unknown, model: string
   return ok("proxy");
 }
 
-// Subswitch writes its own record for these replies, so a transcript copy must not count.
+// Earlier builds counted these replies from a record of their own, so the copy in a
+// transcript must not count: that would add the stored use a second time.
 function relayRouteOf(messageId: unknown): "cursor_route" | "devin_route" | null {
   if (typeof messageId !== "string") return null;
   if (messageId.startsWith(CURSOR_ROUTE_ID_PREFIX)) return "cursor_route";
@@ -291,201 +285,6 @@ export function readClaudeSide(row: Row): ClaudeSide {
 }
 
 // ---------------------------------------------------------------------------
-// Subswitch records
-// ---------------------------------------------------------------------------
-
-function ownField(row: Row, field: string): unknown {
-  return Object.hasOwn(row, field) ? row[field] : undefined;
-}
-
-// The version and the time that each Subswitch record starts with. Returns epoch milliseconds.
-function readSubswitchEnvelope(row: Row, nowMs: number): Result<number, SkipReason> {
-  if (Object.hasOwn(row, "__proto__")) return err("bad_field");
-  if (ownField(row, "v") !== 1) return err("bad_version");
-  const ts = ownField(row, "ts");
-  if (typeof ts !== "string" || !ts.endsWith("Z")) return err("bad_time");
-  const at = sanitizeTime(ts, nowMs);
-  if (!at.ok) return at;
-  const day = ownField(row, "day");
-  if (day !== ts.slice(0, 10) || day !== new Date(at.value).toISOString().slice(0, 10)) return err("bad_time");
-  return at;
-}
-
-// The first name that can be a model name, with room for the suffix.
-function subswitchModel(names: readonly unknown[], suffix = ""): string {
-  const name = names.find((value): value is string => isSubswitchModel(value) && value.length + suffix.length <= MODEL_NAME_MAX);
-  return `${name ?? "other"}${suffix}`;
-}
-
-// ---------------------------------------------------------------------------
-// Cursor
-// ---------------------------------------------------------------------------
-
-export interface CursorEntry {
-  // Epoch milliseconds.
-  readonly at: number;
-  readonly model: string;
-  readonly runId: string | null;
-  readonly basis: "result" | "estimate";
-  readonly outcome: "end_turn" | "tool_use" | "max_tokens" | "stopped" | "error";
-  readonly tokens: TokenRecord;
-}
-
-function readCursorTokens(row: Row): Result<TokenRecord, "bad_token"> {
-  const input = sanitizeTokens(ownField(row, "inputTokens"));
-  if (!input.ok) return input;
-  const output = sanitizeTokens(ownField(row, "outputTokens"));
-  if (!output.ok) return output;
-  const cacheRead = sanitizeTokens(ownField(row, "cacheReadTokens"));
-  if (!cacheRead.ok) return cacheRead;
-  const cacheWrite = sanitizeTokens(ownField(row, "cacheWriteTokens"));
-  if (!cacheWrite.ok) return cacheWrite;
-  return ok({
-    input: input.value,
-    cacheWrite5m: cacheWrite.value,
-    cacheWrite1h: 0,
-    cacheRead: cacheRead.value,
-    output: output.value,
-  });
-}
-
-export function parseCursorRow(row: Row, nowMs: number): Result<CursorEntry, SkipReason> {
-  const at = readSubswitchEnvelope(row, nowMs);
-  if (!at.ok) return at;
-
-  const basis = ownField(row, "source");
-  if (basis !== "result" && basis !== "estimate") return err("bad_field");
-  const outcome = ownField(row, "outcome");
-  if (outcome !== "end_turn" && outcome !== "tool_use" && outcome !== "max_tokens" && outcome !== "stopped" && outcome !== "error") {
-    return err("bad_field");
-  }
-  const tokens = readCursorTokens(row);
-  if (!tokens.ok) return tokens;
-  // D6: Count an error only if its measured usage is not zero.
-  if (outcome === "error" && (basis === "estimate" || rawTokens(tokens.value) === 0)) return err("cursor_error");
-
-  return ok({
-    at: at.value,
-    model: subswitchModel([ownField(row, "model")]),
-    runId: readId(ownField(row, "runId")),
-    basis,
-    outcome,
-    tokens: tokens.value,
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Devin
-// ---------------------------------------------------------------------------
-
-export interface DevinEntry {
-  // Epoch milliseconds.
-  readonly at: number;
-  readonly runId: string | null;
-  // The name that counts. An estimate ends with ESTIMATE_SUFFIX.
-  readonly model: string;
-  // The name that a relay reply of the same prompt has.
-  readonly requestedModel: string;
-  // False when a limit stopped the start, so that Devin got no prompt.
-  readonly sent: boolean;
-  // Null when the record adds no sum.
-  readonly tokens: TokenRecord | null;
-  // Why a record with use adds no sum.
-  readonly skip: "bad_field" | "devin_no_scope" | "devin_error" | "bad_token" | null;
-  // True when the stored sum can miss use of this prompt.
-  readonly uncounted: boolean;
-  // True when the sum has this prompt, but its record does not give the cache reads for sure.
-  readonly cacheUnknown: boolean;
-  readonly limit: ReportedLimit | null;
-}
-
-const DEVIN_OUTCOMES: readonly unknown[] = ["end_turn", "max_tokens", "refusal", "cancelled", "error", "quota"];
-const DEVIN_OPTIONAL_COUNTS = ["cacheReadTokens", "cacheWriteTokens", "thoughtTokens", "totalTokens"] as const;
-
-function devinLimit(row: Row, at: number): ReportedLimit | null {
-  if (ownField(row, "outcome") !== "quota" || ownField(row, "limitBasis") !== "reported") return null;
-  const seconds = ownField(row, "retryAfterSeconds");
-  const retryAt = typeof seconds === "number" ? at + seconds * 1000 : null;
-  return { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null };
-}
-
-// It is not known if the input holds the cache. The total decides; without it,
-// a cache above the input cannot be a part of the input. A total that fits no case
-// can be use that the sum does not have.
-function devinInput(input: number, output: number, cache: number, total: number | null): { readonly input: number; readonly sure: boolean } {
-  const sum = input + output;
-  if (cache === 0) return { input, sure: total === null || total <= sum };
-  if (total === sum) return { input: input - cache, sure: true };
-  if (total === sum + cache) return { input, sure: true };
-  return cache > input ? { input, sure: total === null } : { input: input - cache, sure: false };
-}
-
-interface DevinCounts {
-  readonly tokens: TokenRecord;
-  // False when an optional count is not valid, when the cache rule cannot decide, or
-  // when the record has more thought tokens than output.
-  readonly complete: boolean;
-  readonly cacheUnknown: boolean;
-}
-
-function readDevinCounts(row: Row): Result<DevinCounts, "bad_token"> {
-  const input = sanitizeTokens(ownField(row, "inputTokens"));
-  if (!input.ok) return input;
-  const output = sanitizeTokens(ownField(row, "outputTokens"));
-  if (!output.ok) return output;
-  let complete = true;
-  const optional: Partial<Record<(typeof DEVIN_OPTIONAL_COUNTS)[number], number>> = {};
-  for (const name of DEVIN_OPTIONAL_COUNTS) {
-    const value = ownField(row, name);
-    if (value === undefined) continue;
-    const count = sanitizeTokens(value);
-    if (count.ok) optional[name] = count.value;
-    else complete = false;
-  }
-  const { cacheReadTokens: cacheRead = 0, cacheWriteTokens: cacheWrite = 0, thoughtTokens = 0, totalTokens = null } = optional;
-  const own = devinInput(input.value, output.value, cacheRead + cacheWrite, totalTokens);
-  const checked = sanitizeTokens(own.input);
-  if (!checked.ok) return checked;
-  const tokens = { input: checked.value, cacheWrite5m: cacheWrite, cacheWrite1h: 0, cacheRead, output: output.value };
-  const sure = complete && own.sure && thoughtTokens <= output.value;
-  return ok({ tokens, complete: sure, cacheUnknown: !sure || optional.cacheReadTokens === undefined });
-}
-
-// A record with a good envelope always gives an entry, so that counts that
-// cannot be used never hide a limit or the need for the sign "not complete".
-export function parseDevinRow(row: Row, nowMs: number): Result<DevinEntry, SkipReason> {
-  const envelope = readSubswitchEnvelope(row, nowMs);
-  if (!envelope.ok) return envelope;
-  const at = envelope.value;
-  const source = ownField(row, "source");
-  const outcome = ownField(row, "outcome");
-  const known = (source === "acp" || source === "estimate") && DEVIN_OUTCOMES.includes(outcome);
-
-  const entry = {
-    at,
-    runId: readId(ownField(row, "runId")),
-    // The character rule has no ":", so a measured name cannot end with ESTIMATE_SUFFIX.
-    model: subswitchModel([ownField(row, "resolvedModel"), ownField(row, "model")], source === "estimate" ? ESTIMATE_SUFFIX : ""),
-    requestedModel: sanitizeModel(ownField(row, "model")),
-    limit: known ? devinLimit(row, at) : null,
-  };
-  const refuse = (skip: DevinEntry["skip"]): Result<DevinEntry, never> =>
-    ok({ ...entry, sent: true, tokens: null, skip, uncounted: true, cacheUnknown: false });
-  if (!known) return refuse("bad_field");
-  if (source === "acp" && ownField(row, "countScope") !== "prompt") return refuse("devin_no_scope");
-  const counts = readDevinCounts(row);
-  if (!counts.ok) return refuse(counts.error);
-  const { tokens, complete, cacheUnknown } = counts.value;
-  if (rawTokens(tokens) === 0) {
-    // A sent prompt has text, so its estimate is above zero.
-    const sent = source !== "estimate" || outcome !== "quota" || !complete;
-    return ok({ ...entry, sent, tokens: null, skip: null, uncounted: !complete, cacheUnknown: false });
-  }
-  if (source === "estimate" && (outcome === "error" || outcome === "quota")) return refuse("devin_error");
-  return ok({ ...entry, sent: true, tokens, skip: null, uncounted: !complete, cacheUnknown });
-}
-
-// ---------------------------------------------------------------------------
 // Kimi
 // ---------------------------------------------------------------------------
 
@@ -516,6 +315,197 @@ export function parseKimiRow(row: Row, nowMs: number): Result<KimiEntry, SkipRea
   const model = KIMI_MODEL_IDS.find((id) => id === candidate) ?? "other";
   return ok({ at: at.value, model, folderKey: UNKNOWN_FOLDER,
     tokens: { input: input.value, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 } });
+}
+
+// ---------------------------------------------------------------------------
+// Grok
+// ---------------------------------------------------------------------------
+
+// The use of one model in one turn.
+export interface GrokUse {
+  readonly model: string;
+  readonly tokens: TokenRecord;
+}
+
+export interface GrokTurn {
+  // The name of the turn inside its file.
+  readonly ref: string;
+  // The end of the turn, in epoch milliseconds.
+  readonly at: number;
+  // False when the file gives one figure for the whole turn, with no model split.
+  readonly split: boolean;
+  readonly uses: readonly GrokUse[];
+}
+
+// A turn that was refused. Its end is null when it can not be read.
+export interface GrokRefusal {
+  readonly code: SkipReason;
+  readonly at: number | null;
+}
+
+export interface GrokUsage {
+  readonly turns: readonly GrokTurn[];
+  readonly skipped: readonly GrokRefusal[];
+  // One for each count that is not full, as Grok says, as the figures of a turn
+  // or a model show, or as a model split that is less than its turn shows: the
+  // end of the turn, or null for the `session` sum.
+  readonly incomplete: readonly (number | null)[];
+  // The last end of a turn, or null.
+  readonly at: number | null;
+}
+
+// "unstated" is a session with no kind: Grok writes none for a session of the user.
+// "unknown" is a kind that can not be told apart from a new kind of subagent.
+export type GrokKind = "subagent" | "main" | "unstated" | "unknown";
+
+const GROK_TURN_ID_MAX = 256;
+// The kinds that Grok Build 1.x writes for a session that is not a subagent.
+const GROK_MAIN_KINDS: ReadonlySet<unknown> = new Set(["fork", "worktree", "headless"]);
+
+// Null for a text that is not a summary.
+export function readGrokKind(text: string): GrokKind | null {
+  const parsed = parseJson(text);
+  const body = parsed.ok ? asRow(parsed.value) : null;
+  if (body === null) return null;
+  const kind = body["session_kind"];
+  if (kind === undefined || kind === null) return "unstated";
+  if (typeof kind === "string" && kind.startsWith("subagent")) return "subagent";
+  return GROK_MAIN_KINDS.has(kind) ? "main" : "unknown";
+}
+
+// A name that could hold an address or a path counts as "other".
+function grokModel(value: unknown): string {
+  return isPlainModel(value) ? value : "other";
+}
+
+function isIncomplete(row: Row | null): boolean {
+  const flag = row?.["usageIsIncomplete"];
+  return flag !== undefined && flag !== false;
+}
+
+// Grok leaves out a number that is 0.
+function readGrokCount(row: Row, name: string): Result<number, "bad_token"> {
+  return row[name] === undefined ? ok(0) : sanitizeTokens(row[name]);
+}
+
+// The input holds the cache parts, and the output holds the reasoning.
+function readGrokTokens(row: Row): Result<TokenRecord, "bad_token" | "bad_field"> {
+  if (row["inputTokens"] === undefined && row["outputTokens"] === undefined) return err("bad_field");
+  const input = readGrokCount(row, "inputTokens");
+  if (!input.ok) return input;
+  const output = readGrokCount(row, "outputTokens");
+  if (!output.ok) return output;
+  const cacheRead = readGrokCount(row, "cachedReadTokens");
+  if (!cacheRead.ok) return cacheRead;
+  const cacheWrite = readGrokCount(row, "cacheCreationTokens");
+  if (!cacheWrite.ok) return cacheWrite;
+  const plain = input.value - cacheRead.value - cacheWrite.value;
+  if (plain < 0) return err("bad_field");
+  return ok({ input: plain, output: output.value, cacheRead: cacheRead.value, cacheWrite5m: cacheWrite.value, cacheWrite1h: 0 });
+}
+
+// True when the row of a turn or a model shows that its count is not full: the
+// flag of Grok, a total above the input and the output, or reasoning above the
+// output. A check figure in a form that is not known gives the same doubt. The
+// check figures are never added to the count.
+function isShortCount(row: Row, tokens: TokenRecord): boolean {
+  const total = readGrokCount(row, "totalTokens");
+  const reasoning = readGrokCount(row, "reasoningTokens");
+  const input = tokens.input + tokens.cacheRead + tokens.cacheWrite5m;
+  return isIncomplete(row)
+    || !total.ok || total.value > input + tokens.output
+    || !reasoning.ok || reasoning.value > tokens.output;
+}
+
+function addGrokTokens(a: TokenRecord, b: TokenRecord): TokenRecord {
+  return {
+    input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite5m: a.cacheWrite5m + b.cacheWrite5m, cacheWrite1h: a.cacheWrite1h + b.cacheWrite1h,
+  };
+}
+
+function hasUse(tokens: TokenRecord): boolean {
+  return Object.values(tokens).some((count) => count > 0);
+}
+
+// Grok names a turn by an ID or by its number in the file.
+function grokTurnRef(row: Row | null): string | null {
+  const id = row?.["turnId"];
+  if (typeof id === "string" && id.length > 0 && id.length <= GROK_TURN_ID_MAX) return `id:${id}`;
+  const number = row?.["turnNumber"];
+  return Number.isSafeInteger(number) && Number(number) >= 0 ? `n:${String(number)}` : null;
+}
+
+interface ReadTurn {
+  readonly turn: GrokTurn;
+  readonly incomplete: boolean;
+}
+
+function readGrokTurn(row: Row, ref: string, nowMs: number): Result<ReadTurn, SkipReason> {
+  const at = sanitizeTime(row["endedAt"], nowMs);
+  if (!at.ok) return at;
+  const total = readGrokTokens(row);
+  if (!total.ok) return total;
+  const given = row["modelUsage"];
+  const models = given === undefined ? {} : asRow(given);
+  if (models === null) return err("bad_field");
+  const entries = Object.entries(models);
+  const split = entries.length > 0;
+  let incomplete = isShortCount(row, total.value);
+  const uses = new Map<string, TokenRecord>();
+  let sum: TokenRecord = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+  for (const [name, value] of split ? entries : [[row["primaryModelId"], row] as const]) {
+    const usage = asRow(value);
+    if (usage === null) return err("bad_field");
+    const tokens = readGrokTokens(usage);
+    if (!tokens.ok) return tokens;
+    incomplete ||= isShortCount(usage, tokens.value);
+    sum = addGrokTokens(sum, tokens.value);
+    const model = grokModel(name);
+    const held = uses.get(model);
+    uses.set(model, held === undefined ? tokens.value : addGrokTokens(held, tokens.value));
+  }
+  const whole = total.value;
+  incomplete ||= sum.output < whole.output
+    || sum.input + sum.cacheRead + sum.cacheWrite5m < whole.input + whole.cacheRead + whole.cacheWrite5m;
+  const counted = [...uses].filter(([, tokens]) => hasUse(tokens)).map(([model, tokens]) => ({ model, tokens }));
+  return ok({ turn: { ref, at: at.value, split, uses: counted }, incomplete });
+}
+
+// The turns of one usage.json. The `session` sum holds the same use again, so
+// it is never counted: only its incomplete flag is read.
+export function parseGrokUsage(text: string, nowMs: number): Result<GrokUsage, "bad_file"> {
+  const parsed = parseJson(text);
+  const body = parsed.ok ? asRow(parsed.value) : null;
+  const rows = body?.["turns"];
+  if (body === null || !Array.isArray(rows)) return err("bad_file");
+  const turns: GrokTurn[] = [];
+  const skipped: GrokRefusal[] = [];
+  const named = new Map<string, number>();
+  const incomplete: (number | null)[] = isIncomplete(asRow(body["session"])) ? [null] : [];
+  let last: number | null = null;
+  for (const value of rows as unknown[]) {
+    const row = asRow(value);
+    const at = sanitizeTime(row?.["endedAt"], nowMs);
+    const end = at.ok ? at.value : null;
+    if (end !== null && (last === null || end > last)) last = end;
+    const name = grokTurnRef(row);
+    if (row === null || name === null) {
+      skipped.push({ code: "bad_field", at: end });
+      continue;
+    }
+    const seen = (named.get(name) ?? 0) + 1;
+    named.set(name, seen);
+    // The count goes first: a real name starts with its kind, so no file can hold a made one.
+    const read = readGrokTurn(row, seen === 1 ? name : `#${seen}:${name}`, nowMs);
+    if (!read.ok) {
+      skipped.push({ code: read.error, at: end });
+      continue;
+    }
+    if (read.value.incomplete) incomplete.push(read.value.turn.at);
+    turns.push(read.value.turn);
+  }
+  return ok({ turns, skipped, incomplete, at: last });
 }
 
 // ---------------------------------------------------------------------------

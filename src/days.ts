@@ -6,8 +6,10 @@
 // backfill read all rows, or the last day that a limit may have left incomplete.
 // A mark can also hold the times of its route (see RouteTimes). Older releases keep
 // them, because they keep each field of a mark that they do not know. The Devin mark
-// also holds `prompts`, the prompts of each day by model (see PromptCount). It has
-// `logs_unread_before` while a rebuild without the logs waits for them.
+// also holds `prompts`, the prompts of each day by model (see PromptCount). A rebuilt
+// one has `logs_unread_before`: an older release then reads its logs from before then.
+// The Grok mark holds `taken_before` when its backfill took old turns: all from
+// before that time.
 //
 // A day is a local calendar day in the zone of the collect process. A bucket
 // belongs to the day that holds the start of its slot. `routes` holds the five
@@ -23,21 +25,17 @@
 // store (the store imports it) and nothing at run time from periods.ts.
 
 import {
-  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, type ReportedLimit, type RouteId, STORE_VERSION, SUBSCRIPTIONS, type ScanFlags, TOKEN_BUCKETS,
-  asRow, compareText, familyOf, isLimitRetry, isSubswitchModel, sanitizeEpochMs, scanEnabled, scanIds,
+  DAYS_HORIZON_DAYS, DAYS_MAX_MODELS, PROMPT_MODELS_MAX, STORE_VERSION, SUBSCRIPTIONS, TOKEN_BUCKETS,
+  asRow, compareText, familyOf, isLogGrok, isPlainModel, sanitizeEpochMs, scanIds,
 } from "./core.ts";
 import type { Zone } from "./periods.ts";
 import { costOfFamily } from "./prices.ts";
 
 export const DAYS_FILE = "days.json";
 export const TRANSCRIPT_READ_ROUTES = [...SUBSCRIPTIONS, "proxy"] as const;
-const baseReadRoutes: ReadonlySet<RouteId> = new Set(TRANSCRIPT_READ_ROUTES);
+const baseReadRoutes: ReadonlySet<string> = new Set(TRANSCRIPT_READ_ROUTES);
 const additionalScanRoutes = scanIds.filter((id) => !baseReadRoutes.has(id));
 export const READ_ROUTES = [...TRANSCRIPT_READ_ROUTES, ...additionalScanRoutes] as const;
-
-export function readRoutesFor(flags: ScanFlags): readonly (typeof READ_ROUTES)[number][] {
-  return [...TRANSCRIPT_READ_ROUTES, ...additionalScanRoutes.filter((id) => scanEnabled(id, flags))];
-}
 
 const DAY_MS = 86_400_000;
 const DATE_NAME = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -130,53 +128,20 @@ export interface DayMark extends Readonly<Record<string, unknown>> {
 }
 
 // What a mark can say about its route, apart from the counts. The file has them as
-// `last_uncounted_at`, `cache_unknown_at`, `limit_at` and `limit_retry_at`, in epoch
-// milliseconds or null.
+// `last_uncounted_at` and `cache_unknown_at`, in epoch milliseconds or null.
 export interface RouteTimes {
   // The last time for which the use is possibly not in full in the sums.
   readonly uncountedAt: number | null;
   // The last prompt in the sums whose record does not give its cache reads for sure.
   readonly cacheUnknownAt: number | null;
-  readonly limit: ReportedLimit | null;
 }
 
-export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null, limit: null };
+export const NO_ROUTE_TIMES: RouteTimes = { uncountedAt: null, cacheUnknownAt: null };
 
+// Each time stands alone: one that is not valid reads as absent.
 function checkedTime(value: unknown, nowMs: number): number | null {
   const time = sanitizeEpochMs(value, nowMs);
   return time.ok ? time.value : null;
-}
-
-// Each time stands alone: one that is not valid reads as absent.
-function checkedTimes(
-  { uncountedAt, cacheUnknownAt, limitAt, retryAt }: Readonly<Record<"uncountedAt" | "cacheUnknownAt" | "limitAt" | "retryAt", unknown>>,
-  nowMs: number,
-): RouteTimes {
-  const at = checkedTime(limitAt, nowMs);
-  return {
-    uncountedAt: checkedTime(uncountedAt, nowMs),
-    cacheUnknownAt: checkedTime(cacheUnknownAt, nowMs),
-    limit: at === null ? null : { at, retryAt: isLimitRetry(at, retryAt) ? retryAt : null },
-  };
-}
-
-// The newer limit brings its own retry time. For equal limits, the later retry time wins.
-function newerLimit(a: ReportedLimit | null, b: ReportedLimit | null): ReportedLimit | null {
-  if (a === null || b === null) return a ?? b;
-  if (a.at !== b.at) return a.at > b.at ? a : b;
-  return (a.retryAt ?? 0) >= (b.retryAt ?? 0) ? a : b;
-}
-
-function laterTime(a: number | null, b: number | null): number | null {
-  return a === null || b === null ? a ?? b : Math.max(a, b);
-}
-
-export function mergeTimes(a: RouteTimes, b: RouteTimes): RouteTimes {
-  return {
-    uncountedAt: laterTime(a.uncountedAt, b.uncountedAt),
-    cacheUnknownAt: laterTime(a.cacheUnknownAt, b.cacheUnknownAt),
-    limit: newerLimit(a.limit, b.limit),
-  };
 }
 
 // The prompts of one Devin model. The file has them as [prompts, withoutCount], by
@@ -191,6 +156,7 @@ export type PromptCounts = Map<string, PromptCount>;
 
 const PROMPT_ROUTE = "devin";
 const LOGS_UNREAD = "logs_unread_before";
+const TAKEN_BEFORE = "taken_before";
 const NO_PROMPTS: ReadonlyMap<string, PromptCount> = new Map();
 
 export function addPrompts(target: PromptCounts, model: string, { prompts, withoutCount }: PromptCount): void {
@@ -231,12 +197,66 @@ function promptsOfMark(mark: DayMark | undefined): Map<string, PromptCounts> {
     if (!isDateName(date)) continue;
     const counts: PromptCounts = new Map();
     for (const [model, saved] of Object.entries(asRow(value) ?? {})) {
-      const count = isSubswitchModel(model) ? checkedPrompts(saved) : null;
+      const count = isPlainModel(model) ? checkedPrompts(saved) : null;
       if (count !== null) addDayPrompts(counts, model, count);
     }
     if (counts.size > 0) out.set(date, counts);
   }
   return out;
+}
+
+// The Grok tokens that the sums of a day leave out.
+export interface LeftOut {
+  readonly in: number;
+  readonly out: number;
+}
+
+export interface OneGrok {
+  // The day with one Grok count, on the route "grok".
+  readonly day: DayTotals;
+  // The count of the Claude log is the larger one.
+  readonly logWins: boolean;
+  readonly leftOut: LeftOut;
+}
+
+const NOTHING_LEFT_OUT: LeftOut = { in: 0, out: 0 };
+
+function inOutOf([input = 0, cacheWrite5m = 0, cacheWrite1h = 0, cacheRead = 0, output = 0]: readonly number[]): LeftOut {
+  return { in: input + cacheWrite5m + cacheWrite1h + cacheRead, out: output };
+}
+
+// Grok Build saves its own use, and the Claude log can hold the same runs through a
+// proxy. The two share no ID, so the larger count of the day is the Grok count and
+// the other one is in no sum. A tie keeps the own count. The stored day does not change.
+export function oneGrokCount(day: DayTotals): OneGrok {
+  const logged = [...day.models].flatMap(([key, columns]) => {
+    const route = key.slice(0, key.indexOf("|"));
+    const model = key.slice(route.length + 1);
+    return isLogGrok(route, model) ? [{ key, route, model, columns }] : [];
+  });
+  if (logged.length === 0) return { day, logWins: false, leftOut: NOTHING_LEFT_OUT };
+  const log = zeroColumns();
+  for (const { columns } of logged) log.forEach((value, index) => { log[index] = value + (columns[index] ?? 0); });
+  const own = inOutOf(day.routes.get("grok") ?? []);
+  const used = inOutOf(log);
+  const logWins = used.in + used.out > own.in + own.out;
+  const routes = new Map(day.routes);
+  const models = new Map(day.models);
+  for (const { key, route, columns } of logged) {
+    models.delete(key);
+    const rest = (routes.get(route) ?? zeroColumns()).map((value, index) => Math.max(0, value - (columns[index] ?? 0)));
+    if (rest.every((value) => value === 0)) routes.delete(route);
+    else routes.set(route, rest);
+  }
+  if (logWins) {
+    for (const key of models.keys()) if (key.startsWith("grok|")) models.delete(key);
+    for (const { model, columns } of logged) {
+      const held = models.get(`grok|${model}`) ?? zeroColumns();
+      models.set(`grok|${model}`, held.map((value, index) => value + (columns[index] ?? 0)));
+    }
+    routes.set("grok", log);
+  }
+  return { day: { routes, models }, logWins, leftOut: logWins ? own : used };
 }
 
 export class DayRows {
@@ -272,52 +292,42 @@ export class DayRows {
     return this.#marks.has(route);
   }
 
-  // Not null if a rebuild made the mark without the logs of the route. Then a later
-  // backfill still has to read the records from before this time.
-  logsUnreadBefore(route: string, nowMs: number): number | null {
-    const mark = this.#marks.get(route);
-    return mark !== undefined && Object.hasOwn(mark, LOGS_UNREAD) ? checkedTime(mark[LOGS_UNREAD], nowMs) : null;
+  // A saved mark does not change. `logsUnreadBefore` is for a rebuilt Devin mark,
+  // and `takenBefore` for the Grok mark.
+  markBackfilled(
+    route: (typeof READ_ROUTES)[number] | typeof PROMPT_ROUTE, cutThrough: string | null,
+    logsUnreadBefore: number | null = null, takenBefore: number | null = null,
+  ): void {
+    if (this.#marks.has(route)) return;
+    this.#marks.set(route, {
+      cutThrough,
+      ...(logsUnreadBefore === null ? {} : { [LOGS_UNREAD]: logsUnreadBefore }),
+      ...(takenBefore === null ? {} : { [TAKEN_BEFORE]: takenBefore }),
+    });
+    this.#dirty = true;
   }
 
-  // A saved mark changes only when a backfill has read the logs that it waited for.
-  markBackfilled(route: (typeof READ_ROUTES)[number], cutThrough: string | null, logsUnreadBefore: number | null = null): void {
-    const saved = this.#marks.get(route);
-    if (saved === undefined) {
-      this.#marks.set(route, logsUnreadBefore === null ? { cutThrough } : { cutThrough, [LOGS_UNREAD]: logsUnreadBefore });
-    } else if (logsUnreadBefore === null && Object.hasOwn(saved, LOGS_UNREAD)) {
-      const { [LOGS_UNREAD]: _read, ...mark } = saved;
-      this.#marks.set(route, { ...mark, cutThrough: cutThrough ?? saved.cutThrough });
-    } else {
-      return;
-    }
-    this.#dirty = true;
+  // The time before which the backfill of a route took its use, or null.
+  takenBeforeOf(route: string, nowMs: number): number | null {
+    const mark = this.#marks.get(route);
+    return mark !== undefined && Object.hasOwn(mark, TAKEN_BEFORE) ? checkedTime(mark[TAKEN_BEFORE], nowMs) : null;
   }
 
   timesOf(route: string, nowMs: number): RouteTimes {
     const mark = this.#marks.get(route);
     if (mark === undefined) return NO_ROUTE_TIMES;
-    const own = (field: string): unknown => (Object.hasOwn(mark, field) ? mark[field] : undefined);
-    return checkedTimes({
-      uncountedAt: own("last_uncounted_at"), cacheUnknownAt: own("cache_unknown_at"),
-      limitAt: own("limit_at"), retryAt: own("limit_retry_at"),
-    }, nowMs);
+    const own = (field: string): number | null => (Object.hasOwn(mark, field) ? checkedTime(mark[field], nowMs) : null);
+    return { uncountedAt: own("last_uncounted_at"), cacheUnknownAt: own("cache_unknown_at") };
   }
 
-  // Adds new times to the mark of a route. False when the route has no mark to hold them.
-  addTimes(route: string, times: RouteTimes, nowMs: number): boolean {
+  // Moves the sign of a route up to `at`. A route with no mark has no use to sign.
+  noteUncounted(route: string, at: number, nowMs: number): void {
     const mark = this.#marks.get(route);
-    if (mark === undefined) return false;
-    const saved = this.timesOf(route, nowMs);
-    const added = checkedTimes({ ...times, limitAt: times.limit?.at, retryAt: times.limit?.retryAt }, nowMs);
-    const { uncountedAt, cacheUnknownAt, limit } = mergeTimes(saved, added);
-    if (uncountedAt === saved.uncountedAt && cacheUnknownAt === saved.cacheUnknownAt &&
-        limit?.at === saved.limit?.at && limit?.retryAt === saved.limit?.retryAt) return true;
-    this.#marks.set(route, {
-      ...mark, last_uncounted_at: uncountedAt, cache_unknown_at: cacheUnknownAt,
-      limit_at: limit?.at ?? null, limit_retry_at: limit?.retryAt ?? null,
-    });
+    const time = checkedTime(at, nowMs);
+    const saved = this.timesOf(route, nowMs).uncountedAt;
+    if (mark === undefined || time === null || (saved !== null && saved >= time)) return;
+    this.#marks.set(route, { ...mark, last_uncounted_at: time });
     this.#dirty = true;
-    return true;
   }
 
   // The Devin prompts of a day by model.

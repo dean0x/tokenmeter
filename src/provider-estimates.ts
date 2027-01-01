@@ -1,7 +1,7 @@
 import type { Calibration } from "./analysis.ts";
 import {
   PROVIDERS_REGISTRY, SYNC_MAX_OPEN_ITEMS, TASK_HISTORY_TOTAL_MAX, asRow, isLabel, isRegistryId,
-  isTranscriptId, percentile, refreshableIds, snapshotRoute, statusRouteIds, utcMonthOf, viewIds,
+  isTranscriptId, percentile, refreshableIds, snapshotRoute, statusRouteIds, storedOnlyIds, utcMonthOf, viewIds,
   type RefreshableId, type RegistryId, type TranscriptId,
 } from "./core.ts";
 import { predictionOf, type Prediction, type ProviderLogLine } from "./estimate-log.ts";
@@ -361,6 +361,7 @@ function boundedRows<T>(value: unknown, max: number, parse: (row: unknown) => T 
   return (value as readonly unknown[]).flatMap((row) => parse(row) ?? []);
 }
 
+// An older snapshot can hold a row of a route that holds only stored use.
 export function readProviderEstimates(value: unknown): readonly ProviderEstimate[] {
   return boundedRows(value, MAX_ROWS, (value) => {
     const row = asRow(value);
@@ -368,8 +369,8 @@ export function readProviderEstimates(value: unknown): readonly ProviderEstimate
     const { key, main, spent, n } = row;
     const prediction = predictionOf(row, true);
     const reason = reasonOf(row["reason"]);
-    if (prediction === null || !isLabel(key) || typeof main !== "boolean" || (spent !== null && !amount(spent)) ||
-      !count(n, TASK_HISTORY_TOTAL_MAX) || reason === undefined) return null;
+    if (prediction === null || storedOnlyIds.has(prediction.subscription) || !isLabel(key) || typeof main !== "boolean" ||
+      (spent !== null && !amount(spent)) || !count(n, TASK_HISTORY_TOTAL_MAX) || reason === undefined) return null;
     return { key, ...prediction, main, reason, spent, n };
   });
 }
@@ -380,7 +381,7 @@ export function readProviderQueue(value: unknown): readonly ProviderQueue[] {
     if (row === null) return null;
     const { subscription, unit, stat, expected, low, high, n_items } = row;
     const reason = reasonOf(row["reason"]);
-    if (!isRegistryId(subscription) || reason === undefined || !count(n_items, SYNC_MAX_OPEN_ITEMS)) return null;
+    if (!isRegistryId(subscription) || storedOnlyIds.has(subscription) || reason === undefined || !count(n_items, SYNC_MAX_OPEN_ITEMS)) return null;
     const totals = expected === null && low === null && high === null ? { expected, low, high }
       : amount(expected) && amount(low) && amount(high) && low <= high ? { expected, low, high } : null;
     if (totals === null) return null;

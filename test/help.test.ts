@@ -15,7 +15,7 @@ const UNKNOWN_HINT = "The command or a flag is not valid. Run tokenmeter --help.
 
 // Written out here, so that a command or flag that leaves the tables fails a test.
 const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
-  collect: ["--data-dir", "--claude-root", "--codex-root", "--cursor-root", "--backfill-ms", "--min-age"],
+  collect: ["--data-dir", "--claude-root", "--codex-root", "--backfill-ms", "--min-age"],
   status: ["--data-dir", "--week-start"],
   usage: ["--data-dir", "--week-start"],
   sessions: ["--claude-root", "--codex-root", "--format"],
@@ -24,7 +24,7 @@ const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "tasks sync": ["--data-dir"],
   "tasks sync-source": ["--data-dir"],
   estimate: ["--data-dir"],
-  doctor: ["--data-dir", "--claude-root", "--codex-root", "--cursor-root"],
+  doctor: ["--data-dir", "--claude-root", "--codex-root"],
   config: ["--data-dir"],
   record: [],
   statusline: [],

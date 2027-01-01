@@ -355,7 +355,7 @@ test("TP-14 and TP-35: providers without a local figure have no session or reade
   const data = sessionData(roots, { readRows: () => assert.fail("unexpected content read") },
     { ...DEPS, isAlive: () => assert.fail("unexpected process check") });
   assert.deepEqual(data.providers, [
-    { id: "claude", state: "absent" }, { id: "codex", state: "absent" }, { id: "cursor", state: "no_local_figure" },
+    { id: "claude", state: "absent" }, { id: "codex", state: "absent" },
     { id: "gemini", state: "no_local_figure" }, { id: "kimi", state: "absent" },
   ]);
   assert.deepEqual(data.sessions, []);
@@ -658,7 +658,7 @@ const EXTREME_ROW: sessions.SessionRow = {
 };
 const EXTREME_DATA: sessions.SessionsData = {
   at: NOW, live_window_ms: 30 * 60_000,
-  providers: [{ id: "codex", state: "incomplete" }, { id: "cursor", state: "no_local_figure" }, { id: "gemini", state: "no_local_figure" }],
+  providers: [{ id: "codex", state: "incomplete" }, { id: "gemini", state: "no_local_figure" }],
   sessions: [],
 };
 
@@ -669,7 +669,7 @@ test("TP-30: 64 rows and the footer fit the table limits", () => {
   assert.ok(table.split("\n").length <= 68);
   assert.ok(table.split("\n").every((line) => line.length <= 80));
   assert.ok(Buffer.byteLength(table) <= 16 * 1024);
-  assert.match(table, /no_local_figure: Cursor, Gemini/);
+  assert.match(table, /no_local_figure: Gemini/);
   assert.match(table, /incomplete: Codex/);
   assert.match(sessions.renderSessions(EXTREME_DATA, NOW), /No recent sessions\./);
 });

@@ -16,11 +16,13 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { CURSOR_ROUTE_ID_PREFIX, ERROR_CODES, PROVIDERS_REGISTRY, TASK_HISTORY_MAX, asRow, folderKey, ok, parseJson, sanitizeModel, switchKeys } from "../src/core.ts";
 import { type CliIo, runCli } from "../src/cli.ts";
+import { COMMANDS, isCommandName, renderHelp } from "../src/commands.ts";
 import { REASON_CODES } from "../src/cost.ts";
 import { DEFAULT_BUDGET } from "../src/collect.ts";
 import { writeAppServerSetting, writeSwitch } from "../src/config.ts";
@@ -481,24 +483,7 @@ const FIXTURE_NAMES = [
   "codex-child.jsonl",
   "codex-child-own-meta.jsonl",
   "cursor-same-run.jsonl",
-  "cursor-usage.jsonl",
 ] as const;
-
-test("TP-35: the Cursor fixture probes the model, source and outcome fields", () => {
-  const rows = fixtureText("cursor-usage.jsonl").trimEnd().split("\n").map((line) => {
-    const parsed = parseJson(line);
-    assert.ok(parsed.ok);
-    const row = asRow(parsed.value);
-    assert.ok(row !== null);
-    return row;
-  });
-  for (const field of ["model", "source", "outcome"]) {
-    assert.ok(rows.some((row) => {
-      const value = row[field];
-      return typeof value === "string" && value.includes(CANARY);
-    }), field);
-  }
-});
 
 test("TP-10: the fixtures carry the canary in their text fields", () => {
   for (const name of FIXTURE_NAMES) {
@@ -510,12 +495,6 @@ test("TP-10: the fixtures carry the canary in their text fields", () => {
 test("TP-10: the JSON commands print and store no canary, and the bad lines were really read and counted", async (t) => {
   const w = makeWorld(t);
   plantSources(w, NOW - HOUR_MS);
-  const cache = w.sb.env.XDG_CACHE_HOME;
-  assert.ok(cache !== undefined);
-  const cursor = join(cache, "subswitch", "cursor-usage", "1234", "cursor-usage.jsonl");
-  mkdirSync(dirname(assertGuarded(cursor)), { recursive: true, mode: 0o700 });
-  plant(cursor, fixtureText("cursor-usage.jsonl"), NOW - HOUR_MS);
-  chmodSync(cursor, 0o600);
   const dataDir = w.sb.dataDir;
   for (const step of jsonSteps(w)) {
     const run = await runHere(w, step);
@@ -526,9 +505,6 @@ test("TP-10: the JSON commands print and store no canary, and the bad lines were
     assertNoCanaryStored(step.name, dataDir);
     if (step.name === "collect") {
       assertBadLinesWereRead(run.stdout);
-      const counters = countersOf(run.stdout);
-      assert.equal(counters.cursor_estimates, 1);
-      assert.equal(asRow(counters.skipped)?.bad_field, 4);
     }
     if (step.name === "status" || step.name === "usage") assertKimiRows(run.stdout);
   }
@@ -611,29 +587,13 @@ test("TP-28: no text, run ID, port or path of a Devin record is stored or printe
     assertCleanRun(step.name, run, 0);
     if (step.name === "collect") {
       const counters = countersOf(run.stdout);
-      assert.equal(asRow(counters.roots)?.devin, "scanned");
-      assert.deepEqual(counters.skipped, { devin_no_scope: 1, bad_token: 1, bad_field: 1, bad_time: 1, devin_port: 1, devin_route: 1 });
-      // Counted: the first record, the two limits, the one with no run ID, the estimate and the rotated file.
-      assert.deepEqual([counters.counted, counters.before_horizon, counters.skipped_long, counters.bad_json, counters.not_object], [6, 1, 1, 1, 1]);
+      // Nothing of the folder is read: only the copy in the transcript is skipped.
+      assert.deepEqual([counters.skipped, counters.counted, asRow(counters.roots)?.devin], [{ devin_route: 1 }, 0, undefined]);
     }
-    if (step.name === "status") {
-      const limits = asRow(jsonObject(run.stdout).data)?.limits;
-      assert.ok(Array.isArray(limits));
-      assert.partialDeepStrictEqual(limits.find((row) => asRow(row)?.id === "devin"), {
-        use_d30: { in: 66, out: 42, uncounted: true, estimated: true }, last_limit: { retry_at: NOW - 3 * HOUR_MS + 60_000 },
-      });
-    }
+    if (step.name === "status") assert.doesNotMatch(run.stdout, /devin/i);
   }
   assertCleanRun("statusline", runChild(["statusline"], w.sb.env, statuslineJson(false), [clockAt(NOW)]), 0);
   assertNoDevinDetail(JSON.stringify(readHud(BIN, () => ok(null), { env: w.sb.env, deps: DEPS })), "hud");
-
-  // A new record makes the next pass read the dedupe file of its day, and that file is damaged.
-  const damaged = `devin-dedupe-${FIXTURE_DATE}.json`;
-  writeFileSync(join(w.sb.dataDir, damaged), JSON.stringify({ version: 2, entries: { invalid: [] } }));
-  plantDevin(join(devin, "48732", "devin-usage.jsonl"), oneLine(`late-${CANARY}`));
-  const stopped = await runHere(w, { name: "collect", args: ["collect", "--claude-root", w.claude, "--codex-root", w.codex], stdin: "" });
-  assertCleanRun("collect that stops", stopped, 1);
-  assert.partialDeepStrictEqual(jsonObject(stopped.stdout).error, { code: "store_corrupt" });
 });
 
 function plantMadeSessions(w: World, repo: string): string {
@@ -1375,7 +1335,10 @@ test("TP-14, TP-19 and TP-102: agy has only usage and version calls and the fetc
 // A Grok credential file or folder, its home variable, an API key variable or a service host.
 const GROK_PRIVATE_NAMES = /GROK_HOME|(?:XAI|GROK)(?:_[A-Z]+)*_API_KEY|(?<![\w-])(?:[\w-]+\.)*(?:x\.ai|grok\.com)\b|["'`/\\~]\.grok\b|auth\.json/i;
 
-test("TP-21: no source file names a Grok credential file, home variable, key variable or service host", () => {
+// The one function that names the Grok home: collect reads the usage files under it.
+const GROK_HOME_FINDER = /^function grokHomeOf\([^]*?\n\}\n/m;
+
+test("TP-21: no source file names a Grok credential file, key variable or service host, and one function finds its home", () => {
   for (const name of ["~/.grok/auth.json", 'join(home, ".grok")', "GROK_HOME", "XAI_API_KEY", "GROK_API_KEY",
     "GROK_CODE_XAI_API_KEY", "https://x.ai/", "api.x.ai", "cli-chat-proxy.grok.com"]) {
     assert.match(name, GROK_PRIVATE_NAMES);
@@ -1387,8 +1350,12 @@ test("TP-21: no source file names a Grok credential file, home variable, key var
   assert.deepEqual(GROK_USAGE_ARGS, ["usage", "--json"]);
   const files = readAll(sourceFiles());
   assert.ok(files.some(([name]) => name === join("src", "grok-limits.ts")), "the Grok reader is found");
+  const cli = files.find(([name]) => name === join("src", "cli.ts"))?.[1] ?? "";
+  const finder = GROK_HOME_FINDER.exec(cli)?.[0] ?? "";
+  assert.match(finder, /GROK_HOME/);
+  assert.doesNotMatch(finder.replaceAll("GROK_HOME", "").replaceAll('".grok"', ""), GROK_PRIVATE_NAMES);
   for (const [name, text] of files) {
-    assert.doesNotMatch(text, GROK_PRIVATE_NAMES, name);
+    assert.doesNotMatch(text.replace(finder, ""), GROK_PRIVATE_NAMES, name);
     if (name.endsWith("grok-limits.ts")) assert.doesNotMatch(text, /["'](?:--prompt(?:-mode)?|-p)["']/, name);
   }
 });
@@ -2184,6 +2151,29 @@ test("README and docs: they name every command, every error code and the limits 
   assert.ok(text.includes("tokenmeter collect"), "the schedule line");
 });
 
+// The tool whose usage files an earlier build read. A text that names it now sends
+// a reader to a source that tokenmeter does not have.
+const OLD_TOOL = /subswitch/i;
+
+test("no source, help text, README, security page or docs page names the old tool", () => {
+  const help = [null, ...Object.keys(COMMANDS).filter(isCommandName)]
+    .map((topic): readonly [string, string] => [`help ${topic ?? ""}`, renderHelp(topic)]);
+  const groups = [
+    readAll(filesUnder(join(REPO, "src"))), help, readAll([join(REPO, "README.md")]),
+    readAll([join(REPO, "SECURITY.md")]), readAll(filesUnder(join(REPO, "docs"))),
+  ];
+  for (const group of groups) assert.ok(group.length > 0 && group.every(([, text]) => text !== ""), "there is text to read");
+
+  assert.deepEqual(groups.flat().filter(([, text]) => OLD_TOOL.test(text)).map(([name]) => name), []);
+
+  // A released entry says what its release did, so it stays as it is. Above the last
+  // of them, one line may name the tool: a user of its folders must know what stopped.
+  const changelog = readFileSync(join(REPO, "CHANGELOG.md"), "utf8");
+  const released = changelog.indexOf("\n## 0.19.0 ");
+  assert.ok(released > 0, "the changelog has the 0.19.0 entry");
+  assert.ok(changelog.slice(0, released).split("\n").filter((line) => OLD_TOOL.test(line)).length <= 1);
+});
+
 test("the docs and the 0.4.0 notes describe proxy counts, the re-read and the mixed source", () => {
   const manual = manualText();
   const changelog = readFileSync(join(REPO, "CHANGELOG.md"), "utf8");
@@ -2193,4 +2183,70 @@ test("the docs and the 0.4.0 notes describe proxy counts, the re-read and the mi
     assert.ok(manual.includes(term), `docs: ${term}`);
     assert.ok(notes.includes(term), `0.4.0: ${term}`);
   }
+});
+
+test("a Grok session is read with no change, no chat file opened and no text of it kept", async (t) => {
+  const sb = makeSandbox(t);
+  const home = join(sb.home, ".grok");
+  const group = `%2Fwork%2F${CANARY}`;
+  const id = `${CANARY}-id`;
+  const use = { inputTokens: 100, outputTokens: 10 };
+  const usage = JSON.stringify({
+    sessionId: id, title: CANARY,
+    turns: [{
+      turnId: `${CANARY}-turn`, turnNumber: 1, endedAt: "2026-11-02T09:00:00Z", ...use, prompt: CANARY,
+      primaryModelId: `/${CANARY}/model`, modelUsage: { [`${CANARY}@example.test`]: use },
+    }],
+  });
+  const files: Readonly<Record<string, string>> = {
+    "usage.json": usage,
+    "summary.json": JSON.stringify({ session_summary: CANARY, info: { cwd: `/work/${CANARY}` } }),
+    "updates.jsonl": `{"text":"${CANARY}"}\n`,
+    "chat_history.jsonl": `{"text":"${CANARY}"}\n`,
+    "meta.json": JSON.stringify({ title: CANARY }),
+  };
+  for (const folder of [join(home, "sessions", group, id), join(home, "agent-host", "sessions", id)]) {
+    mkdirSync(folder, { recursive: true, mode: 0o755 });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(folder, name), text, { mode: 0o644 });
+  }
+  const broken = join(home, "sessions", group, `${CANARY}-broken`);
+  mkdirSync(broken, { mode: 0o755 });
+  writeFileSync(join(broken, "usage.json"), `{ ${CANARY}`, { mode: 0o644 });
+  const contents = (): string => (readdirSync(home, { recursive: true }) as string[]).sort().map((name) => {
+    const path = join(home, name);
+    const info = lstatSync(path);
+    const bytes = info.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : "";
+    return `${name} ${info.mode} ${info.size} ${info.mtimeMs} ${info.ctimeMs} ${bytes}`;
+  }).join("\n");
+  const before = contents();
+  const opened = new Set<string>();
+  const fromDisk = fs.openSync;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const path = String(args[0]);
+    if (path.startsWith(`${home}/`)) opened.add(basename(path));
+    return fromDisk(...args);
+  });
+  syncBuiltinESMExports();
+
+  const outputs: string[] = [];
+  try {
+    for (const args of [["collect"], ["status"], ["usage"], ["doctor"]]) {
+      const io: CliIo = {
+        stdin: Readable.from([]), stdout: { write: (text) => outputs.push(text) },
+        stderr: { write: (text) => outputs.push(text) },
+        env: sb.env, platform: "linux", homeDir: sb.home, deps: DEPS, zone: UTC, budget: DEFAULT_BUDGET,
+      };
+      assert.equal(await runCli(args, io), 0, args.join(" "));
+    }
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(countersOf(outputs[0] ?? "").counted, 1);
+  assert.deepEqual([...opened].sort(), ["summary.json", "usage.json"]);
+  assert.equal(contents(), before);
+  const kept = readdirSync(sb.dataDir).map((name) => readFileSync(join(sb.dataDir, name), "utf8"));
+  assert.ok(kept.some((text) => text.includes('"grok|other"')), "the use is stored");
+  for (const text of [...outputs, ...kept]) assert.equal(text.includes(CANARY), false);
 });

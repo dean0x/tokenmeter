@@ -35,7 +35,7 @@ import {
 } from "./core.ts";
 import { accountSum, isFreshAccount, type AccountUsage } from "./account-usage.ts";
 import {
-  type DayRows, type DayTotals, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, shiftDate, topModels, topPrompts, zeroColumns,
+  type DayRows, type DayTotals, type LeftOut, type PromptCount, type PromptCounts, addPrompts, cutoffDateOf, localDateOf, monthStartDate, nextMonthStartDate, oneGrokCount, shiftDate, topModels, topPrompts, zeroColumns,
 } from "./days.ts";
 import { type Zone, localDayStart } from "./periods.ts";
 import { type PriceRoute, costOf, costOfFamily, isPriceRoute, tokensFromColumns } from "./prices.ts";
@@ -101,6 +101,15 @@ export interface DevinUseJson {
 export const DEVIN_NOTE =
   "Devin gives no full token count. The numbers here can be missing, too low or an estimate.";
 
+export const GROK_LEFT_OUT_NOTE = "For each day, the larger Grok count shows and the smaller one is left out.";
+export const GROK_UNCOUNTED_NOTE = "The Grok count can be too low. In rare cases, it can be too high.";
+
+// Grok use, and the tokens of the smaller counts that are in no sum.
+export interface GrokUseJson extends TotalJson {
+  readonly left_out: LeftOut;
+  readonly note: string | null;
+}
+
 type InOut = readonly [input: number, output: number];
 
 export interface PeriodModelJson extends TotalJson {
@@ -118,6 +127,7 @@ export interface PeriodRowJson {
     readonly claude: TotalJson;
     readonly codex: TotalJson & { readonly account: number | null };
     readonly devin?: DevinUseJson;
+    readonly grok?: GrokUseJson;
     readonly total: TotalJson;
     readonly [route: string]: TotalJson | DevinUseJson | undefined;
   };
@@ -152,10 +162,14 @@ export interface Sum {
   devinEstimated: boolean;
   // The Devin prompts by family name.
   readonly devinPrompts: PromptCounts;
+  readonly grokLeftOut: { in: number; out: number };
 }
 
 export function newSum(): Sum {
-  return { routes: new Map(), pricedRoutes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map() };
+  return {
+    routes: new Map(), pricedRoutes: new Map(), models: new Map(), devinEstimated: false, devinPrompts: new Map(),
+    grokLeftOut: { in: 0, out: 0 },
+  };
 }
 
 export function addInto(target: number[], columns: readonly number[]): void {
@@ -263,6 +277,17 @@ export function devinUseJson({ routes, devinEstimated, devinPrompts }: Sum, unco
   };
 }
 
+export function addLeftOut(sum: Sum, { in: input, out }: LeftOut): void {
+  sum.grokLeftOut.in += input;
+  sum.grokLeftOut.out += out;
+}
+
+// `uncounted` says that the caller knows of use that is possibly not in the sum.
+export function grokUseJson(counts: TotalJson, { grokLeftOut }: Sum, uncounted = false): GrokUseJson {
+  const note = grokLeftOut.in > 0 || grokLeftOut.out > 0 ? GROK_LEFT_OUT_NOTE : uncounted ? GROK_UNCOUNTED_NOTE : null;
+  return { ...counts, left_out: { ...grokLeftOut }, note };
+}
+
 export function familyWeight(name: string, family: FamilySum): number {
   let weight = 0;
   for (const [route, columns] of family.routes) weight += costOfFamily(route, name, columns);
@@ -299,6 +324,8 @@ function subsOf(sum: Sum, account: number | null): PeriodRowJson["subs"] {
     // The route grammar excludes ':'. Keep the v1 aggregate at subs.total.
     other.set(id === "total" ? "route:total" : id, totalJson(columns, costOf(id, columns)));
   }
+  const grok = other.get("grok");
+  if (grok !== undefined) other.set("grok", grokUseJson(grok, sum));
   const devin = devinUseJson(sum);
   const priced = (id: PriceRoute): TotalJson => {
     const columns = routes.get(id) ?? NO_COLUMNS;
@@ -443,17 +470,24 @@ export function periodsOf({ rows, zone, nowMs, weekStart, collect, account, maxB
   // One pass over the days from the first to the last: every day, with its sums
   // added into its week and its month. The bound is the cap on day rows.
   for (let date = first, count = 0; date <= end && count < PERIODS_MAX_DAYS; date = shiftDate(date, 1), count += 1) {
+    const stored = rows.get(date);
+    const counted = stored === undefined ? undefined : oneGrokCount(stored);
+    const addDate = (into: Sum): void => {
+      if (counted !== undefined) {
+        addLeftOut(into, counted.leftOut);
+        addDay(into, counted.day);
+      }
+      addDevinPrompts(into, rows.promptsOn(date));
+    };
     const sum = newSum();
-    addDay(sum, rows.get(date));
-    addDevinPrompts(sum, rows.promptsOn(date));
+    addDate(sum);
     days.push({ date, sum });
     for (const [map, key] of [
       [weeks, weekStartDate(date, weekStart)],
       [months, monthStartDate(date)],
     ] as const) {
       const into = map.get(key) ?? newSum();
-      addDay(into, rows.get(date));
-      addDevinPrompts(into, rows.promptsOn(date));
+      addDate(into);
       map.set(key, into);
     }
   }

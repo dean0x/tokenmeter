@@ -26,6 +26,9 @@ These files supply the saved quota data:
 - `agy-version.json` holds the key for a supported `agy` executable. `grok-version.json` holds the key for a supported `grok` executable.
 - `grok-start.json` holds the time of the last Grok attempt. It keeps the limit of one attempt per hour.
 - `config.json` holds the refresh switches and the `repo_tags` switch.
+- `dedupe-`, `codex-dedupe-`, `kimi-dedupe-` and `grok-dedupe-YYYY-MM-DD.json` hold the keys of counted replies, events and turns.
+  A `grok-dedupe-` file also holds other names of each turn. Its keys and names are hashes.
+- `cursor-dedupe-` and `devin-dedupe-` files can remain from an earlier version. `collect` removes them by age.
 
 `windows.json` holds synced task windows and open items. `made-tasks.json` holds session spans.
 Each span has a SHA-256 digest of the log file path, a start time and a last time.
@@ -68,6 +71,7 @@ Made tasks can also keep a repo folder name. See [Tasks from sessions](estimates
 | `status` and `usage` output | 950 KiB | Status fields, rolling windows and limits, plus the period rows that fit. See [The periods of status and usage](json-output.md#the-periods-of-status-and-usage). |
 
 For dedupe and ledger files, the entry width includes the key, value, quotes, colon and comma.
+One day of `grok-dedupe-` holds at most 200,000 entries and names. A turn past that does not count, and the sign `uncounted` goes on.
 The size tests use maximum key and model lengths, a 200-character folder key and maximum safe integer sums.
 Subtract the JSON wrapper size from the cap, add one byte for the absent final comma, and divide by the entry width.
 Round down for the entry count. Shorter entries can fit in greater numbers.
@@ -78,13 +82,13 @@ Each route and month can add 32 model names. Extra names count under `other`.
 The size test uses 33 names with `other`, one route and one 200-character folder key in every slot.
 With maximum-length model names and maximum sums, it uses 36,063,190 bytes, about 367 bytes per row.
 
-Cursor uses one fixed folder key, `unknown`. A Cursor row uses at most `S + M + 27 + 4 × D` bytes.
+Direct Kimi use and Grok use have one fixed folder key, `unknown`. A Kimi row uses at most `S + M + 25 + 4 × D` bytes.
 `S` is the largest slot ID width. `M` is the model name width. `D` is the largest token sum width.
-The 27 bytes include the route, folder key, zero 1-hour cache write and separators. The row size includes its final comma.
-A UTC day can add 100,000 entries of at most 100,000,000 tokens per column. Use `D = 14` to bound each column sum.
-For `B = S + 27 + 4 × D`, the Cursor rows in a 31-day month use at most `2,976 × (32 × (B + 64) + B + 5) + 22` bytes.
+The 25 bytes include the route, folder key, zero 1-hour cache write and separators. The row size includes its final comma.
+A UTC day can add 100,000 Kimi entries of at most 100,000,000 tokens per column. Use `D = 14` to bound each column sum.
+For `B = S + 25 + 4 × D`, the Kimi rows in a 31-day month use at most `2,976 × (32 × (B + 64) + B + 5) + 22` bytes.
 The 5 bytes are for `other`. The 22 bytes are for the JSON wrapper less the last comma.
-Even at `S = 9`, the Cursor rows use less than 15 MiB of the 40 MiB bucket cap.
+Even at `S = 9`, the Kimi rows use less than 15 MiB of the 40 MiB bucket cap.
 
 Bucket files stay in the data folder. A typical month adds about 1 MB.
 Extra routes or folder keys can put a month over 40 MiB.
@@ -94,7 +98,7 @@ The normal scan can resume when that month leaves the horizon. It cannot recover
 The store checks at most 1,000 names in the data folder.
 `collect` keeps the dedupe files of the store horizon and of the month before it. Then rows do not count twice if the clock shows the next month for one pass.
 A Codex row without a running total is an exception.
-The ten-year size test uses 3 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 347 names.
+Ten years of use give about 4 × 70 dedupe files, 12 × 10 bucket files and 17 other names, for 417 names.
 The two price copies can add two names.
 
 ## The saved repo folder name
@@ -149,7 +153,7 @@ Run `collect` again to rebuild the snapshot. Token counts stay in the data folde
 `collect` freezes a synced task once, more than 1 hour after its end, and only if the scan has no backlog.
 A made task can freeze after more than 1 hour without a new row. It also needs a complete scan of the Claude and Codex logs.
 If that scan has no backlog but is not complete, the task waits up to 24 hours after it closes. Then it freezes with the tokens that tokenmeter could read.
-Rows that become readable after that can start a new task. Kimi and Cursor logs never delay a made task.
+Rows that become readable after that can start a new task. Kimi and Grok files never delay a made task.
 A made task that has not frozen stays until its last row is before the UTC month that holds the start of the horizon.
 The history keeps the raw totals, model counts that fit, and features of the task at that time.
 Invalid model data is ignored. Invalid raw totals still make the file unreadable.
@@ -277,7 +281,7 @@ If `doctor` shows `tasks.archive.error: store_newer`, update tokenmeter. Do not 
 ## The backfill
 
 `collect` runs the backfill once for each route that has a reader and no mark in `days.json`.
-The `proxy`, `cursor`, `kimi` and `devin` routes get their own marks.
+The `proxy`, `kimi` and `grok` routes get their own marks.
 A new route gets history only from logs that still exist. The normal scan handles rows inside the store horizon.
 
 - If `days.json` is absent, the store first rebuilds day totals from saved bucket months, even months before the store horizon.
@@ -292,6 +296,9 @@ It reads at most 1 GiB, with at most 200 MiB from one file, and keeps at most 50
 The default time budget is 30 seconds. The time check between files lets one file read go past the budget.
 To set the budget for one run, use `tokenmeter collect --backfill-ms <n>` with a decimal integer from 1000 to 600000.
 This flag does not change the normal scan budget.
+
+For Grok Build, the backfill reads the `usage.json` files of all sessions, but it counts only the turns of the last 400 days. Turns from before the store horizon go to day totals only.
+After that, `collect` does not read a file whose time is before the horizon. See [Known limits of Grok](limits.md#known-limits-of-grok).
 
 If tokenmeter refuses a log folder (`unsafe`), the backfill is cut too.
 A cut backfill still sets a route mark and does not resume. Days it did not reach stay as they are.
@@ -330,13 +337,14 @@ Sonnet and Haiku also cost less than Opus. The change depends on which models yo
 Raw counts do not change, but finished tasks can show a different percent of the week.
 For the tasks in the history, see [Price conversion of old tasks](#price-conversion-of-old-tasks).
 
+### Grok Build
+
+The first `collect` that counts Grok tokens reads the old Grok sessions. Thus totals of past days can go up.
+Grok use that is also in the Claude log counts one time, so a total can go down. See [One count of Grok use](limits.md#one-count-of-grok-use).
+
 ### Devin
 
 Versions up to 0.14.0 count Devin replies in Claude logs as `proxy` use. That use stays there.
-To prevent a double count, records from a UTC date that has such stored replies add no Devin tokens. Their prompts count.
-`collect` counts these records in `devin_stored_reply`, and `uncounted` is `true`.
-For a date before the store horizon, only a stored `proxy` row with the same model name has this effect.
-Update tokenmeter before you use the Devin route.
 Devin is not in the `routes` lists, because older versions refuse a snapshot with a route that they do not know.
 
 ### Task sync
@@ -363,6 +371,11 @@ The rules for a valid line of the estimate log apply to lines from older version
 The output shows a Cursor model name that an older version stored, with characters other than letters, digits, `.`, `_` and `-`, as `other`.
 
 ## How to use an older tokenmeter
+
+### Go back to 0.19.0
+
+0.19.0 opens the data folder, also with an open journal, and after you update again nothing counts two times.
+In 0.19.0, `periods` add both Grok counts (the stored Grok use and, under `proxy`, that of the Claude log), but `rolling` has no Grok row and shows only the use of the Claude log.
 
 ### Go back to 0.15.1
 
@@ -432,6 +445,8 @@ If you use a version 1 copy with an older build, these limits still apply:
 - It does not know `days.json`. If a `collect` of the newer tokenmeter stopped in the middle of its write, the older one reports `store_corrupt`. Run the newer one again first.
 - It does not update `days.json`, so the days of the file are out of date after it ran. Delete `days.json` after a run of an older tokenmeter.
   The next `collect` of the newer tokenmeter builds the file again with the backfill. See "The backfill" for what the backfill can find.
+  Old Grok use that only `days.json` held does not come back, if its session is gone.
+  If the store still has Grok rows, `collect` sets the sign `uncounted` just before the store horizon.
 - It accepts a feature named `spent` and the stage `run`. Do not send a feature `spent`: the newer tokenmeter refuses it.
 - It reads each field of an estimate and of the self-check by name. So it drops `typical_pct` and `budget_pct`, and `width`, `useful_rate` and `under_floor`.
 - A build before 0.2.0 drops `basis_project` from estimate rows and `projects` from `self_check`. It ignores `basis_project` in the log.

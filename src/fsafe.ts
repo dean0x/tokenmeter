@@ -466,6 +466,12 @@ export function isOwnPrivateFile(info: OwnerInfo, uid: number): boolean {
   return isOwnFile(info, uid, GROUP_WORLD_BITS);
 }
 
+// A regular file, owned by this user, that others can read but not write: a file
+// of another tool. Use lstat or a no-follow descriptor to reject links.
+export function isOwnSharedFile(info: OwnerInfo, uid: number): boolean {
+  return isOwnFile(info, uid, GROUP_WORLD_NON_READ);
+}
+
 // A file that passes `isOwnPrivateFile`, the byte cap and any exact mode check.
 // Anything else is a failure code, never an error text.
 export function readOwnFile(path: string, capBytes: number, deps: FsDeps, exactMode?: number): Result<string, FileFailure> {

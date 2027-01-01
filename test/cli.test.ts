@@ -63,7 +63,7 @@ import { FILE_CAPS, LEDGER_FILE, bucketKey, fileKeyOf, horizonStartMs, loadDayRo
 import { TASK_ARCHIVE_FILE, TASK_HISTORY_FILE, TASK_WINDOWS_FILE, loadTaskHistory } from "../src/tasks.ts";
 import { RECORD_DEADLINE_MS, type RecordIo, runRecord } from "../src/record.ts";
 import type { LimitJson, RollingJson } from "../src/rolling.ts";
-import { DEVIN_NOTE, type PeriodsJson } from "../src/rollup.ts";
+import type { PeriodsJson } from "../src/rollup.ts";
 import { shortIdOf } from "../src/sessions.ts";
 import { STATUS_FILE, readSnapshot, type PeriodTotalJson, type PricesJson, type StatusData, type StatusOutputData } from "../src/status.ts";
 import { NO_DATA_LINE, renderStatusline, runStatusline } from "../src/statusline.ts";
@@ -404,6 +404,10 @@ function claudeFile(w: World, name: string): string {
   return join(w.claude, "-work-proj", `${name}.jsonl`);
 }
 
+function kimiWire(w: World): string {
+  return join(w.sb.home, ".kimi-code", "sessions", "wd_work_0123456789ab", "session_00000000-0000-4000-8000-000000000001", "agents", "main", "wire.jsonl");
+}
+
 function codexFile(w: World, name: string): string {
   return join(w.codex, "2026", "11", "03", `rollout-${name}.jsonl`);
 }
@@ -590,7 +594,7 @@ test("sessions (TP-1): the default is one JSON envelope and needs no data folder
   assert.match(run.text, /^[^\n]+\n$/);
   assert.deepEqual(run.env, { schema: SCHEMA_ID, ok: true, data: {
     at: NOW, live_window_ms: 30 * MINUTE_MS, providers: [
-      { id: "claude", state: "absent" }, { id: "codex", state: "absent" }, { id: "cursor", state: "no_local_figure" },
+      { id: "claude", state: "absent" }, { id: "codex", state: "absent" },
       { id: "gemini", state: "no_local_figure" }, { id: "kimi", state: "absent" },
     ], sessions: [],
   } });
@@ -868,6 +872,60 @@ test("doctor reports only the switch, last attempt, outcome and state for Kimi",
   const run = await cli(w, ["doctor"]);
   assert.equal(run.code, 0, run.text);
   assert.deepEqual(run.env.data.limits.kimi, { switch: "on", last_attempt_at: NOW, outcome: "ok", state: "known" });
+});
+
+test("doctor counts the Grok usage files and gives their skip codes, with no path of a session", async (t) => {
+  const w = makeWorld(t);
+  const without = await cli(w, ["collect"]);
+  assert.equal(without.code, 0, without.text);
+  assert.equal("grok" in (await dataOf(w, "doctor")), false);
+
+  const session = (id: string, usage: string): void => {
+    const folder = join(w.sb.home, ".grok", "sessions", "made-up-group", id);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "usage.json"), usage, { mode: 0o644 });
+    writeFileSync(join(folder, "summary.json"), "{}", { mode: 0o644 });
+  };
+  session("made-up-session-one", JSON.stringify({ turns: [] }));
+  session("made-up-session-two", "{");
+  const collected = await cli(w, ["collect"]);
+  assert.equal(collected.code, 0, collected.text);
+
+  const doctor = await dataOf(w, "doctor");
+
+  assert.deepEqual([doctor.roots.grok, doctor.grok, doctor.counters.skipped.grok_bad_file], ["scanned", { files: 2 }, 1]);
+  assert.equal(JSON.stringify(doctor).includes("made-up-"), false);
+});
+
+test("an absolute GROK_HOME moves the Grok home, and a relative or absent one gives the folder .grok", async (t) => {
+  const cases: readonly (readonly [string, (other: string) => string | undefined, readonly [number, number]])[] = [
+    ["absolute", (other) => other, [100, 10]],
+    // It leads to the other home from the folder of the test run, and still does not count.
+    ["relative", (other) => relative(process.cwd(), other), [7, 2]],
+    ["absent", () => undefined, [7, 2]],
+  ];
+  for (const [name, grokHome, expected] of cases) {
+    const w = makeWorld(t);
+    const session = (home: string, input: number, output: number): void => {
+      const folder = join(home, "sessions", "made-up-group", "made-up-session");
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const turn = { turnNumber: 1, endedAt: "2026-11-02T10:00:00Z", inputTokens: input, outputTokens: output };
+      writeFileSync(join(folder, "usage.json"), JSON.stringify({ turns: [turn] }), { mode: 0o644 });
+      writeFileSync(join(folder, "summary.json"), "{}", { mode: 0o644 });
+    };
+    const other = w.sb.path("other-grok");
+    session(join(w.sb.home, ".grok"), 7, 2);
+    session(other, 100, 10);
+    const set = grokHome(other);
+    const io = { env: set === undefined ? w.sb.env : { ...w.sb.env, GROK_HOME: set } };
+    await collectOk(w, { io });
+
+    const doctor = await dataOf(w, "doctor", { io });
+    const { rolling } = await dataOf(w, "status", { io });
+    const row = (rolling.d30.providers as { id: string; in: number; out: number }[]).find(({ id }) => id === "grok");
+
+    assert.deepEqual([doctor.roots.grok, row?.in, row?.out], ["scanned", ...expected], name);
+  }
 });
 
 test("a data folder of an earlier version with Cursor limits on loads and shows no Cursor limit", async (t) => {
@@ -1706,16 +1764,23 @@ function plantWorstPeriods(w: World): void {
   const first = cutoffDateOf(UTC, NOW);
   for (let offset = 0; offset < DAYS_HORIZON_DAYS; offset += 1) {
     const date = shiftDate(first, offset);
+    const recent = offset >= DAYS_HORIZON_DAYS - 30;
+    // Each day has Grok use and a larger logged Grok count, so each Grok row has left_out and a note.
+    rows.add(date, "grok", "grok-4", [1_000_000, 0, 0, 0, 7_000], 1);
+    if (!recent) rows.add(date, "claude", "grok-4", [2_000_000, 0, 0, 900_000_000, 8_000], 1);
     for (let model = 0; model < DAYS_MAX_MODELS; model += 1) {
       const name = `model-number-${model}`.padEnd(64, "x");
       rows.add(date, "claude", name, [1_000_000 + model, 20_000, 3_000, 400_000_000, 5_000 + offset], 1);
       rows.add(date, "codex", name, [2_000_000 + model, 0, 0, 300_000_000, 7_000 + offset], 1);
-      if (offset >= DAYS_HORIZON_DAYS - 30) {
-        const proxy = `vendor/family-${offset}-${model}`.padEnd(64, "x");
+      if (recent) {
+        // A recent day keeps only its proxy names: one of them is the logged Grok model.
+        const proxy = `vendor/${model === 0 ? "grok" : "family"}-${offset}-${model}`.padEnd(64, "x");
         rows.add(date, "proxy", proxy, [3_000_000 + model, 30_000, 3_000, 500_000_000, 100_000_000 + offset], 1);
       }
     }
   }
+  rows.markBackfilled("grok", null);
+  rows.noteUncounted("grok", NOW, NOW);
   const today = localDateOf(UTC, NOW);
   const account = Array.from({ length: ACCOUNT_KEEP_DAYS + 1 }, (_, i): AccountRow => [
     shiftDate(today, i + 1 - ACCOUNT_KEEP_DAYS), ACCOUNT_DAY_TOKENS_MAX,
@@ -1803,8 +1868,8 @@ function checkFixedOutput(run: Run, command: string) {
   const fixedData = { ...run.env.data, periods: null, periods_error: null };
   const fixed = Buffer.byteLength(JSON.stringify({ ...run.env, data: fixedData })) + 1;
   const { provider_estimates, provider_queue, self_check_by_provider, ...legacyData } = fixedData;
-  assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 5 * SYNC_MAX_OPEN_ITEMS);
-  assert.equal(provider_queue.length, 4);
+  assert.equal(Array.isArray(provider_estimates) ? provider_estimates.length : 0, 4 * SYNC_MAX_OPEN_ITEMS);
+  assert.equal(provider_queue.length, 3);
   assert.ok(Array.isArray(self_check_by_provider));
   const { rolling, rolling_error, limits, ...withoutUsage } = legacyData;
   assert.ok(rolling && limits, command);
@@ -1862,6 +1927,9 @@ test("TP-64/132: 500 long project estimates with full guides keep the snapshot a
     assert.equal(codex.tokens.month.total, 3 * ACCOUNT_DAY_TOKENS_MAX);
     assert.equal(periods.days.at(-1)?.subs.codex.account, ACCOUNT_DAY_TOKENS_MAX);
     const { fixed, earlier, usageBytes, routeBytes, priceBytes } = checkFixedOutput(run, command);
+    const grok = (run.env.data.rolling.d30.providers as { id: string }[]).find(({ id }) => id === "grok");
+    const { left_out, note, uncounted } = grok as unknown as { left_out: unknown; note: unknown; uncounted: unknown };
+    assert.deepEqual([left_out, typeof note, uncounted], [{ in: 30 * 1_000_000, out: 30 * 7_000 }, "string", true]);
     const estimatesWithoutGuides = estimates.map(({ guide_pct: _guide, ...row }) => row);
     const guideBytes = Buffer.byteLength(JSON.stringify(estimates)) - Buffer.byteLength(JSON.stringify(estimatesWithoutGuides));
     assert.equal(guideBytes, SYNC_MAX_OPEN_ITEMS * (17 + 3 * 24), "key and punctuation plus three longest costs per row");
@@ -1967,35 +2035,17 @@ test("the default roots come from the home folder", async (t) => {
   const run = await cli(w, ["collect"]);
   assert.equal(run.code, 0, run.text);
   assert.equal(run.env.data.counters.files, 2);
-  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", cursor: "missing", kimi: "missing" });
+  assert.deepEqual(run.env.data.counters.roots, { claude: "scanned", codex: "scanned", kimi: "missing", grok: "missing" });
 });
 
-test("TP-39: Cursor root uses the flag, an absolute cache path, or the home cache", async (t) => {
+test("--cursor-root is a usage error now, as each unknown flag", async (t) => {
   const w = makeWorld(t);
-  const flag = w.sb.path("explicit");
-  const cache = w.sb.path("cache");
-  const roots = [flag, join(cache, "subswitch", "cursor-usage"), join(w.sb.home, ".cache", "subswitch", "cursor-usage")];
-  for (const [index, root] of roots.entries()) {
-    for (let port = 1; port <= index + 1; port += 1) {
-      const file = join(root, String(port), "cursor-usage.jsonl");
-      mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
-      put(file, "{}\n");
-      chmodSync(file, 0o600);
-    }
+  for (const command of ["collect", "doctor"]) {
+    const run = await cli(w, [command, "--data-dir", w.sb.dataDir, "--cursor-root", w.sb.path("cursor")]);
+    assert.equal(run.code, 2, command);
+    assert.match(run.text, /"code":"usage_error"/, command);
   }
-
-  assert.ok(parseArgs(["doctor", `--cursor-root=${flag}`]).ok);
-  assert.equal(parseArgs(["status", "--cursor-root", flag]).ok, false);
-  for (const [args, cacheHome, expected] of [
-    [["--cursor-root", flag], cache, 1],
-    [[], cache, 2],
-    [[], "relative", 3],
-  ] as const) {
-    const env = { ...w.sb.env, XDG_CACHE_HOME: cacheHome };
-    const run = await cli(w, [...collectArgs(w), ...args], { io: { env } });
-    assert.equal(run.code, 0, run.text);
-    assert.equal(run.env.data.counters.files, expected);
-  }
+  assert.equal(existsSync(w.sb.dataDir), false);
 });
 
 test("a scan that stops at its budget shows counting with the progress, and a later pass finishes", async (t) => {
@@ -3677,7 +3727,7 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.counted >= 5, true);
   assert.equal(doctor.counters.skipped.synthetic, 1);
   assert.equal(doctor.counters.tasks_frozen, 1);
-  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", cursor: "missing", kimi: "missing" });
+  assert.deepEqual(doctor.roots, { claude: "scanned", codex: "missing", kimi: "missing", grok: "missing" });
   assert.equal(doctor.quota.claude.unknown.five_hour, "absent");
   assert.equal(doctor.quota.claude.seven_day.pct, 40);
   assert.equal(doctor.quota.codex.source, "rollouts");
@@ -3688,27 +3738,6 @@ test("doctor: counters, roots, quota reason codes and task counts, with no text 
   assert.equal(doctor.counters.codex_quota_appended, 7);
   assert.equal(doctor.counters.codex_quota_skipped, 1);
   assert.equal(doctor.counters.codex_quota_full, 0);
-});
-
-test("TP-39: doctor checks the current Cursor root and its parent, not the last scan", async (t) => {
-  const w = makeWorld(t);
-  await collectOk(w);
-  const root = w.sb.path("cache", "cursor-usage");
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  const args = ["doctor", "--cursor-root", root];
-  const safe = await cli(w, args);
-  assert.equal(safe.code, 0, safe.text);
-  assert.equal(safe.env.data.roots.cursor, "scanned");
-  assert.equal(safe.env.data.counters.roots.cursor, "missing");
-
-  for (const folder of [root, dirname(root)]) {
-    chmodSync(folder, 0o770);
-    const unsafe = await cli(w, args);
-    assert.equal(unsafe.code, 0, unsafe.text);
-    assert.equal(unsafe.env.data.roots.cursor, "unsafe");
-    assert.equal(unsafe.text.includes(root), false);
-    chmodSync(folder, 0o700);
-  }
 });
 
 test("doctor: a quota month file at its cap shows in codex_quota_full, apart from the repeats", async (t) => {
@@ -4174,39 +4203,32 @@ test("an unsafe log root delays session tasks but leaves synced tasks unchanged"
 
 const SESSION_LOG_NOTE = "tokenmeter could not read all Claude and Codex log files. A session task waits up to 24 hours for them. Then it finishes with the tokens that tokenmeter could read.";
 
-for (const source of ["kimi", "cursor"] as const) {
-  test(`a refused ${source} file does not delay a session task`, async (t) => {
-    const w = makeWorld(t);
-    const start = NOW - 2 * HOUR_MS;
-    const root = source === "kimi" ? join(w.sb.home, ".kimi-code", "sessions") : w.sb.path("cursor");
-    const name = source === "kimi"
-      ? "wd_work_0123456789ab/session_00000000-0000-4000-8000-000000000001/agents/main/wire.jsonl"
-      : "12345/cursor-usage.jsonl";
-    put(claudeFile(w, "session"), sessionLine("session", start));
-    put(join(root, name), "{}\n", Date.parse("2025-01-01T00:00:00Z"));
-    chmodSync(join(root, name), 0o644);
+test("a refused Kimi file does not delay a session task", async (t) => {
+  const w = makeWorld(t);
+  const start = NOW - 2 * HOUR_MS;
+  put(claudeFile(w, "session"), sessionLine("session", start));
+  const path = kimiWire(w);
+  put(path, "{}\n", Date.parse("2025-01-01T00:00:00Z"));
+  chmodSync(path, 0o644);
 
-    const args = source === "kimi" ? collectArgs(w) : [...collectArgs(w), "--cursor-root", root];
-    const run = await cli(w, args);
-    assert.equal(run.code, 0, run.text);
-    assert.equal(run.env.data.counters.unreadable, 1);
-    assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
-    assert.equal(run.env.data.counters.made_incomplete, 0);
-    assert.equal(Object.hasOwn(run.env.data, "note"), false);
-  });
-}
+  const run = await cli(w, collectArgs(w));
+  assert.equal(run.code, 0, run.text);
+  assert.equal(run.env.data.counters.unreadable, 1);
+  assert.deepEqual(sessionHistory(w).map(({ totals }) => totals.claude.weighted), [200]);
+  assert.equal(run.env.data.counters.made_incomplete, 0);
+  assert.equal(Object.hasOwn(run.env.data, "note"), false);
+});
 
-test("a Cursor backlog does not delay a session task", async (t) => {
+test("a Kimi backlog does not delay a session task", async (t) => {
   const w = makeWorld(t);
   const start = NOW - 2 * HOUR_MS;
   const line = sessionLine("session", start);
-  const root = w.sb.path("cursor");
-  const path = join(root, "12345", "cursor-usage.jsonl");
+  const path = kimiWire(w);
   put(claudeFile(w, "session"), line, NOW);
   put(path, "{}\n");
   chmodSync(path, 0o600);
 
-  const run = await cli(w, [...collectArgs(w), "--cursor-root", root], {
+  const run = await cli(w, collectArgs(w), {
     io: { budget: { ...DEFAULT_BUDGET, bytes: Buffer.byteLength(line) } },
   });
   assert.equal(run.code, 0, run.text);
@@ -4714,24 +4736,23 @@ async function assertHorizonPrices(w: World, { labels, newerPath, settledPath }:
   assert.equal(saved(newerPath, labels.expired), undefined);
 }
 
-for (const state of ["synced refused log", "session refused log", "session Cursor backlog",
+for (const state of ["synced refused log", "session refused log", "session Kimi backlog",
   "synced listing cut", "local horizon day", "synced backlog"] as const) {
   test(`old task price scan gate: ${state}`, async (t) => {
     const w = makeWorld(t);
     const made = state.startsWith("session");
     const listing = state === "synced listing cut";
     const blocked = state === "synced backlog";
-    const backlog = state === "session Cursor backlog" || blocked;
+    const backlog = state === "session Kimi backlog" || blocked;
     const seed = await seedHorizonHistory(w, { made, edge: state === "local horizon day", prime: backlog || listing });
     const io = { zone: HORIZON_ZONE };
-    const cursor = w.sb.path("cursor", "12345", "cursor-usage.jsonl");
+    const kimi = kimiWire(w);
     const refused = claudeFile(w, "refused");
     const first = codexFile(w, "first");
     const later = join(w.codex, "2026", "11", "02", "rollout-later.jsonl");
     let cut = false;
     const collect = async (repair = false) => {
-      const args = backlog ? [...collectArgs(w), "--cursor-root", w.sb.path("cursor")] : collectArgs(w);
-      const run = await cli(w, args, { io: { ...io,
+      const run = await cli(w, collectArgs(w), { io: { ...io,
         ...(backlog && !repair ? { budget: { ...DEFAULT_BUDGET, bytes: 1 } } : {}),
         ...(listing && !repair ? { deps: { ...DEPS, nowMs: () => cut ? NOW + DEFAULT_BUDGET.ms : NOW } } : {}),
       } });
@@ -4739,8 +4760,8 @@ for (const state of ["synced refused log", "session refused log", "session Curso
       return run.env.data;
     };
     if (backlog) {
-      put(cursor, "{}\n", NOW);
-      chmodSync(cursor, 0o600);
+      put(kimi, "{}\n", NOW);
+      chmodSync(kimi, 0o600);
     } else if (listing) {
       put(first, "");
       put(later, "");
@@ -5255,7 +5276,7 @@ test("TP-14 / TP-18: status and usage keep the v1 schema and read the saved rout
   assert.equal(usage.code, 0, usage.text);
   assert.deepEqual([status.env.schema, usage.env.schema], ["tokenmeter.v1", "tokenmeter.v1"]);
   const routes: StatusData["routes"] = status.env.data.routes;
-  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "cursor", "kimi"]);
+  assert.deepEqual(routes?.map(({ id }) => id), ["proxy", "kimi"]);
   assert.ok((routes[0]?.tokens.week.output ?? 0) > 0);
   assert.deepEqual(usage.env.data.routes, routes);
 });
@@ -6019,167 +6040,12 @@ test("TP-54: statusline stays Claude only with every task provider in status", a
   await collectOk(w);
   const status = await cli(w, ["status"]);
   assert.equal(status.code, 0);
-  assert.equal(status.env.data.provider_estimates.length, 10);
+  assert.equal(status.env.data.provider_estimates.length, 8);
   await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   const { text } = await statuslineWith(w, fullStatusline(40, WEEK_RESET_SECONDS));
   assert.match(text, /^Claude wk 40%/);
   assert.doesNotMatch(text, /codex|cursor|gemini|kimi/i);
   assert.ok(text.trimEnd().length <= 80);
-});
-
-// ---------------------------------------------------------------------------
-// Devin through Subswitch
-// ---------------------------------------------------------------------------
-
-const DEVIN_AT = NOW - 2 * HOUR_MS;
-
-function devinFolder(w: World): string {
-  const cache = w.sb.env.XDG_CACHE_HOME;
-  assert.ok(cache !== undefined);
-  return join(cache, "subswitch", "devin-usage");
-}
-
-function putDevin(w: World, records: readonly Readonly<Record<string, unknown>>[]): void {
-  const file = join(devinFolder(w), "1234", "devin-usage.jsonl");
-  mkdirSync(dirname(assertGuarded(file)), { recursive: true, mode: 0o700 });
-  const ts = new Date(DEVIN_AT).toISOString();
-  put(file, records.map((record, index) => `${JSON.stringify({
-    v: 1, ts, day: ts.slice(0, 10), runId: `run-${index}`, model: "swe-test", inputTokens: 11, outputTokens: 7,
-    source: "acp", countScope: "prompt", outcome: "end_turn", ...record,
-  })}\n`).join(""));
-  chmodSync(file, 0o600);
-}
-
-function devinLimitOf(data: Envelope["data"]) {
-  return data.limits.find(({ id }: LimitJson) => id === "devin");
-}
-
-function devinWindows(data: Envelope["data"]) {
-  return [data.rolling.d1, data.rolling.d7, data.rolling.d30].map(({ providers }: RollingJson["d1"]) => {
-    const entry = providers.find((provider) => provider.id === "devin");
-    return entry === undefined ? null : [entry.in, entry.out, entry.estimated, entry.uncounted];
-  });
-}
-
-test("TP-11, TP-25: status, usage and doctor show the Devin use, its signs and the reported limit", async (t) => {
-  const w = makeWorld(t);
-  putDevin(w, [{}, { source: "estimate" }, { countScope: undefined }, { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60 }]);
-  const { data: collected } = await collectOk(w);
-  assert.equal(collected.counters.roots.devin, "scanned");
-  assert.equal(collected.counters.skipped.devin_no_scope, 1);
-
-  const row = {
-    id: "devin", has_limit: true, state: "unknown", reason: "no_percent", last_good_at: null, windows: [],
-    use_d30: {
-      in: 33, out: 21, estimated: true, prompts: 4, prompts_without_count: 2, prompts_by_model: { "swe-test": 4 }, note: DEVIN_NOTE, uncounted: true,
-    }, scope: "subswitch_only", root: "ok",
-    last_limit: { at: DEVIN_AT, retry_at: DEVIN_AT + 60_000 }, last_uncounted_at: DEVIN_AT,
-  };
-  for (const command of ["status", "usage"]) {
-    const data = await dataOf(w, command);
-    assert.deepEqual(devinLimitOf(data), row, command);
-    assert.deepEqual(devinWindows(data), Array(3).fill([33, 21, true, true]), command);
-    const [day] = data.periods.days;
-    assert.partialDeepStrictEqual(day.subs.devin, { in: 33, out: 21, estimated: true, prompts: 4, prompts_without_count: 2 });
-    assert.deepEqual(day.models["swe-test"].routes, { devin: [22, 14] });
-    assert.deepEqual(day.models["swe-test:estimate"].routes, { devin: [11, 7] });
-  }
-  assert.equal((await dataOf(w, "doctor")).roots.devin, "scanned");
-});
-
-test("Devin prompts with no full token count show as prompts by model in each period, with null tokens and a note", async (t) => {
-  const w = makeWorld(t);
-  putDevin(w, [
-    { countScope: undefined, inputTokens: 19_685, outputTokens: 16 }, { countScope: undefined, model: "glm" }, { countScope: undefined },
-    // This limit stopped the start. It sets the limit, but it is no prompt.
-    { outcome: "quota", limitBasis: "reported", retryAfterSeconds: 60, source: "estimate", inputTokens: 0, outputTokens: 0 },
-  ]);
-  await collectOk(w);
-  const use = {
-    in: null, out: null, estimated: false, prompts: 3, prompts_without_count: 3, prompts_by_model: { "swe-test": 2, glm: 1 }, note: DEVIN_NOTE,
-  };
-  for (const command of ["status", "usage"]) {
-    const { periods, rolling, limits } = await dataOf(w, command);
-    for (const list of [periods.days, periods.weeks, periods.months]) {
-      const row = list.at(-1);
-      assert.deepEqual(row.subs.devin, { raw: null, ...use }, command);
-      assert.deepEqual([row.subs.total.in, row.subs.total.out], [0, 0], command);
-    }
-    for (const { providers } of [rolling.d1, rolling.d7, rolling.d30]) {
-      assert.deepEqual(providers.find(({ id }: { id: string }) => id === "devin"),
-        { id: "devin", raw: null, ...use, cache_hit_rate: null, uncounted: true }, command);
-    }
-    assert.partialDeepStrictEqual(limits.find(({ id }: LimitJson) => id === "devin"), {
-      use_d30: { ...use, uncounted: true }, last_limit: { at: DEVIN_AT, retry_at: DEVIN_AT + 60_000 },
-    });
-  }
-});
-
-test("TP-26: an unsafe Devin folder gives a row with the sign in each window and hides no Claude use, and a missing one gives nothing", async (t) => {
-  const w = makeWorld(t);
-  await collectOk(w);
-  const none = await dataOf(w, "status");
-  assert.equal(devinLimitOf(none), undefined);
-  assert.deepEqual(devinWindows(none), [null, null, null]);
-  assert.equal("devin" in (await dataOf(w, "doctor")).roots, false);
-
-  putDevin(w, [{}]);
-  chmodSync(devinFolder(w), 0o777);
-  put(claudeFile(w, "sess-a"), claudeLine({
-    id: "a", at: new Date(DEVIN_AT).toISOString(), model: "claude-opus-4-8", input: 10, output: 5,
-  }));
-  await collectOk(w);
-  const data = await dataOf(w, "status");
-  for (const { providers } of [data.rolling.d1, data.rolling.d7, data.rolling.d30]) {
-    assert.partialDeepStrictEqual(providers.find(({ id }: { id: string }) => id === "claude"), { in: 10, out: 5 });
-  }
-  assert.partialDeepStrictEqual(devinLimitOf(data), {
-    root: "unsafe", use_d30: { in: 0, out: 0, uncounted: true, estimated: false }, last_limit: null, last_uncounted_at: null,
-  });
-  assert.deepEqual(devinWindows(data), Array(3).fill([0, 0, false, true]));
-  assert.equal((await dataOf(w, "doctor")).roots.devin, "unsafe");
-});
-
-test("a Devin file that collect cannot read sets the sign in each window until it is repaired", async (t) => {
-  const w = makeWorld(t);
-  putDevin(w, [{}]);
-  const file = join(devinFolder(w), "1234", "devin-usage.jsonl");
-  for (const [mode, input, uncounted] of [[0o600, 11, false], [0o640, 11, true], [0o600, 11, false]] as const) {
-    chmodSync(file, mode);
-    await collectOk(w);
-    for (const command of ["status", "usage"]) {
-      const data = await dataOf(w, command);
-      assert.deepEqual(devinWindows(data), Array(3).fill([input, 7, false, uncounted]), command);
-      assert.partialDeepStrictEqual(devinLimitOf(data), { root: "ok", use_d30: { uncounted }, last_uncounted_at: null });
-    }
-  }
-});
-
-test("TP-27: with a damaged days file, the Devin row stays with null use and null times", async (t) => {
-  const w = makeWorld(t);
-  putDevin(w, [{ outcome: "quota", limitBasis: "reported" }]);
-  await collectOk(w);
-  writeFileSync(join(w.sb.dataDir, "days.json"), "{", { mode: 0o600 });
-  const data = await dataOf(w, "status");
-  assert.equal(data.rolling, null);
-  assert.partialDeepStrictEqual(devinLimitOf(data), { root: "ok", use_d30: null, last_limit: null, last_uncounted_at: null });
-});
-
-test("TP-29: a snapshot with Devin use has no Devin ID in its lists and no new counter", async (t) => {
-  const plain = makeWorld(t);
-  const devin = makeWorld(t);
-  putDevin(devin, [{}]);
-  const saved = async (w: World) => {
-    await cli(w, ["tasks", "sync"], { stdin: SYNC_BODY });
-    await collectOk(w);
-    return JSON.parse(readFileSync(join(w.sb.dataDir, STATUS_FILE), "utf8"));
-  };
-  const [before, after] = [await saved(plain), await saved(devin)];
-  assert.deepEqual(Object.keys(after.report), Object.keys(before.report));
-  assert.deepEqual(Object.keys(after.data), Object.keys(before.data));
-  for (const list of ["routes", "routes_extra", "provider_estimates", "provider_queue", "subscriptions"]) {
-    assert.equal(JSON.stringify(after.data[list] ?? []).includes("devin"), false, list);
-  }
 });
 
 // ---------------------------------------------------------------------------

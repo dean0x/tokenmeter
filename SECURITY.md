@@ -14,17 +14,17 @@ By default, tokenmeter needs no credentials and makes no direct network requests
 |---|---|
 | Claude | `.jsonl` transcripts and the `calls.jsonl.record` file of each session under `~/.claude/projects`, or under `--claude-root`. `record` and `statusline` read the rate limits, the session ID and the API time from stdin. `record` also copies stdin to stdout. [`cost`](#the-cost-of-one-session) can read other folders. |
 | Codex | `rollout-*.jsonl` files under `~/.codex/sessions`, or under `--codex-root` for `collect` or `sessions`. `refresh` uses only the tails of recent logs at the default root. [`cost`](#the-cost-of-one-session) can read other folders. |
-| Cursor use through subswitch | Each port folder can have `cursor-usage.jsonl` and `cursor-usage.1.jsonl` through `cursor-usage.7.jsonl`. The root is `--cursor-root`, then `$XDG_CACHE_HOME/subswitch/cursor-usage` if the cache path is absolute, then `~/.cache/subswitch/cursor-usage`. |
-| Devin use through Subswitch | Each port folder can have `devin-usage.jsonl` and `devin-usage.1.jsonl` through `devin-usage.7.jsonl`. The root is `$XDG_CACHE_HOME/subswitch/devin-usage` if the cache path is absolute, then `~/.cache/subswitch/devin-usage`. The reader keeps times, token counts, model names and digests of run IDs. If a record has no usable run ID, the digest is of the port and the full line. It reads no file of Devin itself. |
 | Direct Kimi use | `~/.kimi-code/sessions/wd_<dirname>_<12 hex>/session_<uuid>/agents/main/wire.jsonl`. The reader skips lines without the literal `"usage.record"` before it parses JSON. It keeps timestamps, token counts and fixed model IDs, not session text. |
 | Kimi limits | If `kimi_limits` is on, `refresh` reads the contents of at most one slot file. It can check metadata for both `~/.kimi-code/credentials/kimi-code.json` and `~/.kimi-code/credentials/kimi-code-env-0e4f99c69cc27850.json`. |
 | Gemini | No local Gemini or `agy` files. `refresh` reads the reply from `agy usage --json` and keeps numbers and fixed IDs, not reply text. |
-| Grok | tokenmeter opens no file in `~/.grok`. It checks the path, owner, mode, size and time of the program file, which can be in that folder. `refresh` reads the reply from `grok usage --json` and keeps numbers and fixed IDs, not reply text. |
+| Grok Build use | `usage.json` and `summary.json` of each session, in `sessions/<group>/<id>/` and `agent-host/sessions/<id>/` of the Grok home. The home is `GROK_HOME` if it is absolute, else `~/.grok`. See [Grok Build files](#grok-build-files). |
+| Grok limits | It checks the path, owner, mode, size and time of the program file, which can be in `~/.grok`. `refresh` reads the reply from `grok usage --json` and keeps numbers and fixed IDs, not reply text. |
 | Tasks | `tasks sync` and `estimate` read JSON from stdin. |
 
 The data folder also supplies these tokenmeter files:
 
-- Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `cursor-`, `kimi-` and `devin-` dedupe files. For Devin, `days.json` also holds the number of prompts by day and model, and the times of the last limit, its retry, the last use that is possibly not in full in the counts and the last record without sure cache reads.
+- Store: `store.json`, `ledger.json`, `buckets-YYYY-MM.json`, `days.json`, `dedupe-YYYY-MM-DD.json` and the equivalent `codex-`, `kimi-` and `grok-` dedupe files.
+- From an earlier version: `cursor-` and `devin-` dedupe files, and in `days.json` the Devin prompt counts by day and model, and the times of Devin notes.
 - Reports and tasks: `status.json`, `windows.json`, `made-tasks.json`, `tasks.jsonl`, `tasks-archive.jsonl`, `estimates-YYYY-MM.jsonl` and `provider-estimates-YYYY-MM.jsonl`.
 - Claude and Codex quotas: `quota-latest.json` and `quota-YYYY-MM.jsonl`.
 - Claude sessions of the status line: `quota-sessions.json`, with a part of the SHA-256 digest of the session ID, the API time, the two used percents, and the times of the last change and the last status line. It holds at most 500 sessions, and not the session ID.
@@ -48,6 +48,26 @@ These copies hold saved task labels, tags and times and stay until you remove th
 To remove saved repo names from the data folder, follow [the steps in the docs](docs/data.md#the-saved-repo-folder-name).
 
 Model prices come only from the package. No command fetches prices or sends model names to look them up.
+
+### Grok Build files
+
+`collect` lists the folder names under `sessions` and `agent-host/sessions` of the Grok home.
+It opens two files of a session and no other file there:
+
+- `usage.json`, for the token counts of each turn.
+- `summary.json`, of which it uses only the kind of the session, to find a subagent.
+
+It keeps times, token counts, model names and hashed keys.
+A model name that could hold an address or a path counts as `other`.
+It stores and prints no title, path, ID or text of a Grok session.
+It never opens the chat files or the sign-in file of Grok. It creates, changes and deletes nothing in the Grok home.
+
+The home, its parent and each folder that `collect` enters must be real folders that the current user owns.
+Those folders must not permit group or world writes.
+Each of the two files must be a regular file that the current user owns, with only one hard link.
+The two files must not permit group or world write or execute.
+`usage.json` must not be empty or exceed 4 MiB. `summary.json` must not exceed 1 MiB.
+`doctor` checks the home folder and opens no file in it.
 
 ### Recent session reads
 

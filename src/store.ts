@@ -6,8 +6,8 @@
 //   flush-journal.json         { version, renames }, only while a flush is cut short
 //   dedupe-YYYY-MM-DD.json     { version, entries } Claude-format rows, by UTC message day
 //   codex-dedupe-YYYY-MM-DD.json  Codex, by the day of the first-seen event
-//   cursor-dedupe-YYYY-MM-DD.json  Cursor, by the UTC day of the run
-//   devin-dedupe-YYYY-MM-DD.json  Devin, by the UTC day of the prompt
+//   cursor-dedupe-YYYY-MM-DD.json  Cursor use of an earlier build, only pruned by age
+//   devin-dedupe-YYYY-MM-DD.json  Devin prompts of an earlier build, by their UTC day
 //   buckets-YYYY-MM.json       { version, rows: { "slot|provider|model|folder": 5 buckets } }
 //   days.json                  { version, backfilled, cutThrough, days }, the totals of each local day (days.ts)
 //
@@ -41,7 +41,6 @@ import {
 import {
   DAYS_HORIZON_DAYS,
   DAYS_MAX_MODELS,
-  DEVIN_ROUTE_ID_PREFIX,
   ESTIMATE_SUFFIX,
   FOLDER_KEY_MAX,
   HORIZON_DAYS,
@@ -55,8 +54,8 @@ import {
   ROUTE_TOKEN,
   SLOT_MS,
   STORE_VERSION,
-  type ScanFlags,
   TOKEN_BUCKETS,
+  type TokenRecord,
   err,
   isProxyKey,
   isTranscriptId as isSubscriptionRoute,
@@ -64,12 +63,12 @@ import {
   routeOfClaudeKey,
 } from "./core.ts";
 import {
-  DAYS_FILE, type DayMark, DayRows, type DayTotals, NO_ROUTE_TIMES, type READ_ROUTES, type RouteTimes,
-  cutoffDateOf, isDateName, localDateOf, mergeTimes, readRoutesFor,
+  DAYS_FILE, type DayMark, DayRows, type DayTotals, READ_ROUTES,
+  cutoffDateOf, isDateName, localDateOf,
 } from "./days.ts";
 import { type FsDeps, defaultDeps, listDir, removeFile, removeOldTemps, safeRead } from "./fsafe.ts";
 import type { Zone } from "./periods.ts";
-import { type CodexRecord, type CursorEntry, UNKNOWN_FOLDER } from "./sources.ts";
+import { type CodexRecord, type GrokTurn, UNKNOWN_FOLDER } from "./sources.ts";
 
 // ---------------------------------------------------------------------------
 // Names, caps and time
@@ -84,24 +83,26 @@ export const DAY_MS = 86_400_000;
 export const SLOTS_PER_DAY = DAY_MS / SLOT_MS;
 export const STORE_FILE = "store.json";
 export const LEDGER_FILE = "ledger.json";
-export const CURSOR_DAY_MAX_KEYS = 100_000;
 const KIMI_DAY_MAX_KEYS = 100_000;
 const DEVIN_DAY_MAX_KEYS = 100_000;
-const SUBSWITCH_ROUTES = ["cursor", "devin"] as const;
-const LOCAL_ROUTES = [...SUBSWITCH_ROUTES, "kimi"] as const;
-export type SubswitchRoute = (typeof SUBSWITCH_ROUTES)[number];
+const LOCAL_ROUTES = ["kimi"] as const;
 export type LocalRoute = (typeof LOCAL_ROUTES)[number];
-const LOCAL_DAY_MAX_KEYS: Readonly<Record<LocalRoute, number>> = {
-  cursor: CURSOR_DAY_MAX_KEYS, kimi: KIMI_DAY_MAX_KEYS, devin: DEVIN_DAY_MAX_KEYS,
-};
+// The routes whose dedupe days hold a bounded number of keys. The Devin days are
+// read only to get the prompts of a lost days file back.
+type CappedRoute = LocalRoute | "devin";
+const DAY_MAX_KEYS: Readonly<Record<CappedRoute, number>> = { kimi: KIMI_DAY_MAX_KEYS, devin: DEVIN_DAY_MAX_KEYS };
 
-export function isSubswitchRoute(route: string): route is SubswitchRoute {
-  return SUBSWITCH_ROUTES.some((source) => source === route);
+function isCappedRoute(route: string): route is CappedRoute {
+  return Object.hasOwn(DAY_MAX_KEYS, route);
 }
 
 function isLocalRoute(route: string): route is LocalRoute {
-  return Object.hasOwn(LOCAL_DAY_MAX_KEYS, route);
+  return LOCAL_ROUTES.some((local) => local === route);
 }
+// A Grok turn can grow in place, so its route keeps names beside its entries.
+const GROK = "grok";
+// The entries and aliases of one Grok dedupe day, together. The file stays far under its cap.
+const GROK_DAY_MAX_NAMES = 200_000;
 
 // A file over its cap is refused, not cut.
 export const FILE_CAPS = {
@@ -109,8 +110,6 @@ export const FILE_CAPS = {
   ledger: 32 * MIB,
   // A full 31-day month for one route and one 200-character folder key is
   // 36,063,190 bytes at the model cap (about 367 bytes per row in TP-25).
-  // Cursor has one fixed folder. Its rows alone take less than 15 MiB even
-  // with each column at its day-wide maximum (TP-45).
   buckets: 40 * MIB,
   dedupe: 64 * MIB,
   windows: 4 * MIB,
@@ -140,8 +139,8 @@ const MONTH_NAME = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const LEDGER_KEY = /^[0-9a-f]{64}$/;
 const CODEX_KEY = /^[0-9a-f]{32}$/;
 const CLAUDE_KEY = /^[A-Za-z0-9_.:-]{1,128}\|[A-Za-z0-9_.:-]{1,128}$/;
-const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | LocalRoute, RegExp>> = {
-  claude: CLAUDE_KEY, codex: CODEX_KEY, cursor: LEDGER_KEY, kimi: LEDGER_KEY, devin: LEDGER_KEY,
+const DEDUPE_KEY_PATTERNS: Readonly<Record<Provider | CappedRoute | typeof GROK, RegExp>> = {
+  claude: CLAUDE_KEY, codex: CODEX_KEY, kimi: LEDGER_KEY, devin: LEDGER_KEY, grok: LEDGER_KEY,
 };
 const ROUTE_NAME = new RegExp(`^${ROUTE_TOKEN}$`);
 const MODEL_NAME = new RegExp(`^${MODEL_TOKEN}$`);
@@ -278,7 +277,7 @@ interface LedgerPosition {
 }
 
 type LocalLedgerEntry = LedgerPosition & {
-  readonly provider: LocalRoute;
+  readonly provider: LocalRoute | typeof GROK;
   readonly codex: null;
   readonly rev?: never;
   readonly replayEnd?: never;
@@ -385,7 +384,7 @@ function parseEntry(value: unknown, day: number): DedupeEntry | null {
 
 function parseDedupeDay(
   name: string,
-  provider: Provider | LocalRoute,
+  provider: Provider | CappedRoute | typeof GROK,
   day: number,
   parsed: unknown,
   made?: Set<string>,
@@ -396,7 +395,7 @@ function parseDedupeDay(
   if (entries === null) return failure("store_corrupt", name);
   const keyPattern = DEDUPE_KEY_PATTERNS[provider];
   const keys = Object.keys(entries);
-  if (isLocalRoute(provider) && keys.length > LOCAL_DAY_MAX_KEYS[provider]) return failure("store_corrupt", name);
+  if (isCappedRoute(provider) && keys.length > DAY_MAX_KEYS[provider]) return failure("store_corrupt", name);
   const marks = provider === "claude" ? body.value["made"] : undefined;
   const bytes = Math.ceil(keys.length / 8);
   if (marks !== undefined && (typeof marks !== "string" || marks.length !== bytes * 2 || !/^[0-9a-f]*$/.test(marks))) {
@@ -415,7 +414,7 @@ function parseDedupeDay(
 
 function loadDedupeDay(
   dataDir: string,
-  provider: Provider | LocalRoute,
+  provider: Provider | CappedRoute,
   day: number,
   deps: FsDeps,
   made?: Set<string>,
@@ -424,6 +423,359 @@ function loadDedupeDay(
   const read = readJson(dataDir, name, FILE_CAPS.dedupe, deps);
   if (!read.ok) return read;
   return read.value === undefined ? ok(new Map()) : parseDedupeDay(name, provider, day, read.value, made);
+}
+
+// The Grok turns of one UTC day. An entry sits under the first key of its turn
+// and model. An alias is a later name of it, and gives that key at once.
+interface GrokDay {
+  readonly entries: Map<string, DedupeEntry>;
+  readonly aliases: Map<string, string>;
+}
+
+function emptyGrokDay(): GrokDay {
+  return { entries: new Map(), aliases: new Map() };
+}
+
+function parseGrokDay(name: string, day: number, parsed: unknown): Result<GrokDay, StoreError> {
+  const entries = parseDedupeDay(name, GROK, day, parsed);
+  if (!entries.ok) return entries;
+  const given = asObject(asObject(parsed)?.["aliases"]);
+  if (given === null) return failure("store_corrupt", name);
+  const aliases = new Map<string, string>();
+  for (const [alias, key] of Object.entries(given)) {
+    if (!LEDGER_KEY.test(alias) || typeof key !== "string" || !entries.value.has(key)) return failure("store_corrupt", name);
+    aliases.set(alias, key);
+  }
+  if (entries.value.size + aliases.size > GROK_DAY_MAX_NAMES) return failure("store_corrupt", name);
+  return ok({ entries: entries.value, aliases });
+}
+
+interface GrokHome {
+  readonly day: number;
+  readonly key: string;
+}
+
+function sameHome(a: GrokHome, b: GrokHome): boolean {
+  return a.day === b.day && a.key === b.key;
+}
+
+// Grok days, with the day and entry of each of their names.
+class GrokIndex {
+  readonly days = new Map<number, GrokDay>();
+  readonly dirty = new Set<number>();
+  // The model names of the rows.
+  readonly models = new Set<string>();
+  readonly #homes = new Map<string, GrokHome>();
+  #entries = 0;
+
+  get entries(): number {
+    return this.#entries;
+  }
+
+  load(day: number, held: GrokDay): void {
+    this.days.set(day, held);
+    for (const [key, entry] of held.entries) {
+      this.#homes.set(key, { day, key });
+      this.models.add(entry[MODEL_INDEX]);
+    }
+    for (const [alias, key] of held.aliases) this.#homes.set(alias, { day, key });
+    this.#entries += held.entries.size;
+  }
+
+  find(name: string): GrokHome | undefined {
+    return this.#homes.get(name);
+  }
+
+  at(day: number): GrokDay {
+    const held = this.days.get(day);
+    if (held !== undefined) return held;
+    const made = emptyGrokDay();
+    this.days.set(day, made);
+    return made;
+  }
+
+  entryAt({ day, key }: GrokHome): DedupeEntry | undefined {
+    return this.days.get(day)?.entries.get(key);
+  }
+
+  heldBy(name: string): DedupeEntry | undefined {
+    const home = this.#homes.get(name);
+    return home === undefined ? undefined : this.entryAt(home);
+  }
+
+  // The first time of the row, the only time that it has.
+  slotAt(home: GrokHome): number {
+    return this.entryAt(home)?.[SLOT_INDEX] ?? 0;
+  }
+
+  put(home: GrokHome, entry: DedupeEntry): void {
+    const held = this.at(home.day);
+    if (!held.entries.has(home.key)) this.#entries += 1;
+    held.entries.set(home.key, entry);
+    this.models.add(entry[MODEL_INDEX]);
+    this.#homes.set(home.key, home);
+    this.dirty.add(home.day);
+  }
+
+  // A name that leads to an entry already stays as it is.
+  name(name: string, home: GrokHome): void {
+    if (this.#homes.has(name)) return;
+    this.at(home.day).aliases.set(name, home.key);
+    this.#homes.set(name, home);
+    this.dirty.add(home.day);
+  }
+
+  // Leads an alias to `home`, unless the row that it leads to now is later. A
+  // flush writes the old day and the new day in one commit.
+  lead(alias: string, home: GrokHome): void {
+    const old = this.#homes.get(alias);
+    if (old !== undefined) {
+      if (sameHome(old, home) || this.slotAt(home) < this.slotAt(old)) return;
+      this.drop(alias);
+    }
+    this.name(alias, home);
+  }
+
+  drop(alias: string): void {
+    const old = this.#homes.get(alias);
+    if (old === undefined) return;
+    this.at(old.day).aliases.delete(alias);
+    this.#homes.delete(alias);
+    this.dirty.add(old.day);
+  }
+
+  // True when the day of `home` can take `count` more names.
+  hasRoom(day: number, count: number): boolean {
+    const held = this.days.get(day);
+    return (held?.entries.size ?? 0) + (held?.aliases.size ?? 0) + count <= GROK_DAY_MAX_NAMES;
+  }
+}
+
+function grokName(...parts: readonly string[]): string {
+  return rowDigest(Buffer.from(JSON.stringify(parts)));
+}
+
+// Each counted turn has this name for its end and its form.
+function grokFormEnd(split: boolean, at: number): string {
+  return grokName("form-end", split ? "split" : "whole", String(at));
+}
+
+// The key of one model of a turn, by its end.
+function grokEndKey(at: number, model: string): string {
+  return grokName("end", String(at), model);
+}
+
+function grokEntry(at: number, model: string, tokens: TokenRecord): DedupeEntry {
+  return [slotOf(at), model, UNKNOWN_FOLDER, tokens.input, tokens.cacheWrite5m, tokens.cacheWrite1h, tokens.cacheRead, tokens.output];
+}
+
+function totalOf(entry: DedupeEntry): number {
+  return columnsOf(entry).reduce((sum, count) => sum + count, 0);
+}
+
+// Where a counted Grok row goes.
+interface GrokSink {
+  // Loads the day, before a new entry goes into it.
+  readonly open: (day: number) => Result<null, StoreError>;
+  // The entry as it is counted, or null when the row is not taken.
+  readonly add: (entry: DedupeEntry) => Result<DedupeEntry | null, StoreError>;
+  readonly swap: (held: DedupeEntry, next: DedupeEntry) => Result<null, StoreError>;
+}
+
+// "other_form" is a later state of a turn that was counted in the other form: it
+// is not counted. "name_reused" comes once for a turn that is not known to have
+// grown from the rows of its turn name.
+export type GrokOutcome = Applied | "day_full" | "other_form" | "name_reused";
+
+// One model of the new state, and what the index holds for it.
+interface GrokRow {
+  readonly key: string;
+  readonly turnName: string;
+  // The row with the same end and model, and the row of the turn name.
+  readonly exact: GrokHome | undefined;
+  readonly named: GrokHome | undefined;
+  readonly held: DedupeEntry | undefined;
+  readonly incoming: DedupeEntry;
+}
+
+// A model that the turn name of a split turn still holds, and the new state does not have.
+interface GoneModel {
+  readonly turnName: string;
+  readonly held: DedupeEntry;
+}
+
+// "growth" counts against the rows of the turn name, "other" counts under the
+// end of the turn, and "unsure" counts nothing.
+type GrokVerdict = "growth" | "unsure" | "other";
+
+function grokModelTurnName(session: string, ref: string, model: string): string {
+  return grokName("turn", session, ref, model);
+}
+
+function hasSmallerColumn(entry: DedupeEntry, than: DedupeEntry): boolean {
+  const limits = columnsOf(than);
+  return columnsOf(entry).some((count, column) => count < (limits[column] ?? 0));
+}
+
+// A model with no named row is new, and a turn can grow by a model.
+function canHaveGrown({ held, incoming }: GrokRow): boolean {
+  return held === undefined || (incoming[SLOT_INDEX] >= held[SLOT_INDEX] && !hasSmallerColumn(incoming, held));
+}
+
+function canBeOlder({ held, incoming }: GrokRow): boolean {
+  return held !== undefined && incoming[SLOT_INDEX] <= held[SLOT_INDEX] && !hasSmallerColumn(held, incoming);
+}
+
+// The whole turn: a state after the last held row, with a token column that is
+// smaller in the sum of all models.
+function isLaterAndSmaller(held: readonly DedupeEntry[], incoming: readonly DedupeEntry[]): boolean {
+  const last = (entries: readonly DedupeEntry[]): number => Math.max(...entries.map((entry) => entry[SLOT_INDEX]));
+  const sum = (entries: readonly DedupeEntry[], column: number): number =>
+    entries.reduce((total, entry) => total + tokenAt(entry, column), 0);
+  return last(incoming) > last(held) && TOKEN_BUCKETS.some((_, column) => sum(incoming, column) < sum(held, column));
+}
+
+// One answer for all models of a turn. A row with the same end and model needs none.
+function judgeByName(rows: readonly GrokRow[], gone: readonly GoneModel[]): GrokVerdict {
+  const open = rows.filter(({ exact }) => exact === undefined);
+  if (open.length === 0) return "growth";
+  if (gone.length > 0) {
+    const held = [...rows, ...gone].flatMap((row) => row.held === undefined ? [] : [row.held]);
+    return isLaterAndSmaller(held, rows.map(({ incoming }) => incoming)) ? "other" : "unsure";
+  }
+  if (open.every(canHaveGrown)) return "growth";
+  return open.every(canBeOlder) ? "unsure" : "other";
+}
+
+function lookUpRows(index: GrokIndex, session: string, turn: GrokTurn, wholeName: string): GrokRow[] {
+  return turn.uses.map(({ model, tokens }) => {
+    const key = grokEndKey(turn.at, model);
+    // A turn with no split has one row, so its turn name holds no model.
+    const turnName = turn.split ? grokModelTurnName(session, turn.ref, model) : wholeName;
+    return {
+      key, turnName, exact: index.find(key), named: index.find(turnName), held: index.heldBy(turnName),
+      incoming: grokEntry(turn.at, model, tokens),
+    };
+  });
+}
+
+// Not looked up when each row has its end, and its turn name leads there: the
+// count is then exact.
+function goneModels(index: GrokIndex, session: string, turn: GrokTurn, rows: readonly GrokRow[]): GoneModel[] {
+  if (!turn.split || rows.every(({ exact, named }) => exact !== undefined && named !== undefined && sameHome(exact, named))) {
+    return [];
+  }
+  const present = new Set(turn.uses.map(({ model }) => model));
+  return [...index.models].flatMap((model) => {
+    if (present.has(model)) return [];
+    const turnName = grokModelTurnName(session, turn.ref, model);
+    const held = index.heldBy(turnName);
+    return held === undefined ? [] : [{ turnName, held }];
+  });
+}
+
+// Adds `incoming` as a new row at `fresh`, or replaces a smaller count of the row
+// at `found`. No home means that the row was not taken.
+function countRow(
+  index: GrokIndex, found: GrokHome | undefined, fresh: GrokHome, incoming: DedupeEntry, sink: GrokSink,
+): Result<{ readonly outcome: GrokOutcome; readonly home?: GrokHome }, StoreError> {
+  const held = found === undefined ? undefined : index.entryAt(found);
+  if (found === undefined || held === undefined) {
+    const added = sink.add(incoming);
+    if (!added.ok) return added;
+    if (added.value === null) return ok({ outcome: "bad_key" });
+    index.put(fresh, added.value);
+    return ok({ outcome: "added", home: fresh });
+  }
+  if (totalOf(incoming) <= totalOf(held)) return ok({ outcome: "repeat", home: found });
+  const next: DedupeEntry = [held[0], held[1], held[2], incoming[3], incoming[4], incoming[5], incoming[6], incoming[7]];
+  const swapped = sink.swap(held, next);
+  if (!swapped.ok) return swapped;
+  index.put(found, next);
+  return ok({ outcome: "replaced", home: found });
+}
+
+// Counts the rows as the verdict says, and leads their names to them. `homes` are
+// the rows that the turn now has.
+function writeRows(
+  index: GrokIndex, rows: readonly GrokRow[], verdict: GrokVerdict, formNames: readonly string[], sink: GrokSink,
+): Result<{ readonly outcomes: GrokOutcome[]; readonly homes: GrokHome[] }, StoreError> {
+  const outcomes: GrokOutcome[] = [];
+  const homes: GrokHome[] = [];
+  for (const { key, turnName, exact, named, incoming } of rows) {
+    if (exact === undefined && verdict === "unsure") {
+      outcomes.push("repeat");
+      continue;
+    }
+    const found = exact ?? (verdict === "growth" ? named : undefined);
+    const day = found?.day ?? dayOfSlot(incoming[SLOT_INDEX]);
+    const opened = sink.open(day);
+    if (!opened.ok) return opened;
+    // A name that leads to another day can move to this one.
+    const names = [...new Set([key, turnName, ...formNames])].filter((name) => index.find(name)?.day !== day);
+    if (!index.hasRoom(day, names.length)) {
+      outcomes.push("day_full");
+      continue;
+    }
+    const counted = countRow(index, found, { day, key }, incoming, sink);
+    if (!counted.ok) return counted;
+    const { outcome, home } = counted.value;
+    outcomes.push(outcome);
+    if (home === undefined) continue;
+    for (const name of names) index.name(name, home);
+    index.lead(turnName, home);
+    homes.push(home);
+  }
+  return ok({ outcomes, homes });
+}
+
+// One turn of the session folder `session`: one row for each of its models, or
+// one row for a turn with no split by model. The full rule:
+// - A counted row with the same end and model is the turn.
+// - Else the turn name leads to the row with the latest end. A turn with no split
+//   has one turn name for any model, and its row keeps its first model name.
+// - A state that can have grown from the named rows keeps them. An older copy
+//   counts nothing. Each other state is another turn: it gets its own rows and
+//   the names.
+// - In a split turn, growth never removes a model. With a model gone, a later
+//   state with a smaller column in the sum of the turn is another turn. Each
+//   other state counts nothing, because its form is not known.
+// - When the names move to a later turn, a gone model no longer leads to the old one.
+// The larger count of a turn replaces the smaller one, at the time of the first.
+// A turn that one copy splits by model and another does not counts in the form
+// that was read first, and the other copy then leads there with its later states
+// too.
+function mergeGrokTurn(
+  index: GrokIndex, session: string, turn: GrokTurn, sink: GrokSink,
+): Result<GrokOutcome[], StoreError> {
+  const formNames = (split: boolean): [string, string] =>
+    [grokFormEnd(split, turn.at), grokName("form-turn", split ? "split" : "whole", session, turn.ref)];
+  const otherNames = formNames(!turn.split);
+  const [byEnd, byTurn] = otherNames.map((name) => index.find(name));
+  const counted = byEnd ?? byTurn;
+  if (counted !== undefined) {
+    if (index.hasRoom(counted.day, otherNames.length)) for (const name of otherNames) index.name(name, counted);
+    return ok(turn.uses.map(() => byEnd === undefined ? "other_form" : "repeat"));
+  }
+  const ownNames = formNames(turn.split);
+  const [, formTurn] = ownNames;
+  // All rows are looked up before one of them moves a name.
+  const rows = lookUpRows(index, session, turn, formTurn);
+  const gone = goneModels(index, session, turn, rows);
+  const verdict = judgeByName(rows, gone);
+  const written = writeRows(index, rows, verdict, ownNames, sink);
+  if (!written.ok) return written;
+  const { outcomes, homes } = written.value;
+  // The other form is found by this name, so it leads to the latest row too.
+  const [latest] = homes.sort((a, b) => index.slotAt(b) - index.slotAt(a));
+  if (latest !== undefined) {
+    index.lead(formTurn, latest);
+    if (verdict !== "unsure") {
+      for (const { turnName, held } of gone) if (held[SLOT_INDEX] < index.slotAt(latest)) index.drop(turnName);
+    }
+  }
+  if (verdict !== "growth") outcomes.push("name_reused");
+  return ok(outcomes);
 }
 
 function parseBuckets(name: string, parsed: unknown): Result<Map<string, number[]>, StoreError> {
@@ -565,7 +917,7 @@ function parseLedgerEntry(value: unknown): StoredLedgerEntry | null {
   if (mtimeMs !== null && !isIdNumber(mtimeMs)) return null;
   if (!isCount(rev)) return null;
   const position = { dev, ino, size, offset, mtimeMs };
-  if (isLocalRoute(provider)) return codex === null ? { provider, ...position, codex: null } : null;
+  if (isLocalRoute(provider) || provider === GROK) return codex === null ? { provider, ...position, codex: null } : null;
   if (!isSubscriptionRoute(provider)) {
     return codex === null || parseSnapshot(codex) !== null ? { unread: body } : null;
   }
@@ -610,14 +962,15 @@ export function loadBucketMonth(
 }
 
 interface DayFile {
-  readonly provider: Provider;
+  readonly provider: Provider | typeof GROK;
   readonly day: number;
 }
 
 // The dedupe day files in the data folder, from the horizon on. Older ones are
-// returned separately, for pruning.
+// returned separately, for pruning, and so are the Grok days that are still kept.
 interface DayFiles {
   readonly inHorizon: readonly DayFile[];
+  readonly grokPast: readonly number[];
   readonly expired: readonly string[];
   readonly holdsDevin: boolean;
 }
@@ -630,6 +983,7 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
   if (listing.value.capped) return failure("store_corrupt", ".");
   const inHorizon: DayFile[] = [];
   const expired: string[] = [];
+  const grokPast: number[] = [];
   let holdsDevin = false;
   for (const name of [...listing.value.names].sort()) {
     const match = DEDUPE_NAME.exec(name);
@@ -640,10 +994,22 @@ function listDayFiles(dataDir: string, nowMs: number): Result<DayFiles, StoreErr
       expired.push(name);
     } else if (day >= horizonDay) {
       const provider = match[1] ?? "claude";
-      if (isSubscriptionRoute(provider)) inHorizon.push({ provider, day });
+      if (isSubscriptionRoute(provider) || provider === GROK) inHorizon.push({ provider, day });
+    } else if (match[1] === GROK) {
+      grokPast.push(day);
     }
   }
-  return ok({ inHorizon, expired, holdsDevin });
+  return ok({ inHorizon, grokPast, expired, holdsDevin });
+}
+
+// Doctor only: the count of the Grok usage files that the ledger holds.
+export function grokFileCount(dataDir: string, deps: FsDeps = defaultDeps()): Result<number, StoreError> {
+  const saved = readJson(dataDir, LEDGER_FILE, FILE_CAPS.ledger, deps);
+  if (!saved.ok) return saved;
+  if (saved.value === undefined) return ok(0);
+  const ledger = parseLedger(saved.value);
+  if (!ledger.ok) return ledger;
+  return ok([...ledger.value.values()].filter((entry) => !("unread" in entry) && entry.provider === GROK).length);
 }
 
 // Doctor only: how many native Claude keys sit in more than one day file. A
@@ -700,28 +1066,11 @@ export interface BackfillStats {
   readonly cut: boolean;
 }
 
-function subswitchIdentity(provider: SubswitchRoute, dev: number, ino: number): string {
-  return `${provider}:${dev}:${ino}`;
-}
-
-function runKey(port: number, raw: Uint8Array, runId: string | null): string {
-  const hash = createHash("sha256");
-  if (runId === null) return hash.update(`${port}|`).update(raw).digest("hex");
-  return hash.update(runId).digest("hex");
-}
-
 function rowDigest(raw: Uint8Array): string {
   return createHash("sha256").update(raw).digest("hex");
 }
 
-// One record of a Subswitch route that counts.
-export type SubswitchUse = Pick<CursorEntry, "at" | "model" | "runId" | "tokens">;
-type LocalOutcome = "added" | "skipped" | "day_full" | "no_room" | "stored_reply" | "late";
-
-function subswitchEntry(entry: SubswitchUse): DedupeEntry {
-  const { input, cacheWrite5m, cacheWrite1h, cacheRead, output } = entry.tokens;
-  return [slotOf(entry.at), entry.model, UNKNOWN_FOLDER, input, cacheWrite5m, cacheWrite1h, cacheRead, output];
-}
+type LocalOutcome = "added" | "skipped" | "day_full" | "no_room";
 
 function sameLedgerEntry(a: LedgerEntry, b: LedgerEntry): boolean {
   if (a.provider !== b.provider || a.dev !== b.dev || a.ino !== b.ino) return false;
@@ -741,24 +1090,14 @@ function hasTokens(entry: DedupeEntry): boolean {
   return columnsOf(entry).some((count) => count > 0);
 }
 
-function withoutTokens([slot, model, folder]: DedupeEntry): DedupeEntry {
-  return [slot, model, folder, 0, 0, 0, 0, 0];
-}
-
 interface BucketMonth {
   readonly name: string;
   readonly rows: Map<string, number[]>;
   readonly models: Map<string, Set<string>>;
 }
 
-const OTHER_ESTIMATE = `other${ESTIMATE_SUFFIX}`;
-
-function isOtherModel(model: string): boolean {
-  return model === "other" || model === OTHER_ESTIMATE;
-}
-
 function admitModel(month: BucketMonth, route: string, model: string): void {
-  if (isOtherModel(model)) return;
+  if (model === "other") return;
   const models = month.models.get(route);
   if (models === undefined) month.models.set(route, new Set([model]));
   else models.add(model);
@@ -776,7 +1115,7 @@ interface ClaudeLookup {
 
 // What open needs besides the folder: the zone of the local days, the time of the
 // pass, and the most message keys that the backfill holds in memory.
-export interface StoreSetup extends ScanFlags {
+export interface StoreSetup {
   readonly zone: Zone;
   readonly nowMs: number;
   readonly backfillKeys: number;
@@ -786,9 +1125,16 @@ export class Store {
   readonly #dataDir: string;
   readonly #deps: FsDeps;
   readonly #ledger: Map<string, StoredLedgerEntry>;
-  readonly #savedSubswitch = new Map<string, LedgerEntry>();
-  #readRoutes: readonly (typeof READ_ROUTES)[number][];
   readonly #codexDays: readonly number[];
+  readonly #grokDays: readonly number[];
+  // The kept Grok days before the horizon, and the names of those that are read.
+  // No row goes into them.
+  readonly #grokPast: ReadonlySet<number>;
+  readonly #grokPastNames = new Map<number, ReadonlyMap<string, string>>();
+  readonly #grok = new GrokIndex();
+  // The Grok turns before the horizon that the backfill collects.
+  readonly #oldGrok = new GrokIndex();
+  #grokLoaded = false;
   readonly #expired: readonly string[];
   readonly #needsStoreFile: boolean;
   readonly #claude = new Map<number, Map<string, DedupeEntry>>();
@@ -796,10 +1142,8 @@ export class Store {
   readonly #claudeMade = new Map<number, Set<string>>();
   readonly #codex = new Map<string, DedupeEntry>();
   readonly #codexDirty = new Set<number>();
-  readonly #local: Readonly<Record<LocalRoute, Map<number, Map<string, DedupeEntry>>>> = { cursor: new Map(), kimi: new Map(), devin: new Map() };
-  readonly #localDirty: Readonly<Record<LocalRoute, Set<number>>> = { cursor: new Set(), kimi: new Set(), devin: new Set() };
-  #cursorDayFull = 0;
-  #cursorEstimates = 0;
+  readonly #local: Readonly<Record<LocalRoute, Map<number, Map<string, DedupeEntry>>>> = { kimi: new Map() };
+  readonly #localDirty: Readonly<Record<LocalRoute, Set<number>>> = { kimi: new Set() };
   readonly #months = new Map<string, BucketMonth>();
   readonly #rowCounters = { bad_key: 0, model_folds: 0, other_models: 0 };
   readonly #monthOfDay = new Map<number, string>();
@@ -811,7 +1155,7 @@ export class Store {
   // adds them to the day rows. Claude by "UTC day|key", Codex by key.
   readonly #oldClaude = new Map<string, DedupeEntry>();
   readonly #oldCodex = new Map<string, DedupeEntry>();
-  readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { cursor: new Map(), kimi: new Map(), devin: new Map() };
+  readonly #oldLocal: Readonly<Record<LocalRoute, Map<number, Set<string>>>> = { kimi: new Map() };
   #oldLocalCount = 0;
   readonly #keyLimit: number;
   // The first instant and the month of the 15 minute rows. A bucket month before
@@ -822,15 +1166,7 @@ export class Store {
   readonly #horizonDay: number;
   readonly #lastDay: number;
   readonly #guards = new Map<string, BackfillGuard>();
-  readonly #newTimes = new Map<SubswitchRoute, RouteTimes>();
-  // The UTC days that were looked at for Devin replies of an older version.
-  readonly #devinReplyDays = new Map<number, boolean>();
   #backfillCut = false;
-  #lostDays = false;
-  // This pass restores the Devin prompts, but it can not read the Devin folder.
-  #devinLogsMissing = false;
-  // The horizon of an earlier rebuild that could not read the Devin folder.
-  #devinUnreadBefore: number | null;
   #promptsAdded = false;
   // Codex events with no key that the backfill added at once.
   #keyless = 0;
@@ -850,16 +1186,9 @@ export class Store {
     this.#dataDir = dataDir;
     this.#deps = deps;
     this.#ledger = ledger;
-    // Keep the positions from open. A new scan can reuse a rotated file's old path.
-    for (const entry of ledger.values()) {
-      if ("unread" in entry || !isSubswitchRoute(entry.provider)) continue;
-      const key = subswitchIdentity(entry.provider, entry.dev, entry.ino);
-      const saved = this.#savedSubswitch.get(key);
-      if (saved === undefined || entry.offset < saved.offset) this.#savedSubswitch.set(key, entry);
-    }
-    this.#readRoutes = readRoutesFor(setup);
-    this.#devinUnreadBefore = days.logsUnreadBefore("devin", setup.nowMs);
     this.#codexDays = files.inHorizon.filter((f) => f.provider === "codex").map((f) => f.day);
+    this.#grokDays = files.inHorizon.filter((f) => f.provider === GROK).map((f) => f.day);
+    this.#grokPast = new Set(files.grokPast);
     this.#expired = files.expired;
     this.#needsStoreFile = needsStoreFile;
     this.#days = days;
@@ -903,16 +1232,10 @@ export class Store {
       if (!folded.ok) return folded;
     }
     // Each flush with Devin use writes the mark. Use with no mark says that days.json was lost.
-    if (!store.#days.hasMark("devin")) {
-      const holdsDevin = files.value.holdsDevin
-        || [...ledger.value.values()].some((entry) => !("unread" in entry) && entry.provider === "devin")
-        || store.#days.dates().some((date) => store.#days.get(date)?.routes.has("devin"));
-      store.#lostDays = holdsDevin
-        || (days.value === null && (!writeMeta.value || ledger.value.size > 0 || store.#days.dates().length > 0));
-      if (holdsDevin && !store.#readRoutes.includes("devin")) {
-        store.#devinLogsMissing = true;
-        store.#readRoutes = readRoutesFor({ ...setup, readDevin: true });
-      }
+    const holdsDevin = files.value.holdsDevin || store.#days.dates().some((date) => store.#days.get(date)?.routes.has("devin"));
+    if (holdsDevin && !store.#days.hasMark("devin")) {
+      const restored = store.#restoreDevin();
+      if (!restored.ok) return restored;
     }
     return ok(store);
   }
@@ -925,14 +1248,6 @@ export class Store {
     return { ...this.#rowCounters };
   }
 
-  get cursorEstimates(): number {
-    return this.#cursorEstimates;
-  }
-
-  get cursorDayFull(): number {
-    return this.#cursorDayFull;
-  }
-
   // --- the backfill of the day rows ---
 
   get needsBackfill(): boolean {
@@ -940,13 +1255,7 @@ export class Store {
   }
 
   get pendingBackfillRoutes(): readonly (typeof READ_ROUTES)[number][] {
-    return this.#readRoutes.filter((route) => !this.#days.hasMark(route) || (route === "devin" && this.#devinUnreadBefore !== null));
-  }
-
-  // The store is not new, but it lost its days.json. The Devin prompts from before the
-  // horizon were only in that file, so the logs possibly do not give all of them back.
-  get lostDays(): boolean {
-    return this.#lostDays;
+    return READ_ROUTES.filter((route) => !this.#days.hasMark(route));
   }
 
   // Old bucket months stay on disk. The backfill checks each pending route
@@ -993,7 +1302,7 @@ export class Store {
   }
 
   #hasKeyRoom(): boolean {
-    if (this.#oldClaude.size + this.#oldCodex.size + this.#oldLocalCount < this.#keyLimit) return true;
+    if (this.#oldClaude.size + this.#oldCodex.size + this.#oldLocalCount + this.#oldGrok.entries < this.#keyLimit) return true;
     this.#backfillCut = true;
     return false;
   }
@@ -1048,34 +1357,21 @@ export class Store {
     if (incoming[SLOT_INDEX] < existing[SLOT_INDEX]) this.#oldCodex.set(key, mergeEntries(existing, incoming, false, true));
   }
 
-  // Historical local rows go to day totals only; the UTC day bounds dedupe.
-  backfillCursor(port: number, raw: Uint8Array, entry: CursorEntry): void {
-    const added = this.#backfillLocal("cursor", runKey(port, raw, entry.runId), subswitchEntry(entry));
-    if (added === "added" && entry.basis === "estimate") this.#cursorEstimates += 1;
+  // As applyGrok does, for a turn before the horizon: it goes to day totals only.
+  backfillGrok(session: string, turn: GrokTurn): Result<readonly GrokOutcome[], StoreError> {
+    return mergeGrokTurn(this.#oldGrok, session, turn, {
+      open: () => ok(null),
+      add: (entry) => {
+        const taken = this.#backfillDate(GROK, entry[SLOT_INDEX]) !== null && this.#validBucket(GROK, entry) && this.#hasKeyRoom();
+        return ok(taken ? entry : null);
+      },
+      swap: () => ok(null),
+    });
   }
 
+  // Historical local rows go to day totals only; the UTC day bounds dedupe.
   backfillKimi(raw: Uint8Array, incoming: DedupeEntry): void {
     this.#backfillLocal("kimi", rowDigest(raw), incoming);
-  }
-
-  // Each prompt counts, also with no tokens. An older version stored Devin replies as
-  // proxy use. That use stays, so a date with such a row for the requested model gets
-  // no Devin sum. The buckets can hold the sum of a date, but never its prompts.
-  backfillDevin(port: number, raw: Uint8Array, use: SubswitchUse, requestedModel: string): LocalOutcome {
-    const entry = subswitchEntry(use);
-    const slot = entry[SLOT_INDEX];
-    const date = localDateOf(this.#zone, use.at);
-    if (dayOfSlot(slot) >= this.#horizonDay || date < this.#cutoffDate || !this.#validBucket("devin", entry)) return "skipped";
-    // The rebuild restored the prompts from its horizon on. This one can be among them.
-    if (this.#devinUnreadBefore !== null && use.at >= this.#devinUnreadBefore) return "late";
-    const claimed = this.#claimOldKey("devin", dayOfSlot(slot), runKey(port, raw, use.runId));
-    if (claimed !== "added") return claimed;
-    const replied = hasTokens(entry) && this.#days.get(date)?.models.has(`proxy|${requestedModel}`) === true;
-    this.#addPrompt(replied ? withoutTokens(entry) : entry);
-    if (replied) return "stored_reply";
-    if (this.#backfillDate("devin", slot) === null) return "skipped";
-    this.#days.add(date, "devin", entry[MODEL_INDEX], columnsOf(entry), 1);
-    return "added";
   }
 
   #backfillLocal(route: LocalRoute, key: string, incoming: DedupeEntry): LocalOutcome {
@@ -1094,7 +1390,7 @@ export class Store {
     const days = this.#oldLocal[route];
     const keys = days.get(day);
     if (keys?.has(key)) return "skipped";
-    if (this.#localDayIsFull(route, keys?.size ?? 0)) {
+    if ((keys?.size ?? 0) >= DAY_MAX_KEYS[route]) {
       this.#backfillCut = true;
       return "day_full";
     }
@@ -1113,13 +1409,18 @@ export class Store {
       estimate ? name.slice(0, -ESTIMATE_SUFFIX.length) : name, !estimate && hasTokens(entry));
   }
 
-  // A new Devin mark has no prompts. The dedupe days hold each prompt from the horizon on.
-  #restorePrompts(): Result<null, StoreError> {
+  // A days file with no Devin mark lost the prompts. The dedupe days give back each
+  // prompt from the horizon on, and the bucket rows give back the tokens. The sign
+  // covers the time before. The mark says that no Devin log from before the horizon
+  // was read, so an earlier build reads its own logs for that time.
+  #restoreDevin(): Result<null, StoreError> {
     for (let day = this.#horizonDay; day <= this.#lastDay; day += 1) {
-      const entries = this.#dedupeDay("devin", day);
+      const entries = loadDedupeDay(this.#dataDir, "devin", day, this.#deps);
       if (!entries.ok) return entries;
       for (const entry of entries.value.values()) this.#addPrompt(entry);
     }
+    this.#days.markBackfilled("devin", null, this.#horizonMs);
+    this.noteUncounted("devin", this.#horizonMs - 1);
     return ok(null);
   }
 
@@ -1131,8 +1432,6 @@ export class Store {
   finishBackfill(cut: boolean): Result<BackfillStats, StoreError> {
     const loaded = this.#oldCodex.size > 0 ? this.#loadCodexDays() : ok(null);
     if (!loaded.ok) return loaded;
-    const restored = this.#readRoutes.includes("devin") && !this.#days.hasMark("devin") ? this.#restorePrompts() : ok(null);
-    if (!restored.ok) return restored;
     let rows = this.#keyless + this.#oldLocalCount;
     const fold = (route: (typeof READ_ROUTES)[number], entry: DedupeEntry): void => {
       const date = localDateOf(this.#zone, entry[SLOT_INDEX] * SLOT_MS);
@@ -1143,24 +1442,38 @@ export class Store {
     for (const [key, entry] of this.#oldCodex) {
       if (!this.#codex.has(key)) fold("codex", entry);
     }
+    for (const { entries } of this.#oldGrok.days.values()) {
+      for (const entry of entries.values()) fold(GROK, entry);
+    }
+    this.#oldGrok.days.clear();
     this.#oldClaude.clear();
     this.#oldCodex.clear();
     for (const route of LOCAL_ROUTES) this.#oldLocal[route].clear();
     this.#oldLocalCount = 0;
+    // A commit saves a Grok row, in a day file or a bucket month, together with the
+    // Grok mark. A row with no mark says that the day sums were lost, and a removed
+    // session gives no use back.
+    const grokRows = this.#grokDays.length + this.#grokPast.size + (this.#guards.get(GROK)?.dates.size ?? 0);
+    const grokLost = !this.#days.hasMark(GROK) && grokRows > 0;
     this.#guards.clear();
     const ended = cut || this.#backfillCut;
     const cutThrough = ended ? localDateOf(this.#zone, this.#horizonMs) : null;
-    for (const route of this.#readRoutes) {
-      this.#days.markBackfilled(route, cutThrough, route === "devin" && this.#devinLogsMissing ? this.#horizonMs : null);
-    }
-    this.#devinUnreadBefore = null;
+    // With no old Grok turn taken, one that shows up later was not counted.
+    const grokBefore = this.#oldGrok.entries > 0 ? this.#horizonMs : null;
+    for (const route of READ_ROUTES) this.#days.markBackfilled(route, cutThrough, null, route === GROK ? grokBefore : null);
+    if (grokLost) this.noteUncounted(GROK, this.#horizonMs - 1);
     return ok({ rows, cut: ended });
   }
 
-  // Holds times of a route until the flush, which puts them in its mark in the
-  // same commit as the counts and the offsets.
-  noteTimes(route: SubswitchRoute, times: Partial<RouteTimes>): void {
-    this.#newTimes.set(route, mergeTimes(this.#newTimes.get(route) ?? NO_ROUTE_TIMES, { ...NO_ROUTE_TIMES, ...times }));
+  // Use up to `at` can be missing from the sums of the route. The next flush saves
+  // the sign. A route with no backfill mark yet keeps none.
+  noteUncounted(route: "devin" | typeof GROK, at: number): void {
+    this.#days.noteUncounted(route, at, this.#deps.nowMs());
+  }
+
+  // The time of the saved sign of a route, or null.
+  uncountedAt(route: typeof GROK): number | null {
+    return this.#days.timesOf(route, this.#deps.nowMs()).uncountedAt;
   }
 
   // --- ledger ---
@@ -1170,27 +1483,11 @@ export class Store {
     return entry !== undefined && !("unread" in entry) ? entry : undefined;
   }
 
-  ledgerGetSubswitch(provider: SubswitchRoute, dev: number, ino: number): LedgerEntry | undefined {
-    return this.#savedSubswitch.get(subswitchIdentity(provider, dev, ino));
-  }
-
   ledgerSet(fileKey: string, entry: LedgerEntry): void {
     const before = this.#ledger.get(fileKey);
     if (before !== undefined && ("unread" in before || sameLedgerEntry(before, entry))) return;
     this.#ledger.set(fileKey, entry);
     this.#ledgerDirty = true;
-  }
-
-  // The next scan reads each file of the route from its start. The dedupe days keep
-  // the counts, so only the signs of rows that did not count come back.
-  ledgerRestart(route: SubswitchRoute): void {
-    for (const [key, entry] of [...this.#ledger]) {
-      if ("unread" in entry || entry.provider !== route || entry.offset === 0) continue;
-      const restarted = { ...entry, offset: 0 };
-      this.#ledger.set(key, restarted);
-      this.#savedSubswitch.set(subswitchIdentity(route, entry.dev, entry.ino), restarted);
-      this.#ledgerDirty = true;
-    }
   }
 
   // Drops the entries of one provider that are not in `keep`. Returns how many.
@@ -1221,46 +1518,8 @@ export class Store {
   // --- dedupe and buckets ---
 
   // Local use events are immutable. Keep only their first record on the UTC day.
-  applyCursor(port: number, raw: Uint8Array, entry: CursorEntry): Result<Applied | "day_full", StoreError> {
-    const result = this.#applyLocal("cursor", runKey(port, raw, entry.runId), subswitchEntry(entry));
-    if (result.ok && result.value === "added" && entry.basis === "estimate") this.#cursorEstimates += 1;
-    return result;
-  }
-
   applyKimi(raw: Uint8Array, incoming: DedupeEntry): Result<Applied | "day_full", StoreError> {
     return this.#applyLocal("kimi", rowDigest(raw), incoming);
-  }
-
-  // As in backfillDevin. The stored replies and the records share no ID, so one
-  // stored reply keeps all records of its UTC day out of the sum. A prompt with no
-  // sum has an entry with no tokens, so that it counts one time.
-  applyDevin(port: number, raw: Uint8Array, use: SubswitchUse): Result<Applied | "day_full" | "stored_reply" | "no_sum", StoreError> {
-    const day = dayOfSlot(slotOf(use.at));
-    const key = runKey(port, raw, use.runId);
-    const counted = this.#dedupeDay("devin", day);
-    if (!counted.ok) return counted;
-    const incoming = subswitchEntry(use);
-    const existing = counted.value.get(key);
-    if (existing !== undefined && (hasTokens(existing) || !hasTokens(incoming))) return ok("repeat");
-    const replies = hasTokens(incoming) ? this.#holdsDevinReply(day) : ok(false);
-    if (!replies.ok) return replies;
-    if (existing !== undefined) return ok(replies.value ? "stored_reply" : "no_sum");
-    const applied = this.#applyLocal("devin", key, replies.value ? withoutTokens(incoming) : incoming);
-    const entry = counted.value.get(key);
-    if (!applied.ok || applied.value !== "added" || entry === undefined) return applied;
-    this.#addPrompt(entry);
-    return replies.value ? ok("stored_reply") : applied;
-  }
-
-  // One look for each day in a pass: a pass adds no such key.
-  #holdsDevinReply(day: number): Result<boolean, StoreError> {
-    const known = this.#devinReplyDays.get(day);
-    if (known !== undefined) return ok(known);
-    const replies = this.#dedupeDay("claude", day);
-    if (!replies.ok) return replies;
-    const holds = [...replies.value.keys()].some((key) => key.startsWith(DEVIN_ROUTE_ID_PREFIX));
-    this.#devinReplyDays.set(day, holds);
-    return ok(holds);
   }
 
   #applyLocal(route: LocalRoute, key: string, incoming: DedupeEntry): Result<Applied | "day_full", StoreError> {
@@ -1269,7 +1528,7 @@ export class Store {
     const entries = this.#dedupeDay(route, day);
     if (!entries.ok) return entries;
     if (entries.value.has(key)) return ok("repeat");
-    if (this.#localDayIsFull(route, entries.value.size)) return ok("day_full");
+    if (entries.value.size >= DAY_MAX_KEYS[route]) return ok("day_full");
     const fitted = this.#foldEntry(route, incoming);
     if (!fitted.ok) return fitted;
     const added = this.#addTokens(route, fitted.value, 1);
@@ -1279,11 +1538,88 @@ export class Store {
     return this.#applied("added", incoming, fitted.value);
   }
 
-  #localDayIsFull(route: LocalRoute, count: number): boolean {
-    if (count < LOCAL_DAY_MAX_KEYS[route]) return false;
-    if (route === "cursor") this.#cursorDayFull += 1;
-    return true;
+  // One Grok turn: see mergeGrokTurn. A name can be in any day, so all days of
+  // the horizon are loaded first.
+  applyGrok(session: string, turn: GrokTurn): Result<readonly GrokOutcome[], StoreError> {
+    if (!this.#grokLoaded) {
+      for (const day of this.#grokDays) {
+        const loaded = this.#openGrokDay(day);
+        if (!loaded.ok) return loaded;
+      }
+      this.#grokLoaded = true;
+    }
+    const fresh = this.#withoutPastUses(turn);
+    if (!fresh.ok) return fresh;
+    const known = turn.uses.slice(fresh.value.uses.length).map((): GrokOutcome => "repeat");
+    const merged = mergeGrokTurn(this.#grok, session, fresh.value, {
+      open: (day) => this.#openGrokDay(day),
+      add: (entry) => {
+        const prepared = this.#prepareEntry(GROK, entry);
+        if (!prepared.ok || prepared.value === null) return prepared;
+        const added = this.#addTokens(GROK, prepared.value, 1);
+        if (!added.ok) return added;
+        this.#applied("added", entry, prepared.value);
+        return prepared;
+      },
+      swap: (held, next) => this.#swapTokens(GROK, held, next),
+    });
+    return merged.ok ? ok([...known, ...merged.value]) : merged;
   }
+
+  // A turn that grew past midnight is named in the day of its first end. When only
+  // that day has left the horizon, the uses that it names must not count again.
+  #withoutPastUses(turn: GrokTurn): Result<GrokTurn, StoreError> {
+    const day = dayOfSlot(slotOf(turn.at));
+    if (day !== this.#horizonDay) return ok(turn);
+    const past = this.#pastGrokNames(day - 1);
+    if (!past.ok) return past;
+    const names = past.value;
+    const otherForm = names.has(grokFormEnd(!turn.split, turn.at));
+    return ok({ ...turn, uses: otherForm ? [] : turn.uses.filter(({ model }) => !names.has(grokEndKey(turn.at, model))) });
+  }
+
+  // The later names of the turns of a kept day before the horizon.
+  #pastGrokNames(day: number): Result<ReadonlyMap<string, string>, StoreError> {
+    const held = this.#grokPastNames.get(day);
+    if (held !== undefined) return ok(held);
+    if (!this.#grokPast.has(day)) return ok(new Map());
+    const name = dedupeFileName(GROK, day);
+    const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+    if (!read.ok) return read;
+    const parsed = read.value === undefined ? ok(emptyGrokDay()) : parseGrokDay(name, day, read.value);
+    if (!parsed.ok) return parsed;
+    this.#grokPastNames.set(day, parsed.value.aliases);
+    return ok(parsed.value.aliases);
+  }
+
+  // True for a turn before the horizon that was counted: the backfill took it, or
+  // a kept day file names its end.
+  holdsOldGrok(turn: GrokTurn): Result<boolean, StoreError> {
+    const taken = this.#days.takenBeforeOf(GROK, this.#deps.nowMs());
+    if (taken !== null && turn.at < taken) return ok(true);
+    const names = [grokFormEnd(true, turn.at), grokFormEnd(false, turn.at)];
+    const day = dayOfSlot(slotOf(turn.at));
+    // A turn that grew past midnight is named in the day of its first end.
+    for (const near of [day, day - 1]) {
+      const past = this.#pastGrokNames(near);
+      if (!past.ok) return past;
+      if (names.some((entry) => past.value.has(entry))) return ok(true);
+    }
+    return ok(false);
+  }
+
+  #openGrokDay(day: number): Result<null, StoreError> {
+    if (this.#grok.days.has(day)) return ok(null);
+    const name = dedupeFileName(GROK, day);
+    const read = readJson(this.#dataDir, name, FILE_CAPS.dedupe, this.#deps);
+    if (!read.ok) return read;
+    if (read.value === undefined) return ok(null);
+    const parsed = parseGrokDay(name, day, read.value);
+    if (!parsed.ok) return parsed;
+    this.#grok.load(day, parsed.value);
+    return ok(null);
+  }
+
   // Claude-format rows: one entry per key and UTC day, merged by
   // decideDuplicate. The key sets the route.
   // One proxy reply writes several rows, also on both sides of 00:00 UTC, so a
@@ -1410,19 +1746,18 @@ export class Store {
   // Fit the model to the month that holds the row, also after a dedupe move.
   #foldEntry(route: string, entry: DedupeEntry): Result<DedupeEntry, StoreError> {
     const model = entry[MODEL_INDEX];
-    const fallback = route === "devin" && model.endsWith(ESTIMATE_SUFFIX) ? OTHER_ESTIMATE : "other";
-    if (model === fallback) return ok(entry);
+    if (model === "other") return ok(entry);
     const month = this.#month(entry[SLOT_INDEX]);
     if (!month.ok) return month;
     const models = month.value.models.get(route);
     if (models === undefined || models.size < ROUTE_MAX_MODELS_PER_MONTH || models.has(model)) return ok(entry);
     const folded: [...DedupeEntry] = [...entry];
-    folded[MODEL_INDEX] = fallback;
+    folded[MODEL_INDEX] = "other";
     return ok(folded);
   }
 
   #applied(applied: Applied, original: DedupeEntry, fitted: DedupeEntry): Result<Applied, StoreError> {
-    if (isOtherModel(fitted[MODEL_INDEX])) this.#rowCounters.other_models += 1;
+    if (fitted[MODEL_INDEX] === "other") this.#rowCounters.other_models += 1;
     if (fitted[MODEL_INDEX] !== original[MODEL_INDEX]) this.#rowCounters.model_folds += 1;
     return ok(applied);
   }
@@ -1517,10 +1852,6 @@ export class Store {
   // next read give store_corrupt, so it stops the flush before anything is
   // written. Then removes expired days.
   flush(madeText?: string): Result<FlushStats, StoreError> {
-    // The offsets of this pass go past the rows of these times: without a mark, write nothing.
-    for (const [route, times] of this.#newTimes) {
-      if (!this.#days.addTimes(route, times, this.#deps.nowMs())) return failure("internal_error", DAYS_FILE);
-    }
     if (this.#promptsAdded && !this.#days.hasMark("devin")) return failure("internal_error", DAYS_FILE);
     const pending: PendingFile[] = [];
     const add: AddPending = (name, cap, value) => {
@@ -1538,6 +1869,8 @@ export class Store {
     }
     const addedCodex = this.#flushCodex(add);
     if (!addedCodex.ok) return addedCodex;
+    const addedGrok = this.#flushGrok(add);
+    if (!addedGrok.ok) return addedGrok;
     for (const name of [...this.#monthsDirty].sort()) {
       const month = this.#months.get(name);
       if (month === undefined) return failure("internal_error", ".");
@@ -1546,7 +1879,7 @@ export class Store {
     }
     this.#days.prune(this.#cutoffDate);
     if (this.#days.dirty) {
-      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(this.#readRoutes));
+      const added = add(DAYS_FILE, FILE_CAPS.days, this.#days.toJson(READ_ROUTES));
       if (!added.ok) return added;
     }
     let madeRefused = false;
@@ -1604,6 +1937,16 @@ export class Store {
         // The token body keeps its full read cap.
       }
       const added = add(name, FILE_CAPS.dedupe, body);
+      if (!added.ok) return added;
+    }
+    return ok(null);
+  }
+
+  #flushGrok(add: AddPending): Result<null, StoreError> {
+    for (const day of [...this.#grok.dirty].sort((a, b) => a - b)) {
+      const { entries, aliases } = this.#grok.at(day);
+      const body = { version: STORE_VERSION, entries: Object.fromEntries(entries), aliases: Object.fromEntries(aliases) };
+      const added = add(dedupeFileName(GROK, day), FILE_CAPS.dedupe, body);
       if (!added.ok) return added;
     }
     return ok(null);

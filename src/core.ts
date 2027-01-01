@@ -294,7 +294,7 @@ export const PROVIDERS_REGISTRY = {
   },
   cursor: {
     label: "Cursor",
-    roles: { route: true, transcript: false, view: true, scan: true },
+    roles: { route: true, transcript: false, view: true, scan: false },
     limits: null,
     estimateBasis: "none",
   },
@@ -323,13 +323,13 @@ export const PROVIDERS_REGISTRY = {
   },
   devin: {
     label: "Devin",
-    roles: { route: true, transcript: false, view: true, scan: true },
+    roles: { route: true, transcript: false, view: true, scan: false },
     limits: null,
     estimateBasis: "none",
   },
   grok: {
     label: "Grok",
-    roles: { route: false, transcript: false, view: true, scan: false },
+    roles: { route: true, transcript: false, view: true, scan: true },
     limits: {
       source: "provider", switchKey: "grok_limits", intervalMs: GROK_INTERVAL_MS, staleAfterMs: 2 * GROK_INTERVAL_MS,
       pools: [{ id: "main", windows: [WEEK_WINDOW, MONTH_WINDOW] }],
@@ -413,10 +413,11 @@ export const sampleOrder = {
 
 export const routeRoot = {
   proxy: "claude",
-  cursor: "cursor",
+  cursor: null,
   kimi: "kimi",
-  devin: "devin",
-} as const satisfies Readonly<Record<StatusRouteId, ScanId>>;
+  devin: null,
+  grok: "grok",
+} as const satisfies Readonly<Record<StatusRouteId, ScanId | null>>;
 // Released builds refuse a snapshot whose route lists hold an ID that they do not know.
 // A route with "none" is in no list of the snapshot.
 export const snapshotRoute = {
@@ -424,22 +425,11 @@ export const snapshotRoute = {
   cursor: "legacy",
   kimi: "extra",
   devin: "none",
+  grok: "none",
 } as const satisfies Readonly<Record<StatusRouteId, "legacy" | "extra" | "none">>;
-export const scanFlag = {
-  claude: "always",
-  codex: "always",
-  cursor: "readCursor",
-  kimi: "always",
-  devin: "readDevin",
-} as const satisfies Readonly<Record<ScanId, "always" | "readCursor" | "readDevin">>;
 
-type ScanSwitch = Exclude<(typeof scanFlag)[ScanId], "always">;
-export type ScanFlags = Readonly<Partial<Record<ScanSwitch, boolean>>>;
-
-export function scanEnabled(id: ScanId, flags: ScanFlags): boolean {
-  const flag = scanFlag[id];
-  return flag === "always" || flags[flag] === true;
-}
+// No build reads the use of these now. A row of one of them shows only stored use.
+export const storedOnlyIds: ReadonlySet<string> = new Set<RegistryId>(["cursor", "devin"]);
 
 export function providerOf(route: RouteId, rawModel: string): ViewId {
   if (route !== "proxy") return route;
@@ -448,6 +438,12 @@ export function providerOf(route: RouteId, rawModel: string): ViewId {
   const hasVendor = name.includes("/");
   if (!hasVendor && (name.startsWith("kimi") || name.startsWith("k3") || name.startsWith("moonshot"))) return "kimi";
   return hasVendor ? "together" : "proxy_other";
+}
+
+// Grok use that the Claude log holds: a model on the route "claude" or "proxy"
+// whose name, after a vendor part, starts with "grok".
+export function isLogGrok(route: string, model: string): boolean {
+  return (route === "claude" || route === "proxy") && model.slice(model.lastIndexOf("/") + 1).toLowerCase().startsWith("grok");
 }
 
 /** D5: Store keys accept route names even when this build has no reader for them. */
@@ -462,20 +458,6 @@ export const KIMI_MODEL_IDS = ["kimi-code/k3.1-pro", "kimi-code/kimi-for-coding"
 export const CURSOR_ROUTE_ID_PREFIX = "msg_cursor_";
 export const DEVIN_ROUTE_ID_PREFIX = "msg_devin_";
 export const ESTIMATE_SUFFIX = ":estimate";
-
-// The last limit that a provider reported, in epoch milliseconds. `retryAt` is
-// normally in the future, so only `isLimitRetry` can check it.
-export interface ReportedLimit {
-  readonly at: number;
-  readonly retryAt: number | null;
-}
-
-const LIMIT_RETRY_MAX_SECONDS = 86_400;
-
-export function isLimitRetry(limitAt: number, retryAt: unknown): retryAt is number {
-  const seconds = typeof retryAt === "number" ? (retryAt - limitAt) / 1000 : Number.NaN;
-  return Number.isInteger(seconds) && seconds >= 1 && seconds <= LIMIT_RETRY_MAX_SECONDS;
-}
 
 export function routeOfClaudeKey(key: string): "claude" | (typeof RESERVED_KEY_TAGS)[number] {
   for (const tag of RESERVED_KEY_TAGS) {
@@ -506,11 +488,11 @@ export function sanitizeModel(value: unknown): string {
   return typeof value === "string" && MODEL_PATTERN.test(value) ? value : "other";
 }
 
-// The model names that Subswitch writes for its own providers. An email address or a path does not fit.
-const SUBSWITCH_MODEL_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${MODEL_NAME_MAX - 1}}$`);
+// A model name with no "@", "/" or ":", so that an email address or a path does not fit.
+const PLAIN_MODEL_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${MODEL_NAME_MAX - 1}}$`);
 
-export function isSubswitchModel(value: unknown): value is string {
-  return typeof value === "string" && SUBSWITCH_MODEL_PATTERN.test(value);
+export function isPlainModel(value: unknown): value is string {
+  return typeof value === "string" && PLAIN_MODEL_PATTERN.test(value);
 }
 
 const FAMILY_DATE_SUFFIX = /-\d{4}(?:\d{4})?$/;
@@ -520,7 +502,7 @@ const FAMILY_ALIASES: ReadonlyMap<string, string> = new Map([["k3.1-pro", "kimi-
 /** D3: Normalize the view name without a change to the stored model name. */
 export function familyOf(route: string, model: string): string {
   // Older versions stored Cursor names with no check for an address or a path.
-  if (route === "cursor" && !isSubswitchModel(model)) return "other";
+  if (route === "cursor" && !isPlainModel(model)) return "other";
   const lower = model.toLowerCase();
   const undated = lower.slice(lower.lastIndexOf("/") + 1).replace(FAMILY_DATE_SUFFIX, "");
   const name =

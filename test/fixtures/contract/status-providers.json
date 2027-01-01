@@ -165,16 +165,6 @@
         "stat": "mean"
       },
       {
-        "subscription": "cursor",
-        "expected": 0,
-        "low": 0,
-        "high": 0,
-        "n_items": 0,
-        "reason": null,
-        "unit": "pct_window",
-        "stat": "sum_p50"
-      },
-      {
         "subscription": "gemini",
         "expected": 0,
         "low": 0,
@@ -289,37 +279,6 @@
         }
       },
       {
-        "id": "cursor",
-        "label": "Cursor",
-        "root": "root_missing",
-        "tokens": {
-          "today": {
-            "input": 0,
-            "cache_write": 0,
-            "cache_write_1h": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted": 0
-          },
-          "week": {
-            "input": 0,
-            "cache_write": 0,
-            "cache_write_1h": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted": 0
-          },
-          "month": {
-            "input": 0,
-            "cache_write": 0,
-            "cache_write_1h": 0,
-            "cache_read": 0,
-            "output": 0,
-            "weighted": 0
-          }
-        }
-      },
-      {
         "id": "kimi",
         "label": "Kimi",
         "root": "root_missing",
@@ -382,20 +341,6 @@
           },
           {
             "id": "codex",
-            "raw": {
-              "input": 0,
-              "cache_write": 0,
-              "cache_write_1h": 0,
-              "cache_read": 0,
-              "output": 0,
-              "weighted": 0
-            },
-            "in": 0,
-            "out": 0,
-            "cache_hit_rate": null
-          },
-          {
-            "id": "cursor",
             "raw": {
               "input": 0,
               "cache_write": 0,
@@ -516,20 +461,6 @@
             "cache_hit_rate": null
           },
           {
-            "id": "cursor",
-            "raw": {
-              "input": 0,
-              "cache_write": 0,
-              "cache_write_1h": 0,
-              "cache_read": 0,
-              "output": 0,
-              "weighted": 0
-            },
-            "in": 0,
-            "out": 0,
-            "cache_hit_rate": null
-          },
-          {
             "id": "gemini",
             "raw": {
               "input": 0,
@@ -624,20 +555,6 @@
           },
           {
             "id": "codex",
-            "raw": {
-              "input": 0,
-              "cache_write": 0,
-              "cache_write_1h": 0,
-              "cache_read": 0,
-              "output": 0,
-              "weighted": 0
-            },
-            "in": 0,
-            "out": 0,
-            "cache_hit_rate": null
-          },
-          {
-            "id": "cursor",
             "raw": {
               "input": 0,
               "cache_write": 0,

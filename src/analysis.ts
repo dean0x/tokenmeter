@@ -14,16 +14,19 @@ import {
   RESET_TOLERANCE_MS,
   ROUTES,
   type Result,
+  SLOT_MS,
   TOKEN_BUCKETS,
   type TokenRecord,
   compareText,
   familyOf,
+  isLogGrok,
   ok,
   percentile,
   rawTokens,
   sampleOrder,
   transcriptIds,
 } from "./core.ts";
+import { DayRows, localDateOf, oneGrokCount } from "./days.ts";
 import { type FsDeps, defaultDeps } from "./fsafe.ts";
 import {
   HOUR_MS,
@@ -567,6 +570,29 @@ function calibrate(input: CalibrationInput): Calibration {
 // Analysis
 // ---------------------------------------------------------------------------
 
+// The rows with one Grok count for each local day. The choice is that of the day
+// rows (see oneGrokCount), so that the models agree with the periods.
+function oneGrokRows(rows: readonly BucketRow[], zone: Zone): readonly BucketRow[] {
+  const days = new DayRows();
+  const dates = new Map<BucketRow, string>();
+  for (const row of rows) {
+    if (row.provider !== "grok" && !isLogGrok(row.provider, row.model)) continue;
+    const date = localDateOf(zone, row.slot * SLOT_MS);
+    dates.set(row, date);
+    days.add(date, row.provider, row.model, TOKEN_BUCKETS.map((bucket) => row.tokens[bucket]), 1);
+  }
+  const logWins = new Set(days.dates().filter((date) => {
+    const day = days.get(date);
+    return day !== undefined && oneGrokCount(day).logWins;
+  }));
+  return rows.flatMap((row) => {
+    const date = dates.get(row);
+    if (date === undefined) return [row];
+    if (row.provider === "grok") return logWins.has(date) ? [] : [row];
+    return logWins.has(date) ? [{ ...row, provider: "grok" }] : [];
+  });
+}
+
 function perProvider<T>(make: (provider: Provider) => T): Record<Provider, T> {
   return { claude: make("claude"), codex: make("codex") };
 }
@@ -608,7 +634,8 @@ export function analyze(input: AnalysisInput): Analysis {
   const modelOf = modelLookup();
   const bySubscription = perProvider(newSum);
   const byFamily = new Map<string, FamilyAcc>();
-  for (const row of rows) {
+  // The calibration below reads all rows, as the tasks do.
+  for (const row of oneGrokRows(rows, zone)) {
     const route = row.provider;
     const subscription = isSubscriptionRoute(route) ? route : null;
     const inToday = within(row.slot, todaySlots);
