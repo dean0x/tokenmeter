@@ -288,7 +288,9 @@ These are files inside the store horizon. `grok.files` is `null` if the store ca
 ## Cursor and Devin
 
 tokenmeter makes no new counts for Cursor or Devin.
-Cursor keeps no usable token counts on the computer. Devin CLI has a local store without a format document, and tokenmeter does not read it.
+Since 2026-11-30, Cursor has the name "Grok Build desktop app". It keeps no usable token counts on the computer.
+The `grok` row counts the Grok Build program in the terminal. The `cursor` row holds only the use that older versions stored.
+Devin CLI has a local store without a format document, and tokenmeter does not read it.
 
 Cursor and Devin use that your data folder holds stays. It shows in each window and period that has its date.
 With no stored use, there is no Cursor or Devin row.
