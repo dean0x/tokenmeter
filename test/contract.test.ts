@@ -59,13 +59,13 @@ function hud(env: NodeJS.ProcessEnv) {
 
 // Keep all bytes except the date of the price source check.
 function stablePriceReadDate(text: string): string {
-  return text.replace(/("prices":\s*\{\s*"rule":\s*\d+,\s*"read_at":\s*)"\d{4}-\d{2}-\d{2}"/, '$1"<price-read-date>"');
+  return text.replace(/("prices":\s*\{\s*"rule":\s*\d+,\s*"read_(?:at|on)":\s*)"\d{4}-\d{2}-\d{2}"/, '$1"<price-read-date>"');
 }
 
 function assertGolden(name: string, reply: unknown): void {
   const path = join(import.meta.dirname, "fixtures", "contract", `${name}.json`);
   const text = `${JSON.stringify(reply, null, 2)}\n`;
-  const actual = name.startsWith("status-") ? stablePriceReadDate(text) : text;
+  const actual = /^(?:status|cost)-/.test(name) ? stablePriceReadDate(text) : text;
   if (process.env.TOKENMETER_UPDATE_CONTRACT === "1") writeFileSync(path, actual);
   assert.ok(existsSync(path), `Missing contract fixture: ${name}`);
   assert.ok(actual === readFileSync(path, "utf8"), `${name} changed`);

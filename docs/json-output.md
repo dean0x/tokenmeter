@@ -170,6 +170,7 @@ Both `status` and `usage` return `rolling`, `rolling_error` and `limits`.
 `rolling.today` is a local date in `YYYY-MM-DD` format. `d1` starts today, `d7` starts 6 days before today, and `d30` starts 29 days before today.
 Each window has `start` and `end` in the same format. `end` is today, even if the window includes future rows as described under [Time](#time).
 `complete` is `true` only if `collect.state` is `ok` and `start` is after the first day with data in the store horizon.
+`collect.state` and `complete` do not include Devin's data. For Devin, check `reason` and `uncounted`.
 If the backfill was cut, `start` must also be after `cutThrough` in `days.json`.
 Check `collect.at` for the age of the data. `complete` does not tell you how recently `collect` ran.
 
@@ -338,7 +339,8 @@ A row has these fields:
 - `start_ms` and `end_ms`: the local midnight of the start, and of the next period.
 - `full`: `true` when the store covers every day of the row. All of these must hold:
   - The row ended before the end of the last `collect` (`collect.at`). A row that ended after it may miss tokens.
-  - The last `collect` read every line (`collect.state` is `ok`). With a scan backlog, no row is full.
+  - The last `collect` read every line of the Claude, Codex, Kimi and Grok files (`collect.state` is `ok`). With a scan backlog of these files, no row is full.
+    Devin's data is not included: a row can be full while `collect` has not read all Devin use. Check `reason` of the `devin` entry in `rolling`.
   - The row starts after the first day with data, because the logs or the horizon may have cut its start.
     So the week and the month of that day are not full.
   - The row starts after `cutThrough` of `days.json`, when the backfill was cut. A week or month that holds such a day is not full.
@@ -465,7 +467,7 @@ An example, formatted on more than one line:
     "cost_usd":3.64,"unpriced":0},
   "copied_replies":0,"other_session":null,
   "week_shares":[{"agent":"claude","pct":1.5,"reason":null}],
-  "prices":{"rule":1,"read_on":"2026-12-29","unit":"USD"}}}
+  "prices":{"rule":1,"read_on":"2027-01-01","unit":"USD"}}}
 ```
 
 ## Time

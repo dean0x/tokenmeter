@@ -6,8 +6,8 @@ export const PRICE_UNITS = { claude: 4, codex: 50 } as const;
 export type PriceRoute = keyof typeof PRICE_UNITS;
 
 export const PRICE_SOURCES = {
-  claude: { url: "https://platform.claude.com/docs/en/about-claude/pricing", readOn: "2026-12-29" },
-  codex: { url: "https://learn.chatgpt.com/docs/pricing", readOn: "2026-12-29" },
+  claude: { url: "https://platform.claude.com/docs/en/about-claude/pricing", readOn: "2027-01-01" },
+  codex: { url: "https://learn.chatgpt.com/docs/pricing", readOn: "2027-01-01" },
 } as const;
 
 type PriceRow = readonly [model: string, input: number, cacheRead: number, output: number];
@@ -226,7 +226,7 @@ export function costOf(route: string, columns: readonly number[], modelRows?: Re
 // https://platform.claude.com/docs/en/about-claude/pricing for Claude and
 // https://developers.openai.com/api/docs/pricing for GPT.
 export const COST_PRICE_RULE = 1;
-export const COST_PRICE_READ_ON = "2026-12-29";
+export const COST_PRICE_READ_ON = "2027-01-01";
 // The Codex rows are credits of https://learn.chatgpt.com/docs/pricing. At this factor each row gives the API price in
 // USD (compared on COST_PRICE_READ_ON).
 export const CODEX_CREDITS_PER_USD = 25;

@@ -370,6 +370,7 @@ With more than one reason, the first one in this table shows. `tokenmeter doctor
 With a `reason`, the Devin entry shows in `rolling.providers` and `limits`, also with no use.
 With no Devin store, or with all stores `ok`, and no stored use, there is no Devin row.
 `periods` show Devin only with use.
+`collect.state`, `progress_pct`, `complete` and `full` do not include Devin's data. They can say that all is read while Devin has a `reason`.
 
 ### The Devin fields
 
@@ -468,7 +469,7 @@ Requests that no log lists, probably permission checks, are missing.
 
 The dollars are API list prices of the date in the answer. An old session also gets these prices.
 With a subscription, you do not pay this amount.
-The prices were read on 2026-12-29 from the price pages of Anthropic and OpenAI.
+The prices were read on 2027-01-01 from the price pages of Anthropic and OpenAI.
 They ship with tokenmeter. It does not fetch prices.
 
 - Each request gets its own price. A long request has a higher price for all its tokens.

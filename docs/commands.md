@@ -65,6 +65,7 @@ A large backlog takes several passes.
 To estimate the number of passes, divide the Claude bytes found by the byte limit per pass and round up.
 Multiply the result by the interval between passes. The time limit or new log data can increase the wait.
 While a backlog remains, `status` shows `collect.state: counting` and a `progress_pct`.
+Devin's data is not in this state. While it has a backlog, the Devin entry has the [`reason`](limits.md#the-reason) `backlog`.
 
 ## Devin in doctor
 
@@ -161,7 +162,7 @@ Node 22.15 or newer can read a compressed Codex log (`.jsonl.zst`). On Node 22.0
 The session of this agent cost at least $13.20.
 Claude Code 5f2c9a7d01be, folder webapp.
 Started 2026-12-29 09:12. Last reply 2026-12-29 11:47.
-API list prices of 2026-12-29. This is not a bill.
+API list prices of 2027-01-01. This is not a bill.
 
                       Requests   Input Cache write Cache read  Output       Cost
 Main session                96     50k        500k      20.3M     65k      $9.56
