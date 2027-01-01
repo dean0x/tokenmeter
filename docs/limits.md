@@ -468,7 +468,7 @@ Requests that no log lists, probably permission checks, are missing.
 
 The dollars are API list prices of the date in the answer. An old session also gets these prices.
 With a subscription, you do not pay this amount.
-The prices were read on 2026-12-29 from the price pages of Anthropic and OpenAI.
+The prices were read on 2027-01-01 from the price pages of Anthropic and OpenAI.
 They ship with tokenmeter. It does not fetch prices.
 
 - Each request gets its own price. A long request has a higher price for all its tokens.

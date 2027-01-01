@@ -1,22 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 (2027-01-01)
 
+- `collect` now counts the tokens of two more agents: Grok Build and Devin CLI. It reads the files that they saved on this computer. You need no setup and no other tool.
+- `status` and `usage` show this use by model, day, week and month. It has no dollar price, and it does not count toward tasks.
+- **The totals of past days can change one time.** You did not use more tokens on these days.
+  - The first `collect` reads your old Grok sessions, and your old Devin use of the last 400 days. So totals can go up.
+  - Grok use that was in two places now counts once, so a total can go down.
+  - A date with Devin use from an older version stays as it is.
+- Grok use in the Grok files and in the Claude log (a run through a proxy) counts once: for each local day, the larger count shows. The Grok entry says how many tokens were left out.
+- Devin's database needs Node 22.15 or later (23.10 or later in line 23). If `collect` can not read all of Devin's data, the Devin entry gives the `reason`.
+- Some use can be missing or count two times. The token counts of both agents were tested on made-up data only, not on real use. The limits page names each known limit of [Grok](docs/limits.md#known-limits-of-grok) and of [Devin](docs/limits.md#known-limits-of-devin).
 - `collect` no longer reads the Cursor and Devin usage files of Subswitch. The Cursor and Devin use that your data folder already holds stays and still shows.
 - A Cursor row shows only where there is stored use. A Devin row shows where there is use, or where Devin's data can not be read.
-- `collect` now counts the tokens of Devin CLI from Devin's own files on this computer. You need no setup and no other tool. Devin's database needs Node 22.15 or later (23.10 or later in line 23).
-- **The totals of past days can go up one time.** The first `collect` reads your old Devin use of the last 400 days. A date with Devin use from an older version stays as it is.
-- **For scripts, new fields:** the `devin` entry of `rolling.providers` and `use_d30` of its `limits` row have `reason`. `doctor` gives `devin` if a Devin store is there.
-- Devin does not document its format, and the reader was tested on made-up data only. The [limits page](docs/limits.md#known-limits-of-devin) names each known limit.
-- **For scripts:** the flag `--cursor-root` is gone. `collect --cursor-root` and `doctor --cursor-root` are now usage errors, like each unknown flag. Remove the flag from your scripts and schedules.
-- `collect` now counts the tokens of Grok Build, from the sessions that it saved on this computer. You need no setup and no other tool. `status` and `usage` show them by model, day, week and month.
-- **The totals of past days can change one time.** The first `collect` reads your old Grok sessions, so totals can go up. Grok use that was in two places now counts once, so a total can go down.
-- Grok use in the Grok files and in the Claude log (a run through a proxy) counts once: for each local day, the larger count shows. The Grok entry says how many tokens were left out.
-- **For scripts, new fields:** `rolling.providers` can have a `grok` entry with `left_out`, `note` and `uncounted`. `periods` gives `left_out` and `note` for Grok. `doctor` gives `roots.grok` and `grok.files`.
-- **For scripts, changes:** the Grok row in `limits` also shows with use and no current value, with `state: "unknown"`, and its `use_d30` has numbers. The Devin row in `limits` has no `scope`, `root` and `last_limit`.
+- **Breaking, for scripts:** the flag `--cursor-root` is gone. `collect --cursor-root` and `doctor --cursor-root` are now usage errors, like each unknown flag. Remove the flag from your scripts and schedules.
 - **For scripts, what goes:** `doctor` has no `roots.cursor` and `roots.devin`, `provider_estimates` has no `cursor` rows, and `sessions` has no `cursor` provider. The counters have no `cursor_estimates`, `cursor_day_full` and `cursor_ports_capped`.
-- Some Grok use can be missing, and the 2.x format of Grok Build was not checked on real files. The [limits page](docs/limits.md#known-limits-of-grok) names each known limit.
-- If you go back to 0.19.0, its `periods` add both Grok counts. See the [data page](docs/data.md#go-back-to-0190).
+- **For scripts, changes:** the Grok row in `limits` also shows with use and no current value, with `state: "unknown"`, and its `use_d30` has numbers. The Devin row in `limits` has no `scope`, `root` and `last_limit`.
+- **For scripts, new fields:**
+  - Grok: `rolling.providers` can have a `grok` entry with `left_out`, `note` and `uncounted`. `periods` gives `left_out` and `note`. `doctor` gives `roots.grok` and `grok.files`.
+  - Devin: the `devin` entry of `rolling.providers` and `use_d30` of its `limits` row have `reason`. `doctor` gives `devin` if a Devin store is there.
+- If you go back to 0.19.0, its `periods` add both Grok counts, and some Devin use can count two times after the next update. See the [data page](docs/data.md#go-back-to-0190).
 
 ## 0.19.0 (2026-12-29)
 

@@ -8,6 +8,7 @@ import type { FindFailure, ListedSession } from "../src/cost-session.ts";
 import * as view from "../src/cost-text.ts";
 import type { WeekShare } from "../src/cost-text.ts";
 import type { Zone } from "../src/periods.ts";
+import { COST_PRICE_READ_ON } from "../src/prices.ts";
 import { installSuiteGuard } from "./helpers.ts";
 
 installSuiteGuard();
@@ -92,7 +93,7 @@ test("example (a): a Claude Code session with subagents", () => {
     "The session of this agent cost at least $13.20.",
     "Claude Code 5f2c9a7d01be, folder webapp.",
     "Started 2026-12-29 09:12. Last reply 2026-12-29 11:47.",
-    "API list prices of 2026-12-29. This is not a bill.",
+    `API list prices of ${COST_PRICE_READ_ON}. This is not a bill.`,
     "",
     "                      Requests   Input Cache write Cache read  Output       Cost",
     "Main session                96     50k        500k      20.3M     65k      $9.56",
@@ -129,7 +130,7 @@ test("example (b): a Codex session with subagents", () => {
     "The newest session of this folder cost $7.04.",
     "Codex 3b90e1c47d52, folder api-server.",
     "Started 2026-12-28 16:40. Last reply 2026-12-28 19:05.",
-    "API list prices of 2026-12-29. This is not a bill.",
+    `API list prices of ${COST_PRICE_READ_ON}. This is not a bill.`,
     "",
     "                      Requests   Input Cache write Cache read  Output       Cost",
     "Main session               180    500k           0        27M    110k      $6.00",
@@ -188,7 +189,7 @@ test("example (d): a model with no list price", () => {
     "Session 71d0c3be9f24 cost at least $2.50.",
     "Codex 71d0c3be9f24, folder billing.",
     "Started 2026-12-27 10:02. Last reply 2026-12-27 10:48.",
-    "API list prices of 2026-12-29. This is not a bill.",
+    `API list prices of ${COST_PRICE_READ_ON}. This is not a bill.`,
     "",
     "                      Requests   Input Cache write Cache read  Output       Cost",
     "Main session                80    250k           0        10M    100k      $2.50",
@@ -249,7 +250,7 @@ test("a session with no reply yet shows no table and no last reply", () => {
     "The newest session of this folder has no reply yet. Its cost is $0.00.",
     "Claude Code 5f2c9a7d01be, folder webapp.",
     "Started 2026-12-29 09:12.",
-    "API list prices of 2026-12-29. This is not a bill.",
+    `API list prices of ${COST_PRICE_READ_ON}. This is not a bill.`,
     "",
     "Claude Code's own total is higher: usually by about 4%, in the worst case we saw",
     "by 68% (a session with much web research).",
@@ -448,7 +449,7 @@ test("a text that is not printable ASCII or is too wide is an error", () => {
 // The JSON data
 // ---------------------------------------------------------------------------
 
-const PLAN_JSON = "{\"session\":{\"id\":\"5f2c9a7d01be\",\"agent\":\"claude\",\"folder\":\"webapp\",\"root\":null,\"started_at\":1798535520000,\"last_reply_at\":1798544820000,\"selected_by\":\"environment\"},\"requests\":236,\"tokens\":{\"input\":110000,\"cache_write_5m\":800000,\"cache_write_1h\":500000,\"cache_read\":30000000,\"output\":120000},\"cost_usd\":13.2,\"unpriced\":0,\"partial\":true,\"can_be_too_high\":false,\"reasons\":[{\"code\":\"web_calls\",\"count\":2}],\"basis\":\"logged_requests\",\"claude_code_total_higher_pct\":{\"usual\":4,\"worst\":68},\"models\":[{\"model\":\"claude-opus-5-6\",\"requests\":96,\"tokens\":{\"input\":50000,\"cache_write_5m\":0,\"cache_write_1h\":500000,\"cache_read\":20300000,\"output\":65000},\"cost_usd\":9.56,\"unpriced\":0},{\"model\":\"claude-sonnet-5-6\",\"requests\":140,\"tokens\":{\"input\":60000,\"cache_write_5m\":800000,\"cache_write_1h\":0,\"cache_read\":9700000,\"output\":55000},\"cost_usd\":3.64,\"unpriced\":0}],\"lead\":{\"requests\":96,\"tokens\":{\"input\":50000,\"cache_write_5m\":0,\"cache_write_1h\":500000,\"cache_read\":20300000,\"output\":65000},\"cost_usd\":9.56,\"unpriced\":0,\"compact\":{\"requests\":2,\"tokens\":{\"input\":10000,\"cache_write_5m\":0,\"cache_write_1h\":0,\"cache_read\":300000,\"output\":5000},\"cost_usd\":0.2,\"unpriced\":0}},\"subagents\":{\"count\":3,\"requests\":140,\"tokens\":{\"input\":60000,\"cache_write_5m\":800000,\"cache_write_1h\":0,\"cache_read\":9700000,\"output\":55000},\"cost_usd\":3.64,\"unpriced\":0},\"copied_replies\":0,\"other_session\":null,\"week_shares\":[{\"agent\":\"claude\",\"pct\":1.5,\"reason\":null}],\"prices\":{\"rule\":1,\"read_on\":\"2026-12-29\",\"unit\":\"USD\"}}";
+const PLAN_JSON = "{\"session\":{\"id\":\"5f2c9a7d01be\",\"agent\":\"claude\",\"folder\":\"webapp\",\"root\":null,\"started_at\":1798535520000,\"last_reply_at\":1798544820000,\"selected_by\":\"environment\"},\"requests\":236,\"tokens\":{\"input\":110000,\"cache_write_5m\":800000,\"cache_write_1h\":500000,\"cache_read\":30000000,\"output\":120000},\"cost_usd\":13.2,\"unpriced\":0,\"partial\":true,\"can_be_too_high\":false,\"reasons\":[{\"code\":\"web_calls\",\"count\":2}],\"basis\":\"logged_requests\",\"claude_code_total_higher_pct\":{\"usual\":4,\"worst\":68},\"models\":[{\"model\":\"claude-opus-5-6\",\"requests\":96,\"tokens\":{\"input\":50000,\"cache_write_5m\":0,\"cache_write_1h\":500000,\"cache_read\":20300000,\"output\":65000},\"cost_usd\":9.56,\"unpriced\":0},{\"model\":\"claude-sonnet-5-6\",\"requests\":140,\"tokens\":{\"input\":60000,\"cache_write_5m\":800000,\"cache_write_1h\":0,\"cache_read\":9700000,\"output\":55000},\"cost_usd\":3.64,\"unpriced\":0}],\"lead\":{\"requests\":96,\"tokens\":{\"input\":50000,\"cache_write_5m\":0,\"cache_write_1h\":500000,\"cache_read\":20300000,\"output\":65000},\"cost_usd\":9.56,\"unpriced\":0,\"compact\":{\"requests\":2,\"tokens\":{\"input\":10000,\"cache_write_5m\":0,\"cache_write_1h\":0,\"cache_read\":300000,\"output\":5000},\"cost_usd\":0.2,\"unpriced\":0}},\"subagents\":{\"count\":3,\"requests\":140,\"tokens\":{\"input\":60000,\"cache_write_5m\":800000,\"cache_write_1h\":0,\"cache_read\":9700000,\"output\":55000},\"cost_usd\":3.64,\"unpriced\":0},\"copied_replies\":0,\"other_session\":null,\"week_shares\":[{\"agent\":\"claude\",\"pct\":1.5,\"reason\":null}],\"prices\":{\"rule\":1,\"read_on\":\"" + COST_PRICE_READ_ON + "\",\"unit\":\"USD\"}}";
 
 test("the JSON data of example (a) is the one of the plan, field for field", () => {
   assert.equal(JSON.stringify(view.costData(EXAMPLE_A, [claudeShare(1.5)])), PLAN_JSON);

@@ -465,7 +465,7 @@ An example, formatted on more than one line:
     "cost_usd":3.64,"unpriced":0},
   "copied_replies":0,"other_session":null,
   "week_shares":[{"agent":"claude","pct":1.5,"reason":null}],
-  "prices":{"rule":1,"read_on":"2026-12-29","unit":"USD"}}}
+  "prices":{"rule":1,"read_on":"2027-01-01","unit":"USD"}}}
 ```
 
 ## Time
