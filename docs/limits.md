@@ -401,7 +401,8 @@ It also has `last_uncounted_at`: the last known time for which use is possibly n
 
 ### Known limits of Devin
 
-- The format was not checked on a real Devin store. If the format is not the expected one, the number can be wrong or `reason` is `format`. Stored use stays.
+- The names of the tables and columns were checked on one real Devin database, with schema number 21.
+  The replies were tested on made-up data only. If the format is not the expected one, the number can be wrong or `reason` is `format`. Stored use stays.
 - A run of Devin through a proxy can count two times if its reply is also in the Claude log under another ID.
   Only `msg_devin_` replies are skipped, and Devin saves no mark of the program that started a run.
 - Use from an older version is skipped by date. Devin's files can give a request another date than the older use has.
@@ -423,7 +424,9 @@ It also has `last_uncounted_at`: the last known time for which use is possibly n
 
 ## Cursor
 
-tokenmeter makes no new counts for Cursor. Cursor keeps no usable token counts on the computer.
+tokenmeter makes no new counts for Cursor.
+Since 2026-11-30, Cursor has the name "Grok Build desktop app". It keeps no usable token counts on the computer.
+The `grok` row counts the Grok Build program in the terminal. The `cursor` row holds only the use that older versions stored.
 Cursor use that your data folder holds stays. It shows in each window and period that has its date.
 With no stored use, there is no Cursor row.
 Replies in the Claude log with an ID that starts with `msg_cursor_` do not count.
